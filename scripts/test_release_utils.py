@@ -79,7 +79,7 @@ class ReleaseUtilsTest(unittest.TestCase):
                 json.dumps(
                     {
                         "app_key": "mc",
-                        "app_title": "IGNGmc",
+                        "app_title": "IGNG MC",
                         "app_id": "net.igng.mcstatus",
                         "asset_name": "igng-mc-v3.0.0.apk",
                         "apk_size_bytes": 3357678,
@@ -120,6 +120,7 @@ class ReleaseUtilsTest(unittest.TestCase):
                 scopes={"core": False, "bbs": True},
             )
             self.assertIn("IGNG BBS", notes)
+            self.assertIn("IGNG MC", notes)
             self.assertIn("本应用功能/修复更新", notes)
             self.assertIn("本版本无独立业务改动，随家族统一版本同步构建", notes)
             self.assertIn("SHA256SUMS.txt", notes)

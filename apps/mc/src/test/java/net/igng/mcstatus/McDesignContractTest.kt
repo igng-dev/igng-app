@@ -7,7 +7,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Quiet Craft architecture & UI consistency guardrails for IGNGmc.
+ * Quiet Craft architecture & UI consistency guardrails for IGNG MC.
  * Locks in Decision 1A (fixed-slot outlined/filled nav), Decision 3 (calm Hero wash without
  * full-screen dyeing or geometric Canvas noise), grouped monochrome navigation lists,
  * and zero non-telemetry pulse dots.

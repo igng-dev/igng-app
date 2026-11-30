@@ -148,7 +148,7 @@ class AuthRepository(
             username = viewerUser?.username?.takeIf { it.isNotBlank() } ?: baseAccount.username,
             nickname = viewerUser?.nickname ?: baseAccount.nickname,
             avatarUrl = viewerUser?.avatarUrl ?: baseAccount.avatarUrl,
-            deviceName = "IGNGmc Android",
+            deviceName = "IGNG MC Android",
             adminRoleWire = adminRole?.name,
         )
     }

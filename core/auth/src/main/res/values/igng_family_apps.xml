@@ -14,7 +14,7 @@
     -->
     <string-array name="igng_family_app_entries">
         <item>net.igng.bbs|IGNG BBS|igng_bbs_android|igngbbs://auth/callback|8ca1e1a703a4053a06d13078d8d50a04eb92751a1382f53407be29a541af1b2e</item>
-        <item>net.igng.mcstatus|IGNGmc|igng_mc_android|igngmc://auth/callback|0d9cd0525ab75baca783d212d1b347fdeb171866ac9c06fc72c1bef2134f2886</item>
+        <item>net.igng.mcstatus|IGNG MC|igng_mc_android|igngmc://auth/callback|0d9cd0525ab75baca783d212d1b347fdeb171866ac9c06fc72c1bef2134f2886</item>
         <item>net.igng.ink|IGNG Ink|igng_ink_android|igngink://auth/callback|</item>
     </string-array>
 </resources>

@@ -15,7 +15,7 @@ Worktree: `~/dev/.wt/IGNG应用/<slug>`
 - 本仓库是 IGNG 官方原生 Android 应用集合的 **Gradle Monorepo**（Kotlin + Jetpack Compose，根目录直接为 Gradle 工程入口，要求 JDK 21，最低支持 `minSdk = 26`，`compileSdk = targetSdk = 36`）。
 - 仓库内包含多个独立可安装应用（各自保有独立 `applicationId` 与独立正式发布签名证书，统一继承根 `gradle.properties` 定义的全仓家族版本号）：
   - `:apps:bbs` — IGNG BBS 官方客户端，包名 `net.igng.bbs`，OAuth 客户端 `igng_bbs_android`，回调 `igngbbs://auth/callback`。
-  - `:apps:mc` — IGNGmc 官方客户端，包名 `net.igng.mcstatus`，OAuth 客户端 `igng_mc_android`，回调 `igngmc://auth/callback`。
+  - `:apps:mc` — IGNG MC 官方客户端，包名 `net.igng.mcstatus`，OAuth 客户端 `igng_mc_android`，回调 `igngmc://auth/callback`。
   - `:apps:ink` — （规划中）IGNG Ink 官方客户端，包名 `net.igng.ink`。
 - **严格的模块依赖红线（编译期强制）**：
   - `:core:*`（`model` / `designsystem` / `network` / `auth` / `data` / `markdown` / `updater`）**必须保持绝对领域无关**：禁止在 `:core:*` 中引入任何 `bbs`、`mc` 或 `ink` 的专有 DTO、路由、文案或业务枚举。

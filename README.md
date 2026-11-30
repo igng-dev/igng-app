@@ -7,7 +7,7 @@ IGNG 官方原生 Android 应用家族的统一 Gradle Monorepo，采用 Kotlin 
 | 应用 | Gradle 模块 | 包名 (`applicationId`) | OAuth Client ID | 统一 APK 命名 | 状态 |
 |---|---|---|---|---|---|
 | **IGNG BBS** | `:apps:bbs` | `net.igng.bbs` | `igng_bbs_android` | `igng-bbs-v<version>.apk` | 正式维护（迁自 `igng-dev/IGNGbbs-app`） |
-| **IGNGmc** | `:apps:mc` | `net.igng.mcstatus` | `igng_mc_android` | `igng-mc-v<version>.apk` | 正式维护（迁自 `igng-dev/IGNGmc-app`） |
+| **IGNG MC** | `:apps:mc` | `net.igng.mcstatus` | `igng_mc_android` | `igng-mc-v<version>.apk` | 正式维护（迁自 `igng-dev/IGNGmc-app`） |
 | **IGNG Ink** | `:apps:ink` | `net.igng.ink` | `igng_ink_android` | `igng-ink-v<version>.apk` | 规划中 |
 
 - **下载中心**：前往 [Latest Release](https://github.com/igng-dev/igng-app/releases/latest)（或查看全部 [Releases](https://github.com/igng-dev/igng-app/releases)）下载最新家族版本对应应用的正式签名 APK 及统一 `SHA256SUMS.txt` 校验文件。
@@ -30,7 +30,7 @@ igng-app/
 │   └── mc/               # MC 专属数据层、公共组件与各功能页（严格隔离，不依赖 bbs/ink）
 └── apps/
     ├── bbs/              # IGNG BBS 应用壳（net.igng.bbs）
-    └── mc/               # IGNGmc 应用壳（net.igng.mcstatus）
+    └── mc/               # IGNG MC 应用壳（net.igng.mcstatus）
 ```
 
 ## 快速开始（开发者）

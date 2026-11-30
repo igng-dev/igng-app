@@ -188,7 +188,7 @@ jobs:
               ;;
             mc)
               APP_ID="net.igng.mcstatus"
-              APP_TITLE="IGNGmc"
+              APP_TITLE="IGNG MC"
               SIGN_PREFIX="MC"
               KS_B64="$MC_KS_B64"
               KS_PASS="$MC_KS_PASS"

@@ -52,7 +52,7 @@ include(
     ":features:bbs:admin",
 )
 
-// IGNGmc domain modules (strictly isolated from BBS / future Ink)
+// IGNG MC domain modules (strictly isolated from BBS / future Ink)
 include(
     ":features:mc:model",
     ":features:mc:data",
