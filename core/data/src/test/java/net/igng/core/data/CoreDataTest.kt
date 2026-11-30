@@ -141,7 +141,7 @@ class CoreDataTest {
         }
         delay(15L)
         cache.updateSessionStamp(IgngSwrCache.buildSessionStamp(202L, 2, "ACTIVE"))
-        staleCall.await()
+        assertEquals("session_changed", (staleCall.await().exceptionOrNull() as? ApiException)?.errorCode)
 
         // Public cache survives account switch; private/session caches are evicted and stale writeback ignored
         assertEquals("rules-v1", cache.peek<String>("public:rules", IgngCacheScope.PUBLIC)?.data)

@@ -118,6 +118,7 @@ fun PostReaderScreen(
     val prefs by container.settingsRepository.preferences.collectAsState(initial = AppPreferences())
     val bootstrap by container.bootstrap.collectAsState()
     val activeAccount by container.sessionStore.activeAccount.collectAsState()
+    val readingUserId = remember(postId) { activeAccount?.userId }
 
     val (_, readerPrimary, readerSecondary) = colors.readerSurfaceColors(prefs.reader.canvasTone)
 
@@ -191,7 +192,9 @@ fun PostReaderScreen(
     LaunchedEffect(detail?.id, listState.firstVisibleItemIndex) {
         val d = detail ?: return@LaunchedEffect
         delay(500L)
+        if (container.activeAccount.value?.userId != readingUserId) return@LaunchedEffect
         container.settingsRepository.recordReadingProgress(
+            readingUserId,
             LocalReadingHistoryEntry(
                 postId = d.id,
                 numericId = d.numericId,

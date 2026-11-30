@@ -640,9 +640,12 @@ fun IgngMcApp(
                             onSwitchAccount = { uid -> container.switchAccount(uid) },
                             onRemoveAccount = { uid -> container.removeAccount(uid) },
                             onLogoutActive = {
-                                scope.launch {
-                                    val revoked = container.logoutActive()
-                                    snackbarHostState.showSnackbar(if (revoked) "已退出当前账户" else "已在本机退出，请稍后在登录设备中确认")
+                                activeAccount?.userId?.let { userId ->
+                                    scope.launch {
+                                        if (container.activeAccount.value?.userId != userId) return@launch
+                                        val revoked = container.logoutActive(userId)
+                                        snackbarHostState.showSnackbar(if (revoked) "已退出当前账户" else "已在本机退出，请稍后在登录设备中确认")
+                                    }
                                 }
                             },
                             onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },

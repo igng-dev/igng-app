@@ -439,8 +439,12 @@ class IgngSessionManager(
         nickname: String? = null,
         avatarUrl: String? = null,
         adminRoleWire: String? = null,
+        expectedUserId: Long? = null,
+        expectedSessionEpoch: Int? = null,
     ): Unit = synchronized(sessionStateLock) {
         val current = sessionStore.activeAccountSnapshot() ?: return
+        if (expectedUserId != null && current.userId != expectedUserId) return
+        if (expectedSessionEpoch != null && _sessionEpoch.value != expectedSessionEpoch) return
         val updated = current.copy(
             username = username?.takeIf { it.isNotBlank() } ?: current.username,
             nickname = nickname?.takeIf { it.isNotBlank() } ?: current.nickname,
@@ -475,9 +479,10 @@ class IgngSessionManager(
         }
     }
 
-    suspend fun logoutActive(): Boolean {
+    suspend fun logoutActive(expectedUserId: Long? = null): Boolean {
         val account = synchronized(sessionStateLock) {
             val signedOut = sessionStore.activeAccountSnapshot() ?: return true
+            if (expectedUserId != null && signedOut.userId != expectedUserId) return true
             invalidatedTokens.remove(signedOut.accessToken)
             sessionStore.setAutoFamilySsoSuppressed(true)
             sessionStore.clearActiveAccount()
