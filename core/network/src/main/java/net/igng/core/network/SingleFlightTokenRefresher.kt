@@ -30,6 +30,8 @@ sealed interface TokenRefreshResult {
     data object TransientFailure : TokenRefreshResult
 }
 
+data class RequestSession(val generation: Int, val accessToken: String?)
+
 /**
  * Coordinates single-flight OAuth 2.1 refresh-token rotation across concurrent 401 responses.
  * Because `refresh_token` is single-use and replaying a rotated token revokes the entire token
@@ -39,18 +41,41 @@ sealed interface TokenRefreshResult {
 class SingleFlightTokenRefresher(
     private val currentTokenProvider: () -> String?,
     private val isTokenInvalidated: (String) -> Boolean = { false },
+    private val sessionProvider: (() -> RequestSession)? = null,
     private val refreshBlock: suspend (failedAccessToken: String) -> TokenRefreshResult,
 ) {
     private val mutex = Mutex()
+    private var rotationGeneration: Int? = null
+    private val rotatedTokens = LinkedHashSet<String>()
 
-    suspend fun refreshIfNeeded(failedAccessToken: String): TokenRefreshResult = mutex.withLock {
+    fun snapshot(): RequestSession = sessionProvider?.invoke() ?: RequestSession(0, currentTokenProvider())
+
+    fun isCurrent(session: RequestSession?): Boolean = session == null || snapshot().generation == session.generation
+
+    suspend fun refreshIfNeeded(failedAccessToken: String, session: RequestSession = snapshot()): TokenRefreshResult = mutex.withLock {
+        val current = snapshot()
+        if (session.generation != current.generation) return@withLock TokenRefreshResult.TransientFailure
+        if (rotationGeneration != current.generation) {
+            rotationGeneration = current.generation
+            rotatedTokens.clear()
+        }
         if (isTokenInvalidated(failedAccessToken)) {
             return@withLock TokenRefreshResult.Invalidated
         }
-        val latest = currentTokenProvider()?.trim().orEmpty()
-        if (latest.isNotEmpty() && latest != failedAccessToken && !isTokenInvalidated(latest)) {
-            return@withLock TokenRefreshResult.Refreshed(latest)
+        val latest = current.accessToken?.trim().orEmpty()
+        if (latest != failedAccessToken) {
+            return@withLock if (failedAccessToken in rotatedTokens && latest.isNotEmpty() && !isTokenInvalidated(latest)) {
+                TokenRefreshResult.Refreshed(latest)
+            } else {
+                TokenRefreshResult.TransientFailure
+            }
         }
-        refreshBlock(failedAccessToken)
+        val result = refreshBlock(failedAccessToken)
+        if (!isCurrent(session)) return@withLock TokenRefreshResult.TransientFailure
+        if (result is TokenRefreshResult.Refreshed) {
+            if (rotatedTokens.size >= 8) rotatedTokens.remove(rotatedTokens.first())
+            rotatedTokens.add(failedAccessToken)
+        }
+        result
     }
 }

@@ -7,6 +7,7 @@ import android.net.Uri
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
+import java.io.IOException
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -18,7 +19,6 @@ import kotlinx.serialization.Serializable
 import net.igng.core.model.IgngCoreEndpoints
 import net.igng.core.model.OAuthPendingRequest
 import net.igng.core.model.SavedAccount
-import net.igng.core.network.ApiErrorEnvelopeDto
 import net.igng.core.network.ApiException
 import net.igng.core.network.IgngJson
 import okhttp3.MediaType.Companion.toMediaType
@@ -55,6 +55,15 @@ private data class OAuthExchangeBody(
     @SerialName("redirect_uri") val redirectUri: String? = null,
     @SerialName("code_verifier") val codeVerifier: String? = null,
     @SerialName("refresh_token") val refreshToken: String? = null,
+)
+
+@Serializable
+private data class RefreshLogoutBody(@SerialName("refresh_token") val refreshToken: String)
+
+@Serializable
+internal data class OAuthTokenError(
+    val error: String,
+    @SerialName("error_description") val description: String? = null,
 )
 
 sealed interface OAuthCallbackResult {
@@ -153,6 +162,7 @@ class IgngOAuthClient(
         .apply { interceptors().clear() }
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     fun buildAuthorizeUri(pkce: PkcePair, forceSwitchAccount: Boolean = false): Uri {
@@ -273,6 +283,9 @@ class IgngOAuthClient(
             refreshToken = currentRefresh,
         )
         val resp = postTokenEndpoint(payload)
+        if (resp.user != null && resp.user.id != account.userId) {
+            throw ApiException(403, "oauth.account_mismatch", "授权账户与当前会话不一致")
+        }
         val newAccess = resp.accessToken.takeIf { it.isNotBlank() } ?: return@withContext null
         val newRefresh = resp.refreshToken?.takeIf { it.isNotBlank() } ?: return@withContext null
         val nowSec = Instant.now().epochSecond
@@ -298,23 +311,41 @@ class IgngOAuthClient(
         )
     }
 
-    suspend fun logout(accessToken: String? = sessionStore.currentAccessToken()) = withContext(Dispatchers.IO) {
-        val token = accessToken?.takeIf { it.isNotBlank() } ?: return@withContext
-        runCatching {
-            val req = Request.Builder()
-                .url("${config.endpoints.apiV1Base}/auth/logout")
-                .header("User-Agent", config.userAgent)
-                .header("X-Client-Id", config.clientId)
-                .header("X-Client-Version", config.clientVersion)
-                .header("X-Device-Id", sessionStore.getOrCreateDeviceId())
-                .header("Accept", "application/json")
-                .header("Idempotency-Key", UUID.randomUUID().toString().replace("-", ""))
-                .header("Authorization", "Bearer $token")
-                .post("{}".toRequestBody(jsonMediaType))
-                .build()
-            oauthHttp.newCall(req).execute().close()
+    suspend fun logout(accessToken: String? = sessionStore.currentAccessToken(), refreshToken: String? = null): Boolean =
+        withContext(Dispatchers.IO) {
+            fun postLogout(access: String?, body: String): Int {
+                val request = Request.Builder()
+                    .url("${config.endpoints.apiV1Base}/auth/logout")
+                    .header("User-Agent", config.userAgent)
+                    .header("X-Client-Id", config.clientId)
+                    .header("X-Client-Version", config.clientVersion)
+                    .header("X-Device-Id", sessionStore.getOrCreateDeviceId())
+                    .header("Accept", "application/json")
+                    .apply {
+                        if (access != null) {
+                            header("Authorization", "Bearer $access")
+                            header("Idempotency-Key", UUID.randomUUID().toString().replace("-", ""))
+                        }
+                    }
+                    .post(body.toRequestBody(jsonMediaType))
+                    .build()
+                return oauthHttp.newCall(request).execute().use { it.code }
+            }
+
+            try {
+                if (!refreshToken.isNullOrBlank()) {
+                    val body = IgngJson.instance.encodeToString(RefreshLogoutBody.serializer(), RefreshLogoutBody(refreshToken))
+                    val status = postLogout(null, body)
+                    if (status == 204) return@withContext true
+                    // During rollout, an older gateway only accepts access-token logout.
+                    if (status !in listOf(400, 401, 404, 405)) return@withContext false
+                }
+                if (accessToken.isNullOrBlank()) return@withContext false
+                postLogout(accessToken, "{}") == 204
+            } catch (_: IOException) {
+                false
+            }
         }
-    }
 
     private fun postTokenEndpoint(payload: OAuthExchangeBody): OAuthTokenResponse {
         val bodyJson = IgngJson.instance.encodeToString(OAuthExchangeBody.serializer(), payload)
@@ -331,11 +362,16 @@ class IgngOAuthClient(
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val parsed = runCatching {
-                    IgngJson.instance.decodeFromString(ApiErrorEnvelopeDto.serializer(), raw)
+                    IgngJson.instance.decodeFromString(OAuthTokenError.serializer(), raw)
                 }.getOrNull()
-                val errCode = parsed?.error?.code
-                val errMsg = parsed?.error?.message?.ifBlank { null } ?: "授权服务返回错误（HTTP ${resp.code}）"
-                throw ApiException(resp.code, errCode, errMsg, parsed?.requestId)
+                val errorCode = parsed?.error?.takeIf { it.matches(Regex("[a-z_]+")) }
+                val message = parsed?.description?.takeIf { it.isNotBlank() } ?: when {
+                    errorCode == "invalid_grant" -> "授权已失效，请重新登录"
+                    resp.code == 429 -> "授权请求过于频繁，请稍后重试"
+                    resp.code == 503 -> "授权服务暂时不可用，请稍后重试"
+                    else -> "授权服务返回错误（HTTP ${resp.code}）"
+                }
+                throw ApiException(resp.code, errorCode, message, resp.header("X-Request-Id"), resp.header("Retry-After")?.toLongOrNull())
             }
             return IgngJson.instance.decodeFromString(OAuthTokenResponse.serializer(), raw)
         }

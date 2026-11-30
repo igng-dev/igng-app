@@ -64,6 +64,7 @@ class IgngHttpClient(
     extraInterceptor: okhttp3.Interceptor? = null,
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private class SessionChanged : IOException()
     val endpoints: IgngCoreEndpoints get() = config.endpoints
 
     private fun configureCoreInterceptors(
@@ -75,11 +76,15 @@ class IgngHttpClient(
             val original = chain.request()
             val urlStr = original.url.toString()
             val skipAuth = original.header(SKIP_AUTH_HEADER) != null
+            val session = original.tag(RequestSession::class.java) ?: tokenRefresher?.snapshot()
             val reqBuilder = original.newBuilder()
+                .tag(RequestSession::class.java, session)
                 .removeHeader(SKIP_AUTH_HEADER)
                 .header("User-Agent", config.userAgent)
 
-            if (endpoints.isTrustedAuthHost(urlStr)) {
+            val trusted = endpoints.isTrustedAuthHost(urlStr)
+            if (trusted) {
+                if (tokenRefresher?.isCurrent(session) == false) throw SessionChanged()
                 reqBuilder
                     .header("X-Client-Id", config.clientId)
                     .header("X-Client-Version", config.clientVersion)
@@ -88,12 +93,18 @@ class IgngHttpClient(
                     reqBuilder.header("Accept", defaultAccept)
                 }
                 if (!skipAuth && original.header("Authorization").isNullOrBlank()) {
-                    tokenProvider()?.takeIf { it.isNotBlank() }?.let { token ->
+                    val token = if (session != null) session.accessToken else tokenProvider()
+                    token?.takeIf { it.isNotBlank() }?.let { token ->
                         reqBuilder.header("Authorization", "Bearer $token")
                     }
                 }
             }
-            chain.proceed(reqBuilder.build())
+            val response = chain.proceed(reqBuilder.build())
+            if (trusted && tokenRefresher?.isCurrent(session) == false) {
+                response.close()
+                throw SessionChanged()
+            }
+            response
         }
         .apply {
             if (extraInterceptor != null) addInterceptor(extraInterceptor)
@@ -131,7 +142,8 @@ class IgngHttpClient(
             val sentBearer = extractBearer(request.header("Authorization")) ?: return@authenticator null
             val refresher = tokenRefresher ?: return@authenticator null
 
-            when (val outcome = runBlocking { refresher.refreshIfNeeded(sentBearer) }) {
+            val session = request.tag(RequestSession::class.java) ?: return@authenticator null
+            when (val outcome = runBlocking { refresher.refreshIfNeeded(sentBearer, session) }) {
                 is TokenRefreshResult.Refreshed -> request.newBuilder()
                     .header("Authorization", "Bearer ${outcome.accessToken}")
                     .build()
@@ -318,6 +330,7 @@ class IgngHttpClient(
         requireAuth: Boolean = false,
     ): ApiResult<T> = withContext(Dispatchers.IO) {
         val url = buildUrl(path, query)
+        val session = tokenRefresher?.snapshot()
         val maxAttempts = if (method == "GET") 2 else 1
         var attempt = 0
         var lastError: ApiException? = null
@@ -334,6 +347,7 @@ class IgngHttpClient(
             val outcome = executeWithSessionHandling(
                 allowAnonymousFallback = !requireAuth && method == "GET",
                 suppressAuthNotify = false,
+                session = session,
             ) { overrideToken, skipAuth ->
                 buildJsonRequest(method, url, bodyJson, ifMatch, effectiveIdem, overrideToken, skipAuth)
             }
@@ -356,7 +370,7 @@ class IgngHttpClient(
                 }
                 is CallOutcome.Failure -> {
                     lastError = outcome.exception
-                    if (method == "GET" && outcome.exception.isNetworkOrServer && attempt < maxAttempts) {
+                    if (method == "GET" && outcome.exception.isNetworkOrServer && attempt < maxAttempts && tokenRefresher?.isCurrent(session) != false) {
                         delay(350L * attempt)
                         continue
                     }
@@ -542,7 +556,9 @@ class IgngHttpClient(
         url: String,
         allowAnonymousFallback: Boolean = false,
     ): ByteArray = withContext(Dispatchers.IO) {
+        val session = tokenRefresher?.snapshot()
         fun buildReq(override: String?, skipAuth: Boolean): Request = Request.Builder()
+            .tag(RequestSession::class.java, session)
             .url(url)
             .header("Accept", "*/*")
             .apply {
@@ -576,12 +592,13 @@ class IgngHttpClient(
         var sessionInvalidated = false
         val isSessionAuthError = failure.exception.isSessionAuthFailure
         val refresher = tokenRefresher
-        if (isSessionAuthError && !failure.sentBearerToken.isNullOrBlank() && refresher != null) {
-            when (val outcome = refresher.refreshIfNeeded(failure.sentBearerToken)) {
+        if (refresher != null && !refresher.isCurrent(session)) throw failure.exception
+        if (isSessionAuthError && !failure.sentBearerToken.isNullOrBlank() && refresher != null && session != null) {
+            when (val outcome = refresher.refreshIfNeeded(failure.sentBearerToken, session)) {
                 is TokenRefreshResult.Refreshed -> {
                     val (retryBytes, retryErr) = runBytes(buildReq(outcome.accessToken, false))
                     if (retryBytes != null) return@withContext retryBytes
-                    if (retryErr!!.exception.isSessionAuthFailure) {
+                    if (retryErr!!.exception.isSessionAuthFailure && refresher.isCurrent(session)) {
                         sessionExpiredNotifier?.notify(retryErr.url, retryErr.exception.message)
                     }
                     throw retryErr.exception
@@ -590,6 +607,7 @@ class IgngHttpClient(
                 TokenRefreshResult.TransientFailure -> throw failure.exception
             }
         }
+        if (refresher != null && !refresher.isCurrent(session)) throw failure.exception
         if (isSessionAuthError && (!failure.sentBearerToken.isNullOrBlank() || hasInvalidatedSession())) {
             sessionExpiredNotifier?.notify(failure.url, failure.exception.message)
         }
@@ -613,6 +631,7 @@ class IgngHttpClient(
         suppressAuthNotify: Boolean,
         allowAnonymousFallback: Boolean,
     ): String = withContext(Dispatchers.IO) {
+        val session = tokenRefresher?.snapshot()
         val maxAttempts = if (method == "GET") 2 else 1
         var attempt = 0
         var lastError: ApiException? = null
@@ -622,6 +641,7 @@ class IgngHttpClient(
                 allowAnonymousFallback = allowAnonymousFallback && tokenOverride.isNullOrBlank(),
                 suppressAuthNotify = suppressAuthNotify,
                 allowRefresh = tokenOverride.isNullOrBlank(),
+                session = session,
             ) { overrideToken, skipAuth ->
                 buildJsonRequest(
                     method = method,
@@ -637,7 +657,7 @@ class IgngHttpClient(
                 is CallOutcome.Success -> return@withContext outcome.body
                 is CallOutcome.Failure -> {
                     lastError = outcome.exception
-                    if (method == "GET" && outcome.exception.isNetworkOrServer && attempt < maxAttempts) {
+                    if (method == "GET" && outcome.exception.isNetworkOrServer && attempt < maxAttempts && tokenRefresher?.isCurrent(session) != false) {
                         delay(350L * attempt)
                         continue
                     }
@@ -656,27 +676,32 @@ class IgngHttpClient(
         allowAnonymousFallback: Boolean,
         suppressAuthNotify: Boolean,
         allowRefresh: Boolean = true,
+        session: RequestSession? = tokenRefresher?.snapshot(),
         requestBuilder: (tokenOverride: String?, skipAuth: Boolean) -> Request,
     ): CallOutcome {
+        fun request(override: String?, skipAuth: Boolean): Request = requestBuilder(override, skipAuth)
+            .newBuilder().tag(RequestSession::class.java, session).build()
         val initialSkipAuth = allowAnonymousFallback && hasInvalidatedSession()
-        val first = executeCall(requestBuilder(null, initialSkipAuth))
+        val first = executeCall(request(null, initialSkipAuth))
         if (first is CallOutcome.Success) return first
         val err = first as CallOutcome.Failure
+        val refresher = tokenRefresher
+        if (refresher != null && !refresher.isCurrent(session)) return err
 
         var sessionInvalidated = false
         val isSessionAuthError = err.exception.isSessionAuthFailure
         val canRefresh = isSessionAuthError &&
             allowRefresh &&
             !err.sentBearerToken.isNullOrBlank() &&
-            tokenRefresher != null
+            refresher != null && session != null
 
         if (canRefresh) {
-            when (val outcome = tokenRefresher!!.refreshIfNeeded(err.sentBearerToken!!)) {
+            when (val outcome = refresher!!.refreshIfNeeded(err.sentBearerToken!!, session!!)) {
                 is TokenRefreshResult.Refreshed -> {
-                    val retry = executeCall(requestBuilder(outcome.accessToken, false))
+                    val retry = executeCall(request(outcome.accessToken, false))
                     if (retry is CallOutcome.Success) return retry
                     val retryErr = retry as CallOutcome.Failure
-                    if (retryErr.exception.isSessionAuthFailure && !suppressAuthNotify) {
+                    if (retryErr.exception.isSessionAuthFailure && !suppressAuthNotify && refresher.isCurrent(session)) {
                         sessionExpiredNotifier?.notify(retryErr.url, retryErr.exception.message)
                     }
                     return retryErr
@@ -690,6 +715,7 @@ class IgngHttpClient(
             }
         }
 
+        if (refresher != null && !refresher.isCurrent(session)) return err
         if (isSessionAuthError && !suppressAuthNotify &&
             (!err.sentBearerToken.isNullOrBlank() || hasInvalidatedSession())
         ) {
@@ -701,7 +727,7 @@ class IgngHttpClient(
             !err.sentBearerToken.isNullOrBlank() &&
             (sessionInvalidated || hasInvalidatedSession())
         ) {
-            return executeCall(requestBuilder(null, true))
+            return executeCall(request(null, true))
         }
 
         return err
@@ -819,6 +845,11 @@ class IgngHttpClient(
     }
 
     private fun networkFailure(url: String, e: IOException): CallOutcome.Failure {
+        if (e is SessionChanged) return CallOutcome.Failure(
+            url = url,
+            sentBearerToken = null,
+            exception = createApiException(409, "client.session_changed", "当前账号已切换，请重新操作"),
+        )
         val code = if (e is SocketTimeoutException) "network.timeout" else "network.offline"
         val msg = if (e is SocketTimeoutException) "请求超时，请稍后重试" else "网络连接失败，请检查网络后重试"
         return CallOutcome.Failure(

@@ -421,8 +421,8 @@ fun AppSettingsScreen(
                         },
                         onLogoutActive = {
                             scope.launch {
-                                container.logoutActive()
-                                onShowMessage("已退出当前账户")
+                                val revoked = container.logoutActive()
+                                onShowMessage(if (revoked) "已退出当前账户" else "已在本机退出，请稍后在登录设备中确认")
                             }
                         },
                     )

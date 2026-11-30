@@ -8,6 +8,7 @@ import kotlinx.coroutines.test.runTest
 import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.model.SavedAccount
 import net.igng.core.model.SessionAuthStatus
+import net.igng.core.network.IgngJson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -15,6 +16,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class IgngFamilySsoAndAuthTest {
+
+    @Test
+    fun `OAuth token errors decode the standard flat response`() {
+        val error = IgngJson.instance.decodeFromString(
+            OAuthTokenError.serializer(),
+            """{"error":"invalid_grant","error_description":"Code expired"}""",
+        )
+        assertEquals("invalid_grant", error.error)
+        assertEquals("Code expired", error.description)
+    }
 
     @Test
     fun `family app xml entry parser extracts full metadata and normalizes cert fingerprint`() {

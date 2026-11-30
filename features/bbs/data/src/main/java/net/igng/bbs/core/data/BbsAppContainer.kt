@@ -316,12 +316,13 @@ class BbsAppContainer(
         syncSessionStampNow()
     }
 
-    suspend fun logoutActiveAccount() {
-        sessionManager.logoutActive()
+    suspend fun logoutActiveAccount(): Boolean {
+        val revoked = sessionManager.logoutActive()
         syncSessionStampNow()
         swrCache.clearSessionDiskCache()
         _bootstrap.value = null
         refreshBootstrap(force = true)
+        return revoked
     }
 
     suspend fun logoutActive() = logoutActiveAccount()

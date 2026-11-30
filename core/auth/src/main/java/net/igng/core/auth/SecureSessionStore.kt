@@ -87,6 +87,24 @@ class SecureSessionStore(
         persistVault(VaultPayload(activeUserId = activeId, accounts = list))
     }
 
+    fun replaceAccountTokens(expected: SavedAccount, update: SavedAccount): Boolean = synchronized(lock) {
+        val current = _accounts.value.firstOrNull { it.userId == expected.userId } ?: return false
+        if (current.accessToken != expected.accessToken || current.refreshToken != expected.refreshToken || update.userId != expected.userId) return false
+        val replacement = current.copy(
+            accessToken = update.accessToken,
+            refreshToken = update.refreshToken,
+            accessExpiresAtEpochSec = update.accessExpiresAtEpochSec,
+            refreshExpiresAtEpochSec = update.refreshExpiresAtEpochSec,
+            expiresAt = update.expiresAt,
+            refreshExpiresAt = update.refreshExpiresAt,
+            sessionId = update.sessionId,
+            grantedScope = update.grantedScope,
+        )
+        val accounts = _accounts.value.map { if (it.userId == current.userId) replacement else it }
+        persistVault(VaultPayload(activeUserId = _activeAccount.value?.userId, accounts = accounts))
+        true
+    }
+
     fun switchAccount(userId: Long): SavedAccount? = synchronized(lock) {
         val target = _accounts.value.firstOrNull { it.userId == userId } ?: return null
         persistVault(VaultPayload(activeUserId = target.userId, accounts = _accounts.value))
