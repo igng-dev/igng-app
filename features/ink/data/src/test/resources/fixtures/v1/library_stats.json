@@ -1,0 +1,31 @@
+{
+  "summary": {
+    "today_seconds": 1520,
+    "week_seconds": 9420,
+    "streak_days": 6,
+    "lifetime_ink_seconds": 48600,
+    "works_read_count": 8,
+    "completed_chapters": 63
+  },
+  "breakdown": {
+    "ink_novel": 31200,
+    "ink_gallery": 17400,
+    "bbs": 5400
+  },
+  "daily": [
+    {
+      "date": "2026-11-29",
+      "total_seconds": 1800,
+      "ink_novel": 1200,
+      "ink_gallery": 600,
+      "bbs": 0
+    },
+    {
+      "date": "2026-11-30",
+      "total_seconds": 1520,
+      "ink_novel": 1520,
+      "ink_gallery": 0,
+      "bbs": 0
+    }
+  ]
+}

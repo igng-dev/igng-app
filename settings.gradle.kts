@@ -67,8 +67,21 @@ include(
     ":features:mc:admin",
 )
 
+// IGNG Ink domain modules (strictly isolated from BBS / MC)
+include(
+    ":features:ink:model",
+    ":features:ink:data",
+    ":features:ink:common",
+    ":features:ink:shelf",
+    ":features:ink:explore",
+    ":features:ink:work",
+    ":features:ink:reader",
+    ":features:ink:profile",
+)
+
 // Independent Android application shells
 include(
     ":apps:bbs",
     ":apps:mc",
+    ":apps:ink",
 )

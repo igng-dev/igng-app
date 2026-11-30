@@ -16,11 +16,12 @@ Worktree: `~/dev/.wt/IGNG应用/<slug>`
 - 仓库内包含多个独立可安装应用（各自保有独立 `applicationId` 与独立正式发布签名证书，统一继承根 `gradle.properties` 定义的全仓家族版本号）：
   - `:apps:bbs` — IGNG BBS 官方客户端，包名 `net.igng.bbs`，OAuth 客户端 `igng_bbs_android`，回调 `igngbbs://auth/callback`。
   - `:apps:mc` — IGNG MC 官方客户端，包名 `net.igng.mcstatus`，OAuth 客户端 `igng_mc_android`，回调 `igngmc://auth/callback`。
-  - `:apps:ink` — （规划中）IGNG Ink 官方客户端，包名 `net.igng.ink`。
+  - `:apps:ink` — IGNG Ink 官方客户端，包名 `net.igng.ink`，OAuth 客户端 `igng_ink_android`，回调 `igngink://auth/callback`。
 - **严格的模块依赖红线（编译期强制）**：
   - `:core:*`（`model` / `designsystem` / `network` / `auth` / `data` / `markdown` / `updater`）**必须保持绝对领域无关**：禁止在 `:core:*` 中引入任何 `bbs`、`mc` 或 `ink` 的专有 DTO、路由、文案或业务枚举。
-  - `:apps:bbs` 与 `:features:bbs:*` **严格只覆盖 BBS 社区领域，严禁依赖 `:features:mc:*` 或未来 `:features:ink:*`**，不得引入任何 `ink_*` 字段、接口或入口。
-  - `:apps:mc` 与 `:features:mc:*` **严禁依赖 `:features:bbs:*` 或未来 `:features:ink:*`**。
+  - `:apps:bbs` 与 `:features:bbs:*` **严格只覆盖 BBS 社区领域，严禁依赖 `:features:mc:*` 或 `:features:ink:*`**，不得引入任何 `ink_*` 字段、接口或入口。
+  - `:apps:mc` 与 `:features:mc:*` **严禁依赖 `:features:bbs:*` 或 `:features:ink:*`**。
+  - `:apps:ink` 与 `:features:ink:*` **严格只覆盖 Ink 阅读领域，严禁依赖 `:features:bbs:*` 或 `:features:mc:*`**。
   - `:build-logic`、`gradle/libs.versions.toml` 与根 `gradle.properties` 为全仓唯一构建约定、依赖版本与统一应用版本真源，禁止在各模块重复硬编码 SDK 版本、第三方库版本号或 `versionCode` / `versionName`。
 - 默认服务地址写在公开 Gradle 配置中；不得把测试地址、内网地址、本机个人路径、账号或凭据写进源码。
 

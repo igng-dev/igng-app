@@ -1,0 +1,27 @@
+{
+  "entries": [
+    {
+      "id": 101,
+      "type": "MANUSCRIPT",
+      "title": "星海残卷",
+      "description": "在航道彻底崩塌之后的百年间，一名档案整理员发现了尚未熄灭的灯塔坐标。",
+      "cover_url": "https://www.igng.net/api/v1/ink/works/101/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "author": {
+        "id": 2048,
+        "username": "star_scribe",
+        "nickname": "星海记书人",
+        "avatar_url": null
+      },
+      "rating": {
+        "average": 4.8,
+        "count": 36
+      },
+      "completion": "SERIAL",
+      "tags": [
+        "科幻",
+        "群像"
+      ],
+      "reason": "口碑精选"
+    }
+  ]
+}

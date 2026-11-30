@@ -1,0 +1,101 @@
+package net.igng.ink
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * Quiet Craft architecture, domain isolation & UI consistency guardrails for IGNG Ink.
+ * Mirrors BbsDesignContractTest so all IGNG family Android apps uphold identical standards.
+ */
+class InkDesignContractTest {
+
+    private fun repoRoot(): File {
+        var dir = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        repeat(6) {
+            if (File(dir, "settings.gradle.kts").isFile) return dir
+            dir = dir.parentFile ?: return@repeat
+        }
+        error("Could not locate monorepo root containing settings.gradle.kts")
+    }
+
+    private fun inkMainKotlinFiles(): List<File> {
+        val root = repoRoot()
+        val roots = buildList {
+            add(File(root, "apps/ink/src/main"))
+            File(root, "features/ink").listFiles()?.forEach { sub ->
+                val mainDir = File(sub, "src/main")
+                if (mainDir.isDirectory) add(mainDir)
+            }
+        }
+        return roots.flatMap { dir ->
+            dir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
+        }
+    }
+
+    @Test
+    fun allInkScreensUseUnifiedIgngTypography() {
+        val violations = inkMainKotlinFiles().mapNotNull { file ->
+            if (file.readText().contains("MaterialTheme.typography")) file.name else null
+        }
+        assertTrue("Ink screens must use IgngTheme.type instead of MaterialTheme.typography: $violations", violations.isEmpty())
+    }
+
+    @Test
+    fun inkScreensDoNotUseStaggeredListEntranceAnimations() {
+        val forbidden = listOf("igngBentoEnter", "igngStaggeredReveal", "igngStaggeredEnter")
+        val violations = inkMainKotlinFiles().mapNotNull { file ->
+            val src = file.readText()
+            if (forbidden.any { src.contains(it) }) file.name else null
+        }
+        assertTrue("Ink surfaces must not introduce staggered entrance animations: $violations", violations.isEmpty())
+    }
+
+    @Test
+    fun inkModulesNeverReferenceBbsOrMcDomains() {
+        val violations = inkMainKotlinFiles().mapNotNull { file ->
+            val src = file.readText()
+            if (src.contains("net.igng.bbs") || src.contains("net.igng.mcstatus")) file.name else null
+        }
+        assertTrue("Ink modules must remain strictly isolated from BBS and MC domains: $violations", violations.isEmpty())
+    }
+
+    @Test
+    fun inkNavigationAndKeySurfacesConformToQuietCraft() {
+        val root = repoRoot()
+
+        val appRoot = File(root, "apps/ink/src/main/java/net/igng/ink/InkAppRoot.kt").readText()
+        assertTrue("Ink bottom bar must pair Outlined icons with Rounded selected icons", appRoot.contains("Icons.Outlined.") || appRoot.contains("icons.outlined."))
+        assertTrue("Ink startDestination must be InkRoute.Shelf (Bookshelf)", appRoot.contains("startDestination = InkRoute.Shelf"))
+
+        val profile = File(root, "features/ink/profile/src/main/java/net/igng/ink/feature/profile/InkProfileScreens.kt").readText()
+        assertTrue("Ink profile must group menu items with IgngGroupedSection", profile.contains("IgngGroupedSection"))
+        assertTrue("Ink profile must use monochrome IgngListRow entries", profile.contains("IgngListRow"))
+
+        val searchScreens = listOf(
+            "features/ink/explore/src/main/java/net/igng/ink/feature/explore/SearchAndAuthorScreens.kt",
+            "features/ink/shelf/src/main/java/net/igng/ink/feature/shelf/ShelfHistoryAndStatsScreens.kt",
+        )
+        searchScreens.forEach { rel ->
+            val src = File(root, rel).readText()
+            assertTrue("$rel must use unified IgngSearchField", src.contains("IgngSearchField("))
+            assertFalse("$rel must not revert search bar to pill OutlinedTextField", src.contains("leadingIcon = { Icon(Icons.Rounded.Search"))
+        }
+    }
+
+    @Test
+    fun settingsDelegatesLoginDevicesToCompactEntryAndSecondaryScreen() {
+        val root = repoRoot()
+        val settings = File(root, "features/ink/profile/src/main/java/net/igng/ink/feature/profile/InkProfileScreens.kt").readText()
+        assertTrue("Ink SettingsScreen must render compact IgngDevicesSecurityEntryCard", settings.contains("IgngDevicesSecurityEntryCard("))
+        assertTrue("Ink profile must provide secondary IgngDevicesSecurityScreen host", settings.contains("IgngDevicesSecurityScreen("))
+        assertFalse("Ink SettingsScreen must not inline-expand legacy IgngDevicesSecurityCard", settings.contains("IgngDevicesSecurityCard("))
+
+        val routes = File(root, "apps/ink/src/main/java/net/igng/ink/AppRoutes.kt").readText()
+        assertTrue("Ink InkRoute must declare LoginDevices secondary route", routes.contains("data object LoginDevices : InkRoute"))
+
+        val appRoot = File(root, "apps/ink/src/main/java/net/igng/ink/InkAppRoot.kt").readText()
+        assertTrue("Ink NavHost must register InkRoute.LoginDevices", appRoot.contains("igngComposable<InkRoute.LoginDevices>"))
+    }
+}

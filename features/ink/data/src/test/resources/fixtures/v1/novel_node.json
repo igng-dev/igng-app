@@ -1,0 +1,109 @@
+{
+  "edition_version": 7,
+  "revision_id": 7,
+  "node": {
+    "id": "ch_00000005",
+    "space": "BODY",
+    "kind": "CHAPTER",
+    "parent_id": "vol_00000001",
+    "name": "熄灭的信标",
+    "format_version": 2,
+    "publication": {
+      "category": "MAIN",
+      "number": "第 5 章"
+    },
+    "blocks": [
+      {
+        "id": "blk_001",
+        "type": "text",
+        "style": "heading",
+        "level": 2,
+        "runs": [
+          {
+            "text": "一、静默频率"
+          }
+        ]
+      },
+      {
+        "id": "blk_002",
+        "type": "text",
+        "runs": [
+          {
+            "text": "监测仪已经七年没有响过，直到"
+          },
+          {
+            "text": "今夜零点",
+            "marks": {
+              "bold": true,
+              "color": "#2563eb"
+            }
+          },
+          {
+            "text": "。"
+          }
+        ]
+      },
+      {
+        "id": "blk_003",
+        "type": "text",
+        "style": "quote",
+        "runs": [
+          {
+            "text": "「不要回应未经校验的深空回声。」",
+            "marks": {
+              "italic": true
+            }
+          }
+        ]
+      },
+      {
+        "id": "blk_div",
+        "type": "divider"
+      },
+      {
+        "id": "blk_img",
+        "type": "image",
+        "media_id": "ffffffffffffffffffffffffffffffff",
+        "caption": "旧港星图残页",
+        "alt": "泛黄星图"
+      }
+    ]
+  },
+  "review": {
+    "level": "PASSED"
+  },
+  "units": [
+    {
+      "id": "u_blk_001",
+      "block_id": "blk_001",
+      "weight": 10
+    },
+    {
+      "id": "u_blk_002",
+      "block_id": "blk_002",
+      "weight": 30
+    },
+    {
+      "id": "u_blk_003",
+      "block_id": "blk_003",
+      "weight": 20
+    }
+  ],
+  "comment_counts": {
+    "chapter": 8,
+    "blocks": {
+      "blk_002": 5,
+      "blk_003": 2
+    },
+    "images": {}
+  },
+  "media_meta": {
+    "ffffffffffffffffffffffffffffffff": {
+      "width": 1200,
+      "height": 800,
+      "mime_type": "image/webp"
+    }
+  },
+  "previous": "ch_00000001",
+  "next": null
+}

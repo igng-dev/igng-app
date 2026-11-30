@@ -1,0 +1,888 @@
+package net.igng.ink.core.model
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+// -----------------------------------------------------------------------------
+// Bootstrap & Common Metadata
+// -----------------------------------------------------------------------------
+
+@Serializable
+data class InkBootstrapDto(
+    @SerialName("api_version") val apiVersion: String = "1.23",
+    @SerialName("contract_version") val contractVersion: String = "1.23.0",
+    @SerialName("server_time") val serverTime: String = "",
+    val urls: InkBootstrapUrlsDto = InkBootstrapUrlsDto(),
+    @SerialName("report_reasons") val reportReasons: List<InkReportReasonDto> = emptyList(),
+    @SerialName("appeal_grounds") val appealGrounds: List<InkAppealGroundDto> = emptyList(),
+    val viewer: InkBootstrapViewerDto = InkBootstrapViewerDto(),
+)
+
+@Serializable
+data class InkBootstrapUrlsDto(
+    @SerialName("api_base_url") val apiBaseUrl: String = InkSiteEndpoints.DEFAULT_API_BASE_URL,
+    @SerialName("sso_base_url") val ssoBaseUrl: String = InkSiteEndpoints.DEFAULT_SSO_BASE_URL,
+    @SerialName("ink_web_url") val inkWebUrl: String = InkSiteEndpoints.DEFAULT_INK_WEB_BASE_URL,
+    @SerialName("bbs_dash_url") val bbsDashUrl: String = InkSiteEndpoints.DEFAULT_BBS_DASH_BASE_URL,
+)
+
+@Serializable
+data class InkReportReasonDto(
+    val code: String = "",
+    val title: String = "",
+    val description: String = "",
+    val severity: Int = 0,
+)
+
+@Serializable
+data class InkAppealGroundDto(
+    val code: String = "",
+    val label: String = "",
+)
+
+@Serializable
+data class InkBootstrapViewerDto(
+    val authenticated: Boolean = false,
+    val user: InkViewerUserDto? = null,
+    @SerialName("following_authors_count") val followingAuthorsCount: Int = 0,
+    @SerialName("shelf_updates_count") val shelfUpdatesCount: Int = 0,
+)
+
+@Serializable
+data class InkViewerUserDto(
+    val id: String = "",
+    @SerialName("numeric_id") val numericId: Int = 0,
+    val username: String = "",
+    val nickname: String = "",
+    @SerialName("avatar_url") val avatarUrl: String? = null,
+) {
+    val displayName: String get() = nickname.ifBlank { username.ifBlank { "用户" } }
+}
+
+@Serializable
+data class InkAuthorBriefDto(
+    val id: Int = 0,
+    val username: String = "",
+    val nickname: String = "",
+    @SerialName("avatar_url") val avatarUrl: String? = null,
+) {
+    val displayName: String get() = nickname.ifBlank { username.ifBlank { "匿名作者" } }
+}
+
+@Serializable
+data class InkRatingSummaryDto(
+    val average: Double? = null,
+    val count: Int = 0,
+)
+
+@Serializable
+data class InkWorkStatsDto(
+    @SerialName("total_readers") val totalReaders: Int = 0,
+    @SerialName("weekly_readers") val weeklyReaders: Int = 0,
+    @SerialName("shelf_count") val shelfCount: Int = 0,
+)
+
+@Serializable
+data class InkMediaMetaDto(
+    val width: Int = 0,
+    val height: Int = 0,
+    @SerialName("mime_type") val mimeType: String? = null,
+) {
+    val aspectRatio: Float?
+        get() = if (width > 0 && height > 0) (width.toFloat() / height.toFloat()).coerceIn(0.2f, 5f) else null
+}
+
+// -----------------------------------------------------------------------------
+// Discovery: Works, Recommendations, Tags, Authors
+// -----------------------------------------------------------------------------
+
+@Serializable
+data class InkWorkMetadataDto(
+    val title: String = "",
+    val description: String = "",
+    @SerialName("cover_id") val coverId: String? = null,
+    @SerialName("ai_level") val aiLevel: String? = null,
+    @SerialName("ai_outline_mode") val aiOutlineMode: String? = null,
+    @SerialName("ai_visual_mode") val aiVisualMode: String? = null,
+    @SerialName("ai_declaration") val aiDeclaration: String = "",
+    val license: String = "",
+    @SerialName("license_note") val licenseNote: String = "",
+    @SerialName("material_repo") val materialRepo: String = "",
+    val completion: String = "SERIAL",
+    val tags: List<String> = emptyList(),
+    @SerialName("gallery_format") val galleryFormat: String? = null,
+    val characters: List<InkCharacterDto> = emptyList(),
+    val lore: List<InkLoreEntryDto> = emptyList(),
+)
+
+@Serializable
+data class InkWorkSummaryDto(
+    val id: Int = 0,
+    val type: String = "MANUSCRIPT",
+    val visibility: String = "PUBLIC",
+    @SerialName("is_owner") val isOwner: Boolean = false,
+    val metadata: InkWorkMetadataDto = InkWorkMetadataDto(),
+    @SerialName("ai_level") val aiLevel: String? = null,
+    val author: InkAuthorBriefDto = InkAuthorBriefDto(),
+    val rating: InkRatingSummaryDto = InkRatingSummaryDto(),
+    val stats: InkWorkStatsDto = InkWorkStatsDto(),
+    @SerialName("updated_at") val updatedAt: String? = null,
+    @SerialName("node_count") val nodeCount: Int = 0,
+    @SerialName("cover_url") val coverUrl: String? = null,
+) {
+    val isGallery: Boolean get() = type == "GALLERY"
+    val title: String get() = metadata.title.ifBlank { "未命名作品" }
+}
+
+@Serializable
+data class InkWorksListDto(
+    val works: List<InkWorkSummaryDto> = emptyList(),
+    @SerialName("next_cursor") val nextCursor: String? = null,
+)
+
+@Serializable
+data class InkRecommendEntryDto(
+    val id: Int = 0,
+    val type: String = "MANUSCRIPT",
+    val title: String = "",
+    val description: String = "",
+    @SerialName("cover_url") val coverUrl: String? = null,
+    val author: InkAuthorBriefDto = InkAuthorBriefDto(),
+    val rating: InkRatingSummaryDto = InkRatingSummaryDto(),
+    val completion: String = "SERIAL",
+    val tags: List<String> = emptyList(),
+    val reason: String? = null,
+) {
+    val isGallery: Boolean get() = type == "GALLERY"
+}
+
+@Serializable
+data class InkRecommendResponseDto(
+    val entries: List<InkRecommendEntryDto> = emptyList(),
+)
+
+@Serializable
+data class InkTagItemDto(
+    val id: Int = 0,
+    val name: String = "",
+    val normalized: String = "",
+    val count: Int = 0,
+)
+
+@Serializable
+data class InkTagsResponseDto(
+    val tags: List<InkTagItemDto> = emptyList(),
+)
+
+@Serializable
+data class InkAuthorPageDto(
+    val author: InkAuthorBriefDto = InkAuthorBriefDto(),
+    val followers: Int = 0,
+    val following: Boolean = false,
+    val works: List<InkWorkSummaryDto> = emptyList(),
+    @SerialName("next_cursor") val nextCursor: String? = null,
+)
+
+@Serializable
+data class InkFollowToggleResponseDto(
+    val following: Boolean = false,
+)
+
+@Serializable
+data class InkFollowingAuthorLatestWorkDto(
+    val id: Int = 0,
+    val type: String = "MANUSCRIPT",
+    val title: String = "",
+    @SerialName("updated_at") val updatedAt: String? = null,
+)
+
+@Serializable
+data class InkFollowingAuthorItemDto(
+    val id: Int = 0,
+    val username: String = "",
+    val nickname: String = "",
+    @SerialName("avatar_url") val avatarUrl: String? = null,
+    @SerialName("works_count") val worksCount: Int = 0,
+    @SerialName("followed_at") val followedAt: String? = null,
+    @SerialName("latest_work") val latestWork: InkFollowingAuthorLatestWorkDto? = null,
+) {
+    val displayName: String get() = nickname.ifBlank { username.ifBlank { "作者" } }
+}
+
+@Serializable
+data class InkFollowingAuthorsDto(
+    val authors: List<InkFollowingAuthorItemDto> = emptyList(),
+)
+
+// -----------------------------------------------------------------------------
+// Personal Library, Reading Progress, & 30-Day Reading Stats
+// -----------------------------------------------------------------------------
+
+@Serializable
+data class InkShelfWorkRefDto(
+    val id: Int = 0,
+    val type: String = "MANUSCRIPT",
+    val title: String = "",
+    val status: String = "PUBLISHED",
+    val visibility: String = "PUBLIC",
+    val available: Boolean = true,
+    @SerialName("access_state") val accessState: String = "AVAILABLE",
+    @SerialName("status_reason") val statusReason: String? = null,
+    @SerialName("cover_url") val coverUrl: String? = null,
+    val author: InkAuthorBriefDto? = null,
+    @SerialName("node_count") val nodeCount: Int = 0,
+    @SerialName("first_node_id") val firstNodeId: String? = null,
+) {
+    val isGallery: Boolean get() = type == "GALLERY"
+}
+
+@Serializable
+data class InkLibraryProgressDto(
+    val work: InkShelfWorkRefDto = InkShelfWorkRefDto(),
+    @SerialName("node_id") val nodeId: String? = null,
+    @SerialName("read_node_id") val readNodeId: String? = null,
+    @SerialName("node_title") val nodeTitle: String? = null,
+    @SerialName("node_index") val nodeIndex: Int? = null,
+    @SerialName("node_total") val nodeTotal: Int? = null,
+    val seconds: Int = 0,
+    @SerialName("completed_node_count") val completedNodeCount: Int = 0,
+    @SerialName("is_finished") val isFinished: Boolean = false,
+    @SerialName("last_read_at") val lastReadAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+) {
+    val targetNodeId: String? get() = readNodeId ?: nodeId ?: work.firstNodeId
+    val progressRatio: Float?
+        get() = if (nodeIndex != null && nodeTotal != null && nodeTotal > 0) {
+            (nodeIndex.toFloat() / nodeTotal.toFloat()).coerceIn(0f, 1f)
+        } else null
+}
+
+@Serializable
+data class InkLibraryFavoriteDto(
+    val id: Int = 0,
+    val type: String = "MANUSCRIPT",
+    val title: String = "",
+    val status: String = "PUBLISHED",
+    val visibility: String = "PUBLIC",
+    val available: Boolean = true,
+    @SerialName("access_state") val accessState: String = "AVAILABLE",
+    @SerialName("status_reason") val statusReason: String? = null,
+    @SerialName("cover_url") val coverUrl: String? = null,
+    val author: InkAuthorBriefDto? = null,
+    @SerialName("node_count") val nodeCount: Int = 0,
+    @SerialName("first_node_id") val firstNodeId: String? = null,
+    @SerialName("read_node_id") val readNodeId: String? = null,
+    @SerialName("has_progress") val hasProgress: Boolean = false,
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("seen_at") val seenAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+    @SerialName("has_update") val hasUpdate: Boolean = false,
+) {
+    val isGallery: Boolean get() = type == "GALLERY"
+    val targetNodeId: String? get() = readNodeId ?: firstNodeId
+}
+
+@Serializable
+data class InkFollowingUpdateDto(
+    val id: Int = 0,
+    val title: String = "",
+    val visibility: String = "PUBLIC",
+    @SerialName("updated_at") val updatedAt: String? = null,
+    val author: InkAuthorBriefDto = InkAuthorBriefDto(),
+)
+
+@Serializable
+data class InkLibraryDto(
+    val progress: List<InkLibraryProgressDto> = emptyList(),
+    val favorites: List<InkLibraryFavoriteDto> = emptyList(),
+    @SerialName("following_updates") val followingUpdates: List<InkFollowingUpdateDto> = emptyList(),
+)
+
+@Serializable
+data class InkReadingStatsSummaryDto(
+    @SerialName("today_seconds") val todaySeconds: Int = 0,
+    @SerialName("week_seconds") val weekSeconds: Int = 0,
+    @SerialName("streak_days") val streakDays: Int = 0,
+    @SerialName("lifetime_ink_seconds") val lifetimeInkSeconds: Int = 0,
+    @SerialName("works_read_count") val worksReadCount: Int = 0,
+    @SerialName("completed_chapters") val completedChapters: Int = 0,
+)
+
+@Serializable
+data class InkReadingStatsBreakdownDto(
+    @SerialName("ink_novel") val inkNovel: Int = 0,
+    @SerialName("ink_gallery") val inkGallery: Int = 0,
+    val bbs: Int = 0,
+)
+
+@Serializable
+data class InkReadingDailyBarDto(
+    val date: String = "",
+    @SerialName("total_seconds") val totalSeconds: Int = 0,
+    @SerialName("ink_novel") val inkNovel: Int = 0,
+    @SerialName("ink_gallery") val inkGallery: Int = 0,
+    val bbs: Int = 0,
+)
+
+@Serializable
+data class InkLibraryStatsDto(
+    val summary: InkReadingStatsSummaryDto = InkReadingStatsSummaryDto(),
+    val breakdown: InkReadingStatsBreakdownDto = InkReadingStatsBreakdownDto(),
+    val daily: List<InkReadingDailyBarDto> = emptyList(),
+)
+
+// -----------------------------------------------------------------------------
+// Work Detail, Directory, Supplemental Characters & Lore
+// -----------------------------------------------------------------------------
+
+@Serializable
+data class InkNodePublicationDto(
+    val category: String = "MAIN",
+    val number: String? = null,
+)
+
+@Serializable
+data class InkDirectoryNodeDto(
+    val id: String = "",
+    val space: String = "BODY",
+    val kind: String = "CHAPTER",
+    @SerialName("parent_id") val parentId: String? = null,
+    val name: String = "",
+    val order: Int = 0,
+    val publication: InkNodePublicationDto? = null,
+)
+
+@Serializable
+data class InkNodeReviewStatusDto(
+    val level: String = "PASSED",
+    val reason: String? = null,
+)
+
+@Serializable
+data class InkChapterProgressDto(
+    @SerialName("max_coverage") val maxCoverage: Int = 0,
+    @SerialName("active_seconds") val activeSeconds: Int = 0,
+    val completed: Boolean = false,
+    @SerialName("last_read_at") val lastReadAt: String? = null,
+)
+
+@Serializable
+data class InkWorkRightsDto(
+    val license: String = "",
+    val note: String = "",
+    @SerialName("agreement_version") val agreementVersion: String? = null,
+    @SerialName("accepted_at") val acceptedAt: String? = null,
+)
+
+@Serializable
+data class InkReadingPositionDto(
+    @SerialName("node_id") val nodeId: String? = null,
+    @SerialName("block_id") val blockId: String? = null,
+    val offset: Double = 0.0,
+)
+
+@Serializable
+data class InkReadingQualificationDto(
+    val qualified: Boolean = false,
+    val read: Double = 0.0,
+    val total: Double = 0.0,
+    val percent: Double = 0.0,
+    @SerialName("required_coverage") val requiredCoverage: Double = 0.0,
+    @SerialName("required_seconds") val requiredSeconds: Int = 30,
+    val seconds: Int = 0,
+)
+
+@Serializable
+data class InkCharacterIllustrationDto(
+    val id: String = "",
+    val locked: Boolean = false,
+    @SerialName("media_id") val mediaId: String? = null,
+    val title: String? = null,
+    val caption: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+)
+
+@Serializable
+data class InkHiddenEntryDto(
+    val id: String = "",
+    val locked: Boolean = false,
+    val body: String? = null,
+)
+
+@Serializable
+data class InkCharacterDto(
+    val id: String = "",
+    val name: String = "",
+    val role: String = "OTHER",
+    val aliases: List<String> = emptyList(),
+    val summary: String = "",
+    @SerialName("media_id") val mediaId: String? = null,
+    @SerialName("cover_width") val coverWidth: Int? = null,
+    @SerialName("cover_height") val coverHeight: Int? = null,
+    val illustrations: List<InkCharacterIllustrationDto> = emptyList(),
+    @SerialName("hidden_entries") val hiddenEntries: List<InkHiddenEntryDto> = emptyList(),
+)
+
+@Serializable
+data class InkLoreContentDto(
+    val id: String = "",
+    val locked: Boolean = false,
+    val title: String? = null,
+    val body: String? = null,
+    @SerialName("total_illustrations") val totalIllustrations: Int = 0,
+    val illustrations: List<InkCharacterIllustrationDto> = emptyList(),
+)
+
+@Serializable
+data class InkLoreEntryDto(
+    val id: String = "",
+    val locked: Boolean = false,
+    val name: String? = null,
+    val category: String? = null,
+    @SerialName("total_contents") val totalContents: Int = 0,
+    val contents: List<InkLoreContentDto> = emptyList(),
+)
+
+@Serializable
+data class InkWorkDetailDto(
+    val id: Int = 0,
+    val type: String = "MANUSCRIPT",
+    val visibility: String = "PUBLIC",
+    @SerialName("is_owner") val isOwner: Boolean = false,
+    @SerialName("edition_version") val editionVersion: Int = 1,
+    @SerialName("revision_id") val revisionId: Int = 1,
+    val metadata: InkWorkMetadataDto = InkWorkMetadataDto(),
+    @SerialName("media_meta") val mediaMeta: Map<String, InkMediaMetaDto> = emptyMap(),
+    @SerialName("supplemental_position") val supplementalPosition: String? = null,
+    @SerialName("ai_level") val aiLevel: String? = null,
+    val nodes: List<InkDirectoryNodeDto> = emptyList(),
+    val reviews: Map<String, InkNodeReviewStatusDto> = emptyMap(),
+    val moderation: InkNodeReviewStatusDto = InkNodeReviewStatusDto("NORMAL", null),
+    @SerialName("reading_sequence") val readingSequence: List<String> = emptyList(),
+    @SerialName("directory_sequence") val directorySequence: List<String> = emptyList(),
+    val rights: InkWorkRightsDto = InkWorkRightsDto(),
+    @SerialName("submitted_at") val submittedAt: String? = null,
+    val author: InkAuthorBriefDto = InkAuthorBriefDto(),
+    val rating: InkRatingSummaryDto = InkRatingSummaryDto(),
+    val stats: InkWorkStatsDto = InkWorkStatsDto(),
+    @SerialName("chapter_progress") val chapterProgress: Map<String, InkChapterProgressDto> = emptyMap(),
+    val favorite: Boolean = false,
+    @SerialName("cover_url") val coverUrl: String? = null,
+    val position: InkReadingPositionDto? = null,
+    val reading: InkReadingQualificationDto? = null,
+) {
+    val isGallery: Boolean get() = type == "GALLERY"
+    val title: String get() = metadata.title.ifBlank { "未命名作品" }
+}
+
+// -----------------------------------------------------------------------------
+// Reader Node Content (Body Format v2 + Comic Pages + Heartbeat)
+// -----------------------------------------------------------------------------
+
+@Serializable
+data class InkTextMarksDto(
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val strike: Boolean = false,
+    val color: String? = null,
+    val font: String? = null,
+)
+
+@Serializable
+data class InkTextRunDto(
+    val text: String = "",
+    val marks: InkTextMarksDto? = null,
+)
+
+@Serializable
+data class InkBodyBlockDto(
+    val id: String = "",
+    val type: String = "text", // text | image | divider
+    val style: String? = null, // null | heading | quote
+    val level: Int? = null,    // 2 | 3 when style == heading
+    val runs: List<InkTextRunDto> = emptyList(),
+    @SerialName("media_id") val mediaId: String? = null,
+    val caption: String? = null,
+    val alt: String? = null,
+) {
+    fun plainText(): String = runs.joinToString(separator = "") { it.text }
+}
+
+@Serializable
+data class InkNodePayloadDto(
+    val id: String = "",
+    val space: String = "BODY",
+    val kind: String = "CHAPTER",
+    @SerialName("parent_id") val parentId: String? = null,
+    val name: String = "",
+    @SerialName("format_version") val formatVersion: Int = 1,
+    val publication: InkNodePublicationDto? = null,
+    val blocks: List<InkBodyBlockDto> = emptyList(),
+)
+
+@Serializable
+data class InkComicPageDto(
+    val id: String = "",
+    val name: String = "",
+    @SerialName("media_id") val mediaId: String = "",
+    val caption: String? = null,
+    val alt: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val url: String? = null,
+)
+
+@Serializable
+data class InkReadingUnitDto(
+    val id: String = "",
+    @SerialName("block_id") val blockId: String? = null,
+    @SerialName("node_id") val nodeId: String? = null,
+    val weight: Double = 1.0,
+)
+
+@Serializable
+data class InkNodeCommentCountsDto(
+    val chapter: Int = 0,
+    val blocks: Map<String, Int> = emptyMap(),
+    val images: Map<String, Int> = emptyMap(),
+)
+
+@Serializable
+data class InkNodeDetailDto(
+    @SerialName("edition_version") val editionVersion: Int = 1,
+    @SerialName("revision_id") val revisionId: Int = 1,
+    @SerialName("redirect_node_id") val redirectNodeId: String? = null,
+    val node: InkNodePayloadDto = InkNodePayloadDto(),
+    val review: InkNodeReviewStatusDto = InkNodeReviewStatusDto("PASSED", null),
+    val pages: List<InkComicPageDto> = emptyList(),
+    val units: List<InkReadingUnitDto> = emptyList(),
+    @SerialName("comment_counts") val commentCounts: InkNodeCommentCountsDto = InkNodeCommentCountsDto(),
+    @SerialName("media_meta") val mediaMeta: Map<String, InkMediaMetaDto> = emptyMap(),
+    val previous: String? = null,
+    val next: String? = null,
+)
+
+@Serializable
+data class InkNodesBatchDto(
+    @SerialName("edition_version") val editionVersion: Int = 1,
+    @SerialName("revision_id") val revisionId: Int = 1,
+    val total: Int = 0,
+    @SerialName("has_more") val hasMore: Boolean = false,
+    @SerialName("next_offset") val nextOffset: Int? = null,
+    val nodes: Map<String, InkNodeDetailDto> = emptyMap(),
+    @SerialName("media_meta") val mediaMeta: Map<String, InkMediaMetaDto> = emptyMap(),
+)
+
+@Serializable
+data class InkReadingOpenDto(
+    val id: String = "",
+    @SerialName("session_id") val sessionId: String? = null,
+    val sequence: Int = 0,
+    val position: InkReadingPositionDto? = null,
+    val reading: InkReadingQualificationDto? = null,
+) {
+    val resolvedSessionId: String get() = sessionId?.ifBlank { null } ?: id
+}
+
+@Serializable
+data class InkReadingHeartbeatResponseDto(
+    val ok: Boolean = true,
+    val duplicate: Boolean = false,
+    val reading: InkReadingQualificationDto? = null,
+)
+
+@Serializable
+data class InkFavoriteResponseDto(
+    val favorite: Boolean = false,
+)
+
+@Serializable
+data class InkOkResponseDto(
+    val ok: Boolean = true,
+)
+
+// -----------------------------------------------------------------------------
+// Comments, Ratings, Essays, Material Repo, Appeals
+// -----------------------------------------------------------------------------
+
+@Serializable
+data class InkCommentCountsDto(
+    val likes: Int = 0,
+)
+
+@Serializable
+data class InkCommentMediaDto(
+    val id: String = "",
+    val url: String = "",
+)
+
+@Serializable
+data class InkOwnRatingDto(
+    val id: Int? = null,
+    val score: Int? = null,
+    val text: String? = null,
+    val spoiler: Boolean = false,
+    @SerialName("spoiler_source") val spoilerSource: String = "NONE",
+    @SerialName("spoiler_status") val spoilerStatus: String = "NONE",
+    val status: String? = null,
+    val reason: String? = null,
+)
+
+@Serializable
+data class InkCommentItemDto(
+    val id: Int = 0,
+    @SerialName("work_id") val workId: Int = 0,
+    @SerialName("target_type") val targetType: String = "WORK",
+    @SerialName("node_id") val nodeId: String? = null,
+    @SerialName("block_id") val blockId: String? = null,
+    @SerialName("parent_id") val parentId: Int? = null,
+    @SerialName("root_id") val rootId: Int? = null,
+    @SerialName("created_at") val createdAt: String? = null,
+    val status: String = "APPROVED",
+    val text: String? = null,
+    val spoiler: Boolean = false,
+    @SerialName("spoiler_source") val spoilerSource: String = "NONE",
+    @SerialName("spoiler_status") val spoilerStatus: String = "NONE",
+    @SerialName("is_own") val isOwn: Boolean = false,
+    @SerialName("is_author") val isAuthor: Boolean = false,
+    @SerialName("rating_id") val ratingId: Int? = null,
+    val score: Int? = null,
+    val redacted: Boolean = false,
+    @SerialName("redacted_reason") val redactedReason: String? = null,
+    @SerialName("inherited_spoiler") val inheritedSpoiler: Boolean = false,
+    val folded: Boolean = false,
+    val user: InkAuthorBriefDto? = null,
+    val media: List<InkCommentMediaDto> = emptyList(),
+    val counts: InkCommentCountsDto = InkCommentCountsDto(),
+    val liked: Boolean = false,
+    @SerialName("original_changed") val originalChanged: Boolean = false,
+    val replies: List<InkCommentItemDto> = emptyList(),
+    @SerialName("hidden_reply_count") val hiddenReplyCount: Int = 0,
+)
+
+@Serializable
+data class InkCommentsResponseDto(
+    val comments: List<InkCommentItemDto> = emptyList(),
+    @SerialName("next_cursor") val nextCursor: String? = null,
+    @SerialName("hidden_spoiler_count") val hiddenSpoilerCount: Int = 0,
+    @SerialName("include_spoilers") val includeSpoilers: Boolean = false,
+    @SerialName("is_work_owner") val isWorkOwner: Boolean = false,
+    val mine: InkOwnRatingDto? = null,
+)
+
+@Serializable
+data class InkCommentLikeResponseDto(
+    val liked: Boolean = false,
+    val likes: Int? = null,
+)
+
+@Serializable
+data class InkRatingSubmitResponseDto(
+    val id: Int = 0,
+    val status: String = "PENDING",
+    val spoiler: Boolean = false,
+)
+
+@Serializable
+data class InkEssaySummaryDto(
+    val id: Int = 0,
+    @SerialName("work_id") val workId: Int = 0,
+    val title: String = "",
+    val summary: String? = null,
+    val scope: String = "WORK",
+    @SerialName("node_id") val nodeId: String? = null,
+    val pinned: Boolean = false,
+    @SerialName("published_at") val publishedAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+)
+
+@Serializable
+data class InkEssaysResponseDto(
+    val essays: List<InkEssaySummaryDto> = emptyList(),
+    @SerialName("next_cursor") val nextCursor: String? = null,
+)
+
+@Serializable
+data class InkEssayDetailDto(
+    val id: Int = 0,
+    @SerialName("work_id") val workId: Int = 0,
+    val title: String = "",
+    val markdown: String = "",
+    val content: String? = null,
+    val scope: String = "WORK",
+    @SerialName("node_id") val nodeId: String? = null,
+    val pinned: Boolean = false,
+    @SerialName("published_at") val publishedAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+) {
+    val resolvedBody: String get() = markdown.ifBlank { content.orEmpty() }
+}
+
+@Serializable
+data class InkMaterialRepoInfoDto(
+    val provider: String = "",
+    val owner: String = "",
+    val name: String = "",
+    val branch: String = "main",
+    val label: String = "",
+    val url: String = "",
+)
+
+@Serializable
+data class InkMaterialRepoEntryDto(
+    val path: String = "",
+    val name: String = "",
+    val type: String = "file", // dir | file
+    val kind: String = "other", // markdown | image | text | other | dir
+    @SerialName("kind_label") val kindLabel: String? = null,
+    val size: Long = 0L,
+    val previewable: Boolean = false,
+    @SerialName("too_large") val tooLarge: Boolean = false,
+    @SerialName("blob_url") val blobUrl: String? = null,
+    @SerialName("raw_external_url") val rawExternalUrl: String? = null,
+)
+
+@Serializable
+data class InkMaterialRepoTreeDto(
+    val repo: InkMaterialRepoInfoDto = InkMaterialRepoInfoDto(),
+    val entries: List<InkMaterialRepoEntryDto> = emptyList(),
+    val truncated: Boolean = false,
+)
+
+@Serializable
+data class InkMaterialRepoFileDto(
+    val path: String = "",
+    val name: String = "",
+    val kind: String = "text",
+    val content: String = "",
+    val size: Long = 0L,
+    @SerialName("blob_url") val blobUrl: String? = null,
+)
+
+@Serializable
+data class InkAppealRecordDto(
+    val id: Int = 0,
+    val status: String = "PENDING",
+    val reason: String = "",
+    val decision: String? = null,
+    @SerialName("decision_reason") val decisionReason: String? = null,
+    @SerialName("created_at") val createdAt: String? = null,
+)
+
+@Serializable
+data class InkModeratedItemDto(
+    val id: Int = 0,
+    @SerialName("work_id") val workId: Int = 0,
+    @SerialName("work_title") val workTitle: String = "",
+    val text: String = "",
+    val score: Int? = null,
+    val status: String = "REJECTED",
+    val folded: Boolean = false,
+    val reason: String? = null,
+    val clause: String? = null,
+    @SerialName("created_at") val createdAt: String? = null,
+    val appeals: List<InkAppealRecordDto> = emptyList(),
+    @SerialName("can_appeal") val canAppeal: Boolean = false,
+)
+
+@Serializable
+data class InkMyModerationDto(
+    val comments: List<InkModeratedItemDto> = emptyList(),
+    val ratings: List<InkModeratedItemDto> = emptyList(),
+)
+
+// -----------------------------------------------------------------------------
+// Request DTOs
+// -----------------------------------------------------------------------------
+
+@Serializable
+data class InkFavoriteRequest(val favorite: Boolean)
+
+@Serializable
+data class InkFollowAuthorRequest(val follow: Boolean)
+
+@Serializable
+data class InkVisibleRangeRequest(
+    val id: String,
+    val start: Double,
+    val end: Double,
+)
+
+@Serializable
+data class InkReadingHeartbeatRequest(
+    @SerialName("session_id") val sessionId: String,
+    val sequence: Int,
+    val active: Boolean = true,
+    @SerialName("active_seconds") val activeSeconds: Double,
+    val visible: List<InkVisibleRangeRequest> = emptyList(),
+    val position: InkReadingPositionDto? = null,
+)
+
+@Serializable
+data class InkLocalProgressMergeEntry(
+    @SerialName("work_id") val workId: Int,
+    @SerialName("node_id") val nodeId: String? = null,
+    @SerialName("block_id") val blockId: String? = null,
+    val offset: Double = 0.0,
+    val seconds: Int = 0,
+    @SerialName("updated_at") val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Serializable
+data class InkMergeLocalProgressRequest(
+    val entries: List<InkLocalProgressMergeEntry>,
+)
+
+@Serializable
+data class InkCreateCommentRequest(
+    @SerialName("target_type") val targetType: String,
+    @SerialName("node_id") val nodeId: String? = null,
+    @SerialName("block_id") val blockId: String? = null,
+    @SerialName("character_id") val characterId: String? = null,
+    @SerialName("parent_id") val parentId: Int? = null,
+    @SerialName("edition_version") val editionVersion: Int? = null,
+    val text: String,
+    val spoiler: Boolean = false,
+)
+
+@Serializable
+data class InkCommentLikeRequest(val liked: Boolean)
+
+@Serializable
+data class InkSubmitRatingRequest(
+    val score: Int,
+    val text: String,
+    val spoiler: Boolean = false,
+)
+
+@Serializable
+data class InkCreateReportRequest(
+    @SerialName("target_type") val targetType: String,
+    @SerialName("target_id") val targetId: String,
+    val reason: String,
+    @SerialName("reason_code") val reasonCode: String? = null,
+)
+
+@Serializable
+data class InkCreateAppealRequest(
+    @SerialName("target_type") val targetType: String,
+    @SerialName("target_id") val targetId: Int,
+    val grounds: List<String> = emptyList(),
+    val reason: String,
+)
+
+@Serializable
+data class InkTelemetryEventRequest(
+    val type: String,
+    @SerialName("target_id") val targetId: String? = null,
+    val label: String? = null,
+    val seconds: Int? = null,
+)
+
+@Serializable
+data class InkTelemetryBatchRequest(
+    val events: List<InkTelemetryEventRequest>,
+    @SerialName("reading_mode") val readingMode: String? = null,
+)

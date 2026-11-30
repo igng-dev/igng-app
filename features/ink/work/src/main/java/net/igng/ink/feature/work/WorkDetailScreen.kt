@@ -1,0 +1,1073 @@
+package net.igng.ink.feature.work
+
+import android.content.Intent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.outlined.Article
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Flag
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.FormatListBulleted
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
+import net.igng.core.data.IgngCacheScope
+import net.igng.core.data.rememberSwrResource
+import net.igng.core.data.toKotlinResult
+import net.igng.core.designsystem.IgngAmbientCanvas
+import net.igng.core.designsystem.IgngAvatar
+import net.igng.core.designsystem.IgngBadge
+import net.igng.core.designsystem.IgngBadgeTone
+import net.igng.core.designsystem.IgngButton
+import net.igng.core.designsystem.IgngButtonStyle
+import net.igng.core.designsystem.IgngErrorTile
+import net.igng.core.designsystem.IgngHairlineDivider
+import net.igng.core.designsystem.IgngHapticKind
+import net.igng.core.designsystem.IgngImageLightbox
+import net.igng.core.designsystem.IgngInteractiveTile
+import net.igng.core.designsystem.IgngLoadingCenter
+import net.igng.core.designsystem.IgngPullToRefreshBox
+import net.igng.core.designsystem.IgngTagChip
+import net.igng.core.designsystem.IgngTheme
+import net.igng.core.designsystem.IgngTile
+import net.igng.core.designsystem.IgngTopBar
+import net.igng.core.designsystem.rememberIgngHaptics
+import net.igng.core.network.ApiResult
+import net.igng.ink.common.InkCoverArt
+import net.igng.ink.common.InkDiscussionSheet
+import net.igng.ink.common.InkReportSheet
+import net.igng.ink.common.InkTocSheet
+import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.data.InkCacheKeys
+import net.igng.ink.core.data.InkCachePolicies
+import net.igng.ink.core.data.InkCacheTags
+import net.igng.ink.core.model.InkCommentItemDto
+import net.igng.ink.core.model.InkCreateReportRequest
+import net.igng.ink.core.model.InkDirectoryNodeDto
+import net.igng.ink.core.model.InkEssaySummaryDto
+import net.igng.ink.core.model.InkFormatters
+import net.igng.ink.core.model.InkWorkDetailDto
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun WorkDetailScreen(
+    container: InkAppContainer,
+    workId: Int,
+    onBack: () -> Unit,
+    onOpenReader: (workId: Int, nodeId: String?) -> Unit,
+    onOpenAuthor: (Int) -> Unit,
+    onOpenTag: (type: String, tag: String) -> Unit,
+    onOpenEssays: (Int) -> Unit,
+    onOpenBackstage: (Int) -> Unit,
+    onRequireLogin: () -> Unit,
+    onShowMessage: (String) -> Unit,
+) {
+    val colors = IgngTheme.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val haptic = rememberIgngHaptics()
+
+    val activeAccount by container.activeAccount.collectAsState()
+    val sessionAuthStatus by container.sessionAuthStatus.collectAsState()
+    val bootstrap by container.bootstrap.collectAsState()
+    val localHistory by container.settingsRepository.localReadHistory.collectAsState(initial = emptyList())
+    val authed = activeAccount != null && !sessionAuthStatus.requiresReauth
+
+    val (workState, workHandle) = rememberSwrResource<InkWorkDetailDto>(
+        cache = container.swrCache,
+        cacheKey = InkCacheKeys.workDetail(workId),
+        scope = IgngCacheScope.SESSION_AWARE,
+        policy = InkCachePolicies.Detail,
+        tags = setOf(InkCacheTags.WORKS),
+        slotKey = "ink_work_detail_$workId",
+    ) {
+        container.workRepository.getWorkDetail(workId).toKotlinResult()
+    }
+
+    val work = workState.data
+    var favoriteOverride by remember(workId) { mutableStateOf<Boolean?>(null) }
+    var favoriteBusy by remember { mutableStateOf(false) }
+    var synopsisExpanded by remember { mutableStateOf(false) }
+
+    // Non-blocking secondary previews: essays (only displayed if non-empty) + non-spoiler review snippets
+    var essays by remember(workId) { mutableStateOf<List<InkEssaySummaryDto>>(emptyList()) }
+    var reviewPreviews by remember(workId) { mutableStateOf<List<InkCommentItemDto>>(emptyList()) }
+    var totalReviewHint by remember(workId) { mutableStateOf(0) }
+
+    LaunchedEffect(workId) {
+        when (val res = container.workRepository.listEssays(workId)) {
+            is ApiResult.Success -> essays = res.data.essays
+            is ApiResult.Failure -> Unit
+        }
+        when (
+            val res = container.workRepository.listComments(
+                workId = workId,
+                targetType = "WORK",
+                includeSpoilers = false,
+            )
+        ) {
+            is ApiResult.Success -> {
+                val clean = res.data.comments.filter { !it.spoiler && !it.redacted && !it.text.isNullOrBlank() }
+                // Author comments first, then top rated/liked previews
+                val sorted = clean.sortedWith(compareByDescending<InkCommentItemDto> { it.isAuthor }.thenByDescending { it.counts.likes })
+                reviewPreviews = sorted.take(3)
+                totalReviewHint = res.data.comments.size
+            }
+            is ApiResult.Failure -> Unit
+        }
+    }
+
+    var showTocSheet by remember { mutableStateOf(false) }
+    var showReviewsSheet by remember { mutableStateOf(false) }
+    var volumeDiscussionTarget by remember { mutableStateOf<InkDirectoryNodeDto?>(null) }
+    var showReportSheet by remember { mutableStateOf(false) }
+    var coverLightboxUrl by remember { mutableStateOf<String?>(null) }
+
+    val isFavorited = favoriteOverride ?: work?.favorite ?: false
+    val localRecord = remember(localHistory, workId) { localHistory.firstOrNull { it.workId == workId } }
+
+    // Resolve resume chapter node + readable chapter list
+    val readableNodes = remember(work?.nodes, work?.readingSequence) {
+        if (work == null) {
+            emptyList()
+        } else {
+            val map = work.nodes.associateBy { it.id }
+            val seq = if (work.readingSequence.isNotEmpty()) {
+                work.readingSequence.mapNotNull { map[it] }.filter { it.kind != "VOLUME" }
+            } else {
+                work.nodes.filter { it.kind != "VOLUME" }.sortedBy { it.order }
+            }
+            seq
+        }
+    }
+
+    val resumeNodeId = remember(work, localRecord, readableNodes) {
+        work?.position?.nodeId?.takeIf { it.isNotBlank() }
+            ?: localRecord?.nodeId?.takeIf { it.isNotBlank() }
+            ?: readableNodes.firstOrNull()?.id
+    }
+    val resumeNode = remember(resumeNodeId, readableNodes) {
+        readableNodes.firstOrNull { it.id == resumeNodeId }
+    }
+    val hasStartedReading = (work?.position?.nodeId != null) || (localRecord?.nodeId != null)
+    val latestNode = readableNodes.lastOrNull()
+    val unitLabel = InkFormatters.episodeUnitLabel(work?.type, work?.metadata?.galleryFormat)
+
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
+    IgngAmbientCanvas {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding(),
+            ) {
+                IgngTopBar(
+                    title = work?.title ?: "作品详情",
+                    subtitle = work?.let { InkFormatters.workTypeLabel(it.type) },
+                    onBack = onBack,
+                    actions = {
+                        if (work != null) {
+                            IconButton(
+                                onClick = {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(
+                                            Intent.EXTRA_TEXT,
+                                            "「${work.title}」- ${work.author.displayName} | IGNG Ink\n${container.endpoints.workWebUrl(work.id)}",
+                                        )
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, "分享作品"))
+                                },
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Share,
+                                    contentDescription = "分享作品",
+                                    tint = colors.textPrimary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (!authed) {
+                                        onRequireLogin()
+                                    } else {
+                                        showReportSheet = true
+                                    }
+                                },
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Flag,
+                                    contentDescription = "举报作品",
+                                    tint = colors.textSecondary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    },
+                )
+
+                IgngPullToRefreshBox(
+                    isRefreshing = workState.isUserRefreshing,
+                    isRevalidating = workState.isRevalidating,
+                    onRefresh = { workHandle.refresh() },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    when {
+                        workState.isInitialLoading && work == null -> IgngLoadingCenter(loading = true)
+                        workState.error != null && work == null -> Box(Modifier.padding(16.dp)) {
+                            IgngErrorTile(message = workState.error!!, onRetry = { workHandle.refresh() })
+                        }
+                        work != null -> LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(
+                                start = 16.dp,
+                                end = 16.dp,
+                                top = 8.dp,
+                                bottom = 92.dp + navBottom,
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            // 1. De-forumized Reading Stage Header
+                            item(key = "hero") {
+                                WorkHeroStage(
+                                    work = work,
+                                    endpoints = container.endpoints,
+                                    onCoverClick = {
+                                        container.endpoints.resolveMediaUrl(work.coverUrl)?.let {
+                                            coverLightboxUrl = it
+                                        }
+                                    },
+                                    onAuthorClick = {
+                                        if (work.author.id > 0) onOpenAuthor(work.author.id)
+                                    },
+                                )
+                            }
+
+                            // 2. Clean 4-item Metrics Strip
+                            item(key = "metrics") {
+                                WorkMetricsStrip(
+                                    work = work,
+                                    chapterCount = readableNodes.size,
+                                    unitLabel = unitLabel,
+                                    onClickRating = { showReviewsSheet = true },
+                                    onClickChapters = { showTocSheet = true },
+                                )
+                            }
+
+                            // 3. Collapsible Synopsis & Clickable Tags
+                            if (work.metadata.description.isNotBlank() || work.metadata.tags.isNotEmpty()) {
+                                item(key = "synopsis") {
+                                    IgngTile(modifier = Modifier.fillMaxWidth()) {
+                                        if (work.metadata.description.isNotBlank()) {
+                                            Text(
+                                                text = "作品简介",
+                                                style = IgngTheme.type.sectionTitle,
+                                                color = colors.textPrimary,
+                                            )
+                                            Spacer(Modifier.height(8.dp))
+                                            Text(
+                                                text = work.metadata.description.trim(),
+                                                style = IgngTheme.type.body,
+                                                color = colors.textSecondary,
+                                                maxLines = if (synopsisExpanded) Int.MAX_VALUE else 5,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            if (work.metadata.description.length > 120 || work.metadata.description.count { it == '\n' } >= 4) {
+                                                Spacer(Modifier.height(6.dp))
+                                                Text(
+                                                    text = if (synopsisExpanded) "收起简介" else "展开全部",
+                                                    style = IgngTheme.type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = colors.accent,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .clickable { synopsisExpanded = !synopsisExpanded }
+                                                        .padding(vertical = 2.dp),
+                                                )
+                                            }
+                                        }
+                                        if (work.metadata.tags.isNotEmpty()) {
+                                            if (work.metadata.description.isNotBlank()) Spacer(Modifier.height(12.dp))
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                work.metadata.tags.forEach { tag ->
+                                                    IgngTagChip(
+                                                        text = "# $tag",
+                                                        onClick = { onOpenTag(work.type, tag) },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 4. Directory Entry Card (secondary entry; comic shows latest 4 quick pills)
+                            item(key = "directory_entry") {
+                                DirectoryEntryCard(
+                                    work = work,
+                                    readableNodes = readableNodes,
+                                    latestNode = latestNode,
+                                    resumeNode = if (hasStartedReading) resumeNode else null,
+                                    unitLabel = unitLabel,
+                                    onOpenToc = { showTocSheet = true },
+                                    onOpenChapter = { node ->
+                                        val review = work.reviews[node.id]
+                                        if (review?.level == "BANNED") {
+                                            onShowMessage("该章节当前禁止查看")
+                                        } else {
+                                            onOpenReader(work.id, node.id)
+                                        }
+                                    },
+                                )
+                            }
+
+                            // 5. Book Reviews Entry Card (rating + 2-3 non-spoiler previews)
+                            item(key = "reviews_entry") {
+                                ReviewsEntryCard(
+                                    work = work,
+                                    previews = reviewPreviews,
+                                    previewCountHint = maxOf(work.rating.count, totalReviewHint),
+                                    onOpenReviews = { showReviewsSheet = true },
+                                )
+                            }
+
+                            // 6. Conditional Author Essays Entry (hidden when empty)
+                            if (essays.isNotEmpty()) {
+                                item(key = "essays_entry") {
+                                    IgngInteractiveTile(
+                                        onClick = { onOpenEssays(work.id) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Article,
+                                                contentDescription = null,
+                                                tint = colors.accent,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(
+                                                    text = "作者随笔与创作札记（${essays.size}）",
+                                                    style = IgngTheme.type.cardTitle,
+                                                    color = colors.textPrimary,
+                                                )
+                                                Text(
+                                                    text = essays.first().title,
+                                                    style = IgngTheme.type.caption,
+                                                    color = colors.textSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            Icon(
+                                                imageVector = Icons.Rounded.ChevronRight,
+                                                contentDescription = null,
+                                                tint = colors.textMuted,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 7. Weak Colophon Footer (license + single link to Backstage)
+                            item(key = "colophon") {
+                                ColophonFooter(
+                                    work = work,
+                                    onOpenBackstage = { onOpenBackstage(work.id) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fixed Bottom Dual-Action Bar (Shelf Toggle + Single Primary Read CTA)
+            if (work != null) {
+                WorkDetailBottomBar(
+                    isFavorited = isFavorited,
+                    favoriteBusy = favoriteBusy,
+                    hasStartedReading = hasStartedReading,
+                    resumeLabel = resumeNode?.let { InkFormatters.displayNodeTitle(it) },
+                    canStart = readableNodes.isNotEmpty(),
+                    onToggleShelf = {
+                        if (!authed) {
+                            onRequireLogin()
+                            return@WorkDetailBottomBar
+                        }
+                        if (favoriteBusy) return@WorkDetailBottomBar
+                        val targetFav = !isFavorited
+                        haptic(IgngHapticKind.Confirm)
+                        scope.launch {
+                            favoriteBusy = true
+                            favoriteOverride = targetFav
+                            when (val res = container.libraryRepository.setFavorite(work.id, targetFav)) {
+                                is ApiResult.Success -> {
+                                    favoriteOverride = res.data.favorite
+                                    onShowMessage(if (res.data.favorite) "已加入书架" else "已移出书架")
+                                }
+                                is ApiResult.Failure -> {
+                                    favoriteOverride = null
+                                    onShowMessage(res.error.message)
+                                }
+                            }
+                            favoriteBusy = false
+                        }
+                    },
+                    onPrimaryRead = {
+                        haptic(IgngHapticKind.Confirm)
+                        onOpenReader(work.id, resumeNodeId)
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+            }
+        }
+    }
+
+    if (showTocSheet && work != null) {
+        InkTocSheet(
+            work = work,
+            currentNodeId = if (hasStartedReading) resumeNodeId else null,
+            onSelectChapter = { node ->
+                showTocSheet = false
+                onOpenReader(work.id, node.id)
+            },
+            onOpenVolumeDiscussion = { vol ->
+                showTocSheet = false
+                volumeDiscussionTarget = vol
+            },
+            onDismiss = { showTocSheet = false },
+        )
+    }
+
+    if (showReviewsSheet && work != null) {
+        InkDiscussionSheet(
+            container = container,
+            workId = work.id,
+            editionVersion = work.editionVersion,
+            targetType = "WORK",
+            title = "书评与评分",
+            subtitle = work.title,
+            isWorkOwner = work.isOwner,
+            readingQualification = work.reading,
+            onRequireLogin = onRequireLogin,
+            onDismiss = { showReviewsSheet = false },
+            onCommentPosted = {
+                workHandle.silentRefresh()
+                scope.launch {
+                    val res = container.workRepository.listComments(work.id, targetType = "WORK", includeSpoilers = false)
+                    if (res is ApiResult.Success) {
+                        reviewPreviews = res.data.comments
+                            .filter { !it.spoiler && !it.redacted && !it.text.isNullOrBlank() }
+                            .sortedWith(compareByDescending<InkCommentItemDto> { it.isAuthor }.thenByDescending { it.counts.likes })
+                            .take(3)
+                        totalReviewHint = res.data.comments.size
+                    }
+                }
+            },
+        )
+    }
+
+    volumeDiscussionTarget?.let { vol ->
+        if (work != null) {
+            InkDiscussionSheet(
+                container = container,
+                workId = work.id,
+                editionVersion = work.editionVersion,
+                targetType = "VOLUME",
+                title = "分卷讨论",
+                subtitle = InkFormatters.displayNodeTitle(vol),
+                nodeId = vol.id,
+                isWorkOwner = work.isOwner,
+                onRequireLogin = onRequireLogin,
+                onDismiss = { volumeDiscussionTarget = null },
+            )
+        }
+    }
+
+    if (showReportSheet && work != null) {
+        InkReportSheet(
+            title = "举报作品「${work.title}」",
+            reasons = bootstrap?.reportReasons.orEmpty(),
+            onSubmit = { reasonCode, detail ->
+                scope.launch {
+                    when (
+                        val res = container.workRepository.submitReport(
+                            work.id,
+                            InkCreateReportRequest(
+                                targetType = "WORK",
+                                targetId = work.id.toString(),
+                                reason = detail,
+                                reasonCode = reasonCode,
+                            ),
+                        )
+                    ) {
+                        is ApiResult.Success -> {
+                            showReportSheet = false
+                            onShowMessage("举报已提交，感谢你的反馈")
+                        }
+                        is ApiResult.Failure -> onShowMessage(res.error.message)
+                    }
+                }
+            },
+            onDismiss = { showReportSheet = false },
+        )
+    }
+
+    coverLightboxUrl?.let { url ->
+        IgngImageLightbox(
+            imageUrls = listOf(url),
+            initialIndex = 0,
+            titles = listOf(work?.title ?: "作品封面"),
+            onDismiss = { coverLightboxUrl = null },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WorkHeroStage(
+    work: InkWorkDetailDto,
+    endpoints: net.igng.ink.core.model.InkSiteEndpoints,
+    onCoverClick: () -> Unit,
+    onAuthorClick: () -> Unit,
+) {
+    val colors = IgngTheme.colors
+    val aiBadge = InkFormatters.aiLevelBadge(work.aiLevel ?: work.metadata.aiLevel, work.type)
+    val visibilityBadge = InkFormatters.visibilityBadge(work.visibility)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(IgngTheme.radii.md)
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        colors.tile,
+                        colors.tileSoft.copy(alpha = 0.65f),
+                    ),
+                ),
+            )
+            .border(0.75.dp, colors.line, IgngTheme.radii.md)
+            .padding(16.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            InkCoverArt(
+                coverUrl = work.coverUrl,
+                title = work.title,
+                isGallery = work.isGallery,
+                endpoints = endpoints,
+                cornerRadius = 10.dp,
+                modifier = Modifier
+                    .width(if (work.isGallery) 108.dp else 102.dp)
+                    .clickable(onClick = onCoverClick),
+            )
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = work.title,
+                    style = IgngTheme.type.pageTitle,
+                    color = colors.textPrimary,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                // Clickable author row
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onAuthorClick)
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    IgngAvatar(
+                        name = work.author.displayName,
+                        avatarUrl = endpoints.resolveMediaUrl(work.author.avatarUrl),
+                        size = 22.dp,
+                    )
+                    Text(
+                        text = work.author.displayName,
+                        style = IgngTheme.type.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+
+                // Factual status badges (completion, visibility, single AI fact badge)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    IgngBadge(
+                        text = InkFormatters.completionLabel(work.metadata.completion, work.type),
+                        tone = if (work.metadata.completion == "COMPLETED") IgngBadgeTone.Success else IgngBadgeTone.Accent,
+                    )
+                    if (visibilityBadge != null) {
+                        IgngBadge(text = visibilityBadge, tone = IgngBadgeTone.Warning)
+                    }
+                    if (aiBadge != null) {
+                        IgngBadge(text = aiBadge, tone = IgngBadgeTone.Neutral)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkMetricsStrip(
+    work: InkWorkDetailDto,
+    chapterCount: Int,
+    unitLabel: String,
+    onClickRating: () -> Unit,
+    onClickChapters: () -> Unit,
+) {
+    val colors = IgngTheme.colors
+    IgngTile(
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            MetricCell(
+                value = if (work.rating.count > 0) "${InkFormatters.formatRating(work.rating)} 分" else "暂无",
+                label = if (work.rating.count > 0) "${work.rating.count} 人评分" else "等待评分",
+                accent = work.rating.count > 0,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onClickRating)
+                    .padding(vertical = 4.dp),
+            )
+            MetricCell(
+                value = "$chapterCount $unitLabel",
+                label = "全部目录",
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onClickChapters)
+                    .padding(vertical = 4.dp),
+            )
+            MetricCell(
+                value = InkFormatters.formatCount(work.stats.totalReaders),
+                label = "累计读者",
+                modifier = Modifier.weight(1f).padding(vertical = 4.dp),
+            )
+            MetricCell(
+                value = InkFormatters.formatCount(work.stats.shelfCount),
+                label = "在读/书架",
+                modifier = Modifier.weight(1f).padding(vertical = 4.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MetricCell(
+    value: String,
+    label: String,
+    modifier: Modifier = Modifier,
+    accent: Boolean = false,
+) {
+    val colors = IgngTheme.colors
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = value,
+            style = IgngTheme.type.cardTitle.copy(fontWeight = FontWeight.Bold),
+            color = if (accent) colors.accent else colors.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = label,
+            style = IgngTheme.type.meta,
+            color = colors.textMuted,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun DirectoryEntryCard(
+    work: InkWorkDetailDto,
+    readableNodes: List<InkDirectoryNodeDto>,
+    latestNode: InkDirectoryNodeDto?,
+    resumeNode: InkDirectoryNodeDto?,
+    unitLabel: String,
+    onOpenToc: () -> Unit,
+    onOpenChapter: (InkDirectoryNodeDto) -> Unit,
+) {
+    val colors = IgngTheme.colors
+    IgngInteractiveTile(
+        onClick = onOpenToc,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.FormatListBulleted,
+                contentDescription = null,
+                tint = colors.accent,
+                modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "目录 · 共 ${readableNodes.size} $unitLabel",
+                    style = IgngTheme.type.sectionTitle,
+                    color = colors.textPrimary,
+                )
+                val latestText = latestNode?.let { "最新：${InkFormatters.displayNodeTitle(it)}" } ?: "暂无已发布章节"
+                val timePart = InkFormatters.relativeTime(work.submittedAt).takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                Text(
+                    text = latestText + timePart,
+                    style = IgngTheme.type.caption,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = "打开目录",
+                tint = colors.textMuted,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+
+        if (resumeNode != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "上次读到：${InkFormatters.displayNodeTitle(resumeNode)}",
+                style = IgngTheme.type.meta,
+                color = colors.accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        // For comics (GALLERY), provide Fanqie/Bilibili-style quick pills for the latest 4 episodes
+        if (work.isGallery && readableNodes.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            val recentEpisodes = remember(readableNodes) { readableNodes.takeLast(4).reversed() }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(recentEpisodes, key = { it.id }) { ep ->
+                    val prog = work.chapterProgress[ep.id]
+                    val label = ep.publication?.number?.takeIf { it.isNotBlank() } ?: ep.name.take(10)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (prog?.completed == true) colors.tileSoft else colors.accentSoft)
+                            .border(0.75.dp, colors.line, RoundedCornerShape(8.dp))
+                            .clickable { onOpenChapter(ep) }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            text = label,
+                            style = IgngTheme.type.caption.copy(fontWeight = FontWeight.Medium),
+                            color = if (prog?.completed == true) colors.textSecondary else colors.accent,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReviewsEntryCard(
+    work: InkWorkDetailDto,
+    previews: List<InkCommentItemDto>,
+    previewCountHint: Int,
+    onOpenReviews: () -> Unit,
+) {
+    val colors = IgngTheme.colors
+    IgngInteractiveTile(
+        onClick = onOpenReviews,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Star,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    text = "书评与评分",
+                    style = IgngTheme.type.sectionTitle,
+                    color = colors.textPrimary,
+                )
+                if (work.rating.count > 0) {
+                    IgngBadge(
+                        text = "${InkFormatters.formatRating(work.rating)} 分",
+                        tone = IgngBadgeTone.Accent,
+                    )
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = if (previewCountHint > 0) "全部 $previewCountHint 条" else "去写首评",
+                    style = IgngTheme.type.caption,
+                    color = colors.accent,
+                )
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+
+        if (previews.isEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "阅读达标后即可撰写评分书评，防剧透筛选默认开启。",
+                style = IgngTheme.type.caption,
+                color = colors.textMuted,
+            )
+        } else {
+            Spacer(Modifier.height(10.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                previews.forEach { item ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.tileSoft)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = item.user?.displayName ?: "读者",
+                                style = IgngTheme.type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.textPrimary,
+                            )
+                            if (item.isAuthor) {
+                                IgngBadge("作者", tone = IgngBadgeTone.Accent)
+                            }
+                            item.score?.let { sc ->
+                                Text(
+                                    text = "★ $sc",
+                                    style = IgngTheme.type.badge,
+                                    color = colors.accent,
+                                )
+                            }
+                        }
+                        Text(
+                            text = item.text.orEmpty().trim(),
+                            style = IgngTheme.type.caption,
+                            color = colors.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColophonFooter(
+    work: InkWorkDetailDto,
+    onOpenBackstage: () -> Unit,
+) {
+    val colors = IgngTheme.colors
+    val licenseText = InkFormatters.licenseLabel(work.rights.license.ifBlank { work.metadata.license })
+    val hasRepo = work.metadata.materialRepo.isNotBlank()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        IgngHairlineDivider()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onOpenBackstage)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Info,
+                contentDescription = null,
+                tint = colors.textMuted,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "版权许可：$licenseText",
+                    style = IgngTheme.type.meta,
+                    color = colors.textSecondary,
+                )
+                Text(
+                    text = if (hasRepo) "查看完整 AI 创作声明与公开素材仓库" else "查看完整 AI 创作声明与版权页信息",
+                    style = IgngTheme.type.meta,
+                    color = colors.textMuted,
+                )
+            }
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = "进入幕后与版权页",
+                tint = colors.textMuted,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun WorkDetailBottomBar(
+    isFavorited: Boolean,
+    favoriteBusy: Boolean,
+    hasStartedReading: Boolean,
+    resumeLabel: String?,
+    canStart: Boolean,
+    onToggleShelf: () -> Unit,
+    onPrimaryRead: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = IgngTheme.colors
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(colors.tile.copy(alpha = 0.97f)),
+    ) {
+        IgngHairlineDivider()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 10.dp,
+                    bottom = 10.dp + navBottom,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            IgngButton(
+                text = if (isFavorited) "已在书架" else "加入书架",
+                icon = if (isFavorited) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
+                style = IgngButtonStyle.Secondary,
+                loading = favoriteBusy,
+                onClick = onToggleShelf,
+                modifier = Modifier.weight(0.42f),
+            )
+
+            val readLabel = when {
+                !canStart -> "暂无可阅读章节"
+                hasStartedReading && !resumeLabel.isNullOrBlank() -> "继续阅读"
+                else -> "开始阅读"
+            }
+            IgngButton(
+                text = readLabel,
+                icon = Icons.AutoMirrored.Rounded.MenuBook,
+                style = IgngButtonStyle.Primary,
+                enabled = canStart,
+                onClick = onPrimaryRead,
+                modifier = Modifier.weight(0.58f),
+            )
+        }
+    }
+}

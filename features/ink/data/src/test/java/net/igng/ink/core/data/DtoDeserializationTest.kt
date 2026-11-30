@@ -1,0 +1,128 @@
+package net.igng.ink.core.data
+
+import net.igng.core.network.IgngJson
+import net.igng.ink.core.model.InkAuthorPageDto
+import net.igng.ink.core.model.InkBootstrapDto
+import net.igng.ink.core.model.InkCommentsResponseDto
+import net.igng.ink.core.model.InkEssaysResponseDto
+import net.igng.ink.core.model.InkFollowingAuthorsDto
+import net.igng.ink.core.model.InkLibraryDto
+import net.igng.ink.core.model.InkLibraryStatsDto
+import net.igng.ink.core.model.InkMaterialRepoTreeDto
+import net.igng.ink.core.model.InkMyModerationDto
+import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkRecommendResponseDto
+import net.igng.ink.core.model.InkTagsResponseDto
+import net.igng.ink.core.model.InkWorkDetailDto
+import net.igng.ink.core.model.InkWorksListDto
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DtoDeserializationTest {
+
+    private val json = IgngJson.instance
+
+    private fun loadFixture(name: String): String {
+        val stream = requireNotNull(javaClass.classLoader?.getResourceAsStream("fixtures/v1/$name")) {
+            "Missing golden fixture fixtures/v1/$name"
+        }
+        return stream.bufferedReader().use { it.readText() }
+    }
+
+    @Test
+    fun deserializesBootstrapWorksRecommendTagsAndAuthors() {
+        val bootstrap = json.decodeFromString(InkBootstrapDto.serializer(), loadFixture("bootstrap.json"))
+        assertEquals("1.23", bootstrap.apiVersion)
+        assertEquals("1.23.0", bootstrap.contractVersion)
+        assertTrue(bootstrap.viewer.authenticated)
+        assertEquals(3, bootstrap.viewer.followingAuthorsCount)
+        assertEquals(2, bootstrap.viewer.shelfUpdatesCount)
+
+        val works = json.decodeFromString(InkWorksListDto.serializer(), loadFixture("works_list.json"))
+        assertEquals(2, works.works.size)
+        assertFalse(works.works[0].isGallery)
+        assertTrue(works.works[1].isGallery)
+        assertEquals(24, works.works[0].nodeCount)
+
+        val rec = json.decodeFromString(InkRecommendResponseDto.serializer(), loadFixture("recommend.json"))
+        assertEquals(1, rec.entries.size)
+        assertEquals("口碑精选", rec.entries[0].reason)
+
+        val tags = json.decodeFromString(InkTagsResponseDto.serializer(), loadFixture("tags.json"))
+        assertEquals(3, tags.tags.size)
+
+        val following = json.decodeFromString(InkFollowingAuthorsDto.serializer(), loadFixture("following_authors.json"))
+        assertEquals(1, following.authors.size)
+        assertEquals("星海残卷", following.authors[0].latestWork?.title)
+
+        val authorPage = json.decodeFromString(InkAuthorPageDto.serializer(), loadFixture("author_page.json"))
+        assertEquals(42, authorPage.followers)
+        assertTrue(authorPage.following)
+    }
+
+    @Test
+    fun deserializesLibraryStatsWorkDetailAndNodes() {
+        val lib = json.decodeFromString(InkLibraryDto.serializer(), loadFixture("library.json"))
+        assertEquals(1, lib.favorites.size)
+        assertTrue(lib.favorites[0].hasUpdate)
+        assertEquals(1, lib.progress.size)
+        assertEquals(1, lib.followingUpdates.size)
+
+        val stats = json.decodeFromString(InkLibraryStatsDto.serializer(), loadFixture("library_stats.json"))
+        assertEquals(6, stats.summary.streakDays)
+        assertEquals(2, stats.daily.size)
+
+        val detail = json.decodeFromString(InkWorkDetailDto.serializer(), loadFixture("work_detail.json"))
+        assertEquals(101, detail.id)
+        assertEquals(1, detail.metadata.characters.size)
+        assertEquals(2, detail.metadata.characters[0].illustrations.size)
+        assertTrue(detail.metadata.characters[0].illustrations[1].locked)
+        assertEquals(1, detail.metadata.lore.size)
+        assertTrue(detail.metadata.lore[0].contents[1].locked)
+        assertEquals("PASSED", detail.reviews["ch_00000005"]?.level)
+        assertEquals(45, detail.chapterProgress["ch_00000005"]?.maxCoverage)
+
+        val novel = json.decodeFromString(InkNodeDetailDto.serializer(), loadFixture("novel_node.json"))
+        assertEquals(2, novel.node.formatVersion)
+        assertEquals(5, novel.node.blocks.size)
+        assertEquals(5, novel.commentCounts.blocks["blk_002"])
+        assertEquals(8, novel.commentCounts.chapter)
+
+        val comic = json.decodeFromString(InkNodeDetailDto.serializer(), loadFixture("comic_node.json"))
+        assertEquals(2, comic.pages.size)
+        assertEquals(1080, comic.pages[0].width)
+        assertEquals(3, comic.commentCounts.images["pg_00000001"])
+    }
+
+    @Test
+    fun deserializesCommentsEssaysMaterialRepoAndModeration() {
+        val comments = json.decodeFromString(InkCommentsResponseDto.serializer(), loadFixture("comments.json"))
+        assertEquals(1, comments.comments.size)
+        assertTrue(comments.comments[0].isAuthor)
+        assertEquals(1, comments.comments[0].replies.size)
+        assertEquals(1, comments.hiddenSpoilerCount)
+        assertNotNull(comments.mine)
+
+        val essays = json.decodeFromString(InkEssaysResponseDto.serializer(), loadFixture("essays.json"))
+        assertEquals(1, essays.essays.size)
+        assertTrue(essays.essays[0].pinned)
+
+        val repo = json.decodeFromString(InkMaterialRepoTreeDto.serializer(), loadFixture("material_repo_tree.json"))
+        assertEquals("github", repo.repo.provider)
+        assertEquals(3, repo.entries.size)
+
+        val mod = json.decodeFromString(InkMyModerationDto.serializer(), loadFixture("moderation_appeals.json"))
+        assertEquals(1, mod.comments.size)
+        assertTrue(mod.comments[0].canAppeal)
+    }
+
+    @Test
+    fun errorMapperMapsInkCodes() {
+        assertTrue(InkErrorMapper.map(409, "ink.session_replaced", "").contains("其他设备"))
+        assertTrue(InkErrorMapper.map(403, "ink.rating_ineligible", "").contains("门槛"))
+        assertEquals("自定义消息", InkErrorMapper.map(404, "ink.work_not_found", "自定义消息"))
+    }
+}

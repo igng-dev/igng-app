@@ -1,0 +1,947 @@
+package net.igng.ink.feature.shelf
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.CheckBox
+import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.DoneAll
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.MenuBook
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.ViewList
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
+import net.igng.core.data.IgngCacheScope
+import net.igng.core.data.rememberSwrResource
+import net.igng.core.data.toKotlinResult
+import net.igng.core.designsystem.IgngAmbientCanvas
+import net.igng.core.designsystem.IgngBadge
+import net.igng.core.designsystem.IgngBadgeTone
+import net.igng.core.designsystem.IgngButton
+import net.igng.core.designsystem.IgngButtonStyle
+import net.igng.core.designsystem.IgngDetailSheet
+import net.igng.core.designsystem.IgngEmptyTile
+import net.igng.core.designsystem.IgngErrorTile
+import net.igng.core.designsystem.IgngFamilySsoBanner
+import net.igng.core.designsystem.IgngHairlineDivider
+import net.igng.core.designsystem.IgngHapticKind
+import net.igng.core.designsystem.IgngListRow
+import net.igng.core.designsystem.IgngLoadingBlock
+import net.igng.core.designsystem.IgngPullToRefreshBox
+import net.igng.core.designsystem.IgngTheme
+import net.igng.core.designsystem.rememberIgngHaptics
+import net.igng.core.model.FamilySharedAccountHint
+import net.igng.core.model.SessionAuthStatus
+import net.igng.core.network.ApiResult
+import net.igng.ink.common.InkCoverArt
+import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.data.InkCacheKeys
+import net.igng.ink.core.data.InkCachePolicies
+import net.igng.ink.core.data.InkCacheTags
+import net.igng.ink.core.data.InkDiskCodecs
+import net.igng.ink.core.model.InkAppPreferences
+import net.igng.ink.core.model.InkFollowingUpdateDto
+import net.igng.ink.core.model.InkFormatters
+import net.igng.ink.core.model.InkLibraryDto
+import net.igng.ink.core.model.InkLibraryFavoriteDto
+import net.igng.ink.core.model.InkLibraryProgressDto
+import net.igng.ink.core.model.InkViewMode
+
+private enum class ShelfFilter(val label: String) {
+    ALL("全部"),
+    UPDATED("有更新"),
+    NOVEL("小说"),
+    COMIC("漫画"),
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun ShelfHomeScreen(
+    container: InkAppContainer,
+    bottomPadding: Dp,
+    onOpenReader: (workId: Int, nodeId: String?) -> Unit,
+    onOpenWorkDetail: (workId: Int) -> Unit,
+    onOpenSearch: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onOpenExploreNovels: () -> Unit,
+    onOpenExploreComics: () -> Unit,
+    onLogin: () -> Unit,
+    onSyncFamilyAccount: (FamilySharedAccountHint) -> Unit,
+) {
+    val colors = IgngTheme.colors
+    val haptics = rememberIgngHaptics()
+    val scope = rememberCoroutineScope()
+    val prefs by container.settingsRepository.preferences.collectAsState(initial = InkAppPreferences())
+    val localHistory by container.settingsRepository.localReadHistory.collectAsState(initial = emptyList())
+    val activeAccount by container.activeAccount.collectAsState()
+    val sessionAuthStatus by container.sessionAuthStatus.collectAsState()
+    val familyAccounts by container.familyAccounts.collectAsState()
+
+    val isAuthenticated = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
+
+    val (libraryState, libraryHandle) = rememberSwrResource<InkLibraryDto>(
+        cache = container.swrCache,
+        cacheKey = InkCacheKeys.LIBRARY,
+        scope = IgngCacheScope.USER_ONLY,
+        policy = InkCachePolicies.Realtime,
+        tags = setOf(InkCacheTags.LIBRARY),
+        diskCodec = InkDiskCodecs.LIBRARY,
+        enabled = isAuthenticated,
+        slotKey = "ink_shelf_library",
+    ) {
+        container.libraryRepository.getLibrary().toKotlinResult()
+    }
+
+    var filter by remember { mutableStateOf(ShelfFilter.ALL) }
+    var manageMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var actionSheetBook by remember { mutableStateOf<InkLibraryFavoriteDto?>(null) }
+    var showUpdatesSheet by remember { mutableStateOf(false) }
+    var batchBusy by remember { mutableStateOf(false) }
+
+    val library = if (isAuthenticated) libraryState.data else null
+    val favorites = library?.favorites.orEmpty()
+    val cloudProgress = library?.progress.orEmpty()
+    val followingUpdates = library?.followingUpdates.orEmpty()
+
+    val progressByWorkId = remember(cloudProgress) { cloudProgress.associateBy { it.work.id } }
+    val updatedCount = remember(favorites) { favorites.count { it.hasUpdate && it.available } }
+
+    val filteredFavorites = remember(favorites, filter) {
+        when (filter) {
+            ShelfFilter.ALL -> favorites
+            ShelfFilter.UPDATED -> favorites.filter { it.hasUpdate && it.available }
+            ShelfFilter.NOVEL -> favorites.filter { !it.isGallery }
+            ShelfFilter.COMIC -> favorites.filter { it.isGallery }
+        }
+    }
+
+    // Most recent reading item (cloud first when logged in, fallback to local guest record)
+    val latestProgress = remember(isAuthenticated, cloudProgress, localHistory) {
+        if (isAuthenticated && cloudProgress.isNotEmpty()) {
+            cloudProgress.firstOrNull { it.work.available }
+        } else {
+            null
+        }
+    }
+    val latestGuestRecord = remember(isAuthenticated, localHistory) {
+        if (!isAuthenticated) localHistory.firstOrNull() else null
+    }
+
+    fun openFavoriteToRead(item: InkLibraryFavoriteDto) {
+        if (!item.available) {
+            actionSheetBook = item
+            return
+        }
+        if (item.hasUpdate && isAuthenticated) {
+            scope.launch { container.libraryRepository.markSeen(item.id) }
+        }
+        val progNode = progressByWorkId[item.id]?.targetNodeId
+        val targetNode = item.targetNodeId ?: progNode
+        if (!targetNode.isNullOrBlank()) {
+            onOpenReader(item.id, targetNode)
+        } else {
+            onOpenWorkDetail(item.id)
+        }
+    }
+
+    IgngAmbientCanvas {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding(),
+        ) {
+            // Single-row clean top bar (Fanqie / Qidian bookshelf header)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (manageMode) "已选 ${selectedIds.size} 本" else "书架",
+                        style = IgngTheme.type.pageTitle,
+                        color = colors.textPrimary,
+                    )
+                    if (!manageMode && favorites.isNotEmpty()) {
+                        Text(
+                            text = "${favorites.size}",
+                            style = IgngTheme.type.caption,
+                            color = colors.textMuted,
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (manageMode) {
+                        IgngButton(
+                            text = "完成",
+                            style = IgngButtonStyle.Secondary,
+                            onClick = {
+                                manageMode = false
+                                selectedIds = emptySet()
+                            },
+                        )
+                    } else {
+                        IconButton(onClick = onOpenSearch) {
+                            Icon(Icons.Outlined.Search, contentDescription = "搜索作品", tint = colors.textPrimary)
+                        }
+                        IconButton(onClick = onOpenHistory) {
+                            Icon(Icons.Outlined.History, contentDescription = "阅读历史", tint = colors.textPrimary)
+                        }
+                        IconButton(
+                            onClick = {
+                                val next = if (prefs.shelfViewMode == InkViewMode.GRID) InkViewMode.LIST else InkViewMode.GRID
+                                scope.launch {
+                                    container.settingsRepository.updatePreferences { it.copy(shelfViewMode = next) }
+                                }
+                            },
+                        ) {
+                            Icon(
+                                imageVector = if (prefs.shelfViewMode == InkViewMode.GRID) Icons.Outlined.ViewList else Icons.Outlined.GridView,
+                                contentDescription = "切换视图",
+                                tint = colors.textPrimary,
+                            )
+                        }
+                        if (favorites.isNotEmpty()) {
+                            IconButton(onClick = { manageMode = true }) {
+                                Icon(Icons.Outlined.Edit, contentDescription = "书架管理", tint = colors.textPrimary)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Box(modifier = Modifier.weight(1f)) {
+                IgngPullToRefreshBox(
+                    isRefreshing = libraryState.isUserRefreshing,
+                    isRevalidating = libraryState.isRevalidating,
+                    onRefresh = {
+                        if (isAuthenticated) libraryHandle.refresh()
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 4.dp,
+                            bottom = bottomPadding + if (manageMode) 76.dp else 20.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        // Guest mode 1-tap Family SSO or login nudge
+                        if (!isAuthenticated) {
+                            if (familyAccounts.isNotEmpty()) {
+                                item(key = "family_sso") {
+                                    IgngFamilySsoBanner(
+                                        familyAccounts = familyAccounts,
+                                        onContinueWithFamilyAccount = onSyncFamilyAccount,
+                                        title = "一键同步云端书架",
+                                        subtitle = "检测到同机已登录的 IGNG 家族账号，免密同步追更与阅读进度",
+                                    )
+                                }
+                            } else {
+                                item(key = "guest_banner") {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(colors.tile)
+                                            .border(0.75.dp, colors.line, RoundedCornerShape(12.dp))
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text("登录同步云端书架", style = IgngTheme.type.bodyMedium, color = colors.textPrimary)
+                                            Text("跨设备保存追更红点、章节进度与阅读统计", style = IgngTheme.type.caption, color = colors.textSecondary)
+                                        }
+                                        Spacer(Modifier.width(10.dp))
+                                        IgngButton(text = "登录", onClick = onLogin)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Continue Reading Card (cloud or local guest)
+                        if (latestProgress != null && !manageMode) {
+                            item(key = "continue_cloud") {
+                                ContinueReadingCard(
+                                    title = latestProgress.work.title,
+                                    coverUrl = latestProgress.work.coverUrl,
+                                    isGallery = latestProgress.work.isGallery,
+                                    chapterLabel = latestProgress.nodeTitle ?: "继续阅读",
+                                    progressRatio = latestProgress.progressRatio,
+                                    durationSec = latestProgress.seconds,
+                                    endpoints = container.endpoints,
+                                    onContinue = { onOpenReader(latestProgress.work.id, latestProgress.targetNodeId) },
+                                    onOpenDetail = { onOpenWorkDetail(latestProgress.work.id) },
+                                )
+                            }
+                        } else if (latestGuestRecord != null && !manageMode) {
+                            item(key = "continue_guest") {
+                                val ratio = if (latestGuestRecord.nodeIndex != null && latestGuestRecord.nodeTotal != null && latestGuestRecord.nodeTotal!! > 0) {
+                                    (latestGuestRecord.nodeIndex!!.toFloat() / latestGuestRecord.nodeTotal!!.toFloat()).coerceIn(0f, 1f)
+                                } else null
+                                ContinueReadingCard(
+                                    title = latestGuestRecord.title,
+                                    coverUrl = latestGuestRecord.coverUrl,
+                                    isGallery = latestGuestRecord.type == "GALLERY",
+                                    chapterLabel = latestGuestRecord.nodeTitle ?: "本机续读",
+                                    progressRatio = ratio,
+                                    durationSec = latestGuestRecord.seconds,
+                                    endpoints = container.endpoints,
+                                    onContinue = { onOpenReader(latestGuestRecord.workId, latestGuestRecord.nodeId) },
+                                    onOpenDetail = { onOpenWorkDetail(latestGuestRecord.workId) },
+                                )
+                            }
+                        }
+
+                        // Followed author updates lightweight banner
+                        if (followingUpdates.isNotEmpty() && !manageMode) {
+                            item(key = "following_updates") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(colors.accentSoft)
+                                        .clickable { showUpdatesSheet = true }
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
+                                    Text(
+                                        text = "关注作者最近更新了 ${followingUpdates.size} 部作品",
+                                        style = IgngTheme.type.caption,
+                                        color = colors.accent,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+
+                        // Filter chip strip
+                        if (favorites.isNotEmpty()) {
+                            item(key = "shelf_filters") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    ShelfFilter.entries.forEach { tab ->
+                                        val selected = filter == tab
+                                        val label = if (tab == ShelfFilter.UPDATED && updatedCount > 0) "${tab.label} ($updatedCount)" else tab.label
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (selected) colors.accent else colors.tile)
+                                                .border(0.75.dp, if (selected) colors.accent else colors.line, RoundedCornerShape(8.dp))
+                                                .clickable { filter = tab }
+                                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                style = IgngTheme.type.caption,
+                                                color = if (selected) colors.onAccent else colors.textSecondary,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Main shelf body
+                        when {
+                            isAuthenticated && libraryState.isInitialLoading -> {
+                                item(key = "loading") { IgngLoadingBlock() }
+                            }
+                            isAuthenticated && libraryState.error != null && favorites.isEmpty() -> {
+                                item(key = "error") {
+                                    IgngErrorTile(
+                                        title = "书架加载失败",
+                                        message = libraryState.error ?: "网络异常",
+                                        onRetry = { libraryHandle.refresh() },
+                                    )
+                                }
+                            }
+                            !isAuthenticated -> {
+                                if (localHistory.isEmpty()) {
+                                    item(key = "guest_empty") {
+                                        ShelfEmptyGuide(
+                                            title = "书架还有空位",
+                                            subtitle = "挑一本喜欢的小说或漫画开始读，本机会自动记录进度。",
+                                            onExploreNovels = onOpenExploreNovels,
+                                            onExploreComics = onOpenExploreComics,
+                                        )
+                                    }
+                                } else {
+                                    item(key = "guest_header") {
+                                        Text("本机最近阅读", style = IgngTheme.type.sectionTitle, color = colors.textPrimary)
+                                    }
+                                    items(localHistory, key = { "guest_${it.workId}" }) { rec ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(colors.tile)
+                                                .border(0.75.dp, colors.line, RoundedCornerShape(10.dp))
+                                                .clickable { onOpenReader(rec.workId, rec.nodeId) }
+                                                .padding(10.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            InkCoverArt(
+                                                coverUrl = rec.coverUrl,
+                                                title = rec.title,
+                                                isGallery = rec.type == "GALLERY",
+                                                endpoints = container.endpoints,
+                                                cornerRadius = 6.dp,
+                                                modifier = Modifier.width(50.dp),
+                                            )
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                Text(rec.title, style = IgngTheme.type.bodyMedium, color = colors.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(
+                                                    text = rec.nodeTitle ?: "继续阅读",
+                                                    style = IgngTheme.type.caption,
+                                                    color = colors.textSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            Icon(Icons.Rounded.PlayArrow, contentDescription = "继续阅读", tint = colors.accent)
+                                        }
+                                    }
+                                }
+                            }
+                            filteredFavorites.isEmpty() -> {
+                                item(key = "empty_shelf") {
+                                    ShelfEmptyGuide(
+                                        title = if (favorites.isEmpty()) "书架还有空位" else "当前筛选下暂无作品",
+                                        subtitle = if (favorites.isEmpty()) {
+                                            "去小说或漫画书城挑一本好故事加入书架吧。"
+                                        } else {
+                                            "试试切换「全部」筛选查看完整书架。"
+                                        },
+                                        onExploreNovels = onOpenExploreNovels,
+                                        onExploreComics = onOpenExploreComics,
+                                    )
+                                }
+                            }
+                            prefs.shelfViewMode == InkViewMode.GRID -> {
+                                val rows = filteredFavorites.chunked(3)
+                                items(rows, key = { chunk -> "row_${chunk.joinToString("_") { it.id.toString() }}" }) { rowItems ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        rowItems.forEach { book ->
+                                            val prog = progressByWorkId[book.id]
+                                            val selected = selectedIds.contains(book.id)
+                                            ShelfGridBookCell(
+                                                book = book,
+                                                progress = prog,
+                                                endpoints = container.endpoints,
+                                                manageMode = manageMode,
+                                                selected = selected,
+                                                onClick = {
+                                                    if (manageMode) {
+                                                        selectedIds = if (selected) selectedIds - book.id else selectedIds + book.id
+                                                    } else {
+                                                        openFavoriteToRead(book)
+                                                    }
+                                                },
+                                                onLongClick = {
+                                                    haptics(IgngHapticKind.Confirm)
+                                                    if (!manageMode) actionSheetBook = book
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                        repeat(3 - rowItems.size) {
+                                            Spacer(Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+                            }
+                            else -> {
+                                items(filteredFavorites, key = { "list_${it.id}" }) { book ->
+                                    val prog = progressByWorkId[book.id]
+                                    val selected = selectedIds.contains(book.id)
+                                    ShelfListBookRow(
+                                        book = book,
+                                        progress = prog,
+                                        endpoints = container.endpoints,
+                                        manageMode = manageMode,
+                                        selected = selected,
+                                        onClick = {
+                                            if (manageMode) {
+                                                selectedIds = if (selected) selectedIds - book.id else selectedIds + book.id
+                                            } else {
+                                                openFavoriteToRead(book)
+                                            }
+                                        },
+                                        onLongClick = {
+                                            haptics(IgngHapticKind.Confirm)
+                                            if (!manageMode) actionSheetBook = book
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Batch manage floating bottom action bar
+                if (manageMode) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = bottomPadding + 10.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(colors.tile)
+                            .border(1.dp, colors.lineStrong, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = if (selectedIds.size == filteredFavorites.size) "取消全选" else "全选",
+                            style = IgngTheme.type.bodyMedium,
+                            color = colors.accent,
+                            modifier = Modifier.clickable {
+                                selectedIds = if (selectedIds.size == filteredFavorites.size) {
+                                    emptySet()
+                                } else {
+                                    filteredFavorites.map { it.id }.toSet()
+                                }
+                            },
+                        )
+                        IgngButton(
+                            text = if (batchBusy) "移出中…" else "移出书架 (${selectedIds.size})",
+                            style = IgngButtonStyle.Danger,
+                            enabled = selectedIds.isNotEmpty() && !batchBusy,
+                            onClick = {
+                                scope.launch {
+                                    batchBusy = true
+                                    selectedIds.forEach { wid ->
+                                        container.libraryRepository.setFavorite(wid, false)
+                                    }
+                                    selectedIds = emptySet()
+                                    manageMode = false
+                                    batchBusy = false
+                                    libraryHandle.refresh()
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Long-press quick action sheet (Qidian / Fanqie style)
+    actionSheetBook?.let { book ->
+        val prog = progressByWorkId[book.id]
+        IgngDetailSheet(
+            onDismiss = { actionSheetBook = null },
+            title = book.title.ifBlank { "未命名作品" },
+            subtitle = buildString {
+                append(InkFormatters.workTypeLabel(book.type))
+                book.author?.displayName?.let { append(" · ").append(it) }
+                if (!book.available) append(" · ${book.statusReason ?: "暂不可访问"}")
+            },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (book.available) {
+                    IgngListRow(
+                        title = if (book.hasProgress || prog != null) "继续阅读" else "开始阅读",
+                        subtitle = prog?.nodeTitle,
+                        icon = Icons.Outlined.AutoStories,
+                        onClick = {
+                            actionSheetBook = null
+                            openFavoriteToRead(book)
+                        },
+                    )
+                    IgngHairlineDivider()
+                    IgngListRow(
+                        title = "查看作品详情",
+                        icon = Icons.Outlined.Info,
+                        onClick = {
+                            actionSheetBook = null
+                            onOpenWorkDetail(book.id)
+                        },
+                    )
+                    if (book.hasUpdate) {
+                        IgngHairlineDivider()
+                        IgngListRow(
+                            title = "标记已读（消除更新红点）",
+                            icon = Icons.Outlined.DoneAll,
+                            onClick = {
+                                actionSheetBook = null
+                                scope.launch {
+                                    container.libraryRepository.markSeen(book.id)
+                                    libraryHandle.refresh()
+                                }
+                            },
+                        )
+                    }
+                    IgngHairlineDivider()
+                }
+                IgngListRow(
+                    title = "进入批量管理",
+                    icon = Icons.Outlined.Edit,
+                    onClick = {
+                        actionSheetBook = null
+                        manageMode = true
+                        selectedIds = setOf(book.id)
+                    },
+                )
+                IgngHairlineDivider()
+                IgngListRow(
+                    title = "移出书架",
+                    icon = Icons.Outlined.DeleteOutline,
+                    onClick = {
+                        actionSheetBook = null
+                        scope.launch {
+                            container.libraryRepository.setFavorite(book.id, false)
+                            libraryHandle.refresh()
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    if (showUpdatesSheet) {
+        IgngDetailSheet(
+            onDismiss = { showUpdatesSheet = false },
+            title = "关注作者更新",
+            subtitle = "你关注的作者近期发布的更新动态",
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                followingUpdates.forEachIndexed { idx, item ->
+                    IgngListRow(
+                        title = item.title,
+                        subtitle = "${item.author.displayName} · ${InkFormatters.relativeTime(item.updatedAt)}",
+                        icon = Icons.Outlined.MenuBook,
+                        onClick = {
+                            showUpdatesSheet = false
+                            onOpenWorkDetail(item.id)
+                        },
+                    )
+                    if (idx < followingUpdates.lastIndex) IgngHairlineDivider()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContinueReadingCard(
+    title: String,
+    coverUrl: String?,
+    isGallery: Boolean,
+    chapterLabel: String,
+    progressRatio: Float?,
+    durationSec: Int,
+    endpoints: net.igng.ink.core.model.InkSiteEndpoints,
+    onContinue: () -> Unit,
+    onOpenDetail: () -> Unit,
+) {
+    val colors = IgngTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.tile)
+            .border(0.75.dp, colors.line, RoundedCornerShape(14.dp))
+            .clickable(onClick = onContinue)
+            .padding(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        InkCoverArt(
+            coverUrl = coverUrl,
+            title = title,
+            isGallery = isGallery,
+            endpoints = endpoints,
+            cornerRadius = 6.dp,
+            modifier = Modifier
+                .width(50.dp)
+                .clickable(onClick = onOpenDetail),
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("继续阅读", style = IgngTheme.type.meta, color = colors.accent)
+            Text(title, style = IgngTheme.type.bodyMedium, color = colors.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                text = buildString {
+                    append(chapterLabel)
+                    if (durationSec > 0) append(" · ").append(InkFormatters.formatDuration(durationSec))
+                },
+                style = IgngTheme.type.caption,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (progressRatio != null) {
+                LinearProgressIndicator(
+                    progress = { progressRatio },
+                    modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
+                    color = colors.accent,
+                    trackColor = colors.line,
+                )
+            }
+        }
+        IgngButton(text = "续读", onClick = onContinue)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ShelfGridBookCell(
+    book: InkLibraryFavoriteDto,
+    progress: InkLibraryProgressDto?,
+    endpoints: net.igng.ink.core.model.InkSiteEndpoints,
+    manageMode: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = IgngTheme.colors
+    val unit = InkFormatters.episodeUnitLabel(book.type)
+    val lockedLabel = if (!book.available) {
+        when (book.accessState) {
+            "VISIBILITY_PRIVATE" -> "已设私有"
+            "VISIBILITY_RESTRICTED" -> "暂无权限"
+            else -> "不可访问"
+        }
+    } else null
+
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        // Uniform 2:3 tray with bottom-aligned strict aspect cover so novels (2:3) & comics (3:4) sit cleanly on the same shelf line
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(2f / 3f),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            InkCoverArt(
+                coverUrl = book.coverUrl,
+                title = book.title,
+                isGallery = book.isGallery,
+                endpoints = endpoints,
+                topStartBadge = when {
+                    book.visibility != "PUBLIC" && book.available -> InkFormatters.visibilityBadge(book.visibility)
+                    book.isGallery -> "漫"
+                    else -> null
+                },
+                showUpdateDot = book.hasUpdate && book.available && !manageMode,
+                lockedBadge = lockedLabel,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (manageMode) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(if (selected) colors.accent else colors.tile.copy(alpha = 0.9f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (selected) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
+                        contentDescription = null,
+                        tint = if (selected) colors.onAccent else colors.textSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+        Text(
+            text = book.title.ifBlank { "未命名作品" },
+            style = IgngTheme.type.caption,
+            color = if (book.available) colors.textPrimary else colors.textMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        val sub = when {
+            !book.available -> lockedLabel ?: "不可访问"
+            progress?.nodeIndex != null && progress.nodeTotal != null ->
+                "读至 ${progress.nodeIndex}/${progress.nodeTotal}$unit"
+            book.hasUpdate -> "有新更新"
+            book.nodeCount > 0 -> "未读 · ${book.nodeCount}$unit"
+            else -> "已加入书架"
+        }
+        Text(
+            text = sub,
+            style = IgngTheme.type.meta,
+            color = if (book.hasUpdate && book.available) colors.danger else colors.textMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ShelfListBookRow(
+    book: InkLibraryFavoriteDto,
+    progress: InkLibraryProgressDto?,
+    endpoints: net.igng.ink.core.model.InkSiteEndpoints,
+    manageMode: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val colors = IgngTheme.colors
+    val unit = InkFormatters.episodeUnitLabel(book.type)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.tile)
+            .border(0.75.dp, if (selected) colors.accent else colors.line, RoundedCornerShape(10.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (manageMode) {
+            Icon(
+                imageVector = if (selected) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
+                contentDescription = null,
+                tint = if (selected) colors.accent else colors.textMuted,
+            )
+        }
+        InkCoverArt(
+            coverUrl = book.coverUrl,
+            title = book.title,
+            isGallery = book.isGallery,
+            endpoints = endpoints,
+            cornerRadius = 6.dp,
+            showUpdateDot = book.hasUpdate && book.available && !manageMode,
+            lockedBadge = if (!book.available) "受限" else null,
+            modifier = Modifier.width(52.dp),
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = book.title.ifBlank { "未命名作品" },
+                    style = IgngTheme.type.bodyMedium,
+                    color = if (book.available) colors.textPrimary else colors.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (book.isGallery) IgngBadge("漫画", tone = IgngBadgeTone.Neutral)
+            }
+            Text(
+                text = when {
+                    !book.available -> book.statusReason ?: "作品暂不可访问"
+                    progress?.nodeTitle != null -> "读到：${progress.nodeTitle}"
+                    book.hasUpdate -> "有新章节更新"
+                    else -> "共 ${book.nodeCount} $unit · 点击开始阅读"
+                },
+                style = IgngTheme.type.caption,
+                color = if (book.hasUpdate && book.available) colors.danger else colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            progress?.progressRatio?.let { ratio ->
+                LinearProgressIndicator(
+                    progress = { ratio },
+                    modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)),
+                    color = colors.accent,
+                    trackColor = colors.line,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShelfEmptyGuide(
+    title: String,
+    subtitle: String,
+    onExploreNovels: () -> Unit,
+    onExploreComics: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        IgngEmptyTile(title = title, subtitle = subtitle)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            IgngButton(text = "去逛小说", onClick = onExploreNovels)
+            IgngButton(text = "去逛漫画", style = IgngButtonStyle.Secondary, onClick = onExploreComics)
+        }
+    }
+}

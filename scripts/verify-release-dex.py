@@ -116,6 +116,17 @@ def verify_app(app: str, apk_path: Path, dexdump_bin: str) -> None:
             f"MainActivity, IgngApplication, "
             f"{len(core_serializers)} core + {len(mc_serializers)} mc serializers preserved."
         )
+    elif app == "ink":
+        assert_has_init(classes, "Lnet/igng/ink/MainActivity;")
+        assert_has_init(classes, "Lnet/igng/ink/InkApplication;")
+        ink_serializers = [d for d in classes if d.startswith("Lnet/igng/ink/") and "$$serializer;" in d]
+        if not ink_serializers:
+            raise AssertionError("Ink kotlinx.serialization $$serializer classes were stripped by R8!")
+        print(
+            f"Release DEX check passed [ink] ({apk_path.name}, {dex_count} dex): "
+            f"MainActivity, InkApplication, "
+            f"{len(core_serializers)} core + {len(ink_serializers)} ink serializers preserved."
+        )
     else:
         raise ValueError(f"Unsupported app target: {app}")
 
@@ -123,7 +134,7 @@ def verify_app(app: str, apk_path: Path, dexdump_bin: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("apk", help="Path to the Release APK file to inspect")
-    parser.add_argument("--app", choices=["bbs", "mc"], required=True, help="Target app profile")
+    parser.add_argument("--app", choices=["bbs", "mc", "ink"], required=True, help="Target app profile")
     parser.add_argument("--dexdump", help="Explicit path to Android build-tools dexdump binary")
     args = parser.parse_args()
 
