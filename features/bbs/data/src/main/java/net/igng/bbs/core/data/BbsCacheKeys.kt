@@ -94,7 +94,7 @@ object BbsCachePolicies {
 }
 
 object BbsDiskCodecs {
-    val BOOTSTRAP = jsonDiskCodec("bbs_bootstrap", BbsBootstrapDto.serializer())
+    val BOOTSTRAP = jsonDiskCodec("bbs_bootstrap_v2", BbsBootstrapDto.serializer())
     val HOME = jsonDiskCodec("bbs_home_v2", BbsHomeDto.serializer())
     val DEFAULT_FEED = jsonDiskCodec(
         "bbs_feed_all_latest_noser",

@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -693,8 +694,15 @@ fun ReadingHistoryScreen(
 ) {
     val colors = IgngTheme.colors
     val scope = rememberCoroutineScope()
-    val history by container.settingsRepository.readingHistory.collectAsState(initial = emptyList())
-    var confirmClear by remember { mutableStateOf(false) }
+    val account by container.activeAccount.collectAsState()
+    val userId = account?.userId
+    val history = key(userId) {
+        val entries by remember(container, userId) {
+            container.settingsRepository.readingHistory(userId)
+        }.collectAsState(initial = emptyList())
+        entries
+    }
+    var confirmClear by remember(userId) { mutableStateOf(false) }
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     Column(modifier = Modifier.fillMaxSize().background(colors.canvas).statusBarsPadding()) {
@@ -724,13 +732,13 @@ fun ReadingHistoryScreen(
     if (confirmClear) {
         IgngConfirmDialog(
             title = "清空本地阅读记录",
-            message = "将清除本机保存的所有阅读历史与断点进度，不会影响你的云端收藏。",
+            message = "将清除当前用户在本机的阅读历史与断点进度，不会影响你的云端收藏。",
             confirmLabel = "清空记录",
             danger = true,
             onDismiss = { confirmClear = false },
             onConfirm = {
                 confirmClear = false
-                scope.launch { container.settingsRepository.clearReadingHistory() }
+                scope.launch { container.settingsRepository.clearReadingHistory(userId) }
             },
         )
     }

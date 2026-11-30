@@ -186,7 +186,7 @@ fun IgngMcApp(
                 container.updateBootstrap(boot)
                 val current = container.activeAccount.value
                 val viewerUser = boot.viewer.user
-                if (current != null && boot.viewer.authenticated && viewerUser != null) {
+                if (current != null && boot.viewer.authenticated && viewerUser != null && viewerUser.resolvedNumericId.toLong() == current.userId) {
                     val updated = current.copy(
                         username = viewerUser.username.ifBlank { current.username },
                         nickname = viewerUser.nickname ?: current.nickname,
@@ -640,9 +640,12 @@ fun IgngMcApp(
                             onSwitchAccount = { uid -> container.switchAccount(uid) },
                             onRemoveAccount = { uid -> container.removeAccount(uid) },
                             onLogoutActive = {
-                                scope.launch {
-                                    container.logoutActive()
-                                    snackbarHostState.showSnackbar("已退出当前账户")
+                                activeAccount?.userId?.let { userId ->
+                                    scope.launch {
+                                        if (container.activeAccount.value?.userId != userId) return@launch
+                                        val revoked = container.logoutActive(userId)
+                                        snackbarHostState.showSnackbar(if (revoked) "已退出当前账户" else "已在本机退出，请稍后在登录设备中确认")
+                                    }
                                 }
                             },
                             onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },

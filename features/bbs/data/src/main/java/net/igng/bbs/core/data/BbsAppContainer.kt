@@ -10,9 +10,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import net.igng.bbs.core.model.BbsBootstrapDto
 import net.igng.bbs.core.model.SiteEndpoints
@@ -102,7 +104,7 @@ class BbsAppContainer(
         appScope = appScope,
     )
 
-    val feedRepository = FeedRepository(httpClient, settingsRepository, swrCache)
+    val feedRepository = FeedRepository(httpClient, swrCache)
     val columnRepository = ColumnRepository(httpClient, swrCache)
     val postRepository = PostRepository(httpClient, swrCache)
     val inboxRepository = InboxRepository(httpClient, swrCache)
@@ -110,28 +112,37 @@ class BbsAppContainer(
     val creatorRepository = CreatorRepository(httpClient, swrCache)
     val adminRepository = AdminRepository(httpClient, swrCache)
 
-    private val _bootstrap = MutableStateFlow<BbsBootstrapDto?>(null)
-    val bootstrap: StateFlow<BbsBootstrapDto?> = _bootstrap.asStateFlow()
+    private val sessionStamp = combine(activeAccount, sessionEpoch, sessionAuthStatus) { account, epoch, status ->
+        IgngSwrCache.buildSessionStamp(account?.userId, epoch, status.name)
+    }
+
+    private val cachedBootstrap = MutableStateFlow<Pair<String, BbsBootstrapDto>?>(null)
+    val bootstrap: StateFlow<BbsBootstrapDto?> = combine(cachedBootstrap, sessionStamp) { cached, stamp ->
+        cached?.takeIf { it.first == stamp }?.second
+    }.stateIn(appScope, SharingStarted.Eagerly, null)
+
+    private fun publishBootstrap(stamp: String, data: BbsBootstrapDto) {
+        cachedBootstrap.update { current ->
+            if (currentSessionStamp() == stamp) stamp to data else current
+        }
+    }
 
     init {
         syncSessionStampNow()
         sessionManager.bindFamilyHandoffIssuer { req -> accountRepository.requestFamilyHandoff(req) }
         appScope.launch {
-            combine(activeAccount, sessionEpoch, sessionAuthStatus) { acc, epoch, status ->
-                IgngSwrCache.buildSessionStamp(acc?.userId, epoch, status.name)
-            }.collect { stamp ->
-                swrCache.updateSessionStamp(stamp)
-            }
+            sessionStamp.collect { syncSessionStampNow() }
         }
     }
 
+    private fun currentSessionStamp() = IgngSwrCache.buildSessionStamp(
+        userId = activeAccount.value?.userId,
+        sessionEpoch = sessionEpoch.value,
+        authStatusName = sessionAuthStatus.value.name,
+    )
+
     fun syncSessionStampNow() {
-        val stamp = IgngSwrCache.buildSessionStamp(
-            userId = activeAccount.value?.userId,
-            sessionEpoch = sessionEpoch.value,
-            authStatusName = sessionAuthStatus.value.name,
-        )
-        swrCache.updateSessionStamp(stamp)
+        swrCache.updateSessionStamp(currentSessionStamp())
     }
 
     /**
@@ -141,16 +152,7 @@ class BbsAppContainer(
     fun warmCoreDiskCaches() {
         appScope.launch {
             syncSessionStampNow()
-            val hydratedBootstrap = swrCache.hydrateFromDisk(
-                key = BbsCacheKeys.BOOTSTRAP,
-                scope = IgngCacheScope.SESSION_AWARE,
-                tags = setOf(BbsCacheTags.BOOTSTRAP),
-                diskCodec = BbsDiskCodecs.BOOTSTRAP,
-                legacyRawProvider = { settingsRepository.readCache("bootstrap") },
-            )
-            if (hydratedBootstrap != null && _bootstrap.value == null) {
-                _bootstrap.value = hydratedBootstrap.data
-            }
+            hydrateCachedBootstrap()
             swrCache.hydrateFromDisk(
                 key = BbsCacheKeys.HOME,
                 scope = IgngCacheScope.SESSION_AWARE,
@@ -243,16 +245,15 @@ class BbsAppContainer(
     }
 
     suspend fun hydrateCachedBootstrap() {
-        if (_bootstrap.value == null) {
-            val hydrated = swrCache.hydrateFromDisk(
-                key = BbsCacheKeys.BOOTSTRAP,
-                scope = IgngCacheScope.SESSION_AWARE,
-                tags = setOf(BbsCacheTags.BOOTSTRAP),
-                diskCodec = BbsDiskCodecs.BOOTSTRAP,
-                legacyRawProvider = { settingsRepository.readCache("bootstrap") },
-            )
-            _bootstrap.value = hydrated?.data ?: feedRepository.loadCachedBootstrap()
-        }
+        val stamp = currentSessionStamp()
+        swrCache.updateSessionStamp(stamp)
+        val cached = swrCache.hydrateFromDisk(
+            key = BbsCacheKeys.BOOTSTRAP,
+            scope = IgngCacheScope.SESSION_AWARE,
+            tags = setOf(BbsCacheTags.BOOTSTRAP),
+            diskCodec = BbsDiskCodecs.BOOTSTRAP,
+        )
+        if (cached?.sessionStamp == stamp) publishBootstrap(stamp, cached.data)
     }
 
     suspend fun refreshFamilyAccounts() {
@@ -271,6 +272,10 @@ class BbsAppContainer(
     }
 
     suspend fun refreshBootstrap(force: Boolean = true): ApiResult<BbsBootstrapDto> {
+        val userId = activeAccount.value?.userId
+        val epoch = sessionEpoch.value
+        val stamp = currentSessionStamp()
+        swrCache.updateSessionStamp(stamp)
         val result = swrCache.fetch(
             key = BbsCacheKeys.BOOTSTRAP,
             scope = IgngCacheScope.SESSION_AWARE,
@@ -278,18 +283,22 @@ class BbsAppContainer(
             tags = setOf(BbsCacheTags.BOOTSTRAP),
             force = force,
             diskCodec = BbsDiskCodecs.BOOTSTRAP,
-            legacyRawProvider = { settingsRepository.readCache("bootstrap") },
         ) {
-            feedRepository.fetchBootstrap().toKotlinResult()
+            if (currentSessionStamp() != stamp) return@fetch Result.failure(bootstrapSessionChanged())
+            val response = feedRepository.fetchBootstrap().toKotlinResult()
+            if (currentSessionStamp() == stamp) response else Result.failure(bootstrapSessionChanged())
         }
         return result.fold(
             onSuccess = { data ->
-                _bootstrap.value = data
-                data.viewer.user?.let { viewer ->
+                if (currentSessionStamp() != stamp) return@fold ApiResult.Failure(bootstrapSessionChanged())
+                publishBootstrap(stamp, data)
+                data.viewer.user?.takeIf { userId != null }?.let { viewer ->
                     sessionManager.updateActiveProfile(
                         username = viewer.username.takeIf { it.isNotBlank() },
                         nickname = viewer.nickname.takeIf { it.isNotBlank() },
                         avatarUrl = viewer.avatarUrl,
+                        expectedUserId = userId,
+                        expectedSessionEpoch = epoch,
                     )
                 }
                 ApiResult.Success(data)
@@ -302,12 +311,13 @@ class BbsAppContainer(
         )
     }
 
+    private fun bootstrapSessionChanged() = ApiException(-1, "session_changed", "账号已切换")
+
     suspend fun refreshBootstrapIfStale(): ApiResult<BbsBootstrapDto> = refreshBootstrap(force = false)
 
     suspend fun switchAccount(userId: Long) {
         sessionManager.switchAccount(userId) ?: return
         syncSessionStampNow()
-        _bootstrap.value = null
         refreshBootstrap(force = true)
     }
 
@@ -316,15 +326,15 @@ class BbsAppContainer(
         syncSessionStampNow()
     }
 
-    suspend fun logoutActiveAccount() {
-        sessionManager.logoutActive()
+    suspend fun logoutActiveAccount(expectedUserId: Long? = null): Boolean {
+        val revoked = sessionManager.logoutActive(expectedUserId)
         syncSessionStampNow()
         swrCache.clearSessionDiskCache()
-        _bootstrap.value = null
         refreshBootstrap(force = true)
+        return revoked
     }
 
-    suspend fun logoutActive() = logoutActiveAccount()
+    suspend fun logoutActive(expectedUserId: Long? = null) = logoutActiveAccount(expectedUserId)
 
     suspend fun cacheSizeBytes(): Long =
         settingsRepository.cacheSizeBytes() +

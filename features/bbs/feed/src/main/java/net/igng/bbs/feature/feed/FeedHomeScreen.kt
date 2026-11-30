@@ -37,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -115,7 +116,14 @@ fun FeedHomeScreen(
     val scope = rememberCoroutineScope()
     val haptic = rememberIgngHaptics()
     val bootstrap by container.bootstrap.collectAsState()
-    val history by container.settingsRepository.readingHistory.collectAsState(initial = emptyList())
+    val account by container.activeAccount.collectAsState()
+    val userId = account?.userId
+    val history = key(userId) {
+        val entries by remember(container, userId) {
+            container.settingsRepository.readingHistory(userId)
+        }.collectAsState(initial = emptyList())
+        entries
+    }
 
     val holder = rememberScreenHolder("bbs_feed_home_ui") { FeedHomeUiHolder() }
     var sort by holder.sortState

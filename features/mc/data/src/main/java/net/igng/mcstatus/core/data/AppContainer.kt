@@ -494,10 +494,11 @@ class IgngAppContainer(
     suspend fun handleOAuthCallback(uri: Uri?): OAuthCallbackResult =
         sessionManager.handleCallbackUri(uri) { baseAccount -> enrichSignedInAccount(baseAccount) }
 
-    suspend fun logoutActive() {
-        sessionManager.logoutActive()
+    suspend fun logoutActive(expectedUserId: Long? = null): Boolean {
+        val revoked = sessionManager.logoutActive(expectedUserId)
         syncSessionStampNow()
         swrCache.clearSessionDiskCache()
+        return revoked
     }
 
     suspend fun fetchBootstrapForCurrentSession(): BootstrapResponse {

@@ -50,8 +50,8 @@ class SettingsRepository(context: Context) {
         } ?: AppPreferences()
     }
 
-    val readingHistory: Flow<List<LocalReadingHistoryEntry>> = appContext.bbsDataStore.data.map { prefs ->
-        prefs[KEY_READING_HISTORY]?.let { raw ->
+    fun readingHistory(userId: Long?): Flow<List<LocalReadingHistoryEntry>> = appContext.bbsDataStore.data.map { prefs ->
+        prefs[readingHistoryKey(userId)]?.let { raw ->
             runCatching {
                 json.decodeFromString(ListSerializer(LocalReadingHistoryEntry.serializer()), raw)
             }.getOrNull()
@@ -77,24 +77,25 @@ class SettingsRepository(context: Context) {
     suspend fun updateReaderPrefs(transform: (ReaderTypographyPrefs) -> ReaderTypographyPrefs) =
         updatePreferences { it.copy(reader = transform(it.reader)) }
 
-    suspend fun recordReadingProgress(entry: LocalReadingHistoryEntry) {
+    suspend fun recordReadingProgress(userId: Long?, entry: LocalReadingHistoryEntry) {
+        val key = readingHistoryKey(userId)
         appContext.bbsDataStore.edit { prefs ->
-            val current = prefs[KEY_READING_HISTORY]?.let {
+            val current = prefs[key]?.let {
                 runCatching {
                     json.decodeFromString(ListSerializer(LocalReadingHistoryEntry.serializer()), it)
                 }.getOrNull()
             }.orEmpty()
             val updated = (listOf(entry.copy(visitedAtEpochMs = System.currentTimeMillis())) +
                 current.filterNot { it.postId == entry.postId }).take(60)
-            prefs[KEY_READING_HISTORY] = json.encodeToString(
+            prefs[key] = json.encodeToString(
                 ListSerializer(LocalReadingHistoryEntry.serializer()),
                 updated,
             )
         }
     }
 
-    suspend fun clearReadingHistory() {
-        appContext.bbsDataStore.edit { it.remove(KEY_READING_HISTORY) }
+    suspend fun clearReadingHistory(userId: Long?) {
+        appContext.bbsDataStore.edit { it.remove(readingHistoryKey(userId)) }
     }
 
     suspend fun saveEditorDraft(key: String, draft: LocalEditorDraft) {
@@ -140,10 +141,6 @@ class SettingsRepository(context: Context) {
         }
     }
 
-    suspend fun writeCache(key: String, payloadJson: String) = swrCache.write(key, payloadJson)
-
-    suspend fun readCache(key: String): String? = swrCache.read(key)
-
     suspend fun cacheSizeBytes(): Long = swrCache.sizeBytes()
 
     suspend fun clearLocalCache() = swrCache.clearAll()
@@ -164,7 +161,9 @@ class SettingsRepository(context: Context) {
 
     companion object {
         private val KEY_PREFS = stringPreferencesKey("app_preferences_v2")
-        private val KEY_READING_HISTORY = stringPreferencesKey("reading_history_v2")
+        // The previous key has no account identifier, so it cannot be attributed safely.
+        internal fun readingHistoryKey(userId: Long?) =
+            stringPreferencesKey("reading_history_v3_" + (userId?.let { "user_$it" } ?: "guest"))
         private val KEY_EDITOR_DRAFTS = stringPreferencesKey("editor_drafts_v2")
         private val KEY_INBOX_CURSORS = stringPreferencesKey("inbox_cursors_v2")
     }

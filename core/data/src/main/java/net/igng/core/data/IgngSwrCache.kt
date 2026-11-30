@@ -180,8 +180,8 @@ class IgngSwrCache(
         key: String,
         scope: IgngCacheScope = IgngCacheScope.SESSION_AWARE,
     ): IgngCacheEntry<T>? {
-        val stamp = _sessionStamp.value
         synchronized(lock) {
+            val stamp = _sessionStamp.value
             val entry = slots[key]?.flow?.value ?: return null
             if (!isEntryValidForSession(entry, scope, stamp)) return null
             return entry as IgngCacheEntry<T>
@@ -268,10 +268,6 @@ class IgngSwrCache(
             ?: return null
 
         val decoded = diskCodec.decode(rawPair.first) ?: return null
-        if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
-            return null
-        }
-
         val now = clockMs()
         val mtime = rawPair.second.takeIf { it in 1L..now } ?: 0L
         val entry = IgngCacheEntry<Any>(
@@ -284,6 +280,7 @@ class IgngSwrCache(
             dirty = false,
         )
         synchronized(lock) {
+            if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) return null
             val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
             if (slot.flow.value == null || !isEntryValidForSession(slot.flow.value!!, scope, stampAtStart)) {
                 slot.scope = scope
@@ -320,6 +317,9 @@ class IgngSwrCache(
                     null
                 }
             if (current != null && current.isFresh(clockMs(), policy)) {
+                if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
+                    return Result.failure(sessionChanged())
+                }
                 return Result.success(current.data)
             }
         }
@@ -337,6 +337,9 @@ class IgngSwrCache(
 
         val deferred = cacheScope.async {
             try {
+                if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
+                    return@async Result.failure<Any>(sessionChanged())
+                }
                 val res = try {
                     fetcher()
                 } catch (ce: CancellationException) {
@@ -346,34 +349,35 @@ class IgngSwrCache(
                 }
 
                 res.onSuccess { value ->
-                    val currentStamp = _sessionStamp.value
-                    val stillValid = scope == IgngCacheScope.PUBLIC || currentStamp == stampAtStart
-                    if (stillValid) {
-                        val now = clockMs()
-                        val entry = IgngCacheEntry<Any>(
-                            data = value,
-                            fetchedAtMs = now,
-                            scope = scope,
-                            sessionStamp = if (scope == IgngCacheScope.PUBLIC) PUBLIC_SESSION_STAMP else stampAtStart,
-                            tags = tags,
-                            isFromDisk = false,
-                            dirty = false,
-                        )
-                        synchronized(lock) {
-                            val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
-                            slot.scope = scope
-                            slot.flow.value = entry
-                            evictOverflowLocked()
+                    val entry = IgngCacheEntry<Any>(
+                        data = value,
+                        fetchedAtMs = clockMs(),
+                        scope = scope,
+                        sessionStamp = if (scope == IgngCacheScope.PUBLIC) PUBLIC_SESSION_STAMP else stampAtStart,
+                        tags = tags,
+                        isFromDisk = false,
+                        dirty = false,
+                    )
+                    synchronized(lock) {
+                        if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
+                            return@async Result.failure<Any>(sessionChanged())
                         }
-                        if (diskCodec != null && diskCache != null && scope != IgngCacheScope.USER_ONLY) {
-                            val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtStart)
-                            runCatching { diskCache.write(diskKey, diskCodec.encode(value)) }
-                        }
+                        val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
+                        slot.scope = scope
+                        slot.flow.value = entry
+                        evictOverflowLocked()
+                    }
+                    if (diskCodec != null && diskCache != null && scope != IgngCacheScope.USER_ONLY) {
+                        val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtStart)
+                        runCatching { diskCache.write(diskKey, diskCodec.encode(value)) }
                     }
                 }.onFailure { err ->
                     if ((err as? ApiException)?.isRateLimited == true) {
                         recordRateLimited()
                     }
+                }
+                if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
+                    return@async Result.failure<Any>(sessionChanged())
                 }
                 res as Result<Any>
             } finally {
@@ -388,6 +392,8 @@ class IgngSwrCache(
         }
         return deferred.await() as Result<T>
     }
+
+    private fun sessionChanged() = ApiException(-1, "session_changed", "账号已切换")
 
     /**
      * Softly marks all cached entries carrying any of [tags] as dirty WITHOUT deleting their data.

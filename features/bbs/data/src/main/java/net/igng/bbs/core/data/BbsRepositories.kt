@@ -52,7 +52,6 @@ import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.IgngSwrCache
 import net.igng.core.network.ApiResult
 import net.igng.core.network.IgngHttpClient
-import net.igng.core.network.IgngJson
 
 internal fun propagatePostLike(
     swrCache: IgngSwrCache,
@@ -144,32 +143,11 @@ internal fun propagateInboxItemRead(
 
 class FeedRepository(
     private val http: IgngHttpClient,
-    private val settings: SettingsRepository,
     val swrCache: IgngSwrCache = IgngSwrCache(),
 ) {
-    suspend fun fetchBootstrap(): ApiResult<BbsBootstrapDto> {
-        val result = http.get<BbsBootstrapDto>("/bbs/bootstrap")
-        if (result is ApiResult.Success) {
-            settings.writeCache("bootstrap", IgngJson.instance.encodeToString(BbsBootstrapDto.serializer(), result.data))
-        }
-        return result
-    }
+    suspend fun fetchBootstrap(): ApiResult<BbsBootstrapDto> = http.get("/bbs/bootstrap")
 
-    suspend fun loadCachedBootstrap(): BbsBootstrapDto? = settings.readCache("bootstrap")?.let { raw ->
-        runCatching { IgngJson.instance.decodeFromString(BbsBootstrapDto.serializer(), raw) }.getOrNull()
-    }
-
-    suspend fun fetchHome(): ApiResult<BbsHomeDto> {
-        val result = http.get<BbsHomeDto>("/bbs/home")
-        if (result is ApiResult.Success) {
-            settings.writeCache("home", IgngJson.instance.encodeToString(BbsHomeDto.serializer(), result.data))
-        }
-        return result
-    }
-
-    suspend fun loadCachedHome(): BbsHomeDto? = settings.readCache("home")?.let { raw ->
-        runCatching { IgngJson.instance.decodeFromString(BbsHomeDto.serializer(), raw) }.getOrNull()
-    }
+    suspend fun fetchHome(): ApiResult<BbsHomeDto> = http.get("/bbs/home")
 
     suspend fun listPosts(
         page: Int = 1,

@@ -72,6 +72,44 @@ class SingleFlightTokenRefresherTest {
     }
 
     @Test
+    fun accountSwitchDoesNotRetryTheSameWriteWithAnotherAccount() = runTest {
+        val current = AtomicReference(RequestSession(1, "tok-account-a"))
+        val refreshCount = AtomicInteger(0)
+        val authHeaders = mutableListOf<String?>()
+        val refresher = SingleFlightTokenRefresher(
+            currentTokenProvider = { current.get().accessToken },
+            sessionProvider = { current.get() },
+            refreshBlock = {
+                refreshCount.incrementAndGet()
+                TokenRefreshResult.Refreshed("unexpected")
+            },
+        )
+        val client = testClient({ current.get().accessToken }, refresher, SessionExpiredNotifier()) { chain ->
+            val request = chain.request()
+            authHeaders += request.header("Authorization")
+            current.set(RequestSession(2, "tok-account-b"))
+            Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(401)
+                .message("Unauthorized")
+                .body("""{"error":{"code":"auth.token_expired"}}""".toResponseBody())
+                .build()
+        }
+
+        var failure: ApiException? = null
+        try {
+            client.postRaw("${testEndpoints.apiRoot}/api/v1/example", "{}")
+        } catch (error: ApiException) {
+            failure = error
+        }
+
+        assertEquals("client.session_changed", failure?.errorCode)
+        assertEquals(listOf("Bearer tok-account-a"), authHeaders)
+        assertEquals(0, refreshCount.get())
+    }
+
+    @Test
     fun returnsInvalidatedWhenNoRefreshTokenAndSkipsRepeatedCalls() = runTest {
         val invalidated = mutableSetOf<String>()
         val refreshCount = AtomicInteger(0)

@@ -420,9 +420,12 @@ fun AppSettingsScreen(
                             onShowMessage("已移除该账户记录")
                         },
                         onLogoutActive = {
-                            scope.launch {
-                                container.logoutActive()
-                                onShowMessage("已退出当前账户")
+                            activeAccount?.userId?.let { userId ->
+                                scope.launch {
+                                    if (container.activeAccount.value?.userId != userId) return@launch
+                                    val revoked = container.logoutActive(userId)
+                                    onShowMessage(if (revoked) "已退出当前账户" else "已在本机退出，请稍后在登录设备中确认")
+                                }
                             }
                         },
                     )

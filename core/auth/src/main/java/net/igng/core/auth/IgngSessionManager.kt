@@ -24,6 +24,7 @@ import net.igng.core.model.SavedAccount
 import net.igng.core.model.SessionAuthStatus
 import net.igng.core.network.ApiException
 import net.igng.core.network.ApiResult
+import net.igng.core.network.RequestSession
 import net.igng.core.network.SessionExpiredNotifier
 import net.igng.core.network.SingleFlightTokenRefresher
 import net.igng.core.network.TokenRefreshResult
@@ -70,6 +71,7 @@ class IgngSessionManager(
     private val handledCallbackKeys: MutableSet<String> = Collections.synchronizedSet(linkedSetOf())
     private val attemptedAutoSyncKeys: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     private val familySyncMutex = Mutex()
+    private val sessionStateLock = Any()
 
     val activeAccount: StateFlow<SavedAccount?> get() = sessionStore.activeAccount
     val accounts: StateFlow<List<SavedAccount>> get() = sessionStore.accounts
@@ -141,9 +143,10 @@ class IgngSessionManager(
         issuer: suspend (CoreFamilyHandoffRequest) -> ApiResult<CoreFamilyHandoffResponse>,
     ) {
         IgngFamilyHandoffHost.register { targetClientId, redirectUri, codeChallenge, expectedUserId ->
+            val session = requestSession()
             val current = sessionStore.activeAccountSnapshot()
                 ?: return@register FamilyHandoffIssueResult.Failed("no_active_account")
-            if (computeStatus(current) != SessionAuthStatus.ACTIVE) {
+            if (current.accessToken != session.accessToken || computeStatus(current) != SessionAuthStatus.ACTIVE) {
                 return@register FamilyHandoffIssueResult.Failed("session_not_active")
             }
             if (expectedUserId != null && expectedUserId > 0L && current.userId != expectedUserId) {
@@ -160,6 +163,7 @@ class IgngSessionManager(
                 )
             ) {
                 is ApiResult.Success -> {
+                    if (!tokenRefresher.isCurrent(session)) return@register FamilyHandoffIssueResult.Failed("account_changed")
                     val code = res.data.code.trim()
                     if (code.isBlank()) {
                         FamilyHandoffIssueResult.Failed("empty_handoff_code")
@@ -177,46 +181,31 @@ class IgngSessionManager(
         }
     }
 
+    private fun requestSession(): RequestSession = synchronized(sessionStateLock) {
+        RequestSession(_sessionEpoch.value, activeUsableToken())
+    }
+
     val tokenRefresher = SingleFlightTokenRefresher(
-        currentTokenProvider = { activeUsableToken() },
+        currentTokenProvider = ::activeUsableToken,
+        sessionProvider = ::requestSession,
         isTokenInvalidated = { invalidatedTokens.contains(it) },
         refreshBlock = { failedAccessToken ->
-            val current = sessionStore.activeAccountSnapshot()
-            if (current == null) {
-                syncStatus()
-                return@SingleFlightTokenRefresher TokenRefreshResult.Invalidated
-            }
-            if (current.accessToken != failedAccessToken && !invalidatedTokens.contains(current.accessToken)) {
-                syncStatus()
-                return@SingleFlightTokenRefresher TokenRefreshResult.Refreshed(current.accessToken)
-            }
-            if (current.refreshToken.isNullOrBlank()) {
-                invalidatedTokens.add(failedAccessToken)
-                syncStatus()
-                onSessionInvalidated()
-                return@SingleFlightTokenRefresher TokenRefreshResult.Invalidated
-            }
+            val current = sessionStore.activeAccountSnapshot()?.takeIf { it.accessToken == failedAccessToken }
+                ?: return@SingleFlightTokenRefresher TokenRefreshResult.TransientFailure
             try {
                 val rotated = oauthClient.refreshSession(current)
-                if (rotated == null) {
-                    invalidatedTokens.add(failedAccessToken)
+                    ?: return@SingleFlightTokenRefresher invalidateRefresh(current)
+                synchronized(sessionStateLock) {
+                    if (!sessionStore.replaceAccountTokens(current, rotated)) {
+                        return@synchronized TokenRefreshResult.TransientFailure
+                    }
+                    invalidatedTokens.remove(current.accessToken)
                     syncStatus()
-                    onSessionInvalidated()
-                    return@SingleFlightTokenRefresher TokenRefreshResult.Invalidated
+                    TokenRefreshResult.Refreshed(rotated.accessToken)
                 }
-                invalidatedTokens.remove(rotated.accessToken)
-                sessionStore.upsertAccount(rotated, makeActive = true)
-                syncStatus()
-                TokenRefreshResult.Refreshed(rotated.accessToken)
             } catch (error: ApiException) {
-                if (error.statusCode in listOf(400, 401, 403)) {
-                    invalidatedTokens.add(failedAccessToken)
-                    syncStatus()
-                    onSessionInvalidated()
-                    TokenRefreshResult.Invalidated
-                } else {
-                    TokenRefreshResult.TransientFailure
-                }
+                if (error.statusCode in listOf(400, 401, 403)) invalidateRefresh(current)
+                else TokenRefreshResult.TransientFailure
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
@@ -224,6 +213,16 @@ class IgngSessionManager(
             }
         },
     )
+
+    private fun invalidateRefresh(account: SavedAccount): TokenRefreshResult = synchronized(sessionStateLock) {
+        if (sessionStore.accountsSnapshot().none { it.userId == account.userId && it.accessToken == account.accessToken }) {
+            return@synchronized TokenRefreshResult.TransientFailure
+        }
+        invalidatedTokens.add(account.accessToken)
+        syncStatus()
+        if (sessionStore.activeAccountSnapshot()?.accessToken == account.accessToken) onSessionInvalidated()
+        TokenRefreshResult.Invalidated
+    }
 
     fun launchLogin(context: Context, isDark: Boolean = false, forceSwitchAccount: Boolean = false) {
         clearAuthError()
@@ -374,6 +373,7 @@ class IgngSessionManager(
     }
 
     private suspend fun executeNativeFamilyHandoff(hint: FamilySharedAccountHint): NativeHandoffOutcome {
+        val session = requestSession()
         val pkce = PkceGenerator.generate()
         val grant = IgngFamilyAccountDiscovery.requestSiblingHandoff(
             context = appContext,
@@ -389,9 +389,15 @@ class IgngSessionManager(
                 code = grant.code,
                 codeVerifier = pkce.verifier,
             )
+            if (baseAccount.userId != hint.userId) return NativeHandoffOutcome.ExchangeFailed("跨应用授权账户不一致")
             val enriched = enrichSafely(baseAccount, enrichAccount)
-            saveAndActivateAccount(enriched, bumpEpoch = true)
-            NativeHandoffOutcome.SignedIn(enriched)
+            synchronized(sessionStateLock) {
+                if (!tokenRefresher.isCurrent(session) || enriched.userId != hint.userId) {
+                    return@synchronized NativeHandoffOutcome.ExchangeFailed("当前账号已切换，请重新操作")
+                }
+                saveAndActivateAccount(enriched, bumpEpoch = true)
+                NativeHandoffOutcome.SignedIn(enriched)
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -413,15 +419,19 @@ class IgngSessionManager(
         }
     }
 
-    fun saveAndActivateAccount(account: SavedAccount, bumpEpoch: Boolean = true) {
+    fun saveAndActivateAccount(account: SavedAccount, bumpEpoch: Boolean = true): Unit = synchronized(sessionStateLock) {
+        if (!bumpEpoch) {
+            if (sessionStore.activeAccountSnapshot()?.userId == account.userId) {
+                updateActiveProfile(account.username, account.nickname, account.avatarUrl, account.adminRoleWire)
+            }
+            return@synchronized
+        }
         invalidatedTokens.remove(account.accessToken)
         attemptedAutoSyncKeys.clear()
         sessionStore.setAutoFamilySsoSuppressed(false)
         sessionStore.upsertAccount(account, makeActive = true)
         syncStatus()
-        if (bumpEpoch) {
-            _sessionEpoch.value += 1
-        }
+        _sessionEpoch.value += 1
     }
 
     fun updateActiveProfile(
@@ -429,8 +439,12 @@ class IgngSessionManager(
         nickname: String? = null,
         avatarUrl: String? = null,
         adminRoleWire: String? = null,
-    ) {
+        expectedUserId: Long? = null,
+        expectedSessionEpoch: Int? = null,
+    ): Unit = synchronized(sessionStateLock) {
         val current = sessionStore.activeAccountSnapshot() ?: return
+        if (expectedUserId != null && current.userId != expectedUserId) return
+        if (expectedSessionEpoch != null && _sessionEpoch.value != expectedSessionEpoch) return
         val updated = current.copy(
             username = username?.takeIf { it.isNotBlank() } ?: current.username,
             nickname = nickname?.takeIf { it.isNotBlank() } ?: current.nickname,
@@ -443,7 +457,7 @@ class IgngSessionManager(
         }
     }
 
-    fun switchAccount(userId: Long): SavedAccount? {
+    fun switchAccount(userId: Long): SavedAccount? = synchronized(sessionStateLock) {
         val target = sessionStore.switchAccount(userId) ?: return null
         attemptedAutoSyncKeys.clear()
         syncStatus()
@@ -451,7 +465,7 @@ class IgngSessionManager(
         return target
     }
 
-    fun removeAccount(userId: Long) {
+    fun removeAccount(userId: Long): Unit = synchronized(sessionStateLock) {
         sessionStore.accountsSnapshot()
             .firstOrNull { it.userId == userId }
             ?.accessToken
@@ -465,17 +479,19 @@ class IgngSessionManager(
         }
     }
 
-    suspend fun logoutActive() {
-        val token = activeUsableToken()
-        if (!token.isNullOrBlank()) {
-            runCatching { oauthClient.logout(token) }
+    suspend fun logoutActive(expectedUserId: Long? = null): Boolean {
+        val account = synchronized(sessionStateLock) {
+            val signedOut = sessionStore.activeAccountSnapshot() ?: return true
+            if (expectedUserId != null && signedOut.userId != expectedUserId) return true
+            invalidatedTokens.remove(signedOut.accessToken)
+            sessionStore.setAutoFamilySsoSuppressed(true)
+            sessionStore.clearActiveAccount()
+            attemptedAutoSyncKeys.clear()
+            syncStatus()
+            _sessionEpoch.value += 1
+            signedOut
         }
-        sessionStore.activeAccountSnapshot()?.accessToken?.let { invalidatedTokens.remove(it) }
-        sessionStore.setAutoFamilySsoSuppressed(true)
-        sessionStore.clearActiveAccount()
-        attemptedAutoSyncKeys.clear()
-        syncStatus()
-        _sessionEpoch.value += 1
+        return oauthClient.logout(account.accessToken, account.refreshToken)
     }
 
     /**
