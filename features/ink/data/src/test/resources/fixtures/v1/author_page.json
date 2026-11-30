@@ -1,0 +1,12 @@
+{
+  "author": {
+    "id": 2048,
+    "username": "star_scribe",
+    "nickname": "星海记书人",
+    "avatar_url": "https://www.igng.net/api/v1/media/med_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/content"
+  },
+  "followers": 42,
+  "following": true,
+  "works": [],
+  "next_cursor": null
+}

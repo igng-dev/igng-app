@@ -1,0 +1,75 @@
+{
+  "edition_version": 3,
+  "revision_id": 3,
+  "node": {
+    "id": "ep_00000001",
+    "space": "BODY",
+    "kind": "FOLDER",
+    "parent_id": null,
+    "name": "第一话 屋檐下的纸船",
+    "publication": {
+      "category": "MAIN",
+      "number": "第 1 话"
+    }
+  },
+  "review": {
+    "level": "PASSED"
+  },
+  "pages": [
+    {
+      "id": "pg_00000001",
+      "name": "第 1 页",
+      "media_id": "11111111111111111111111111111111",
+      "caption": "",
+      "alt": "雨天屋檐",
+      "width": 1080,
+      "height": 1920,
+      "url": "https://www.igng.net/api/v1/ink/works/102/media/11111111111111111111111111111111"
+    },
+    {
+      "id": "pg_00000002",
+      "name": "第 2 页",
+      "media_id": "22222222222222222222222222222222",
+      "caption": "",
+      "alt": "纸船入水",
+      "width": 1080,
+      "height": 1920,
+      "url": "https://www.igng.net/api/v1/ink/works/102/media/22222222222222222222222222222222"
+    }
+  ],
+  "units": [
+    {
+      "id": "u_pg_1",
+      "block_id": null,
+      "node_id": "pg_00000001",
+      "weight": 15
+    },
+    {
+      "id": "u_pg_2",
+      "block_id": null,
+      "node_id": "pg_00000002",
+      "weight": 15
+    }
+  ],
+  "comment_counts": {
+    "chapter": 4,
+    "blocks": {},
+    "images": {
+      "pg_00000001": 3
+    }
+  },
+  "media_meta": {
+    "11111111111111111111111111111111": {
+      "width": 1080,
+      "height": 1920,
+      "mime_type": "image/webp"
+    },
+    "22222222222222222222222222222222": {
+      "width": 1080,
+      "height": 1920,
+      "mime_type": "image/webp"
+    }
+  },
+  "previous": null,
+  "next": "ep_00000002"
+}

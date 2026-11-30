@@ -1,0 +1,18 @@
+{
+  "authors": [
+    {
+      "id": 2048,
+      "username": "star_scribe",
+      "nickname": "星海记书人",
+      "avatar_url": "https://www.igng.net/api/v1/media/med_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/content",
+      "works_count": 2,
+      "followed_at": "2026-11-18T11:00:00Z",
+      "latest_work": {
+        "id": 101,
+        "type": "MANUSCRIPT",
+        "title": "星海残卷",
+        "updated_at": "2026-11-30T12:00:00Z"
+      }
+    }
+  ]
+}

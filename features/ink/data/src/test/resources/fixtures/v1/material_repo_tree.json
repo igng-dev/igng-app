@@ -1,0 +1,42 @@
+{
+  "repo": {
+    "provider": "github",
+    "owner": "igng-dev",
+    "name": "sample-lore",
+    "branch": "main",
+    "label": "GitHub",
+    "url": "https://github.com/igng-dev/sample-lore"
+  },
+  "entries": [
+    {
+      "path": "README.md",
+      "name": "README.md",
+      "type": "file",
+      "kind": "markdown",
+      "kind_label": "Markdown 文档",
+      "size": 1420,
+      "previewable": true,
+      "too_large": false
+    },
+    {
+      "path": "maps",
+      "name": "maps",
+      "type": "dir",
+      "kind": "dir",
+      "size": 0,
+      "previewable": false,
+      "too_large": false
+    },
+    {
+      "path": "maps/sector-07.png",
+      "name": "sector-07.png",
+      "type": "file",
+      "kind": "image",
+      "kind_label": "图片",
+      "size": 245000,
+      "previewable": true,
+      "too_large": false
+    }
+  ],
+  "truncated": false
+}

@@ -1,0 +1,16 @@
+{
+  "essays": [
+    {
+      "id": 301,
+      "work_id": 101,
+      "title": "第一卷创作笔记：为什么从一座废弃灯塔开始",
+      "summary": "聊聊开篇视角选择与星图意象的由来。",
+      "scope": "VOLUME",
+      "node_id": "vol_00000001",
+      "pinned": true,
+      "published_at": "2026-11-25T10:00:00Z",
+      "updated_at": "2026-11-25T10:00:00Z"
+    }
+  ],
+  "next_cursor": null
+}

@@ -1,0 +1,22 @@
+{
+  "tags": [
+    {
+      "id": 1,
+      "name": "科幻",
+      "normalized": "科幻",
+      "count": 14
+    },
+    {
+      "id": 2,
+      "name": "奇幻",
+      "normalized": "奇幻",
+      "count": 21
+    },
+    {
+      "id": 3,
+      "name": "日常",
+      "normalized": "日常",
+      "count": 9
+    }
+  ]
+}

@@ -1,0 +1,1003 @@
+package net.igng.ink.feature.reader
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.view.WindowManager
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Flag
+import androidx.compose.material.icons.outlined.ZoomIn
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
+import net.igng.core.designsystem.IgngButton
+import net.igng.core.designsystem.IgngButtonStyle
+import net.igng.core.designsystem.IgngDetailSheet
+import net.igng.core.designsystem.IgngErrorTile
+import net.igng.core.designsystem.IgngHapticKind
+import net.igng.core.designsystem.IgngImageLightbox
+import net.igng.core.designsystem.IgngLoadingCenter
+import net.igng.core.designsystem.IgngTheme
+import net.igng.core.designsystem.IgngTile
+import net.igng.core.designsystem.copyTextToClipboard
+import net.igng.core.designsystem.rememberIgngHaptics
+import net.igng.core.network.ApiResult
+import net.igng.ink.common.InkDiscussionSheet
+import net.igng.ink.common.InkReportSheet
+import net.igng.ink.common.InkTocSheet
+import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.model.InkAppPreferences
+import net.igng.ink.core.model.InkBodyBlockDto
+import net.igng.ink.core.model.InkCharacterDto
+import net.igng.ink.core.model.InkComicPageDto
+import net.igng.ink.core.model.InkCreateReportRequest
+import net.igng.ink.core.model.InkDirectoryNodeDto
+import net.igng.ink.core.model.InkFormatters
+import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkReaderThemeId
+import net.igng.ink.core.model.InkReaderThemeMode
+import net.igng.ink.core.model.InkWorkDetailDto
+
+/**
+ * Hardware volume-key bridge provided by MainActivity so Reader can consume VolUp (-1) / VolDown (+1)
+ * when `volumeKeyTurn` is enabled without leaking Activity references into feature modules.
+ */
+class InkVolumeKeyBridge {
+    private val _events = MutableSharedFlow<Int>(extraBufferCapacity = 4)
+    val events: SharedFlow<Int> = _events
+
+    @Volatile
+    var interceptActive: Boolean = false
+
+    fun dispatch(direction: Int): Boolean {
+        if (!interceptActive) return false
+        _events.tryEmit(direction)
+        return true
+    }
+}
+
+val LocalInkVolumeKeyBridge = compositionLocalOf<InkVolumeKeyBridge?> { null }
+
+private data class DiscussionTarget(
+    val targetType: String,
+    val title: String,
+    val subtitle: String? = null,
+    val quoteExcerpt: String? = null,
+    val nodeId: String? = null,
+    val blockId: String? = null,
+    val characterId: String? = null,
+)
+
+private data class LightboxPayload(
+    val urls: List<String>,
+    val initialIndex: Int = 0,
+    val titles: List<String> = emptyList(),
+)
+
+/**
+ * Unified Full-Screen Immersive Reader for both Novels (MANUSCRIPT) and Comics (GALLERY).
+ */
+@Composable
+fun InkReaderScreen(
+    container: InkAppContainer,
+    workId: Int,
+    initialNodeId: String?,
+    onBack: () -> Unit,
+    onOpenWorkDetail: (Int) -> Unit,
+    onOpenEssays: (Int) -> Unit,
+    onRequireLogin: () -> Unit,
+    onShowMessage: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val haptic = rememberIgngHaptics()
+    val volumeBridge = LocalInkVolumeKeyBridge.current
+
+    val prefs by container.settingsRepository.preferences.collectAsState(initial = InkAppPreferences())
+    val activeAccount by container.activeAccount.collectAsState()
+    val sessionAuthStatus by container.sessionAuthStatus.collectAsState()
+    val bootstrap by container.bootstrap.collectAsState()
+    val authed = activeAccount != null && !sessionAuthStatus.requiresReauth
+
+    val systemDark = isSystemInDarkTheme()
+    val readerTheme = remember(prefs, systemDark) { prefs.resolveReaderTheme(systemDark) }
+
+    var work by remember(workId) { mutableStateOf<InkWorkDetailDto?>(null) }
+    var workError by remember(workId) { mutableStateOf<String?>(null) }
+    var activeNodeId by remember(workId, initialNodeId) { mutableStateOf(initialNodeId) }
+    var startFromEnd by remember { mutableStateOf(false) }
+    var undoJumpNodeId by remember(workId) { mutableStateOf<String?>(null) }
+
+    var nodeDetail by remember(workId) { mutableStateOf<InkNodeDetailDto?>(null) }
+    var nodeLoading by remember(workId) { mutableStateOf(true) }
+    var nodeError by remember(workId) { mutableStateOf<String?>(null) }
+    var forceReloadNonce by remember { mutableStateOf(0) }
+
+    var favoriteOverride by remember(workId) { mutableStateOf<Boolean?>(null) }
+    var chromeVisible by remember { mutableStateOf(false) }
+
+    // Drawers & Sheets
+    var showTocSheet by remember { mutableStateOf(false) }
+    var showSupplementalSheet by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    var discussionTarget by remember { mutableStateOf<DiscussionTarget?>(null) }
+    var longPressedBlock by remember { mutableStateOf<InkBodyBlockDto?>(null) }
+    var longPressedComicPage by remember { mutableStateOf<Pair<InkComicPageDto, String>?>(null) }
+    var reportTarget by remember { mutableStateOf<Pair<String, String>?>(null) } // targetType to targetId
+    var lightboxPayload by remember { mutableStateOf<LightboxPayload?>(null) }
+
+    val tracker = remember(workId) { ReadingHeartbeatTracker(container, workId, scope) }
+    val liveQualification by tracker.qualification.collectAsState()
+    val sessionReplaced by tracker.sessionReplaced.collectAsState()
+    val pageTurnFlow = remember { MutableSharedFlow<Int>(extraBufferCapacity = 4) }
+
+    val readableNodes = remember(work?.nodes, work?.readingSequence) {
+        val w = work ?: return@remember emptyList()
+        val map = w.nodes.associateBy { it.id }
+        if (w.readingSequence.isNotEmpty()) {
+            w.readingSequence.mapNotNull { map[it] }.filter { it.kind != "VOLUME" }
+        } else {
+            w.nodes.filter { it.kind != "VOLUME" }.sortedBy { it.order }
+        }
+    }
+    val currentIndex = remember(readableNodes, activeNodeId) {
+        readableNodes.indexOfFirst { it.id == activeNodeId }.coerceAtLeast(0)
+    }
+    val isFavorited = favoriteOverride ?: work?.favorite ?: false
+    val isGallery = work?.isGallery == true
+
+    fun currentLocalMeta(): ReadingHeartbeatTracker.LocalProgressMeta? {
+        val w = work ?: return null
+        val title = nodeDetail?.node?.let { InkFormatters.displayNodeTitle(it) }
+            ?: readableNodes.getOrNull(currentIndex)?.let { InkFormatters.displayNodeTitle(it) }
+        return ReadingHeartbeatTracker.LocalProgressMeta(
+            workTitle = w.title,
+            workType = w.type,
+            coverUrl = w.coverUrl,
+            authorName = w.author.displayName,
+            nodeTitle = title,
+            nodeIndex = currentIndex + 1,
+            nodeTotal = readableNodes.size.takeIf { it > 0 },
+        )
+    }
+
+    // Bind hardware volume-key bridge while reader is open
+    DisposableEffect(volumeBridge, prefs.volumeKeyTurn, chromeVisible, showTocSheet, showSupplementalSheet, showSettingsSheet, discussionTarget) {
+        val shouldIntercept = prefs.volumeKeyTurn &&
+            !chromeVisible &&
+            !showTocSheet &&
+            !showSupplementalSheet &&
+            !showSettingsSheet &&
+            discussionTarget == null
+        volumeBridge?.interceptActive = shouldIntercept
+        onDispose { volumeBridge?.interceptActive = false }
+    }
+    LaunchedEffect(volumeBridge) {
+        volumeBridge?.events?.collect { dir ->
+            pageTurnFlow.tryEmit(dir)
+        }
+    }
+
+    // Immersive system bars, screen awake & brightness control
+    DisposableEffect(activity, chromeVisible, readerTheme.isDark, isGallery) {
+        val window = activity?.window
+        if (window != null) {
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (chromeVisible) {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            } else {
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            }
+            val lightIcons = !(readerTheme.isDark || isGallery)
+            controller.isAppearanceLightStatusBars = lightIcons
+            controller.isAppearanceLightNavigationBars = lightIcons
+        }
+        onDispose {
+            activity?.window?.let { w ->
+                val c = WindowCompat.getInsetsController(w, w.decorView)
+                c.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
+    DisposableEffect(activity, prefs.keepScreenAwake, prefs.followSystemBrightness, prefs.customBrightness) {
+        val window = activity?.window
+        if (window != null) {
+            if (prefs.keepScreenAwake) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            val lp = window.attributes
+            lp.screenBrightness = if (prefs.followSystemBrightness) {
+                WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            } else {
+                prefs.customBrightness.coerceIn(0.05f, 1f)
+            }
+            window.attributes = lp
+        }
+        onDispose {
+            activity?.window?.let { w ->
+                w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val lp = w.attributes
+                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                w.attributes = lp
+            }
+        }
+    }
+
+    // 1. Load work metadata & open reading session + mark shelf update seen
+    LaunchedEffect(workId, authed) {
+        workError = null
+        when (val res = container.workRepository.getWorkDetail(workId)) {
+            is ApiResult.Success -> {
+                work = res.data
+                if (activeNodeId.isNullOrBlank()) {
+                    val map = res.data.nodes.associateBy { it.id }
+                    val firstId = res.data.position?.nodeId
+                        ?: res.data.readingSequence.firstOrNull { map[it]?.kind != "VOLUME" }
+                        ?: res.data.nodes.firstOrNull { it.kind != "VOLUME" }?.id
+                    activeNodeId = firstId
+                }
+            }
+            is ApiResult.Failure -> workError = res.error.message
+        }
+        if (authed) {
+            tracker.openSession(authenticated = true)
+            container.libraryRepository.markSeen(workId)
+        }
+    }
+
+    // 2. Load active chapter + prefetch adjacent chapters (next +1, +2 and prev -1)
+    LaunchedEffect(workId, activeNodeId, forceReloadNonce) {
+        val nid = activeNodeId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        nodeLoading = true
+        nodeError = null
+        when (val res = container.workRepository.getNode(workId, nid, forceRefresh = forceReloadNonce > 0)) {
+            is ApiResult.Success -> {
+                val payload = res.data
+                if (!payload.redirectNodeId.isNullOrBlank() && payload.redirectNodeId != nid) {
+                    activeNodeId = payload.redirectNodeId
+                    return@LaunchedEffect
+                }
+                nodeDetail = payload
+                tracker.updatePosition(nodeId = payload.node.id)
+                tracker.enqueueTelemetry(
+                    type = "CHAPTER_OPEN",
+                    targetId = payload.node.id,
+                    label = InkFormatters.displayNodeTitle(payload.node),
+                )
+                // Background prefetch adjacent chapters into SWR + disk cache
+                val idx = readableNodes.indexOfFirst { it.id == payload.node.id }
+                val prefetchIds = buildList {
+                    payload.next?.let { add(it) }
+                    payload.previous?.let { add(it) }
+                    if (idx >= 0) {
+                        readableNodes.getOrNull(idx + 1)?.id?.let { add(it) }
+                        readableNodes.getOrNull(idx + 2)?.id?.let { add(it) }
+                        readableNodes.getOrNull(idx - 1)?.id?.let { add(it) }
+                    }
+                }.distinct().filterNot { it == payload.node.id }
+                if (prefetchIds.isNotEmpty()) {
+                    scope.launch { container.workRepository.prefetchNodes(workId, prefetchIds) }
+                }
+            }
+            is ApiResult.Failure -> nodeError = res.error.message
+        }
+        nodeLoading = false
+    }
+
+    // 3. Periodic active-reading ticker (1s tick, 15s server heartbeat)
+    LaunchedEffect(workId, authed, isGallery, prefs.novelFlipMode, prefs.comicReadMode) {
+        var counter = 0
+        while (true) {
+            delay(1000L)
+            if (!chromeVisible && !showTocSheet && !showSupplementalSheet && !showSettingsSheet && discussionTarget == null) {
+                tracker.tickActive(1.0)
+            }
+            counter++
+            if (counter >= 15) {
+                counter = 0
+                val modeStr = if (isGallery) prefs.comicReadMode.id else prefs.novelFlipMode.id
+                tracker.flush(
+                    authenticated = authed,
+                    active = true,
+                    readingMode = modeStr,
+                    localMeta = currentLocalMeta(),
+                )
+            }
+        }
+    }
+
+    // 4. Flush reading heartbeat on app background & screen exit
+    DisposableEffect(lifecycleOwner, authed) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                val modeStr = if (isGallery) prefs.comicReadMode.id else prefs.novelFlipMode.id
+                tracker.flushAsync(
+                    authenticated = authed,
+                    active = false,
+                    readingMode = modeStr,
+                    localMeta = currentLocalMeta(),
+                )
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            val modeStr = if (isGallery) prefs.comicReadMode.id else prefs.novelFlipMode.id
+            tracker.flushAsync(
+                authenticated = authed,
+                active = false,
+                readingMode = modeStr,
+                localMeta = currentLocalMeta(),
+            )
+        }
+    }
+
+    LaunchedEffect(sessionReplaced) {
+        if (sessionReplaced) {
+            onShowMessage("已在其他设备继续阅读，本设备将重新同步进度")
+            tracker.openSession(authenticated = authed)
+        }
+    }
+
+    fun navigateToNode(targetNodeId: String, recordUndo: Boolean = false, fromEnd: Boolean = false) {
+        if (targetNodeId.isBlank() || targetNodeId == activeNodeId) return
+        val review = work?.reviews?.get(targetNodeId)
+        if (review?.level == "BANNED") {
+            onShowMessage("该章节当前禁止查看")
+            return
+        }
+        if (recordUndo && !activeNodeId.isNullOrBlank()) {
+            undoJumpNodeId = activeNodeId
+        }
+        val modeStr = if (isGallery) prefs.comicReadMode.id else prefs.novelFlipMode.id
+        tracker.flushAsync(
+            authenticated = authed,
+            active = true,
+            readingMode = modeStr,
+            localMeta = currentLocalMeta(),
+        )
+        startFromEnd = fromEnd
+        activeNodeId = targetNodeId
+    }
+
+    val confirmedLimited by container.settingsRepository
+        .isLimitedConfirmedFlow(workId, activeNodeId.orEmpty())
+        .collectAsState(initial = false)
+
+    val stageBg = if (isGallery) Color(0xFF0E1013) else Color(readerTheme.bgHex)
+    val chapterTitle = nodeDetail?.node?.let { InkFormatters.displayNodeTitle(it) }
+        ?: readableNodes.getOrNull(currentIndex)?.let { InkFormatters.displayNodeTitle(it) }
+        ?: ""
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(stageBg),
+    ) {
+        val currentDetail = nodeDetail
+        val reviewLevel = currentDetail?.review?.level ?: work?.reviews?.get(activeNodeId)?.level
+
+        when {
+            workError != null && work == null -> Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(20.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                IgngErrorTile(
+                    message = workError!!,
+                    onRetry = { forceReloadNonce++ },
+                )
+            }
+
+            nodeLoading && currentDetail == null -> Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center,
+            ) {
+                IgngLoadingCenter(loading = true)
+            }
+
+            nodeError != null && currentDetail == null -> Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(20.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                IgngErrorTile(
+                    message = nodeError!!,
+                    onRetry = { forceReloadNonce++ },
+                )
+            }
+
+            reviewLevel == "BANNED" -> RestrictedChapterOverlay(
+                isBanned = true,
+                reason = currentDetail?.review?.reason ?: work?.reviews?.get(activeNodeId)?.reason,
+                hasNext = currentDetail?.next != null,
+                onBack = onBack,
+                onContinue = {},
+                onNext = { currentDetail?.next?.let { navigateToNode(it) } },
+            )
+
+            reviewLevel == "LIMITED" && !confirmedLimited -> RestrictedChapterOverlay(
+                isBanned = false,
+                reason = currentDetail?.review?.reason ?: work?.reviews?.get(activeNodeId)?.reason,
+                hasNext = currentDetail?.next != null,
+                onBack = onBack,
+                onContinue = {
+                    val nid = activeNodeId ?: return@RestrictedChapterOverlay
+                    scope.launch { container.settingsRepository.confirmLimitedChapter(workId, nid) }
+                },
+                onNext = { currentDetail?.next?.let { navigateToNode(it) } },
+            )
+
+            currentDetail != null -> {
+                if (isGallery) {
+                    ComicStage(
+                        container = container,
+                        workId = workId,
+                        nodeDetail = currentDetail,
+                        episodeIndex = currentIndex,
+                        totalEpisodes = readableNodes.size,
+                        prefs = prefs,
+                        pageTurnEvents = pageTurnFlow,
+                        onToggleChrome = { chromeVisible = !chromeVisible },
+                        onPrevEpisode = {
+                            val prevId = currentDetail.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
+                            if (prevId != null) navigateToNode(prevId) else onShowMessage("已是第一话")
+                        },
+                        onNextEpisode = {
+                            val nextId = currentDetail.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
+                            if (nextId != null) navigateToNode(nextId) else onShowMessage("已读到最新一话")
+                        },
+                        onOpenEpisodeComments = {
+                            discussionTarget = DiscussionTarget(
+                                targetType = "CHAPTER",
+                                title = "本话讨论",
+                                subtitle = chapterTitle,
+                                nodeId = currentDetail.node.id,
+                            )
+                        },
+                        onOpenImageComments = { page ->
+                            discussionTarget = DiscussionTarget(
+                                targetType = "IMAGE",
+                                title = "图片评论",
+                                subtitle = page.name.ifBlank { chapterTitle },
+                                nodeId = page.id,
+                            )
+                        },
+                        onLongPressPage = { page, url ->
+                            haptic(IgngHapticKind.Confirm)
+                            longPressedComicPage = page to url
+                        },
+                        onVisibleProgress = { pageId, offset, unitIds ->
+                            tracker.updatePosition(currentDetail.node.id, pageId, offset)
+                            unitIds.forEach { tracker.recordVisibleUnit(it) }
+                        },
+                    )
+                } else {
+                    NovelStage(
+                        workId = workId,
+                        nodeDetail = currentDetail,
+                        chapterIndex = currentIndex,
+                        totalChapters = readableNodes.size,
+                        initialStartFromEnd = startFromEnd,
+                        prefs = prefs,
+                        readerTheme = readerTheme,
+                        endpoints = container.endpoints,
+                        pageTurnEvents = pageTurnFlow,
+                        onToggleChrome = { chromeVisible = !chromeVisible },
+                        onPrevChapter = { fromEnd ->
+                            val prevId = currentDetail.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
+                            if (prevId != null) navigateToNode(prevId, fromEnd = fromEnd) else onShowMessage("已是第一章")
+                        },
+                        onNextChapter = {
+                            val nextId = currentDetail.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
+                            if (nextId != null) navigateToNode(nextId, fromEnd = false) else onShowMessage("已读到最新一章")
+                        },
+                        onOpenChapterComments = {
+                            discussionTarget = DiscussionTarget(
+                                targetType = "CHAPTER",
+                                title = "本章讨论",
+                                subtitle = chapterTitle,
+                                nodeId = currentDetail.node.id,
+                            )
+                        },
+                        onOpenBlockComments = { block ->
+                            discussionTarget = DiscussionTarget(
+                                targetType = "BLOCK",
+                                title = "本章说",
+                                subtitle = chapterTitle,
+                                quoteExcerpt = block.plainText().take(90),
+                                nodeId = currentDetail.node.id,
+                                blockId = block.id,
+                            )
+                        },
+                        onLongPressBlock = { block ->
+                            haptic(IgngHapticKind.Confirm)
+                            longPressedBlock = block
+                        },
+                        onOpenImageLightbox = { url, caption ->
+                            lightboxPayload = LightboxPayload(
+                                urls = listOf(url),
+                                initialIndex = 0,
+                                titles = listOf(caption ?: chapterTitle),
+                            )
+                        },
+                        onVisibleProgress = { blockId, offset, unitIds ->
+                            tracker.updatePosition(currentDetail.node.id, blockId, offset)
+                            unitIds.forEach { tracker.recordVisibleUnit(it) }
+                        },
+                    )
+                }
+            }
+        }
+
+        // Top Chrome
+        ReaderTopChrome(
+            visible = chromeVisible,
+            workTitle = work?.title.orEmpty(),
+            chapterTitle = chapterTitle,
+            isFavorited = isFavorited,
+            isNight = readerTheme.isDark || isGallery,
+            onBack = onBack,
+            onToggleFavorite = {
+                if (!authed) {
+                    onRequireLogin()
+                    return@ReaderTopChrome
+                }
+                val target = !isFavorited
+                scope.launch {
+                    favoriteOverride = target
+                    when (val res = container.libraryRepository.setFavorite(workId, target)) {
+                        is ApiResult.Success -> {
+                            favoriteOverride = res.data.favorite
+                            onShowMessage(if (res.data.favorite) "已加入书架" else "已移出书架")
+                        }
+                        is ApiResult.Failure -> {
+                            favoriteOverride = null
+                            onShowMessage(res.error.message)
+                        }
+                    }
+                }
+            },
+            onOpenWorkDetail = {
+                chromeVisible = false
+                onOpenWorkDetail(workId)
+            },
+            onOpenEssays = {
+                chromeVisible = false
+                onOpenEssays(workId)
+            },
+            onRefreshChapter = {
+                chromeVisible = false
+                forceReloadNonce++
+            },
+            onReportChapter = {
+                chromeVisible = false
+                if (!authed) {
+                    onRequireLogin()
+                } else {
+                    reportTarget = "CHAPTER" to (activeNodeId ?: workId.toString())
+                }
+            },
+            modifier = Modifier.align(Alignment.TopCenter),
+        )
+
+        // Bottom Chrome
+        ReaderBottomChrome(
+            visible = chromeVisible,
+            isGallery = isGallery,
+            isNight = readerTheme.isDark || isGallery,
+            readableNodes = readableNodes,
+            currentIndex = currentIndex,
+            canUndoJump = undoJumpNodeId != null,
+            onUndoJump = {
+                val target = undoJumpNodeId ?: return@ReaderBottomChrome
+                undoJumpNodeId = null
+                navigateToNode(target, recordUndo = false)
+            },
+            onPrevChapter = {
+                val prevId = nodeDetail?.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
+                if (prevId != null) navigateToNode(prevId) else onShowMessage("已是首章")
+            },
+            onNextChapter = {
+                val nextId = nodeDetail?.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
+                if (nextId != null) navigateToNode(nextId) else onShowMessage("已是最新章")
+            },
+            onJumpToIndex = { idx ->
+                readableNodes.getOrNull(idx)?.let { node ->
+                    navigateToNode(node.id, recordUndo = true)
+                }
+            },
+            onOpenToc = {
+                chromeVisible = false
+                showTocSheet = true
+            },
+            onOpenSupplemental = {
+                chromeVisible = false
+                showSupplementalSheet = true
+            },
+            onToggleNight = {
+                scope.launch {
+                    container.settingsRepository.updatePreferences { cur ->
+                        if (readerTheme.isDark) {
+                            cur.copy(
+                                readerThemeMode = InkReaderThemeMode.DAY,
+                                readerThemeId = cur.lastDayThemeId,
+                            )
+                        } else {
+                            cur.copy(
+                                readerThemeMode = InkReaderThemeMode.NIGHT,
+                                readerThemeId = InkReaderThemeId.NIGHT,
+                            )
+                        }
+                    }
+                }
+            },
+            onOpenSettings = {
+                chromeVisible = false
+                showSettingsSheet = true
+            },
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
+    }
+
+    // 1. TOC Drawer
+    if (showTocSheet && work != null) {
+        InkTocSheet(
+            work = work!!,
+            currentNodeId = activeNodeId,
+            onSelectChapter = { node ->
+                showTocSheet = false
+                navigateToNode(node.id, recordUndo = true)
+            },
+            onOpenVolumeDiscussion = { vol ->
+                showTocSheet = false
+                discussionTarget = DiscussionTarget(
+                    targetType = "VOLUME",
+                    title = "分卷讨论",
+                    subtitle = InkFormatters.displayNodeTitle(vol),
+                    nodeId = vol.id,
+                )
+            },
+            onDismiss = { showTocSheet = false },
+        )
+    }
+
+    // 2. Spoiler-Projected Characters & Lore Drawer
+    if (showSupplementalSheet) {
+        SupplementalDrawerSheet(
+            container = container,
+            workId = workId,
+            currentNodeId = activeNodeId,
+            currentNodeTitle = chapterTitle,
+            onOpenCharacterDiscussion = { character: InkCharacterDto ->
+                showSupplementalSheet = false
+                discussionTarget = DiscussionTarget(
+                    targetType = "CHARACTER",
+                    title = "角色讨论 · ${character.name}",
+                    subtitle = work?.title,
+                    characterId = character.id,
+                )
+            },
+            onOpenImageLightbox = { urls, idx, titles ->
+                lightboxPayload = LightboxPayload(urls = urls, initialIndex = idx, titles = titles)
+            },
+            onDismiss = { showSupplementalSheet = false },
+        )
+    }
+
+    // 3. Live-Preview Reader Settings Sheet
+    if (showSettingsSheet) {
+        ReaderSettingsSheet(
+            prefs = prefs,
+            isGallery = isGallery,
+            onUpdate = { transform ->
+                scope.launch { container.settingsRepository.updatePreferences(transform) }
+            },
+            onDismiss = { showSettingsSheet = false },
+        )
+    }
+
+    // 4. Paragraph Long-Press Quick Menu (Write Paragraph Comment / Copy / Report)
+    longPressedBlock?.let { block ->
+        val plain = block.plainText().trim()
+        IgngDetailSheet(
+            onDismiss = { longPressedBlock = null },
+            title = "段落操作",
+            subtitle = plain.take(64).ifBlank { "正文段落" },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                IgngButton(
+                    text = "写段评 / 查看本章说",
+                    icon = Icons.Outlined.ChatBubbleOutline,
+                    style = IgngButtonStyle.Primary,
+                    onClick = {
+                        val b = block
+                        longPressedBlock = null
+                        discussionTarget = DiscussionTarget(
+                            targetType = "BLOCK",
+                            title = "本章说",
+                            subtitle = chapterTitle,
+                            quoteExcerpt = plain.take(90),
+                            nodeId = nodeDetail?.node?.id,
+                            blockId = b.id,
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (plain.isNotBlank()) {
+                    IgngButton(
+                        text = "复制本段文字",
+                        icon = Icons.Outlined.ContentCopy,
+                        style = IgngButtonStyle.Secondary,
+                        onClick = {
+                            copyTextToClipboard(context, "Ink 段落", plain)
+                            longPressedBlock = null
+                            onShowMessage("已复制到剪贴板")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                IgngButton(
+                    text = "举报本段内容",
+                    icon = Icons.Outlined.Flag,
+                    style = IgngButtonStyle.Ghost,
+                    onClick = {
+                        val targetId = "${nodeDetail?.node?.id.orEmpty()}:${block.id}"
+                        longPressedBlock = null
+                        if (!authed) onRequireLogin() else reportTarget = "BLOCK" to targetId
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+
+    // 5. Comic Image Long-Press Quick Menu (Lightbox / Image Comments / Report)
+    longPressedComicPage?.let { (page, url) ->
+        IgngDetailSheet(
+            onDismiss = { longPressedComicPage = null },
+            title = page.name.ifBlank { "漫画画页" },
+            subtitle = chapterTitle,
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                IgngButton(
+                    text = "查看高清原图",
+                    icon = Icons.Outlined.ZoomIn,
+                    style = IgngButtonStyle.Primary,
+                    onClick = {
+                        longPressedComicPage = null
+                        val allUrls = nodeDetail?.pages.orEmpty().mapNotNull { p ->
+                            p.url?.let { container.endpoints.resolveMediaUrl(it) }
+                                ?: container.endpoints.workMediaUrl(workId, p.mediaId)
+                        }
+                        val idx = allUrls.indexOf(url).coerceAtLeast(0)
+                        lightboxPayload = LightboxPayload(
+                            urls = allUrls.ifEmpty { listOf(url) },
+                            initialIndex = idx,
+                            titles = nodeDetail?.pages.orEmpty().map { it.name.ifBlank { chapterTitle } },
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                IgngButton(
+                    text = "查看或发表图片评论",
+                    icon = Icons.Outlined.ChatBubbleOutline,
+                    style = IgngButtonStyle.Secondary,
+                    onClick = {
+                        longPressedComicPage = null
+                        discussionTarget = DiscussionTarget(
+                            targetType = "IMAGE",
+                            title = "图片评论",
+                            subtitle = page.name.ifBlank { chapterTitle },
+                            nodeId = page.id,
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                IgngButton(
+                    text = "举报该画页",
+                    icon = Icons.Outlined.Flag,
+                    style = IgngButtonStyle.Ghost,
+                    onClick = {
+                        longPressedComicPage = null
+                        if (!authed) onRequireLogin() else reportTarget = "IMAGE" to page.id
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+
+    // 6. Unified Discussion Sheet (CHAPTER / BLOCK / IMAGE / CHARACTER / VOLUME)
+    discussionTarget?.let { target ->
+        InkDiscussionSheet(
+            container = container,
+            workId = workId,
+            editionVersion = nodeDetail?.editionVersion ?: work?.editionVersion ?: 1,
+            targetType = target.targetType,
+            title = target.title,
+            subtitle = target.subtitle,
+            quoteExcerpt = target.quoteExcerpt,
+            nodeId = target.nodeId,
+            blockId = target.blockId,
+            characterId = target.characterId,
+            isWorkOwner = work?.isOwner == true,
+            readingQualification = liveQualification ?: work?.reading,
+            onRequireLogin = onRequireLogin,
+            onDismiss = { discussionTarget = null },
+            onCommentPosted = { forceReloadNonce++ },
+        )
+    }
+
+    // 7. Report Sheet
+    reportTarget?.let { (type, targetId) ->
+        InkReportSheet(
+            title = "提交内容举报",
+            reasons = bootstrap?.reportReasons.orEmpty(),
+            onSubmit = { reasonCode, detail ->
+                scope.launch {
+                    when (
+                        val res = container.workRepository.submitReport(
+                            workId,
+                            InkCreateReportRequest(
+                                targetType = type,
+                                targetId = targetId,
+                                reason = detail,
+                                reasonCode = reasonCode,
+                            ),
+                        )
+                    ) {
+                        is ApiResult.Success -> {
+                            reportTarget = null
+                            onShowMessage("举报已提交")
+                        }
+                        is ApiResult.Failure -> onShowMessage(res.error.message)
+                    }
+                }
+            },
+            onDismiss = { reportTarget = null },
+        )
+    }
+
+    // 8. Image Lightbox
+    lightboxPayload?.let { payload ->
+        IgngImageLightbox(
+            imageUrls = payload.urls,
+            initialIndex = payload.initialIndex.coerceIn(0, (payload.urls.size - 1).coerceAtLeast(0)),
+            titles = payload.titles,
+            onDismiss = { lightboxPayload = null },
+        )
+    }
+}
+
+@Composable
+private fun RestrictedChapterOverlay(
+    isBanned: Boolean,
+    reason: String?,
+    hasNext: Boolean,
+    onBack: () -> Unit,
+    onContinue: () -> Unit,
+    onNext: () -> Unit,
+) {
+    val colors = IgngTheme.colors
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        IgngTile(modifier = Modifier.fillMaxWidth()) {
+            Icon(
+                imageVector = if (isBanned) Icons.Rounded.Block else Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = if (isBanned) colors.danger else colors.warning,
+                modifier = Modifier.size(34.dp),
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = if (isBanned) "本章节当前禁止查看" else "本章节未通过公开审核",
+                style = IgngTheme.type.sectionTitle,
+                color = colors.textPrimary,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = reason?.takeIf { it.isNotBlank() } ?: if (isBanned) {
+                    "因违反社区规范或作者权限设置，当前章节不可阅读。"
+                } else {
+                    "本章节仍处于受限状态，请确认是否继续阅读。"
+                },
+                style = IgngTheme.type.body,
+                color = colors.textSecondary,
+            )
+            Spacer(Modifier.height(16.dp))
+            if (!isBanned) {
+                IgngButton(
+                    text = "我已知晓，继续阅读",
+                    style = IgngButtonStyle.Primary,
+                    onClick = onContinue,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                IgngButton(
+                    text = "返回",
+                    style = IgngButtonStyle.Secondary,
+                    onClick = onBack,
+                    modifier = Modifier.weight(1f),
+                )
+                if (hasNext) {
+                    IgngButton(
+                        text = "跳至下一章",
+                        style = IgngButtonStyle.Secondary,
+                        onClick = onNext,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}

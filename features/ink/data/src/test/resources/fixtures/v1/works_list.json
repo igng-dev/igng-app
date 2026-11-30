@@ -1,0 +1,90 @@
+{
+  "works": [
+    {
+      "id": 101,
+      "type": "MANUSCRIPT",
+      "visibility": "PUBLIC",
+      "is_owner": false,
+      "metadata": {
+        "title": "星海残卷",
+        "description": "在航道彻底崩塌之后的百年间，一名档案整理员发现了尚未熄灭的灯塔坐标。",
+        "cover_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ai_level": "HUMAN",
+        "ai_declaration": "",
+        "license": "BY-NC-ND",
+        "license_note": "",
+        "material_repo": "https://github.com/igng-dev/sample-lore",
+        "completion": "SERIAL",
+        "tags": [
+          "科幻",
+          "群像",
+          "硬核设定"
+        ],
+        "gallery_format": null,
+        "characters": []
+      },
+      "ai_level": "HUMAN",
+      "author": {
+        "id": 2048,
+        "username": "star_scribe",
+        "nickname": "星海记书人",
+        "avatar_url": "https://www.igng.net/api/v1/media/med_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/content"
+      },
+      "rating": {
+        "average": 4.8,
+        "count": 36
+      },
+      "stats": {
+        "total_readers": 420,
+        "weekly_readers": 88,
+        "shelf_count": 135
+      },
+      "updated_at": "2026-11-30T12:00:00Z",
+      "node_count": 24,
+      "cover_url": "https://www.igng.net/api/v1/ink/works/101/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "id": 102,
+      "type": "GALLERY",
+      "visibility": "PUBLIC",
+      "is_owner": false,
+      "metadata": {
+        "title": "雨季纸船",
+        "description": "梅雨季节里的四格与短篇条漫日常。",
+        "cover_id": "cccccccccccccccccccccccccccccccc",
+        "ai_level": "HUMAN",
+        "ai_declaration": "",
+        "license": "RESERVED",
+        "license_note": "",
+        "material_repo": "",
+        "completion": "COMPLETED",
+        "tags": [
+          "治愈",
+          "条漫"
+        ],
+        "gallery_format": "COMIC",
+        "characters": []
+      },
+      "ai_level": "HUMAN",
+      "author": {
+        "id": 2049,
+        "username": "rain_pen",
+        "nickname": "落雨画手",
+        "avatar_url": null
+      },
+      "rating": {
+        "average": 4.9,
+        "count": 19
+      },
+      "stats": {
+        "total_readers": 210,
+        "weekly_readers": 45,
+        "shelf_count": 92
+      },
+      "updated_at": "2026-11-29T18:30:00Z",
+      "node_count": 12,
+      "cover_url": "https://www.igng.net/api/v1/ink/works/102/media/cccccccccccccccccccccccccccccccc"
+    }
+  ],
+  "next_cursor": "1764441000000_102"
+}

@@ -1,0 +1,74 @@
+{
+  "progress": [
+    {
+      "work": {
+        "id": 101,
+        "type": "MANUSCRIPT",
+        "title": "星海残卷",
+        "status": "PUBLISHED",
+        "visibility": "PUBLIC",
+        "available": true,
+        "access_state": "AVAILABLE",
+        "status_reason": null,
+        "cover_url": "https://www.igng.net/api/v1/ink/works/101/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "author": {
+          "id": 2048,
+          "username": "star_scribe",
+          "nickname": "星海记书人",
+          "avatar_url": null
+        },
+        "node_count": 24,
+        "first_node_id": "ch_00000001"
+      },
+      "node_id": "ch_00000005",
+      "read_node_id": "ch_00000005",
+      "node_title": "第 5 章 熄灭的信标",
+      "node_index": 5,
+      "node_total": 24,
+      "seconds": 1840,
+      "completed_node_count": 4,
+      "is_finished": false,
+      "last_read_at": "2026-11-30T13:10:00Z",
+      "updated_at": "2026-11-30T13:10:00Z"
+    }
+  ],
+  "favorites": [
+    {
+      "id": 101,
+      "type": "MANUSCRIPT",
+      "title": "星海残卷",
+      "status": "PUBLISHED",
+      "visibility": "PUBLIC",
+      "available": true,
+      "access_state": "AVAILABLE",
+      "status_reason": null,
+      "cover_url": "https://www.igng.net/api/v1/ink/works/101/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "author": {
+        "id": 2048,
+        "username": "star_scribe",
+        "nickname": "星海记书人",
+        "avatar_url": null
+      },
+      "node_count": 24,
+      "first_node_id": "ch_00000001",
+      "read_node_id": "ch_00000005",
+      "has_progress": true,
+      "created_at": "2026-11-20T08:00:00Z",
+      "seen_at": "2026-11-29T10:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "has_update": true
+    }
+  ],
+  "following_updates": [
+    {
+      "id": 101,
+      "title": "星海残卷",
+      "visibility": "PUBLIC",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "author": {
+        "id": 2048,
+        "nickname": "星海记书人"
+      }
+    }
+  ]
+}

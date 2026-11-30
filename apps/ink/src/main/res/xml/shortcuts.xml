@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="shortcut_search"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_search_short"
+        android:shortcutLongLabel="@string/shortcut_search_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="igngink://open/search"
+            android:targetPackage="net.igng.ink"
+            android:targetClass="net.igng.ink.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="shortcut_novels"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_novels_short"
+        android:shortcutLongLabel="@string/shortcut_novels_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="igngink://open/novels"
+            android:targetPackage="net.igng.ink"
+            android:targetClass="net.igng.ink.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="shortcut_manga"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_manga_short"
+        android:shortcutLongLabel="@string/shortcut_manga_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="igngink://open/manga"
+            android:targetPackage="net.igng.ink"
+            android:targetClass="net.igng.ink.MainActivity" />
+    </shortcut>
+</shortcuts>

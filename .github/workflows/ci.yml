@@ -22,6 +22,7 @@ jobs:
       run_core: ${{ steps.scope.outputs.run_core }}
       run_bbs: ${{ steps.scope.outputs.run_bbs }}
       run_mc: ${{ steps.scope.outputs.run_mc }}
+      run_ink: ${{ steps.scope.outputs.run_ink }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,6 +56,7 @@ jobs:
             echo "run_core=true" >> "$GITHUB_OUTPUT"
             echo "run_bbs=true" >> "$GITHUB_OUTPUT"
             echo "run_mc=true" >> "$GITHUB_OUTPUT"
+            echo "run_ink=true" >> "$GITHUB_OUTPUT"
           }
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -78,6 +80,7 @@ jobs:
             echo "run_core=false" >> "$GITHUB_OUTPUT"
             echo "run_bbs=false" >> "$GITHUB_OUTPUT"
             echo "run_mc=false" >> "$GITHUB_OUTPUT"
+            echo "run_ink=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -87,23 +90,27 @@ jobs:
             echo "run_core=false" >> "$GITHUB_OUTPUT"
             echo "run_bbs=false" >> "$GITHUB_OUTPUT"
             echo "run_mc=false" >> "$GITHUB_OUTPUT"
+            echo "run_ink=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           SHARED_HIT=$(printf '%s\n' "$NON_DOC" | grep -E '^(core/|build-logic/|gradle/|gradlew|settings\.gradle\.kts|build\.gradle\.kts|gradle\.properties|scripts/|\.github/workflows/ci\.yml)' || true)
           BBS_HIT=$(printf '%s\n' "$NON_DOC" | grep -E '^(apps/bbs/|features/bbs/)' || true)
           MC_HIT=$(printf '%s\n' "$NON_DOC" | grep -E '^(apps/mc/|features/mc/)' || true)
+          INK_HIT=$(printf '%s\n' "$NON_DOC" | grep -E '^(apps/ink/|features/ink/)' || true)
 
           if [ -n "$SHARED_HIT" ]; then
-            echo "Shared core/build/CI files changed: verifying core + bbs + mc"
+            echo "Shared core/build/CI files changed: verifying core + bbs + mc + ink"
             set_all
           else
             RUN_BBS=$([ -n "$BBS_HIT" ] && echo "true" || echo "false")
             RUN_MC=$([ -n "$MC_HIT" ] && echo "true" || echo "false")
-            echo "Selective verification: run_core=false run_bbs=$RUN_BBS run_mc=$RUN_MC"
+            RUN_INK=$([ -n "$INK_HIT" ] && echo "true" || echo "false")
+            echo "Selective verification: run_core=false run_bbs=$RUN_BBS run_mc=$RUN_MC run_ink=$RUN_INK"
             echo "run_core=false" >> "$GITHUB_OUTPUT"
             echo "run_bbs=$RUN_BBS" >> "$GITHUB_OUTPUT"
             echo "run_mc=$RUN_MC" >> "$GITHUB_OUTPUT"
+            echo "run_ink=$RUN_INK" >> "$GITHUB_OUTPUT"
           fi
 
   verify-core:
@@ -258,5 +265,66 @@ jobs:
         with:
           name: mc-debug-apk-${{ github.event.number || github.sha }}
           path: apps/mc/build/outputs/apk/debug/*.apk
+          if-no-files-found: warn
+          retention-days: 7
+
+  verify-ink:
+    name: IGNG Ink 构建、R8 与单元测试
+    needs: detect
+    if: needs.detect.outputs.run_ink == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: 校验 Ink 构建边界（禁止依赖 BBS/MC 模块）
+        run: |
+          set -euo pipefail
+          if grep -rnE --include='*.kts' 'project\(":features:(bbs|mc)' apps/ink features/ink; then
+            echo "::error::Ink 模块违规依赖了非 Ink 领域模块！"
+            exit 1
+          fi
+
+      - name: 构建 Ink Debug 与未签名 Release APK
+        run: sh ./gradlew :apps:ink:assembleDebug :apps:ink:assembleRelease --no-daemon --stacktrace
+
+      - name: 校验 Ink 统一版本元数据与 Release DEX 关键符号
+        run: |
+          set -euo pipefail
+          APK=$(ls apps/ink/build/outputs/apk/release/*.apk | head -n 1)
+          BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
+          EXPECTED_VER_NAME=$(awk -F'=' '$1 == "IGNG_APP_VERSION_NAME" { print $2; exit }' gradle.properties | tr -d ' \r')
+          EXPECTED_VER_CODE=$(awk -F'=' '$1 == "IGNG_APP_VERSION_CODE" { print $2; exit }' gradle.properties | tr -d ' \r')
+          BADGING_LINE=$("$BUILD_TOOLS/aapt2" dump badging "$APK" | awk '/^package:/ && !seen { print; seen=1 }')
+          echo "$BADGING_LINE"
+          printf '%s\n' "$BADGING_LINE" | grep -q "name='net.igng.ink'"
+          printf '%s\n' "$BADGING_LINE" | grep -q "versionCode='${EXPECTED_VER_CODE}'"
+          printf '%s\n' "$BADGING_LINE" | grep -q "versionName='${EXPECTED_VER_NAME}'"
+          python3 scripts/verify-release-dex.py --app ink "$APK"
+
+      - name: 运行 Ink 单元测试
+        run: |
+          sh ./gradlew \
+            :features:ink:model:testDebugUnitTest \
+            :features:ink:data:testDebugUnitTest \
+            :apps:ink:testDebugUnitTest \
+            --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: ink-debug-apk-${{ github.event.number || github.sha }}
+          path: apps/ink/build/outputs/apk/debug/*.apk
           if-no-files-found: warn
           retention-days: 7

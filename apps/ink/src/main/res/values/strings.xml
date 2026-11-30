@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">IGNG Ink</string>
+    <string name="shortcut_search_short">搜索作品</string>
+    <string name="shortcut_search_long">搜索 IGNG Ink 小说与漫画</string>
+    <string name="shortcut_novels_short">逛小说</string>
+    <string name="shortcut_novels_long">浏览 Ink 公开小说</string>
+    <string name="shortcut_manga_short">逛漫画</string>
+    <string name="shortcut_manga_long">浏览 Ink 公开漫画</string>
+</resources>

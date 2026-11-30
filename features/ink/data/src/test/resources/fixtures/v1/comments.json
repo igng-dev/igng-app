@@ -1,0 +1,90 @@
+{
+  "comments": [
+    {
+      "id": 5001,
+      "work_id": 101,
+      "target_type": "WORK",
+      "node_id": null,
+      "block_id": null,
+      "parent_id": null,
+      "root_id": null,
+      "created_at": "2026-11-29T14:00:00Z",
+      "status": "APPROVED",
+      "text": "感谢大家追更！第一卷后半段节奏会明显加快。",
+      "spoiler": false,
+      "spoiler_source": "NONE",
+      "spoiler_status": "NONE",
+      "is_own": false,
+      "is_author": true,
+      "rating_id": null,
+      "score": null,
+      "redacted": false,
+      "inherited_spoiler": false,
+      "folded": false,
+      "user": {
+        "id": 2048,
+        "username": "star_scribe",
+        "nickname": "星海记书人",
+        "avatar_url": null
+      },
+      "media": [],
+      "counts": {
+        "likes": 15
+      },
+      "liked": true,
+      "original_changed": false,
+      "replies": [
+        {
+          "id": 5002,
+          "work_id": 101,
+          "target_type": "WORK",
+          "node_id": null,
+          "block_id": null,
+          "parent_id": 5001,
+          "root_id": 5001,
+          "created_at": "2026-11-29T15:00:00Z",
+          "status": "APPROVED",
+          "text": "蹲一个大高潮！",
+          "spoiler": false,
+          "spoiler_source": "NONE",
+          "spoiler_status": "NONE",
+          "is_own": true,
+          "is_author": false,
+          "rating_id": null,
+          "score": null,
+          "redacted": false,
+          "inherited_spoiler": false,
+          "folded": false,
+          "user": {
+            "id": 1024,
+            "username": "reader_one",
+            "nickname": "墨客读者",
+            "avatar_url": null
+          },
+          "media": [],
+          "counts": {
+            "likes": 2
+          },
+          "liked": false,
+          "original_changed": false
+        }
+      ],
+      "hidden_reply_count": 0
+    }
+  ],
+  "next_cursor": null,
+  "hidden_spoiler_count": 1,
+  "include_spoilers": false,
+  "is_work_owner": false,
+  "mine": {
+    "id": 901,
+    "score": 5,
+    "text": "设定极其扎实，星图修复的细节很有画面感，强烈推荐科幻爱好者入坑。",
+    "spoiler": false,
+    "spoiler_source": "NONE",
+    "spoiler_status": "PASSED",
+    "pending": null,
+    "status": "APPROVED",
+    "reason": null
+  }
+}
