@@ -287,7 +287,7 @@ fun ExploreScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = "IGNGmc",
+                    text = "IGNG MC",
                     style = IgngTheme.type.pageTitle,
                     color = colors.textPrimary,
                 )

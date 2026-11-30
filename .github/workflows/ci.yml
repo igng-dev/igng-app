@@ -200,7 +200,7 @@ jobs:
           retention-days: 7
 
   verify-mc:
-    name: IGNGmc 构建、R8 与单元测试
+    name: IGNG MC 构建、R8 与单元测试
     needs: detect
     if: needs.detect.outputs.run_mc == 'true'
     runs-on: ubuntu-latest

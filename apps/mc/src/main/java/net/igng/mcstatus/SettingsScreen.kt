@@ -261,7 +261,7 @@ fun SettingsScreen(
 
                 item(key = "about") {
                     IgngAboutAppCard(
-                        appName = "IGNGmc",
+                        appName = "IGNG MC",
                         packageName = BuildConfig.APPLICATION_ID,
                         versionName = BuildConfig.VERSION_NAME,
                         versionCode = BuildConfig.VERSION_CODE,

@@ -5,7 +5,7 @@ import kotlinx.serialization.Serializable
 import net.igng.bbs.core.model.BbsV1Id
 
 /**
- * Type-safe `@Serializable` Navigation routes for IGNG BBS (aligned with IGNGmc `AppRoute`).
+ * Type-safe `@Serializable` Navigation routes for IGNG BBS (aligned with IGNG MC `AppRoute`).
  */
 sealed interface BbsRoute {
     // 4 primary floating dock tabs

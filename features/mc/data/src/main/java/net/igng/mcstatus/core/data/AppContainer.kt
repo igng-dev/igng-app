@@ -215,7 +215,7 @@ class IgngAppContainer(
             callbackHost = AuthRepository.CALLBACK_HOST,
             callbackPath = AuthRepository.CALLBACK_PATH,
             scopes = null,
-            deviceName = "IGNGmc Android",
+            deviceName = "IGNG MC Android",
             endpoints = endpoints,
             clientVersion = clientVersion,
             userAgent = "IGNGmc-Android/$clientVersion",
@@ -282,7 +282,7 @@ class IgngAppContainer(
         context = appContext,
         config = AppUpdateConfig(
             appKey = "mc",
-            appName = "IGNGmc",
+            appName = "IGNG MC",
             packageName = appContext.packageName,
             currentVersionName = clientVersion,
             currentVersionCode = clientVersionCode,
@@ -486,7 +486,7 @@ class IgngAppContainer(
             username = viewerUser?.username?.takeIf { it.isNotBlank() } ?: baseAccount.username,
             nickname = viewerUser?.nickname ?: baseAccount.nickname,
             avatarUrl = viewerUser?.avatarUrl ?: baseAccount.avatarUrl,
-            deviceName = "IGNGmc Android",
+            deviceName = "IGNG MC Android",
             adminRoleWire = adminRole?.name,
         )
     }
