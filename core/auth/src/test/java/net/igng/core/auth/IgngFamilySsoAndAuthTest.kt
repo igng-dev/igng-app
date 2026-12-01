@@ -481,4 +481,17 @@ class IgngFamilySsoAndAuthTest {
         )
         assertEquals(FamilyReconcileDecision.NoOp, d6)
     }
+
+    @Test
+    fun `terminal refresh HTTP status only invalidates on 400 401 403 and preserves session on 503 500 429 or network errors`() {
+        assertTrue(IgngSessionManager.isTerminalRefreshHttpStatus(400))
+        assertTrue(IgngSessionManager.isTerminalRefreshHttpStatus(401))
+        assertTrue(IgngSessionManager.isTerminalRefreshHttpStatus(403))
+        assertFalse(IgngSessionManager.isTerminalRefreshHttpStatus(0))
+        assertFalse(IgngSessionManager.isTerminalRefreshHttpStatus(429))
+        assertFalse(IgngSessionManager.isTerminalRefreshHttpStatus(500))
+        assertFalse(IgngSessionManager.isTerminalRefreshHttpStatus(502))
+        assertFalse(IgngSessionManager.isTerminalRefreshHttpStatus(503))
+        assertFalse(IgngSessionManager.isTerminalRefreshHttpStatus(504))
+    }
 }

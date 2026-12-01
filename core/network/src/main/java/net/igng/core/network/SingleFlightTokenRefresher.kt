@@ -37,16 +37,24 @@ data class RequestSession(val generation: Int, val accessToken: String?)
  * Because `refresh_token` is single-use and replaying a rotated token revokes the entire token
  * family on IGNG SSO, only the first caller executes the refresh RPC while concurrent callers
  * reuse the freshly rotated `access_token`.
+ *
+ * When a refresh fails transiently (e.g. SSO 503/500 or network timeout), a bounded cooldown
+ * coalesces queued & follow-up callers for the same failed token instead of firing serial
+ * 25s–50s refresh storms against SSO.
  */
 class SingleFlightTokenRefresher(
     private val currentTokenProvider: () -> String?,
     private val isTokenInvalidated: (String) -> Boolean = { false },
     private val sessionProvider: (() -> RequestSession)? = null,
+    private val transientFailureCooldownMs: Long = DEFAULT_TRANSIENT_FAILURE_COOLDOWN_MS,
+    private val clockMs: () -> Long = System::currentTimeMillis,
     private val refreshBlock: suspend (failedAccessToken: String) -> TokenRefreshResult,
 ) {
     private val mutex = Mutex()
     private var rotationGeneration: Int? = null
     private val rotatedTokens = LinkedHashSet<String>()
+    private var lastTransientFailedToken: String? = null
+    private var transientFailureCooldownUntilMs: Long = 0L
 
     fun snapshot(): RequestSession = sessionProvider?.invoke() ?: RequestSession(0, currentTokenProvider())
 
@@ -58,8 +66,12 @@ class SingleFlightTokenRefresher(
         if (rotationGeneration != current.generation) {
             rotationGeneration = current.generation
             rotatedTokens.clear()
+            lastTransientFailedToken = null
+            transientFailureCooldownUntilMs = 0L
         }
         if (isTokenInvalidated(failedAccessToken)) {
+            lastTransientFailedToken = null
+            transientFailureCooldownUntilMs = 0L
             return@withLock TokenRefreshResult.Invalidated
         }
         val latest = current.accessToken?.trim().orEmpty()
@@ -70,12 +82,36 @@ class SingleFlightTokenRefresher(
                 TokenRefreshResult.TransientFailure
             }
         }
+        if (transientFailureCooldownMs > 0L &&
+            lastTransientFailedToken == failedAccessToken &&
+            clockMs() < transientFailureCooldownUntilMs
+        ) {
+            return@withLock TokenRefreshResult.TransientFailure
+        }
         val result = refreshBlock(failedAccessToken)
         if (!isCurrent(session)) return@withLock TokenRefreshResult.TransientFailure
-        if (result is TokenRefreshResult.Refreshed) {
-            if (rotatedTokens.size >= 8) rotatedTokens.remove(rotatedTokens.first())
-            rotatedTokens.add(failedAccessToken)
+        when (result) {
+            is TokenRefreshResult.Refreshed -> {
+                if (rotatedTokens.size >= 8) rotatedTokens.remove(rotatedTokens.first())
+                rotatedTokens.add(failedAccessToken)
+                lastTransientFailedToken = null
+                transientFailureCooldownUntilMs = 0L
+            }
+            TokenRefreshResult.Invalidated -> {
+                lastTransientFailedToken = null
+                transientFailureCooldownUntilMs = 0L
+            }
+            TokenRefreshResult.TransientFailure -> {
+                if (transientFailureCooldownMs > 0L) {
+                    lastTransientFailedToken = failedAccessToken
+                    transientFailureCooldownUntilMs = clockMs() + transientFailureCooldownMs
+                }
+            }
         }
         result
+    }
+
+    companion object {
+        const val DEFAULT_TRANSIENT_FAILURE_COOLDOWN_MS: Long = 8_000L
     }
 }
