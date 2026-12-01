@@ -297,4 +297,168 @@ class SingleFlightTokenRefresherTest {
         assertEquals(false, wrongMcPassword.isSessionAuthFailure)
         assertEquals(false, wrongLoginCred.isSessionAuthFailure)
     }
+
+    @Test
+    fun transientFailureCoalescesConcurrentAndCooldownCallsAndRecoversAfterCooldown() = runTest {
+        val storedToken = AtomicReference("tok-v1")
+        val refreshCount = AtomicInteger(0)
+        var nowMs = 1_000L
+        var shouldFail = true
+        val refresher = SingleFlightTokenRefresher(
+            currentTokenProvider = { storedToken.get() },
+            transientFailureCooldownMs = 8_000L,
+            clockMs = { nowMs },
+            refreshBlock = {
+                refreshCount.incrementAndGet()
+                delay(40)
+                if (shouldFail) {
+                    TokenRefreshResult.TransientFailure
+                } else {
+                    storedToken.set("tok-v2")
+                    TokenRefreshResult.Refreshed("tok-v2")
+                }
+            },
+        )
+
+        // 8 concurrent callers hitting 401 while SSO is down -> only 1 refresh RPC fires
+        val firstWave = (1..8).map {
+            async { refresher.refreshIfNeeded("tok-v1") }
+        }.awaitAll()
+        assertEquals(1, refreshCount.get())
+        assertEquals(List(8) { TokenRefreshResult.TransientFailure }, firstWave)
+
+        // Follow-up caller within cooldown window -> immediately coalesced without hitting SSO
+        nowMs += 4_000L
+        assertEquals(TokenRefreshResult.TransientFailure, refresher.refreshIfNeeded("tok-v1"))
+        assertEquals(1, refreshCount.get())
+
+        // Once cooldown expires and SSO recovers -> next refresh succeeds
+        nowMs += 5_000L
+        shouldFail = false
+        assertEquals(TokenRefreshResult.Refreshed("tok-v2"), refresher.refreshIfNeeded("tok-v1"))
+        assertEquals(2, refreshCount.get())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun publicGetFallsBackToAnonymousOnRefreshTransientFailureWithoutNotifyingExpired() = runTest {
+        val refreshCount = AtomicInteger(0)
+        val seenAuthHeaders = mutableListOf<String?>()
+        val notifier = SessionExpiredNotifier()
+        val emitted = mutableListOf<SessionExpiredEvent>()
+        val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            notifier.events.collect { emitted.add(it) }
+        }
+        val refresher = SingleFlightTokenRefresher(
+            currentTokenProvider = { "expiring-tok" },
+            transientFailureCooldownMs = 8_000L,
+            refreshBlock = {
+                refreshCount.incrementAndGet()
+                TokenRefreshResult.TransientFailure
+            },
+        )
+        val client = testClient(
+            tokenProvider = { "expiring-tok" },
+            refresher = refresher,
+            notifier = notifier,
+            mockHandler = Interceptor { chain ->
+                val req = chain.request()
+                val auth = req.header("Authorization")
+                seenAuthHeaders.add(auth)
+                assertNull(req.header(IgngHttpClient.SKIP_AUTH_HEADER))
+                val (code, body) = if (auth != null) {
+                    401 to """{"error":{"code":"auth.token_expired","message":"访问令牌已过期"}}"""
+                } else {
+                    200 to """{"status":"ok"}"""
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 200) "OK" else "Unauthorized")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            },
+        )
+
+        try {
+            val publicBody = client.getRaw("${testEndpoints.apiRoot}/api/v1/mc/status", allowAnonymousFallback = true)
+            assertEquals("""{"status":"ok"}""", publicBody)
+            assertEquals(listOf("Bearer expiring-tok", null), seenAuthHeaders)
+            assertEquals(1, refreshCount.get())
+            assertTrue("Transient SSO failure must not trigger session-expired prompt", emitted.isEmpty())
+
+            // Authenticated endpoint must NOT fall back to anonymous and must still keep session intact
+            var privateError: ApiException? = null
+            try {
+                client.getRaw("${testEndpoints.apiRoot}/api/v1/users/me", allowAnonymousFallback = false)
+            } catch (err: ApiException) {
+                privateError = err
+            }
+            assertEquals(401, privateError?.statusCode)
+            assertEquals(1, refreshCount.get()) // still within cooldown
+            assertTrue(emitted.isEmpty())
+        } finally {
+            collectJob.cancel()
+        }
+    }
+
+    @Test
+    fun publicGetAndMediaFallbackToAnonymousOn503AuthDependencyUnavailable() = runTest {
+        val seenAuthHeaders = mutableListOf<String?>()
+        val refresher = SingleFlightTokenRefresher(
+            currentTokenProvider = { "valid-tok" },
+            refreshBlock = { TokenRefreshResult.TransientFailure },
+        )
+        val client = testClient(
+            tokenProvider = { "valid-tok" },
+            refresher = refresher,
+            notifier = SessionExpiredNotifier(),
+            mockHandler = Interceptor { chain ->
+                val req = chain.request()
+                val auth = req.header("Authorization")
+                seenAuthHeaders.add(auth)
+                assertNull(req.header(IgngHttpClient.SKIP_AUTH_HEADER))
+                val (code, body) = if (auth != null) {
+                    503 to """{"error":{"code":"server.dependency_unavailable","message":"登录状态暂时无法核验，请稍后重试"}}"""
+                } else {
+                    200 to """{"entries":[]}"""
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 200) "OK" else "Service Unavailable")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            },
+        )
+
+        val publicBody = client.getRaw("${testEndpoints.apiRoot}/api/v1/ink/recommend", allowAnonymousFallback = true)
+        assertEquals("""{"entries":[]}""", publicBody)
+        assertEquals(listOf("Bearer valid-tok", null), seenAuthHeaders)
+
+        // Public media client also degrades anonymously on 503 server.dependency_unavailable
+        seenAuthHeaders.clear()
+        val mediaReq = okhttp3.Request.Builder()
+            .url("${testEndpoints.apiRoot}/api/v1/media/med_123/content")
+            .get()
+            .build()
+        client.mediaOkHttpClient.newCall(mediaReq).execute().use { resp ->
+            assertEquals(200, resp.code)
+        }
+        assertEquals(listOf("Bearer valid-tok", null), seenAuthHeaders)
+
+        // Private endpoint does NOT fall back to anonymous on 503
+        seenAuthHeaders.clear()
+        var privateError: ApiException? = null
+        try {
+            client.getRaw("${testEndpoints.apiRoot}/api/v1/users/me", allowAnonymousFallback = false)
+        } catch (err: ApiException) {
+            privateError = err
+        }
+        assertEquals(503, privateError?.statusCode)
+        assertEquals("server.dependency_unavailable", privateError?.errorCode)
+        assertTrue(seenAuthHeaders.all { it == "Bearer valid-tok" })
+    }
 }

@@ -240,6 +240,7 @@ class IgngSessionManager(
     private val autoSyncCooldownUntilMs = ConcurrentHashMap<String, Long>()
     private val observedMaxEpoch = AtomicLong(0L)
     private val familySyncMutex = Mutex()
+    private val secondaryRefreshMutex = Mutex()
     private val sessionStateLock = Any()
 
     @Volatile
@@ -445,6 +446,54 @@ class IgngSessionManager(
         }
     }
 
+    private sealed interface SecondaryRefreshOutcome {
+        data class Ready(val account: SavedAccount) : SecondaryRefreshOutcome
+        data object Invalidated : SecondaryRefreshOutcome
+        data object TransientFailure : SecondaryRefreshOutcome
+    }
+
+    private suspend fun refreshSecondaryAccountLocked(
+        account: SavedAccount,
+        onlyIfExpiringSoon: Boolean,
+    ): SecondaryRefreshOutcome = secondaryRefreshMutex.withLock {
+        val current = sessionStore.accountsSnapshot().firstOrNull { it.userId == account.userId }
+            ?: return@withLock SecondaryRefreshOutcome.Invalidated
+        if (computeStatus(current) != SessionAuthStatus.ACTIVE) {
+            return@withLock SecondaryRefreshOutcome.Invalidated
+        }
+        // Another concurrent handoff already rotated this secondary account's token.
+        if (current.accessToken != account.accessToken) {
+            return@withLock SecondaryRefreshOutcome.Ready(current)
+        }
+        if (onlyIfExpiringSoon && !current.isAccessTokenExpiringSoon()) {
+            return@withLock SecondaryRefreshOutcome.Ready(current)
+        }
+        try {
+            val rotated = oauthClient.refreshSession(current)
+            if (rotated == null) {
+                invalidateRefresh(current)
+                return@withLock SecondaryRefreshOutcome.Invalidated
+            }
+            if (sessionStore.replaceAccountTokens(current, rotated)) {
+                syncFamilyDirectory()
+                SecondaryRefreshOutcome.Ready(rotated)
+            } else {
+                SecondaryRefreshOutcome.TransientFailure
+            }
+        } catch (error: ApiException) {
+            if (isTerminalRefreshHttpStatus(error.statusCode)) {
+                invalidateRefresh(current)
+                SecondaryRefreshOutcome.Invalidated
+            } else {
+                SecondaryRefreshOutcome.TransientFailure
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            SecondaryRefreshOutcome.TransientFailure
+        }
+    }
+
     private suspend fun issueSecondaryAccountHandoff(
         account: SavedAccount,
         req: CoreFamilyHandoffRequest,
@@ -452,10 +501,12 @@ class IgngSessionManager(
     ): FamilyHandoffIssueResult {
         var effectiveAccount = account
         if (effectiveAccount.isAccessTokenExpiringSoon()) {
-            val refreshed = runCatching { oauthClient.refreshSession(effectiveAccount) }.getOrNull()
-            if (refreshed != null && sessionStore.replaceAccountTokens(effectiveAccount, refreshed)) {
-                effectiveAccount = refreshed
-                syncFamilyDirectory()
+            when (val preRefresh = refreshSecondaryAccountLocked(effectiveAccount, onlyIfExpiringSoon = true)) {
+                is SecondaryRefreshOutcome.Ready -> effectiveAccount = preRefresh.account
+                SecondaryRefreshOutcome.Invalidated -> return FamilyHandoffIssueResult.Failed("session_not_active")
+                SecondaryRefreshOutcome.TransientFailure -> {
+                    // Proceed with current token attempt or fail transiently without invalidating saved session.
+                }
             }
         }
         val firstRes = issuer(req, effectiveAccount.accessToken)
@@ -474,33 +525,33 @@ class IgngSessionManager(
         }
         val firstErr = (firstRes as ApiResult.Failure).error
         if (firstErr.isSessionAuthFailure) {
-            val rotated = try {
-                oauthClient.refreshSession(effectiveAccount)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                null
-            }
-            if (rotated != null && sessionStore.replaceAccountTokens(effectiveAccount, rotated)) {
-                syncFamilyDirectory()
-                return when (val retry = issuer(req, rotated.accessToken)) {
-                    is ApiResult.Success -> {
-                        val code = retry.data.code.trim()
-                        if (code.isBlank()) {
-                            FamilyHandoffIssueResult.Failed("empty_handoff_code")
-                        } else {
-                            FamilyHandoffIssueResult.Issued(
-                                code = code,
-                                expiresAt = retry.data.expiresAt,
-                                userId = rotated.userId,
-                                username = rotated.username,
-                            )
+            when (val refreshOutcome = refreshSecondaryAccountLocked(effectiveAccount, onlyIfExpiringSoon = false)) {
+                is SecondaryRefreshOutcome.Ready -> {
+                    val rotated = refreshOutcome.account
+                    return when (val retry = issuer(req, rotated.accessToken)) {
+                        is ApiResult.Success -> {
+                            val code = retry.data.code.trim()
+                            if (code.isBlank()) {
+                                FamilyHandoffIssueResult.Failed("empty_handoff_code")
+                            } else {
+                                FamilyHandoffIssueResult.Issued(
+                                    code = code,
+                                    expiresAt = retry.data.expiresAt,
+                                    userId = rotated.userId,
+                                    username = rotated.username,
+                                )
+                            }
                         }
+                        is ApiResult.Failure -> FamilyHandoffIssueResult.Failed(retry.error.errorCode ?: "handoff_rejected")
                     }
-                    is ApiResult.Failure -> FamilyHandoffIssueResult.Failed(retry.error.errorCode ?: "handoff_rejected")
+                }
+                SecondaryRefreshOutcome.Invalidated -> {
+                    return FamilyHandoffIssueResult.Failed(firstErr.errorCode ?: "session_revoked")
+                }
+                SecondaryRefreshOutcome.TransientFailure -> {
+                    return FamilyHandoffIssueResult.Failed("refresh_transient_failure")
                 }
             }
-            invalidateRefresh(effectiveAccount)
         }
         return FamilyHandoffIssueResult.Failed(firstErr.errorCode ?: "handoff_rejected")
     }
@@ -528,7 +579,7 @@ class IgngSessionManager(
                     TokenRefreshResult.Refreshed(rotated.accessToken)
                 }
             } catch (error: ApiException) {
-                if (error.statusCode in listOf(400, 401, 403)) invalidateRefresh(current)
+                if (isTerminalRefreshHttpStatus(error.statusCode)) invalidateRefresh(current)
                 else TokenRefreshResult.TransientFailure
             } catch (ce: CancellationException) {
                 throw ce
@@ -1127,6 +1178,9 @@ class IgngSessionManager(
 
     companion object {
         internal const val AUTO_SYNC_RETRY_COOLDOWN_MS = 15_000L
+
+        internal fun isTerminalRefreshHttpStatus(statusCode: Int): Boolean =
+            statusCode in listOf(400, 401, 403)
 
         internal fun buildCallbackDedupeKey(uri: Uri): String? {
             val state = uri.getQueryParameter("state").orEmpty()

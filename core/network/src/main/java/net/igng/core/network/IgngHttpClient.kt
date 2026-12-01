@@ -128,6 +128,32 @@ class IgngHttpClient(
     val mediaOkHttpClient: OkHttpClient = okHttpClient.newBuilder()
         .apply {
             interceptors().clear()
+            // Outermost interceptor: if a public media GET carrying a Bearer token receives
+            // 503 server.dependency_unavailable from the gateway's identity authority, retry once
+            // anonymously through core interceptors (so SKIP_AUTH_HEADER is stripped before wire).
+            addInterceptor { chain ->
+                val original = chain.request()
+                val response = chain.proceed(original)
+                val urlStr = response.request.url.toString()
+                val sentBearer = extractBearer(response.request.header("Authorization"))
+                if (response.code == 503 &&
+                    original.method == "GET" &&
+                    endpoints.isTrustedAuthHost(urlStr) &&
+                    sentBearer != null &&
+                    original.header(SKIP_AUTH_HEADER) == null &&
+                    runCatching { response.peekBody(1024).string() }.getOrNull()
+                        ?.contains(AUTH_DEPENDENCY_UNAVAILABLE_CODE) == true
+                ) {
+                    response.close()
+                    val anonReq = original.newBuilder()
+                        .removeHeader("Authorization")
+                        .header(SKIP_AUTH_HEADER, "1")
+                        .build()
+                    chain.proceed(anonReq)
+                } else {
+                    response
+                }
+            }
             configureCoreInterceptors(
                 builder = this,
                 defaultAccept = "image/webp,image/*,*/*;q=0.8",
@@ -143,23 +169,26 @@ class IgngHttpClient(
             val refresher = tokenRefresher ?: return@authenticator null
 
             val session = request.tag(RequestSession::class.java) ?: return@authenticator null
+            fun anonymousMediaRetry(): Request? = if (request.header(MEDIA_ANON_RETRY_HEADER) != null) {
+                null
+            } else {
+                request.newBuilder()
+                    .removeHeader("Authorization")
+                    .header(SKIP_AUTH_HEADER, "1")
+                    .header(MEDIA_ANON_RETRY_HEADER, "1")
+                    .build()
+            }
             when (val outcome = runBlocking { refresher.refreshIfNeeded(sentBearer, session) }) {
                 is TokenRefreshResult.Refreshed -> request.newBuilder()
                     .header("Authorization", "Bearer ${outcome.accessToken}")
                     .build()
                 TokenRefreshResult.Invalidated -> {
                     sessionExpiredNotifier?.notify(urlStr, "登录状态已失效，请重新登录")
-                    if (request.header(MEDIA_ANON_RETRY_HEADER) != null) {
-                        null
-                    } else {
-                        request.newBuilder()
-                            .removeHeader("Authorization")
-                            .header(SKIP_AUTH_HEADER, "1")
-                            .header(MEDIA_ANON_RETRY_HEADER, "1")
-                            .build()
-                    }
+                    anonymousMediaRetry()
                 }
-                TokenRefreshResult.TransientFailure -> null
+                // Keep saved session intact on transient SSO outage/timeout, but still allow
+                // public media GETs to fall back anonymously so avatars & covers stay visible.
+                TokenRefreshResult.TransientFailure -> anonymousMediaRetry()
             }
         }
         .build()
@@ -601,6 +630,7 @@ class IgngHttpClient(
         val failure = err!!
 
         var sessionInvalidated = false
+        var refreshTransientFailure = false
         val isSessionAuthError = failure.exception.isSessionAuthFailure
         val refresher = tokenRefresher
         if (refresher != null && !refresher.isCurrent(session)) throw failure.exception
@@ -612,18 +642,25 @@ class IgngHttpClient(
                     if (retryErr!!.exception.isSessionAuthFailure && refresher.isCurrent(session)) {
                         sessionExpiredNotifier?.notify(retryErr.url, retryErr.exception.message)
                     }
+                    if (allowAnonymousFallback && isAuthDependencyUnavailable(retryErr.exception)) {
+                        val (anonBytes, anonErr) = runBytes(buildReq(null, true))
+                        if (anonBytes != null) return@withContext anonBytes
+                        throw anonErr!!.exception
+                    }
                     throw retryErr.exception
                 }
                 TokenRefreshResult.Invalidated -> sessionInvalidated = true
-                TokenRefreshResult.TransientFailure -> throw failure.exception
+                TokenRefreshResult.TransientFailure -> refreshTransientFailure = true
             }
         }
         if (refresher != null && !refresher.isCurrent(session)) throw failure.exception
-        if (isSessionAuthError && (!failure.sentBearerToken.isNullOrBlank() || hasInvalidatedSession())) {
+        if (isSessionAuthError && !refreshTransientFailure && (!failure.sentBearerToken.isNullOrBlank() || hasInvalidatedSession())) {
             sessionExpiredNotifier?.notify(failure.url, failure.exception.message)
         }
-        if (allowAnonymousFallback && isSessionAuthError && !failure.sentBearerToken.isNullOrBlank() &&
-            (sessionInvalidated || hasInvalidatedSession())
+        if (allowAnonymousFallback && !failure.sentBearerToken.isNullOrBlank() && (
+                (isSessionAuthError && (sessionInvalidated || hasInvalidatedSession() || refreshTransientFailure)) ||
+                    isAuthDependencyUnavailable(failure.exception)
+                )
         ) {
             val (anonBytes, anonErr) = runBytes(buildReq(null, true))
             if (anonBytes != null) return@withContext anonBytes
@@ -700,6 +737,7 @@ class IgngHttpClient(
         if (refresher != null && !refresher.isCurrent(session)) return err
 
         var sessionInvalidated = false
+        var refreshTransientFailure = false
         val isSessionAuthError = err.exception.isSessionAuthFailure
         val canRefresh = isSessionAuthError &&
             allowRefresh &&
@@ -715,28 +753,37 @@ class IgngHttpClient(
                     if (retryErr.exception.isSessionAuthFailure && !suppressAuthNotify && refresher.isCurrent(session)) {
                         sessionExpiredNotifier?.notify(retryErr.url, retryErr.exception.message)
                     }
+                    if (allowAnonymousFallback && isAuthDependencyUnavailable(retryErr.exception)) {
+                        return executeCall(request(null, true))
+                    }
                     return retryErr
                 }
                 TokenRefreshResult.Invalidated -> {
                     sessionInvalidated = true
                 }
                 TokenRefreshResult.TransientFailure -> {
-                    return err
+                    refreshTransientFailure = true
                 }
             }
         }
 
         if (refresher != null && !refresher.isCurrent(session)) return err
-        if (isSessionAuthError && !suppressAuthNotify &&
+        if (isSessionAuthError && !refreshTransientFailure && !suppressAuthNotify &&
             (!err.sentBearerToken.isNullOrBlank() || hasInvalidatedSession())
         ) {
             sessionExpiredNotifier?.notify(err.url, err.exception.message)
         }
 
+        // For public read endpoints (`allowAnonymousFallback = true`), allow degrading to
+        // anonymous read both when the session is invalidated AND when SSO refresh or the
+        // gateway's identity authority is transiently unavailable (503 server.dependency_unavailable).
+        // On transient failures the saved session is preserved untouched so auth recovers once SSO/DB heals.
         if (allowAnonymousFallback &&
-            isSessionAuthError &&
             !err.sentBearerToken.isNullOrBlank() &&
-            (sessionInvalidated || hasInvalidatedSession())
+            (
+                (isSessionAuthError && (sessionInvalidated || hasInvalidatedSession() || refreshTransientFailure)) ||
+                    isAuthDependencyUnavailable(err.exception)
+                )
         ) {
             return executeCall(request(null, true))
         }
@@ -892,6 +939,10 @@ class IgngHttpClient(
     companion object {
         const val SKIP_AUTH_HEADER = "X-IGNG-Skip-Auth"
         private const val MEDIA_ANON_RETRY_HEADER = "X-IGNG-Media-Anon-Retry"
+        private const val AUTH_DEPENDENCY_UNAVAILABLE_CODE = "server.dependency_unavailable"
+
+        private fun isAuthDependencyUnavailable(exception: ApiException): Boolean =
+            exception.statusCode == 503 && exception.errorCode == AUTH_DEPENDENCY_UNAVAILABLE_CODE
 
         private fun extractBearer(header: String?): String? =
             header?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
