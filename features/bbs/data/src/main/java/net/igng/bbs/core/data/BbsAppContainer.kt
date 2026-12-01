@@ -52,6 +52,7 @@ class BbsAppContainer(
         oauthConfig = BbsOAuthManager.oauthConfig(endpoints, appVersion),
         vaultConfig = BbsOAuthManager.VAULT_CONFIG,
         appScope = appScope,
+        enrichAccount = { base -> enrichSignedInAccount(base) },
     )
     val sessionStore: SecureSessionStore get() = sessionManager.sessionStore
     val oauthManager = BbsOAuthManager(sessionManager)
@@ -129,10 +130,24 @@ class BbsAppContainer(
 
     init {
         syncSessionStampNow()
-        sessionManager.bindFamilyHandoffIssuer { req -> accountRepository.requestFamilyHandoff(req) }
+        sessionManager.bindFamilyHandoffIssuerWithOverride { req, tokenOverride ->
+            accountRepository.requestFamilyHandoff(req, tokenOverride = tokenOverride)
+        }
+        sessionManager.bindFamilyAppsRegistryFetcher { accountRepository.listFamilyApps() }
         appScope.launch {
             sessionStamp.collect { syncSessionStampNow() }
         }
+    }
+
+    private suspend fun enrichSignedInAccount(base: SavedAccount): SavedAccount {
+        val me = (accountRepository.getMe(tokenOverride = base.accessToken) as? ApiResult.Success)?.data
+            ?: return base
+        return base.copy(
+            username = me.username.ifBlank { base.username },
+            nickname = me.nickname?.ifBlank { null } ?: base.nickname,
+            email = me.email ?: base.email,
+            avatarUrl = me.avatarUrl?.ifBlank { null } ?: base.avatarUrl,
+        )
     }
 
     private fun currentSessionStamp() = IgngSwrCache.buildSessionStamp(
@@ -260,12 +275,16 @@ class BbsAppContainer(
         sessionManager.refreshFamilyAccounts()
     }
 
-    fun syncFamilyAccountsAndAutoSignIn() {
-        sessionManager.syncFamilyAccountsAndAutoSignIn()
+    fun syncFamilyAccountsAndAutoSignIn(forceRetry: Boolean = false) {
+        sessionManager.syncFamilyAccountsAndAutoSignIn(forceRetry = forceRetry)
     }
 
     fun handleIncomingOAuthCallback(uri: Uri?): Boolean =
         sessionManager.handleIncomingOAuthCallback(uri)
+
+    fun signInSmart(context: Context, isDark: Boolean = false, forceSwitchAccount: Boolean = false) {
+        sessionManager.signInSmart(context = context, isDark = isDark, forceSwitchAccount = forceSwitchAccount)
+    }
 
     fun signInWithFamilyAccount(context: Context, hint: FamilySharedAccountHint, isDark: Boolean = false) {
         sessionManager.signInWithFamilyAccount(context = context, hint = hint, isDark = isDark)

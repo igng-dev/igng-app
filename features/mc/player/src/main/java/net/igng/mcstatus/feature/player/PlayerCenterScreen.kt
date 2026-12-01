@@ -96,6 +96,7 @@ fun PlayerCenterScreen(
     bottomPadding: PaddingValues,
     onSignIn: () -> Unit,
     onSyncFamilyAccount: (FamilySharedAccountHint) -> Unit,
+    onRefreshFamilySync: () -> Unit = {},
     onOpenPassport: (Int) -> Unit,
     onNavigate: (PlayerDestination) -> Unit,
 ) {
@@ -163,6 +164,7 @@ fun PlayerCenterScreen(
             IgngPullToRefreshBox(
                 isRefreshing = refreshing,
                 onRefresh = {
+                    onRefreshFamilySync()
                     if (isActiveSession) {
                         ticketsHandle.refresh()
                         accountsHandle.refresh()

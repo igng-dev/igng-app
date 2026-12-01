@@ -1,5 +1,7 @@
 package net.igng.ink.core.data
 
+import net.igng.core.model.CoreFamilyAppsResponseDto
+import net.igng.core.model.CoreFamilyHandoffResponse
 import net.igng.core.network.IgngJson
 import net.igng.ink.core.model.InkAuthorPageDto
 import net.igng.ink.core.model.InkBootstrapDto
@@ -117,6 +119,22 @@ class DtoDeserializationTest {
         val mod = json.decodeFromString(InkMyModerationDto.serializer(), loadFixture("moderation_appeals.json"))
         assertEquals(1, mod.comments.size)
         assertTrue(mod.comments[0].canAppeal)
+    }
+
+    @Test
+    fun deserializesFamilySsoHandoffAndRegistryFixtures() {
+        val handoff = json.decodeFromString(CoreFamilyHandoffResponse.serializer(), loadFixture("family_handoff.json"))
+        assertEquals("fixture_family_handoff_code", handoff.code)
+        assertEquals("igng_ink_android", handoff.targetClientId)
+        assertEquals("igngink://auth/callback", handoff.redirectUri)
+        assertEquals(60, handoff.expiresIn)
+
+        val familyApps = json.decodeFromString(CoreFamilyAppsResponseDto.serializer(), loadFixture("family_apps.json"))
+        assertEquals(3, familyApps.apps.size)
+        val ink = familyApps.apps.first { it.clientId == "igng_ink_android" }
+        assertEquals("net.igng.ink", ink.packageName)
+        assertEquals("igngink://auth/callback", ink.redirectUri)
+        assertEquals(64, ink.releaseCertSha256.length)
     }
 
     @Test

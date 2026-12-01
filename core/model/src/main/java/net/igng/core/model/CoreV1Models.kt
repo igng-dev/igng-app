@@ -111,6 +111,24 @@ data class CoreFamilyHandoffResponse(
 )
 
 /**
+ * Authoritative first-party Android family app metadata returned by `GET /api/v1/auth/family-apps`.
+ */
+@Serializable
+data class CoreFamilyAppSpecDto(
+    @SerialName("package_name") val packageName: String = "",
+    @SerialName("display_name") val displayName: String = "",
+    @SerialName("client_id") val clientId: String = "",
+    @SerialName("redirect_uri") val redirectUri: String = "",
+    @SerialName("release_cert_sha256") val releaseCertSha256: String = "",
+    @SerialName("release_cert_sha256s") val releaseCertSha256s: List<String> = emptyList(),
+)
+
+@Serializable
+data class CoreFamilyAppsResponseDto(
+    val apps: List<CoreFamilyAppSpecDto> = emptyList(),
+)
+
+/**
  * Non-secret public account identity discovered from a verified sibling IGNG family app
  * on the same device. Never contains access or refresh tokens.
  */
@@ -124,6 +142,9 @@ data class FamilySharedAccountHint(
     val sourceAppName: String = "",
     val isActiveInSource: Boolean = false,
     val sourceCertVerified: Boolean = true,
+    val sessionId: String = "",
+    val stateEpoch: Long = 0L,
+    val updatedAtMs: Long = 0L,
 ) {
     val displayName: String get() = nickname.ifBlank { username }
 }

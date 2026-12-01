@@ -5,6 +5,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import net.igng.core.model.CoreFamilyAppSpecDto
 import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.model.SavedAccount
 import net.igng.core.model.SessionAuthStatus
@@ -228,5 +229,256 @@ class IgngFamilySsoAndAuthTest {
             // expected
         }
         assertTrue(caughtCancellation)
+    }
+
+    @Test
+    fun `dynamic family app registry merges new apps and rotation digests while preserving pinned static certs`() {
+        val staticDigest = "8ca1e1a703a4053a06d13078d8d50a04eb92751a1382f53407be29a541af1b2e"
+        val rotatedDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val futureDigest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val staticMap = mapOf(
+            "org.example.app1" to FamilyAppSpec(
+                packageName = "org.example.app1",
+                displayName = "App One",
+                clientId = "app1_client",
+                redirectUri = "app1://auth/callback",
+                releaseCertSha256 = staticDigest,
+            ),
+        )
+        val merged = IgngFamilyApps.mergeSpecs(
+            staticSpecs = staticMap,
+            remoteDtos = listOf(
+                CoreFamilyAppSpecDto(
+                    packageName = "org.example.app1",
+                    displayName = "App One Remote",
+                    clientId = "app1_client",
+                    redirectUri = "app1://auth/callback",
+                    releaseCertSha256 = rotatedDigest,
+                    releaseCertSha256s = listOf(rotatedDigest, "not-a-valid-sha"),
+                ),
+                CoreFamilyAppSpecDto(
+                    packageName = "org.example.app4",
+                    displayName = "App Four",
+                    clientId = "app4_client",
+                    redirectUri = "app4://auth/callback",
+                    releaseCertSha256 = futureDigest,
+                ),
+            ),
+        )
+
+        val app1 = merged["org.example.app1"]!!
+        assertTrue(staticDigest in app1.allTrustedReleaseSha256s)
+        assertTrue(rotatedDigest in app1.allTrustedReleaseSha256s)
+        assertEquals(2, app1.allTrustedReleaseSha256s.size)
+
+        val app4 = merged["org.example.app4"]!!
+        assertEquals("app4_client", app4.clientId)
+        assertEquals(setOf(futureDigest), app4.allTrustedReleaseSha256s)
+        assertTrue(
+            IgngFamilySignatureVerifier.isCertDigestTrusted(
+                expectedReleaseSha256s = app1.allTrustedReleaseSha256s,
+                actualCerts = setOf(rotatedDigest),
+                bothDebuggable = false,
+                selfCerts = emptySet(),
+            ),
+        )
+    }
+
+    @Test
+    fun `Lamport state ordering converges deterministically and deduplicates matching stateId`() {
+        val none = FamilyAuthStateSnapshot()
+        val boot = FamilyAuthStateSnapshot(
+            stateEpoch = 1L,
+            updatedAtMs = 1L,
+            action = FamilyAuthAction.SIGN_IN.name,
+            activeUserId = 42L,
+            stateId = "boot-1",
+        )
+        val realSwitch = FamilyAuthStateSnapshot(
+            stateEpoch = 1L,
+            updatedAtMs = 1_796_058_000_000L,
+            action = FamilyAuthAction.SWITCH_ACCOUNT.name,
+            activeUserId = 99L,
+            stateId = "switch-1",
+        )
+        val logout = FamilyAuthStateSnapshot(
+            stateEpoch = 2L,
+            updatedAtMs = 1_796_058_010_000L,
+            action = FamilyAuthAction.SIGN_OUT_ALL.name,
+            activeUserId = null,
+            stateId = "logout-2",
+        )
+
+        assertTrue(FamilyStateOrdering.isAuthoritativelyNewer(boot, none))
+        assertTrue(FamilyStateOrdering.isAuthoritativelyNewer(realSwitch, boot))
+        assertTrue(FamilyStateOrdering.isAuthoritativelyNewer(logout, realSwitch))
+        assertFalse(FamilyStateOrdering.isAuthoritativelyNewer(logout, logout.copy(accounts = emptyList())))
+        assertFalse(FamilyStateOrdering.isAuthoritativelyNewer(none, boot))
+        assertEquals(logout, FamilyStateOrdering.selectHighest(listOf(none, boot, logout, realSwitch)))
+    }
+
+    @Test
+    fun `strong-sync reconciler handles auto sign-in, multi-sibling fallback order, auto switch, and global SLO`() {
+        val accAlice = fixtureAccount(42L, "alice", "tok-a", "ref-a")
+        val accBob = fixtureAccount(99L, "bob", "tok-b", "ref-b")
+        val hintAliceA = FamilySharedAccountHint(
+            userId = 42L,
+            username = "alice",
+            sourcePackage = "org.example.siblingA",
+            sourceAppName = "Sibling A",
+            isActiveInSource = true,
+            stateEpoch = 2L,
+        )
+        val hintAliceB = FamilySharedAccountHint(
+            userId = 42L,
+            username = "alice",
+            sourcePackage = "org.example.siblingB",
+            sourceAppName = "Sibling B",
+            isActiveInSource = true,
+            stateEpoch = 1L,
+        )
+        val hintBobB = FamilySharedAccountHint(
+            userId = 99L,
+            username = "bob",
+            sourcePackage = "org.example.siblingB",
+            sourceAppName = "Sibling B",
+            isActiveInSource = true,
+            stateEpoch = 3L,
+        )
+
+        // 1) Signed out fresh app + signed-in sibling -> HandoffAndActivate with ALL sibling candidates preserved
+        val snapSignIn = FamilyAuthStateSnapshot(
+            stateEpoch = 2L,
+            updatedAtMs = 1000L,
+            action = FamilyAuthAction.SIGN_IN.name,
+            activeUserId = 42L,
+            originPackage = "org.example.siblingA",
+            originAppName = "Sibling A",
+            stateId = "evt-signin-2",
+        )
+        val d1 = IgngFamilyReconciler.decide(
+            localState = FamilyAuthStateSnapshot(),
+            localActiveAccount = null,
+            localAccounts = emptyList(),
+            localStatus = SessionAuthStatus.SIGNED_OUT,
+            localInvalidatedTokens = emptySet(),
+            remoteSnapshots = listOf(snapSignIn),
+            hintsByUserId = mapOf(42L to listOf(hintAliceB, hintAliceA)),
+            legacyOnlyHints = emptyList(),
+            autoSyncSuppressedLegacy = false,
+        )
+        assertTrue(d1 is FamilyReconcileDecision.HandoffAndActivate)
+        val h1 = d1 as FamilyReconcileDecision.HandoffAndActivate
+        assertEquals(42L, h1.targetUserId)
+        assertEquals(FamilyHandoffReason.AUTO_SIGN_IN, h1.reason)
+        assertEquals(listOf("org.example.siblingA", "org.example.siblingB"), h1.candidates.map { it.sourcePackage })
+
+        // 2) Active on Alice + sibling switches to Bob (cached locally) -> instant local switch
+        val snapSwitch = FamilyAuthStateSnapshot(
+            stateEpoch = 3L,
+            updatedAtMs = 2000L,
+            action = FamilyAuthAction.SWITCH_ACCOUNT.name,
+            activeUserId = 99L,
+            signedOutUserId = 42L,
+            originPackage = "org.example.siblingB",
+            originAppName = "Sibling B",
+            stateId = "evt-switch-3",
+        )
+        val d2 = IgngFamilyReconciler.decide(
+            localState = snapSignIn,
+            localActiveAccount = accAlice,
+            localAccounts = listOf(accAlice, accBob),
+            localStatus = SessionAuthStatus.ACTIVE,
+            localInvalidatedTokens = emptySet(),
+            remoteSnapshots = listOf(snapSwitch),
+            hintsByUserId = mapOf(99L to listOf(hintBobB)),
+            legacyOnlyHints = emptyList(),
+            autoSyncSuppressedLegacy = false,
+        )
+        assertTrue(d2 is FamilyReconcileDecision.SwitchToLocalAccount)
+        val s2 = d2 as FamilyReconcileDecision.SwitchToLocalAccount
+        assertEquals(99L, s2.targetUserId)
+        assertEquals(42L, s2.removeSignedOutUserId)
+
+        // 3) Active on Alice + sibling switches to Bob (NOT cached locally) -> remote handoff AUTO_SWITCH_ACCOUNT
+        val d3 = IgngFamilyReconciler.decide(
+            localState = snapSignIn,
+            localActiveAccount = accAlice,
+            localAccounts = listOf(accAlice),
+            localStatus = SessionAuthStatus.ACTIVE,
+            localInvalidatedTokens = emptySet(),
+            remoteSnapshots = listOf(snapSwitch),
+            hintsByUserId = mapOf(99L to listOf(hintBobB)),
+            legacyOnlyHints = emptyList(),
+            autoSyncSuppressedLegacy = false,
+        )
+        assertTrue(d3 is FamilyReconcileDecision.HandoffAndActivate)
+        val h3 = d3 as FamilyReconcileDecision.HandoffAndActivate
+        assertEquals(99L, h3.targetUserId)
+        assertEquals(FamilyHandoffReason.AUTO_SWITCH_ACCOUNT, h3.reason)
+        assertEquals(42L, h3.removeSignedOutUserId)
+
+        // 4) Active on Bob + sibling signs out globally -> ApplyRemoteSignOut (SLO)
+        val snapLogout = FamilyAuthStateSnapshot(
+            stateEpoch = 4L,
+            updatedAtMs = 3000L,
+            action = FamilyAuthAction.SIGN_OUT_ALL.name,
+            activeUserId = null,
+            signedOutUserId = 99L,
+            originPackage = "org.example.siblingA",
+            originAppName = "Sibling A",
+            stateId = "evt-logout-4",
+        )
+        val d4 = IgngFamilyReconciler.decide(
+            localState = snapSwitch,
+            localActiveAccount = accBob,
+            localAccounts = listOf(accBob),
+            localStatus = SessionAuthStatus.ACTIVE,
+            localInvalidatedTokens = emptySet(),
+            remoteSnapshots = listOf(snapLogout),
+            hintsByUserId = emptyMap(),
+            legacyOnlyHints = emptyList(),
+            autoSyncSuppressedLegacy = false,
+        )
+        assertTrue(d4 is FamilyReconcileDecision.ApplyRemoteSignOut)
+        assertEquals("evt-logout-4", (d4 as FamilyReconcileDecision.ApplyRemoteSignOut).snapshot.stateId)
+
+        // 5) Subsequent SIGN_IN at epoch 5 after SIGN_OUT_ALL at epoch 4 -> automatically signs back in
+        val snapRelogin = FamilyAuthStateSnapshot(
+            stateEpoch = 5L,
+            updatedAtMs = 4000L,
+            action = FamilyAuthAction.SIGN_IN.name,
+            activeUserId = 42L,
+            originPackage = "org.example.siblingA",
+            originAppName = "Sibling A",
+            stateId = "evt-relogin-5",
+        )
+        val d5 = IgngFamilyReconciler.decide(
+            localState = snapLogout,
+            localActiveAccount = null,
+            localAccounts = emptyList(),
+            localStatus = SessionAuthStatus.SIGNED_OUT,
+            localInvalidatedTokens = emptySet(),
+            remoteSnapshots = listOf(snapRelogin),
+            hintsByUserId = mapOf(42L to listOf(hintAliceA)),
+            legacyOnlyHints = emptyList(),
+            autoSyncSuppressedLegacy = true, // even though legacy suppression was true after logout!
+        )
+        assertTrue(d5 is FamilyReconcileDecision.HandoffAndActivate)
+        assertEquals(42L, (d5 as FamilyReconcileDecision.HandoffAndActivate).targetUserId)
+
+        // 6) Already converged on same stateId -> NoOp
+        val d6 = IgngFamilyReconciler.decide(
+            localState = snapRelogin,
+            localActiveAccount = accAlice,
+            localAccounts = listOf(accAlice),
+            localStatus = SessionAuthStatus.ACTIVE,
+            localInvalidatedTokens = emptySet(),
+            remoteSnapshots = listOf(snapRelogin),
+            hintsByUserId = mapOf(42L to listOf(hintAliceA)),
+            legacyOnlyHints = emptyList(),
+            autoSyncSuppressedLegacy = false,
+        )
+        assertEquals(FamilyReconcileDecision.NoOp, d6)
     }
 }

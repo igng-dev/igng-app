@@ -1,0 +1,7 @@
+{
+  "code": "fixture_family_handoff_code",
+  "target_client_id": "igng_ink_android",
+  "redirect_uri": "igngink://auth/callback",
+  "expires_in": 60,
+  "expires_at": "2026-12-01T12:01:00Z"
+}

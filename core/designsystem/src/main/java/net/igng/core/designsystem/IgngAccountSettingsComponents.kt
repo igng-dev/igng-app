@@ -398,7 +398,7 @@ fun IgngAccountVaultCard(
     IgngTile(modifier = modifier.fillMaxWidth()) {
         IgngSectionHeader(
             title = "IGNG 账户与多端切换",
-            subtitle = "本机安全存储 · 支持家族应用无感同步",
+            subtitle = "全系强同步 · 本机登录/切号/退出自动联动",
             prominent = true,
         )
         Spacer(Modifier.height(12.dp))
@@ -662,7 +662,7 @@ fun IgngAccountVaultCard(
     if (showLogoutConfirm && activeAccount != null) {
         IgngConfirmDialog(
             title = "退出账户 ${activeAccount.displayName}",
-            message = "将吊销本机当前应用会话令牌并从本地安全存储移除；不会影响你的站点数据或其他设备的登录状态。",
+            message = "将吊销本机 IGNG 共享登录会话，并同步退出本机所有已登录的 IGNG 家族应用；不会影响你的云端数据或其他设备。",
             confirmLabel = "退出登录",
             danger = true,
             onDismiss = { showLogoutConfirm = false },

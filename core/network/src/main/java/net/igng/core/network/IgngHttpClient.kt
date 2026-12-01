@@ -186,6 +186,8 @@ class IgngHttpClient(
         path: String,
         query: Map<String, String?> = emptyMap(),
         requireAuth: Boolean = false,
+        tokenOverride: String? = null,
+        suppressAuthNotify: Boolean = false,
     ): ApiResult<T> = executeJson(
         method = "GET",
         path = path,
@@ -193,6 +195,8 @@ class IgngHttpClient(
         bodyJson = null,
         deserializer = json.serializersModule.serializer(),
         requireAuth = requireAuth,
+        tokenOverride = tokenOverride,
+        suppressAuthNotify = suppressAuthNotify,
     )
 
     suspend inline fun <reified Req, reified Res> post(
@@ -200,6 +204,8 @@ class IgngHttpClient(
         body: Req,
         idempotencyKey: String? = UUID.randomUUID().toString(),
         requireAuth: Boolean = true,
+        tokenOverride: String? = null,
+        suppressAuthNotify: Boolean = false,
     ): ApiResult<Res> = executeJson(
         method = "POST",
         path = path,
@@ -208,6 +214,8 @@ class IgngHttpClient(
         deserializer = json.serializersModule.serializer(),
         idempotencyKey = idempotencyKey,
         requireAuth = requireAuth,
+        tokenOverride = tokenOverride,
+        suppressAuthNotify = suppressAuthNotify,
     )
 
     suspend inline fun <reified Res> postEmpty(
@@ -328,16 +336,18 @@ class IgngHttpClient(
         idempotencyKey: String? = null,
         ifMatch: String? = null,
         requireAuth: Boolean = false,
+        tokenOverride: String? = null,
+        suppressAuthNotify: Boolean = false,
     ): ApiResult<T> = withContext(Dispatchers.IO) {
         val url = buildUrl(path, query)
-        val session = tokenRefresher?.snapshot()
+        val session = if (tokenOverride.isNullOrBlank()) tokenRefresher?.snapshot() else null
         val maxAttempts = if (method == "GET") 2 else 1
         var attempt = 0
         var lastError: ApiException? = null
 
         while (attempt < maxAttempts) {
             attempt++
-            val tokenBefore = tokenProvider()
+            val tokenBefore = tokenOverride?.takeIf { it.isNotBlank() } ?: tokenProvider()
             if (requireAuth && tokenBefore.isNullOrBlank()) {
                 return@withContext ApiResult.Failure(
                     createApiException(401, "auth.token_missing", "请先登录 IGNG 账户"),
@@ -345,11 +355,12 @@ class IgngHttpClient(
             }
             val effectiveIdem = idempotencyKey ?: autoIdempotencyKey(method, url)
             val outcome = executeWithSessionHandling(
-                allowAnonymousFallback = !requireAuth && method == "GET",
-                suppressAuthNotify = false,
+                allowAnonymousFallback = !requireAuth && method == "GET" && tokenOverride.isNullOrBlank(),
+                suppressAuthNotify = suppressAuthNotify || !tokenOverride.isNullOrBlank(),
+                allowRefresh = tokenOverride.isNullOrBlank(),
                 session = session,
-            ) { overrideToken, skipAuth ->
-                buildJsonRequest(method, url, bodyJson, ifMatch, effectiveIdem, overrideToken, skipAuth)
+            ) { refreshedToken, skipAuth ->
+                buildJsonRequest(method, url, bodyJson, ifMatch, effectiveIdem, refreshedToken ?: tokenOverride, skipAuth)
             }
             when (outcome) {
                 is CallOutcome.Success -> {

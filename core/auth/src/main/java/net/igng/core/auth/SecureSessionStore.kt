@@ -140,6 +140,10 @@ class SecureSessionStore(
         removeAccount(active.userId)
     }
 
+    fun clearAllAccounts(): Unit = synchronized(lock) {
+        persistVault(VaultPayload(activeUserId = null, accounts = emptyList()))
+    }
+
     fun savePendingOAuth(request: OAuthPendingRequest): Unit = synchronized(lock) {
         val raw = IgngJson.instance.encodeToString(OAuthPendingRequest.serializer(), request)
         val encrypted = encryptString(raw)

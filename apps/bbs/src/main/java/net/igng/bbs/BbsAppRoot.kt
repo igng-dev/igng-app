@@ -116,6 +116,14 @@ fun BbsAppRoot(
         var promptedLegacyUserId by remember { mutableStateOf<Long?>(null) }
 
         fun launchSso(forceSwitchAccount: Boolean = false) {
+            container.signInSmart(
+                context = context,
+                isDark = colors.isDark,
+                forceSwitchAccount = forceSwitchAccount,
+            )
+        }
+
+        fun launchBrowserSso(forceSwitchAccount: Boolean = false) {
             container.oauthManager.launchLogin(
                 context = context,
                 isDark = colors.isDark,
@@ -131,9 +139,9 @@ fun BbsAppRoot(
             )
         }
 
-        // Cross-app family SSO discovery & silent handoff on launch & resume
+        // Cross-app family SSO discovery & strong-sync reconciliation on launch & resume
         LaunchedEffect(Unit) {
-            container.syncFamilyAccountsAndAutoSignIn()
+            container.syncFamilyAccountsAndAutoSignIn(forceRetry = false)
         }
         // Silent cold-start update check (24h cooldown, skips family-sync-only pushes)
         LaunchedEffect(Unit) {
@@ -143,7 +151,7 @@ fun BbsAppRoot(
         DisposableEffect(lifecycleOwner) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
-                    container.syncFamilyAccountsAndAutoSignIn()
+                    container.syncFamilyAccountsAndAutoSignIn(forceRetry = true)
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
@@ -595,7 +603,7 @@ fun BbsAppRoot(
                     activeAccount = activeAccount,
                     familyAccounts = familyAccounts,
                     onDismissSessionReauth = { sessionExpiredReason = null },
-                    onSignInWithBrowser = { launchSso(forceSwitchAccount = false) },
+                    onSignInWithBrowser = { launchBrowserSso(forceSwitchAccount = false) },
                     onSyncWithFamilyAccount = ::syncWithFamilyAccount,
                     sessionReauthReasonOverride = sessionExpiredReason,
                 )

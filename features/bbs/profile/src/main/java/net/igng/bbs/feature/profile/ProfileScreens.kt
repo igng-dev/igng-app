@@ -158,7 +158,7 @@ fun ProfileCenterScreen(
                 onRefresh = {
                     scope.launch {
                         refreshing = true
-                        container.syncFamilyAccountsAndAutoSignIn()
+                        container.syncFamilyAccountsAndAutoSignIn(forceRetry = true)
                         container.refreshBootstrap(force = true)
                         refreshing = false
                     }

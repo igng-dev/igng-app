@@ -177,7 +177,7 @@ fun InkProfileCenterScreen(
                 isRevalidating = statsState.isRevalidating,
                 onRefresh = {
                     if (authed) statsHandle.refresh()
-                    container.syncFamilyAccountsAndAutoSignIn()
+                    container.syncFamilyAccountsAndAutoSignIn(forceRetry = true)
                 },
                 modifier = Modifier.weight(1f),
             ) {

@@ -2,6 +2,7 @@ package net.igng.core.data
 
 import net.igng.core.model.CoreAvatarUploadResponseDto
 import net.igng.core.model.CoreDeviceSessionDto
+import net.igng.core.model.CoreFamilyAppsResponseDto
 import net.igng.core.model.CoreFamilyHandoffRequest
 import net.igng.core.model.CoreFamilyHandoffResponse
 import net.igng.core.model.CorePaginatedResponseDto
@@ -19,8 +20,16 @@ import net.igng.core.network.IgngHttpClient
 class IgngAccountRepository(
     private val http: IgngHttpClient,
 ) {
-    suspend fun getMe(): ApiResult<CoreUserMeDto> =
-        http.get("/users/me", requireAuth = true)
+    suspend fun getMe(tokenOverride: String? = null): ApiResult<CoreUserMeDto> =
+        http.get(
+            path = "/users/me",
+            requireAuth = true,
+            tokenOverride = tokenOverride,
+            suppressAuthNotify = !tokenOverride.isNullOrBlank(),
+        )
+
+    suspend fun listFamilyApps(): ApiResult<CoreFamilyAppsResponseDto> =
+        http.get("/auth/family-apps", requireAuth = false, suppressAuthNotify = true)
 
     suspend fun updateUsername(username: String): ApiResult<CoreUserMeDto> =
         http.patch("/users/me", CoreUpdateProfileMeRequest(username))
@@ -55,6 +64,16 @@ class IgngAccountRepository(
     suspend fun fetchCryptoChallenge(): ApiResult<CryptoChallenge> =
         http.get("/auth/crypto", requireAuth = true)
 
-    suspend fun requestFamilyHandoff(request: CoreFamilyHandoffRequest): ApiResult<CoreFamilyHandoffResponse> =
-        http.post("/auth/family-handoff", request, idempotencyKey = null, requireAuth = true)
+    suspend fun requestFamilyHandoff(
+        request: CoreFamilyHandoffRequest,
+        tokenOverride: String? = null,
+    ): ApiResult<CoreFamilyHandoffResponse> =
+        http.post(
+            path = "/auth/family-handoff",
+            body = request,
+            idempotencyKey = null,
+            requireAuth = true,
+            tokenOverride = tokenOverride,
+            suppressAuthNotify = !tokenOverride.isNullOrBlank(),
+        )
 }
