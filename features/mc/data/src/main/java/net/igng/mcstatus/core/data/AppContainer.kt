@@ -302,7 +302,10 @@ class IgngAppContainer(
 
     init {
         syncSessionStampNow()
-        sessionManager.bindFamilyHandoffIssuer { req -> accountRepository.requestFamilyHandoff(req) }
+        sessionManager.bindFamilyHandoffIssuerWithOverride { req, tokenOverride ->
+            accountRepository.requestFamilyHandoff(req, tokenOverride = tokenOverride)
+        }
+        sessionManager.bindFamilyAppsRegistryFetcher { accountRepository.listFamilyApps() }
         appScope.launch {
             combine(activeAccount, sessionEpoch, sessionAuthStatus) { acc, epoch, status ->
                 IgngSwrCache.buildSessionStamp(acc?.userId, epoch, status.name)
@@ -463,12 +466,16 @@ class IgngAppContainer(
         sessionManager.refreshFamilyAccounts()
     }
 
-    fun syncFamilyAccountsAndAutoSignIn() {
-        sessionManager.syncFamilyAccountsAndAutoSignIn()
+    fun syncFamilyAccountsAndAutoSignIn(forceRetry: Boolean = false) {
+        sessionManager.syncFamilyAccountsAndAutoSignIn(forceRetry = forceRetry)
     }
 
     fun handleIncomingOAuthCallback(uri: Uri?): Boolean =
         sessionManager.handleIncomingOAuthCallback(uri)
+
+    fun signInSmart(context: Context, isDark: Boolean = false, forceSwitchAccount: Boolean = false) {
+        sessionManager.signInSmart(context = context, isDark = isDark, forceSwitchAccount = forceSwitchAccount)
+    }
 
     fun signInWithFamilyAccount(context: Context, hint: FamilySharedAccountHint, isDark: Boolean = false) {
         sessionManager.signInWithFamilyAccount(context = context, hint = hint, isDark = isDark)

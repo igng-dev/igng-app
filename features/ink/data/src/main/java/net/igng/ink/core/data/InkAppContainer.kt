@@ -42,8 +42,8 @@ import net.igng.ink.core.model.InkSiteEndpoints
 class InkAppContainer(
     context: Context,
     val endpoints: InkSiteEndpoints = InkSiteEndpoints(),
-    val appVersion: String = "3.13.1",
-    val appVersionCode: Int = 31301,
+    val appVersion: String = "3.14.0",
+    val appVersionCode: Int = 31400,
 ) {
     val appContext: Context = context.applicationContext
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -53,6 +53,7 @@ class InkAppContainer(
         vaultConfig = InkOAuthManager.VAULT_CONFIG,
         oauthConfig = InkOAuthManager.oauthConfig(endpoints, appVersion),
         appScope = appScope,
+        enrichAccount = { base -> enrichSignedInAccount(base) },
     )
     val sessionStore: SecureSessionStore get() = sessionManager.sessionStore
     val sessionExpiredNotifier: SessionExpiredNotifier get() = sessionManager.sessionExpiredNotifier
@@ -128,13 +129,27 @@ class InkAppContainer(
 
     init {
         syncSessionStampNow()
-        sessionManager.bindFamilyHandoffIssuer { req -> accountRepository.requestFamilyHandoff(req) }
+        sessionManager.bindFamilyHandoffIssuerWithOverride { req, tokenOverride ->
+            accountRepository.requestFamilyHandoff(req, tokenOverride = tokenOverride)
+        }
+        sessionManager.bindFamilyAppsRegistryFetcher { accountRepository.listFamilyApps() }
         appScope.launch {
             sessionStamp.collect {
                 syncSessionStampNow()
                 maybeMergeGuestHistoryOnLogin()
             }
         }
+    }
+
+    private suspend fun enrichSignedInAccount(base: SavedAccount): SavedAccount {
+        val me = (accountRepository.getMe(tokenOverride = base.accessToken) as? ApiResult.Success)?.data
+            ?: return base
+        return base.copy(
+            username = me.username.ifBlank { base.username },
+            nickname = me.nickname?.ifBlank { null } ?: base.nickname,
+            email = me.email ?: base.email,
+            avatarUrl = me.avatarUrl?.ifBlank { null } ?: base.avatarUrl,
+        )
     }
 
     private fun currentSessionStamp() = IgngSwrCache.buildSessionStamp(
@@ -265,8 +280,13 @@ class InkAppContainer(
     }
 
     suspend fun refreshFamilyAccounts() = sessionManager.refreshFamilyAccounts()
-    fun syncFamilyAccountsAndAutoSignIn() = sessionManager.syncFamilyAccountsAndAutoSignIn()
+    fun syncFamilyAccountsAndAutoSignIn(forceRetry: Boolean = false) =
+        sessionManager.syncFamilyAccountsAndAutoSignIn(forceRetry = forceRetry)
     fun handleIncomingOAuthCallback(uri: Uri?): Boolean = sessionManager.handleIncomingOAuthCallback(uri)
+
+    fun signInSmart(context: Context, isDark: Boolean = false, forceSwitchAccount: Boolean = false) {
+        sessionManager.signInSmart(context = context, isDark = isDark, forceSwitchAccount = forceSwitchAccount)
+    }
 
     fun signInWithFamilyAccount(context: Context, hint: FamilySharedAccountHint, isDark: Boolean = false) {
         sessionManager.signInWithFamilyAccount(context = context, hint = hint, isDark = isDark)

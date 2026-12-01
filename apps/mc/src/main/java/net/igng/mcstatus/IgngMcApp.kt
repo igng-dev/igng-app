@@ -119,7 +119,7 @@ fun IgngMcApp(
         val snackbarHostState = remember { SnackbarHostState() }
 
         LaunchedEffect(Unit) {
-            container.syncFamilyAccountsAndAutoSignIn()
+            container.syncFamilyAccountsAndAutoSignIn(forceRetry = false)
         }
         // Silent cold-start update check (24h cooldown, skips family-sync-only pushes)
         LaunchedEffect(Unit) {
@@ -129,7 +129,7 @@ fun IgngMcApp(
         DisposableEffect(lifecycleOwner) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
-                    container.syncFamilyAccountsAndAutoSignIn()
+                    container.syncFamilyAccountsAndAutoSignIn(forceRetry = true)
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
@@ -140,6 +140,14 @@ fun IgngMcApp(
         var promptedLegacyUserId by remember { mutableStateOf<Int?>(null) }
 
         fun startOAuth(forceLogin: Boolean) {
+            container.signInSmart(
+                context = context,
+                isDark = colors.isDark,
+                forceSwitchAccount = forceLogin,
+            )
+        }
+
+        fun startBrowserOAuth(forceLogin: Boolean = false) {
             container.sessionManager.launchLogin(
                 context = context,
                 isDark = colors.isDark,
@@ -425,6 +433,7 @@ fun IgngMcApp(
                             bottomPadding = topLevelBottomBarPadding,
                             onSignIn = { startOAuth(forceLogin = false) },
                             onSyncFamilyAccount = ::syncWithFamilyAccount,
+                            onRefreshFamilySync = { container.syncFamilyAccountsAndAutoSignIn(forceRetry = true) },
                             onOpenPassport = { id -> navController.navigate(AppRoute.PlayerPassport(id)) },
                             onNavigate = { target ->
                                 when (target) {
@@ -702,7 +711,7 @@ fun IgngMcApp(
                 activeAccount = activeAccount,
                 familyAccounts = familyAccounts,
                 onDismissSessionReauth = { sessionExpiredPrompt = false },
-                onSignInWithBrowser = { startOAuth(forceLogin = false) },
+                onSignInWithBrowser = { startBrowserOAuth(forceLogin = false) },
                 onSyncWithFamilyAccount = ::syncWithFamilyAccount,
             )
         }

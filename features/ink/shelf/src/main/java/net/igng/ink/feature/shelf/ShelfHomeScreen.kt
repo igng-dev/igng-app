@@ -271,6 +271,7 @@ fun ShelfHomeScreen(
                     isRefreshing = libraryState.isUserRefreshing,
                     isRevalidating = libraryState.isRevalidating,
                     onRefresh = {
+                        container.syncFamilyAccountsAndAutoSignIn(forceRetry = true)
                         if (isAuthenticated) libraryHandle.refresh()
                     },
                     modifier = Modifier.fillMaxSize(),

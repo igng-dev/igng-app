@@ -1,0 +1,34 @@
+{
+  "apps": [
+    {
+      "package_name": "net.igng.bbs",
+      "display_name": "IGNG BBS",
+      "client_id": "igng_bbs_android",
+      "redirect_uri": "igngbbs://auth/callback",
+      "release_cert_sha256": "8ca1e1a703a4053a06d13078d8d50a04eb92751a1382f53407be29a541af1b2e",
+      "release_cert_sha256s": [
+        "8ca1e1a703a4053a06d13078d8d50a04eb92751a1382f53407be29a541af1b2e"
+      ]
+    },
+    {
+      "package_name": "net.igng.mcstatus",
+      "display_name": "IGNG MC",
+      "client_id": "igng_mc_android",
+      "redirect_uri": "igngmc://auth/callback",
+      "release_cert_sha256": "0d9cd0525ab75baca783d212d1b347fdeb171866ac9c06fc72c1bef2134f2886",
+      "release_cert_sha256s": [
+        "0d9cd0525ab75baca783d212d1b347fdeb171866ac9c06fc72c1bef2134f2886"
+      ]
+    },
+    {
+      "package_name": "net.igng.ink",
+      "display_name": "IGNG Ink",
+      "client_id": "igng_ink_android",
+      "redirect_uri": "igngink://auth/callback",
+      "release_cert_sha256": "26b8ce2be92963ed612f6c16f85cb97d89aaad8062829c9fd67a6f36393f39f5",
+      "release_cert_sha256s": [
+        "26b8ce2be92963ed612f6c16f85cb97d89aaad8062829c9fd67a6f36393f39f5"
+      ]
+    }
+  ]
+}
