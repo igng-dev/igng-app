@@ -180,10 +180,7 @@ class AuthRepository(
 
     companion object {
         const val CLIENT_ID = "igng_mc_android"
-        const val REDIRECT_URI = "igngmc://auth/callback"
-        const val CALLBACK_SCHEME = "igngmc"
-        const val CALLBACK_HOST = "auth"
-        const val CALLBACK_PATH = "/callback"
+        const val REDIRECT_URI = "https://igng.net/oauth/android/mc"
 
         val VAULT_CONFIG = VaultStorageConfig(
             prefsName = "igng_mc_auth",

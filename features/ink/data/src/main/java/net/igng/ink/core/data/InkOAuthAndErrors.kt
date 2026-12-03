@@ -56,9 +56,6 @@ class InkOAuthManager(
         fun oauthConfig(endpoints: InkSiteEndpoints, appVersion: String) = OAuthClientConfig(
             clientId = InkSiteEndpoints.CLIENT_ID,
             redirectUri = InkSiteEndpoints.OAUTH_REDIRECT_URI,
-            callbackScheme = "igngink",
-            callbackHost = "auth",
-            callbackPath = "/callback",
             scopes = null,
             deviceName = "IGNG Ink Android",
             endpoints = endpoints,

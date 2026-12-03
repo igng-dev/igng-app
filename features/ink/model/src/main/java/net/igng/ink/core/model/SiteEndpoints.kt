@@ -56,7 +56,7 @@ data class InkSiteEndpoints(
         const val DEFAULT_INK_WEB_BASE_URL = "https://ink.igngbbs.net"
         const val DEFAULT_BBS_DASH_BASE_URL = "https://dash.igngbbs.net"
         const val CLIENT_ID = "igng_ink_android"
-        const val OAUTH_REDIRECT_URI = "igngink://auth/callback"
+        const val OAUTH_REDIRECT_URI = "https://igng.net/oauth/android/ink"
         private val LEGACY_INK_MEDIA_RE = Regex("^/api/ink/works/(\\d+)/media/([a-zA-Z0-9_-]+)$")
         private val RAW_HEX_RE = Regex("^[a-fA-F0-9]{32}$")
     }

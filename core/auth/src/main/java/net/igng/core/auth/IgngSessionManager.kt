@@ -1009,13 +1009,19 @@ class IgngSessionManager(
         hint: FamilySharedAccountHint,
         adoptedSnapshot: FamilyAuthStateSnapshot?,
     ): NativeHandoffOutcome {
+        // The verified sibling IPC exchanges its code directly. Continue to
+        // use the compiled family audience understood by installed siblings.
+        val familyRedirectUri = IgngFamilyApps.loadSpecs(appContext)[appContext.packageName]
+            ?.takeIf { it.clientId == oauthConfig.clientId }
+            ?.redirectUri?.takeIf { it.isNotBlank() }
+            ?: return NativeHandoffOutcome.Unavailable("target_registry_unavailable")
         val session = requestSession()
         val pkce = PkceGenerator.generate()
         val detailed = IgngFamilyAccountDiscovery.requestSiblingHandoffDetailed(
             context = appContext,
             sourcePackage = hint.sourcePackage,
             targetClientId = oauthConfig.clientId,
-            redirectUri = oauthConfig.redirectUri,
+            redirectUri = familyRedirectUri,
             codeChallenge = pkce.challenge,
             expectedUserId = targetUserId,
         )
@@ -1026,6 +1032,7 @@ class IgngSessionManager(
             val baseAccount = oauthClient.exchangeAuthorizationCode(
                 code = grant.code,
                 codeVerifier = pkce.verifier,
+                redirectUri = familyRedirectUri,
             )
             if (baseAccount.userId != targetUserId) {
                 return NativeHandoffOutcome.ExchangeFailed("跨应用授权账户不一致")
