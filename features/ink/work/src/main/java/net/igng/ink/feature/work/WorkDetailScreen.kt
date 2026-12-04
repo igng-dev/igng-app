@@ -29,18 +29,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.outlined.Article
-import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.CollectionsBookmark
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.CollectionsBookmark
 import androidx.compose.material.icons.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -91,6 +92,8 @@ import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
 import net.igng.ink.core.data.InkCacheTags
 import net.igng.ink.core.data.InkDiskCodecs
+import net.igng.ink.core.model.InkBookmarkDto
+import net.igng.ink.core.model.InkBookmarksResponseDto
 import net.igng.ink.core.model.InkCommentItemDto
 import net.igng.ink.core.model.InkCommentsResponseDto
 import net.igng.ink.core.model.InkCreateReportRequest
@@ -106,6 +109,7 @@ fun WorkDetailScreen(
     workId: Int,
     onBack: () -> Unit,
     onOpenReader: (workId: Int, nodeId: String?, explicitNode: Boolean) -> Unit,
+    onOpenBookmark: (workId: Int, bookmark: InkBookmarkDto) -> Unit = { wid, bm -> onOpenReader(wid, bm.nodeId, true) },
     onOpenAuthor: (Int) -> Unit,
     onOpenTag: (type: String, tag: String) -> Unit,
     onOpenEssays: (Int) -> Unit,
@@ -144,6 +148,27 @@ fun WorkDetailScreen(
     var favoriteOverride by remember(workId) { mutableStateOf<Boolean?>(null) }
     var favoriteBusy by remember { mutableStateOf(false) }
     var synopsisExpanded by remember { mutableStateOf(false) }
+
+    LaunchedEffect(work?.favorite) {
+        favoriteOverride = null
+    }
+
+    val (cloudBookmarksState, cloudBookmarksHandle) = rememberConditionalSwrResource<InkBookmarksResponseDto>(
+        cache = container.swrCache,
+        cacheKey = InkCacheKeys.bookmarks(workId),
+        scope = IgngCacheScope.USER_ONLY,
+        policy = InkCachePolicies.Bookmarks,
+        tags = setOf(InkCacheTags.BOOKMARKS, InkCacheTags.work(workId)),
+        diskCodec = InkDiskCodecs.bookmarks(workId),
+        enabled = authed,
+        slotKey = "ink_work_detail_bookmarks_$workId",
+    ) { etag ->
+        container.libraryRepository.listBookmarksConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
+    }
+    val guestBookmarks by container.settingsRepository
+        .localBookmarksFlow(scopeKey = "guest", workId = workId)
+        .collectAsState(initial = emptyList())
+    val bookmarks = if (authed) cloudBookmarksState.data?.bookmarks.orEmpty() else guestBookmarks
 
     // Non-blocking SWR-backed secondary previews shared with WorkEssaysListScreen & InkDiscussionSheet
     val (essaysState, essaysHandle) = rememberConditionalSwrResource<InkEssaysResponseDto>(
@@ -292,6 +317,7 @@ fun WorkDetailScreen(
                             workHandle.refresh()
                             essaysHandle.silentRefresh()
                             reviewsHandle.silentRefresh()
+                            if (authed) cloudBookmarksHandle.silentRefresh()
                         }
                     },
                     modifier = Modifier.weight(1f),
@@ -518,9 +544,33 @@ fun WorkDetailScreen(
         InkTocSheet(
             work = work,
             currentNodeId = if (hasStartedReading) resumeEpisodeId else null,
+            bookmarks = bookmarks,
+            showBookmarksTab = true,
             onSelectChapter = { node ->
                 showTocSheet = false
                 onOpenReader(work.id, node.id, true)
+            },
+            onSelectBookmark = { bm ->
+                val review = work.reviews[bm.nodeId]
+                if (review?.level == "BANNED") {
+                    onShowMessage("该章节当前禁止查看")
+                } else {
+                    showTocSheet = false
+                    onOpenBookmark(work.id, bm)
+                }
+            },
+            onDeleteBookmark = { bm ->
+                scope.launch {
+                    if (authed && !bm.localOnly) {
+                        when (val res = container.libraryRepository.deleteBookmark(work.id, bm.id)) {
+                            is ApiResult.Success -> onShowMessage("已删除书签")
+                            is ApiResult.Failure -> onShowMessage(res.error.message)
+                        }
+                    } else {
+                        container.settingsRepository.removeLocalBookmark("guest", work.id, bm.id)
+                        onShowMessage("已删除书签")
+                    }
+                }
             },
             onOpenVolumeDiscussion = { vol ->
                 showTocSheet = false
@@ -1073,7 +1123,7 @@ private fun WorkDetailBottomBar(
         ) {
             IgngButton(
                 text = if (isFavorited) "已在书架" else "加入书架",
-                icon = if (isFavorited) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
+                icon = if (isFavorited) Icons.Rounded.CollectionsBookmark else Icons.Outlined.CollectionsBookmark,
                 style = IgngButtonStyle.Secondary,
                 loading = favoriteBusy,
                 onClick = onToggleShelf,

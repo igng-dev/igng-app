@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBodyBlockDto
+import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkReaderFontId
 import net.igng.ink.core.model.InkReaderThemeId
@@ -447,6 +448,92 @@ internal fun extractValidProgressFromSlice(
         }
     }
     return null to 0.0
+}
+
+@Immutable
+internal data class ReaderJumpAnchor(
+    val nodeId: String,
+    val blockId: String? = null,
+    val charOffset: Int = 0,
+    val pageId: String? = null,
+    val pageIndex: Int? = null,
+    val nonce: Int = 0,
+)
+
+@Immutable
+internal data class CurrentBookmarkSnapshot(
+    val nodeId: String,
+    val blockId: String? = null,
+    val charOffset: Int = 0,
+    val pageId: String? = null,
+    val pageIndex: Int? = null,
+    val progressRatio: Double = 0.0,
+    val excerpt: String = "",
+)
+
+internal fun extractBlockExcerpt(block: InkBodyBlockDto?, charOffset: Int = 0, maxChars: Int = 54): String {
+    if (block == null) return ""
+    if (block.type == "image") {
+        val label = (block.caption?.takeIf { it.isNotBlank() } ?: block.alt?.takeIf { it.isNotBlank() })?.trim()
+        return if (label != null) "[插图] ${label.take(maxChars)}" else "[插图]"
+    }
+    val plain = block.plainText().trim().replace(Regex("\\s+"), " ")
+    if (plain.isEmpty()) return ""
+    val safeStart = charOffset.coerceIn(0, (plain.length - 1).coerceAtLeast(0))
+    val sliced = plain.substring(safeStart).trim()
+    return (sliced.ifEmpty { plain }).take(maxChars)
+}
+
+internal fun extractPageExcerpt(slice: NovelPageSlice?, maxChars: Int = 54): String {
+    if (slice == null) return ""
+    for (item in slice.items) {
+        when (item) {
+            is NovelPageItem.TextChunk -> {
+                val snippet = extractBlockExcerpt(item.block, item.blockPlainStart, maxChars)
+                if (snippet.isNotBlank()) return snippet
+            }
+            is NovelPageItem.ImageBlock -> {
+                val snippet = extractBlockExcerpt(item.block, 0, maxChars)
+                if (snippet.isNotBlank()) return snippet
+            }
+            NovelPageItem.DividerBlock -> Unit
+        }
+    }
+    return ""
+}
+
+/**
+ * Matches chapter bookmarks that fall inside the given paginated [NovelPageSlice].
+ * For multi-page paragraphs, non-terminal slices use half-open `[start, end)` intervals
+ * so a bookmark sitting on a page boundary never matches two consecutive pages at once.
+ */
+internal fun findBookmarksOnNovelPage(
+    slice: NovelPageSlice?,
+    chapterBookmarks: List<InkBookmarkDto>,
+): List<InkBookmarkDto> {
+    if (slice == null || chapterBookmarks.isEmpty()) return emptyList()
+    return chapterBookmarks.filter { bm ->
+        val bid = bm.blockId?.takeIf { it.isNotBlank() }
+        if (bid == null) {
+            slice.showChapterHeader
+        } else {
+            slice.items.any { item ->
+                when (item) {
+                    is NovelPageItem.TextChunk -> {
+                        if (item.block.id != bid) {
+                            false
+                        } else if (item.isLastSliceOfBlock || item.blockPlainStart >= item.blockPlainEnd) {
+                            bm.charOffset in item.blockPlainStart..item.blockPlainEnd
+                        } else {
+                            bm.charOffset in item.blockPlainStart until item.blockPlainEnd
+                        }
+                    }
+                    is NovelPageItem.ImageBlock -> item.block.id == bid
+                    NovelPageItem.DividerBlock -> false
+                }
+            }
+        }
+    }
 }
 
 internal fun resolveReaderFontFamily(fontId: InkReaderFontId): FontFamily = when (fontId) {

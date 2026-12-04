@@ -17,7 +17,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,13 +47,21 @@ import net.igng.core.designsystem.IgngBadgeTone
 import net.igng.core.designsystem.IgngDetailSheet
 import net.igng.core.designsystem.IgngEmptyTile
 import net.igng.core.designsystem.IgngHairlineDivider
+import net.igng.core.designsystem.IgngSegmentedTabs
 import net.igng.core.designsystem.IgngTagChip
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTone
+import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkChapterProgressDto
 import net.igng.ink.core.model.InkDirectoryNodeDto
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkWorkDetailDto
+import kotlin.math.roundToInt
+
+private enum class TocDrawerTab {
+    TOC,
+    BOOKMARKS,
+}
 
 private enum class TocCategoryFilter(val label: String) {
     ALL("全部"),
@@ -80,12 +91,17 @@ private sealed interface TocListItem {
 fun InkTocSheet(
     work: InkWorkDetailDto,
     currentNodeId: String? = null,
+    bookmarks: List<InkBookmarkDto> = emptyList(),
+    showBookmarksTab: Boolean = bookmarks.isNotEmpty(),
     onSelectChapter: (InkDirectoryNodeDto) -> Unit,
+    onSelectBookmark: ((InkBookmarkDto) -> Unit)? = null,
+    onDeleteBookmark: ((InkBookmarkDto) -> Unit)? = null,
     onOpenVolumeDiscussion: ((InkDirectoryNodeDto) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val colors = IgngTheme.colors
     val unitLabel = InkFormatters.episodeUnitLabel(work.type, work.metadata.galleryFormat)
+    var activeTab by remember { mutableStateOf(TocDrawerTab.TOC) }
     var descending by remember { mutableStateOf(false) }
     var filter by remember { mutableStateOf(TocCategoryFilter.ALL) }
     val collapsedVolumes = remember { mutableStateMapOf<String, Boolean>() }
@@ -158,10 +174,63 @@ fun InkTocSheet(
 
     IgngDetailSheet(
         onDismiss = onDismiss,
-        title = "目录 · 共 $totalReadableCount $unitLabel",
+        title = if (activeTab == TocDrawerTab.BOOKMARKS) {
+            "书签 · 共 ${bookmarks.size} 条"
+        } else {
+            "目录 · 共 $totalReadableCount $unitLabel"
+        },
         subtitle = "${InkFormatters.completionLabel(work.metadata.completion, work.type)} · ${work.title}",
         scrollable = false,
     ) {
+        if (showBookmarksTab) {
+            IgngSegmentedTabs(
+                items = TocDrawerTab.entries,
+                selected = activeTab,
+                labelOf = { tab ->
+                    when (tab) {
+                        TocDrawerTab.TOC -> "目录"
+                        TocDrawerTab.BOOKMARKS -> if (bookmarks.isNotEmpty()) "书签 (${bookmarks.size})" else "书签"
+                    }
+                },
+                onSelect = { activeTab = it },
+            )
+            Spacer(Modifier.height(10.dp))
+        }
+
+        if (activeTab == TocDrawerTab.BOOKMARKS) {
+            IgngHairlineDivider()
+            if (bookmarks.isEmpty()) {
+                Box(Modifier.padding(vertical = 20.dp)) {
+                    IgngEmptyTile(
+                        title = "暂无书签",
+                        subtitle = "阅读时点击右上角书签图标即可标记当前阅读位置。",
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 180.dp, max = 460.dp),
+                ) {
+                    items(
+                        items = bookmarks,
+                        key = { bm -> "bm_${bm.id}" },
+                    ) { bm ->
+                        val node = nodeById[bm.nodeId]
+                        val review = work.reviews[bm.nodeId]
+                        BookmarkTocRow(
+                            bookmark = bm,
+                            fallbackTitle = node?.let { InkFormatters.displayNodeTitle(it) } ?: "未知章节",
+                            isCurrentChapter = bm.nodeId == currentNodeId,
+                            isBanned = review?.level == "BANNED",
+                            onClick = { onSelectBookmark?.invoke(bm) },
+                            onDelete = onDeleteBookmark?.let { cb -> { cb(bm) } },
+                        )
+                        IgngHairlineDivider()
+                    }
+                }
+            }
+        } else {
         // Filter + Asc/Desc toolbar
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -261,6 +330,96 @@ fun InkTocSheet(
                         }
                     }
                 }
+            }
+        }
+        }
+    }
+}
+
+@Composable
+private fun BookmarkTocRow(
+    bookmark: InkBookmarkDto,
+    fallbackTitle: String,
+    isCurrentChapter: Boolean,
+    isBanned: Boolean,
+    onClick: () -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    val colors = IgngTheme.colors
+    val title = bookmark.chapterTitle.ifBlank { fallbackTitle }
+    val progressLabel = when {
+        bookmark.pageIndex != null -> "第 ${bookmark.pageIndex + 1} 页"
+        else -> "${(bookmark.progressRatio.coerceIn(0.0, 1.0) * 100.0).roundToInt()}%"
+    }
+    val timeLabel = InkFormatters.relativeTime(bookmark.createdAt)
+    val metaLine = buildList {
+        add(progressLabel)
+        if (timeLabel.isNotBlank()) add(timeLabel)
+        if (bookmark.localOnly) add("本机")
+    }.joinToString(" · ")
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (isCurrentChapter) colors.accentSoft.copy(alpha = 0.55f) else colors.tile.copy(alpha = 0f))
+            .clickable(enabled = !isBanned, onClick = onClick)
+            .padding(start = 8.dp, end = 4.dp, top = 11.dp, bottom = 11.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            imageVector = if (isBanned) Icons.Rounded.Block else Icons.Outlined.BookmarkBorder,
+            contentDescription = null,
+            tint = when {
+                isBanned -> colors.danger
+                isCurrentChapter -> colors.accent
+                else -> colors.textMuted
+            },
+            modifier = Modifier
+                .padding(top = 2.dp)
+                .size(16.dp),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = title,
+                style = IgngTheme.type.bodyMedium.copy(
+                    fontWeight = if (isCurrentChapter) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = if (isBanned) colors.textMuted else colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (bookmark.excerpt.isNotBlank()) {
+                Text(
+                    text = bookmark.excerpt,
+                    style = IgngTheme.type.caption,
+                    color = colors.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = if (isBanned) "$metaLine · 该章节当前禁止查看" else metaLine,
+                style = IgngTheme.type.meta,
+                color = if (isBanned) colors.danger else colors.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (onDelete != null) {
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteOutline,
+                    contentDescription = "删除书签",
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(18.dp),
+                )
             }
         }
     }

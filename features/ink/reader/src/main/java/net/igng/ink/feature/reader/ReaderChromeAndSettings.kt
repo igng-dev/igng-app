@@ -175,12 +175,13 @@ internal fun ReaderTopChrome(
     safeInsets: ReaderSafeInsets,
     workTitle: String,
     chapterTitle: String,
-    isFavorited: Boolean,
+    isBookmarked: Boolean,
+    bookmarkBusy: Boolean = false,
     isNight: Boolean,
     isGallery: Boolean = false,
     chapterCommentCount: Int = 0,
     onBack: () -> Unit,
-    onToggleFavorite: () -> Unit,
+    onToggleBookmark: () -> Unit,
     onOpenChapterComments: () -> Unit = {},
     onOpenWorkDetail: () -> Unit,
     onOpenEssays: () -> Unit,
@@ -251,11 +252,15 @@ internal fun ReaderTopChrome(
                         modifier = Modifier.size(20.dp),
                     )
                 }
-                IconButton(onClick = onToggleFavorite, modifier = Modifier.size(40.dp)) {
+                IconButton(
+                    onClick = onToggleBookmark,
+                    enabled = !bookmarkBusy,
+                    modifier = Modifier.size(40.dp),
+                ) {
                     Icon(
-                        imageVector = if (isFavorited) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
-                        contentDescription = if (isFavorited) "移出书架" else "加入书架",
-                        tint = if (isFavorited) accent else ink,
+                        imageVector = if (isBookmarked) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
+                        contentDescription = if (isBookmarked) "取消当前位置书签" else "添加当前位置书签",
+                        tint = if (isBookmarked) accent else ink,
                     )
                 }
                 Box {

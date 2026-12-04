@@ -4,6 +4,7 @@ import net.igng.core.model.CoreFamilyAppsResponseDto
 import net.igng.core.model.CoreFamilyHandoffResponse
 import net.igng.core.network.IgngJson
 import net.igng.ink.core.model.InkAuthorPageDto
+import net.igng.ink.core.model.InkBookmarksResponseDto
 import net.igng.ink.core.model.InkBootstrapDto
 import net.igng.ink.core.model.InkCommentsResponseDto
 import net.igng.ink.core.model.InkEssaysResponseDto
@@ -151,6 +152,14 @@ class DtoDeserializationTest {
         val mod = json.decodeFromString(InkMyModerationDto.serializer(), loadFixture("moderation_appeals.json"))
         assertEquals(1, mod.comments.size)
         assertTrue(mod.comments[0].canAppeal)
+
+        val bookmarks = json.decodeFromString(InkBookmarksResponseDto.serializer(), loadFixture("bookmarks.json"))
+        assertEquals(2, bookmarks.bookmarks.size)
+        assertEquals(9001L, bookmarks.bookmarks[0].id)
+        assertEquals("blk_002", bookmarks.bookmarks[0].blockId)
+        assertEquals(18, bookmarks.bookmarks[0].charOffset)
+        assertEquals("page_005", bookmarks.bookmarks[1].pageId)
+        assertEquals(4, bookmarks.bookmarks[1].pageIndex)
     }
 
     @Test

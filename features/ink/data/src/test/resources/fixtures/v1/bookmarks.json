@@ -1,0 +1,32 @@
+{
+  "bookmarks": [
+    {
+      "id": 9001,
+      "work_id": 101,
+      "node_id": "node_ch_001",
+      "block_id": "blk_002",
+      "char_offset": 18,
+      "page_id": null,
+      "page_index": null,
+      "progress_ratio": 0.42,
+      "chapter_title": "第一章 星桥启航",
+      "excerpt": "晨雾漫过河岸的石阶，远处的钟楼敲响第三下。",
+      "created_at": "2026-12-04T15:00:00Z",
+      "updated_at": "2026-12-04T15:00:00Z"
+    },
+    {
+      "id": 9002,
+      "work_id": 102,
+      "node_id": "node_ep_003",
+      "block_id": null,
+      "char_offset": 0,
+      "page_id": "page_005",
+      "page_index": 4,
+      "progress_ratio": 0.25,
+      "chapter_title": "第3话 雨夜车站",
+      "excerpt": "第 5 / 20 页",
+      "created_at": "2026-12-04T15:10:00Z",
+      "updated_at": "2026-12-04T15:10:00Z"
+    }
+  ]
+}

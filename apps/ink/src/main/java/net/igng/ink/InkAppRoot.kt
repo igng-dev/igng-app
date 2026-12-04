@@ -434,6 +434,28 @@ fun InkAppRoot(
                                     )
                                 }
                             },
+                            onOpenBookmark = { workId, bm ->
+                                val targetRoute = InkRoute.Reader(
+                                    workId = workId,
+                                    nodeId = bm.nodeId,
+                                    explicitNode = true,
+                                    targetBlockId = bm.blockId,
+                                    targetCharOffset = bm.charOffset,
+                                    targetPageId = bm.pageId,
+                                    targetPageIndex = bm.pageIndex,
+                                )
+                                val prevEntry = navController.previousBackStackEntry
+                                val prevReader = prevEntry
+                                    ?.takeIf { it.destination.hasRoute<InkRoute.Reader>() }
+                                    ?.let { runCatching { it.toRoute<InkRoute.Reader>() }.getOrNull() }
+                                if (prevReader != null && prevReader.workId == workId) {
+                                    navController.navigate(targetRoute) {
+                                        popUpTo(prevReader) { inclusive = true }
+                                    }
+                                } else {
+                                    navController.navigate(targetRoute)
+                                }
+                            },
                             onOpenAuthor = { authorId -> navController.navigate(InkRoute.Author(authorId)) },
                             onOpenTag = { type, tag ->
                                 val target = if (type == "GALLERY") InkRoute.Comics(initialTag = tag) else InkRoute.Novels(initialTag = tag)
@@ -454,6 +476,10 @@ fun InkAppRoot(
                             workId = route.workId,
                             initialNodeId = route.nodeId,
                             explicitNode = route.explicitNode,
+                            initialTargetBlockId = route.targetBlockId,
+                            initialTargetCharOffset = route.targetCharOffset,
+                            initialTargetPageId = route.targetPageId,
+                            initialTargetPageIndex = route.targetPageIndex,
                             onBack = { navController.popBackStack() },
                             onOpenWorkDetail = { workId -> navController.navigate(InkRoute.WorkDetail(workId)) },
                             onOpenEssays = { workId -> navController.navigate(InkRoute.Essays(workId)) },

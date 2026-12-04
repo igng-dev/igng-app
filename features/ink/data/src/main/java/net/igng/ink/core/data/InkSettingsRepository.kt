@@ -15,8 +15,10 @@ import kotlinx.serialization.builtins.SetSerializer
 import kotlinx.serialization.builtins.serializer
 import net.igng.core.network.IgngJson
 import net.igng.ink.core.model.InkAppPreferences
+import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkLocalReadRecord
 import java.io.File
+import java.time.Instant
 
 private val Context.inkPrefsDataStore: DataStore<Preferences> by preferencesDataStore(name = "igng_ink_preferences")
 
@@ -91,6 +93,7 @@ class InkSettingsRepository(
     private val keyLocalHistory = stringPreferencesKey("local_read_history_v1")
     private val keySpoilerWorks = stringPreferencesKey("spoiler_works_v1")
     private val keyLimitedConfirmed = stringPreferencesKey("limited_confirmed_v1")
+    private val keyLocalBookmarks = stringPreferencesKey("local_bookmarks_v1")
 
     private fun historyKey(userId: Long?): Preferences.Key<String> =
         if (userId != null && userId > 0L) {
@@ -235,6 +238,62 @@ class InkSettingsRepository(
     suspend fun snapshotLocalReadHistory(userId: Long? = null): List<InkLocalReadRecord> =
         localReadHistoryFlow(userId).first()
 
+    fun localBookmarksFlow(scopeKey: String, workId: Int): Flow<List<InkBookmarkDto>> =
+        context.inkPrefsDataStore.data.map { store ->
+            val map = decodeBookmarkMap(store[keyLocalBookmarks])
+            map["$scopeKey:$workId"].orEmpty()
+        }
+
+    suspend fun saveLocalBookmark(scopeKey: String, bookmark: InkBookmarkDto): InkBookmarkDto {
+        val nowIso = Instant.now().toString()
+        var saved = bookmark
+        context.inkPrefsDataStore.edit { store ->
+            val map = decodeBookmarkMap(store[keyLocalBookmarks]).toMutableMap()
+            val bucketKey = "$scopeKey:${bookmark.workId}"
+            val current = map[bucketKey].orEmpty()
+            val existing = current.firstOrNull {
+                it.nodeId == bookmark.nodeId &&
+                    it.blockId == bookmark.blockId &&
+                    it.charOffset == bookmark.charOffset &&
+                    it.pageId == bookmark.pageId
+            }
+            val nextItem = if (existing != null) {
+                existing.copy(
+                    pageIndex = bookmark.pageIndex,
+                    progressRatio = bookmark.progressRatio,
+                    chapterTitle = bookmark.chapterTitle.ifBlank { existing.chapterTitle },
+                    excerpt = bookmark.excerpt.ifBlank { existing.excerpt },
+                    updatedAt = nowIso,
+                    localOnly = true,
+                )
+            } else {
+                val localId = if (bookmark.id != 0L) bookmark.id else -System.currentTimeMillis()
+                bookmark.copy(
+                    id = localId,
+                    createdAt = bookmark.createdAt ?: nowIso,
+                    updatedAt = nowIso,
+                    localOnly = true,
+                )
+            }
+            saved = nextItem
+            val nextList = (listOf(nextItem) + current.filterNot { it.id == nextItem.id }).take(200)
+            map[bucketKey] = nextList
+            store[keyLocalBookmarks] = encodeBookmarkMap(map)
+        }
+        return saved
+    }
+
+    suspend fun removeLocalBookmark(scopeKey: String, workId: Int, bookmarkId: Long) {
+        context.inkPrefsDataStore.edit { store ->
+            val map = decodeBookmarkMap(store[keyLocalBookmarks]).toMutableMap()
+            val bucketKey = "$scopeKey:$workId"
+            val current = map[bucketKey].orEmpty()
+            val nextList = current.filterNot { it.id == bookmarkId }
+            if (nextList.isEmpty()) map.remove(bucketKey) else map[bucketKey] = nextList
+            store[keyLocalBookmarks] = encodeBookmarkMap(map)
+        }
+    }
+
     fun cacheSizeBytes(): Long {
         val dir = File(context.cacheDir, "igngink_chapter_cache")
         return if (dir.isDirectory) dir.walkTopDown().filter { it.isFile }.sumOf { it.length() } else 0L
@@ -250,4 +309,20 @@ class InkSettingsRepository(
 
     private fun decodeStringSet(raw: String?): Set<String> =
         raw?.let { runCatching { json.decodeFromString(SetSerializer(String.serializer()), it) }.getOrNull() }.orEmpty()
+
+    private fun decodeBookmarkMap(raw: String?): Map<String, List<InkBookmarkDto>> =
+        raw?.let {
+            runCatching {
+                json.decodeFromString(
+                    MapSerializer(String.serializer(), ListSerializer(InkBookmarkDto.serializer())),
+                    it,
+                )
+            }.getOrNull()
+        }.orEmpty()
+
+    private fun encodeBookmarkMap(map: Map<String, List<InkBookmarkDto>>): String =
+        json.encodeToString(
+            MapSerializer(String.serializer(), ListSerializer(InkBookmarkDto.serializer())),
+            map,
+        )
 }

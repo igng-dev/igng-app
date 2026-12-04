@@ -865,6 +865,50 @@ data class InkMyModerationDto(
 )
 
 // -----------------------------------------------------------------------------
+// Reader Bookmarks (Cloud-synced + Guest local fallback)
+// -----------------------------------------------------------------------------
+
+@Serializable
+data class InkBookmarkDto(
+    val id: Long = 0L,
+    @SerialName("work_id") val workId: Int = 0,
+    @SerialName("node_id") val nodeId: String = "",
+    @SerialName("block_id") val blockId: String? = null,
+    @SerialName("char_offset") val charOffset: Int = 0,
+    @SerialName("page_id") val pageId: String? = null,
+    @SerialName("page_index") val pageIndex: Int? = null,
+    @SerialName("progress_ratio") val progressRatio: Double = 0.0,
+    @SerialName("chapter_title") val chapterTitle: String = "",
+    val excerpt: String = "",
+    @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+    val localOnly: Boolean = false,
+)
+
+@Serializable
+data class InkBookmarksResponseDto(
+    val bookmarks: List<InkBookmarkDto> = emptyList(),
+)
+
+@Serializable
+data class InkCreateBookmarkRequest(
+    @SerialName("node_id") val nodeId: String,
+    @SerialName("block_id") val blockId: String? = null,
+    @SerialName("char_offset") val charOffset: Int = 0,
+    @SerialName("page_id") val pageId: String? = null,
+    @SerialName("page_index") val pageIndex: Int? = null,
+    @SerialName("progress_ratio") val progressRatio: Double = 0.0,
+    @SerialName("chapter_title") val chapterTitle: String = "",
+    val excerpt: String = "",
+)
+
+@Serializable
+data class InkCreateBookmarkResponseDto(
+    val bookmark: InkBookmarkDto = InkBookmarkDto(),
+    val created: Boolean = true,
+)
+
+// -----------------------------------------------------------------------------
 // Request DTOs
 // -----------------------------------------------------------------------------
 

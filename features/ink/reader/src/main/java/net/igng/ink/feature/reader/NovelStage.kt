@@ -85,6 +85,7 @@ import net.igng.core.designsystem.copyTextToClipboard
 import net.igng.core.designsystem.rememberIgngHaptics
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBodyBlockDto
+import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNovelFlipMode
@@ -162,6 +163,8 @@ internal fun NovelStage(
     initialStartFromEnd: Boolean,
     pendingRestore: PendingChapterRestore?,
     savedAnchor: InChapterMemoryAnchor?,
+    jumpAnchor: ReaderJumpAnchor? = null,
+    chapterBookmarks: List<InkBookmarkDto> = emptyList(),
     chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
     frozenImageRegistry: ReaderFrozenImageRegistry,
@@ -177,6 +180,7 @@ internal fun NovelStage(
     onAppendNextScrollChapter: () -> Unit,
     onActiveScrollChapterChanged: (InkNodeDetailDto) -> Unit,
     onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
     onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
@@ -185,6 +189,7 @@ internal fun NovelStage(
     onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
     onVisibleProgress: (chapterNodeId: String, blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit = { _, _ -> },
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -210,6 +215,8 @@ internal fun NovelStage(
             totalChapters = totalChapters,
             pendingRestore = pendingRestore,
             savedAnchor = savedAnchor,
+            jumpAnchor = jumpAnchor,
+            chapterBookmarks = chapterBookmarks,
             chromeVisible = chromeVisible,
             safeInsets = safeInsets,
             frozenImageRegistry = frozenImageRegistry,
@@ -227,6 +234,7 @@ internal fun NovelStage(
             onAppendNextScrollChapter = onAppendNextScrollChapter,
             onActiveScrollChapterChanged = onActiveScrollChapterChanged,
             onConsumeRestore = onConsumeRestore,
+            onConsumeJumpAnchor = onConsumeJumpAnchor,
             onSaveMemoryAnchor = onSaveMemoryAnchor,
             onOpenWorkDetail = onOpenWorkDetail,
             onOpenChapterComments = onOpenChapterComments,
@@ -235,6 +243,7 @@ internal fun NovelStage(
             onReportBlock = onReportBlock,
             onOpenImageLightbox = onOpenImageLightbox,
             onVisibleProgress = onVisibleProgress,
+            onCurrentBookmarkState = onCurrentBookmarkState,
             onShowMessage = onShowMessage,
             modifier = modifier,
         )
@@ -255,6 +264,8 @@ internal fun NovelStage(
             initialStartFromEnd = initialStartFromEnd,
             pendingRestore = pendingRestore,
             savedAnchor = savedAnchor,
+            jumpAnchor = jumpAnchor,
+            chapterBookmarks = chapterBookmarks,
             chromeVisible = chromeVisible,
             safeInsets = safeInsets,
             frozenImageRegistry = frozenImageRegistry,
@@ -274,6 +285,7 @@ internal fun NovelStage(
             onPrevChapter = onPrevChapter,
             onNextChapter = onNextChapter,
             onConsumeRestore = onConsumeRestore,
+            onConsumeJumpAnchor = onConsumeJumpAnchor,
             onSaveMemoryAnchor = onSaveMemoryAnchor,
             onOpenWorkDetail = onOpenWorkDetail,
             onOpenChapterComments = onOpenChapterComments,
@@ -282,6 +294,7 @@ internal fun NovelStage(
             onReportBlock = onReportBlock,
             onOpenImageLightbox = onOpenImageLightbox,
             onVisibleProgress = onVisibleProgress,
+            onCurrentBookmarkState = onCurrentBookmarkState,
             onShowMessage = onShowMessage,
             modifier = modifier,
         )
@@ -299,6 +312,8 @@ private fun NovelScrollStage(
     totalChapters: Int,
     pendingRestore: PendingChapterRestore?,
     savedAnchor: InChapterMemoryAnchor?,
+    jumpAnchor: ReaderJumpAnchor?,
+    chapterBookmarks: List<InkBookmarkDto>,
     chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
     frozenImageRegistry: ReaderFrozenImageRegistry,
@@ -316,6 +331,7 @@ private fun NovelScrollStage(
     onAppendNextScrollChapter: () -> Unit,
     onActiveScrollChapterChanged: (InkNodeDetailDto) -> Unit,
     onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
     onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
@@ -324,6 +340,7 @@ private fun NovelScrollStage(
     onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
     onVisibleProgress: (chapterNodeId: String, blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -394,6 +411,7 @@ private fun NovelScrollStage(
     val latestActiveChapterChanged by rememberUpdatedState(onActiveScrollChapterChanged)
     val latestOnVisibleProgress by rememberUpdatedState(onVisibleProgress)
     val latestOnSaveAnchor by rememberUpdatedState(onSaveMemoryAnchor)
+    val latestOnCurrentBookmarkState by rememberUpdatedState(onCurrentBookmarkState)
 
     key(streamRootId) {
         val listState = rememberLazyListState(
@@ -405,6 +423,10 @@ private fun NovelScrollStage(
         var selectionRange by remember(streamRootId) { mutableStateOf<TextSelectionRange?>(null) }
         var stageSize by remember { mutableStateOf(IntSize.Zero) }
         var lastReportedChapterId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
+        var appliedJumpNonce by remember { mutableIntStateOf(0) }
+        var activeBookmarkChapterId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
+        var activeBookmarkBlock by remember(streamRootId) { mutableStateOf<InkBodyBlockDto?>(nodeDetail.node.blocks.firstOrNull()) }
+        var activeBookmarkProgress by remember(streamRootId) { mutableStateOf(0.0) }
 
         val latestSelection by rememberUpdatedState(selectionRange)
         val latestChromeVisible by rememberUpdatedState(chromeVisible)
@@ -428,6 +450,52 @@ private fun NovelScrollStage(
                 listState.scrollToItem(targetIdx)
             }
             onConsumeRestore(req.episodeNodeId, req.token)
+        }
+
+        // Apply exact bookmark jump inside the continuous novel scroll stream
+        LaunchedEffect(jumpAnchor?.nonce, rows) {
+            val anchor = jumpAnchor ?: return@LaunchedEffect
+            if (anchor.nonce == appliedJumpNonce) return@LaunchedEffect
+            if (rows.none { it.chapter.node.id == anchor.nodeId }) return@LaunchedEffect
+            appliedJumpNonce = anchor.nonce
+            val byBlock = anchor.blockId?.takeIf { it.isNotBlank() }?.let { bid ->
+                rows.indexOfFirst {
+                    it is NovelScrollRow.BlockRow &&
+                        it.chapter.node.id == anchor.nodeId &&
+                        it.block.id == bid
+                }
+            } ?: -1
+            val targetIdx = if (byBlock >= 0) byBlock else rows.indexOfFirst { it.chapter.node.id == anchor.nodeId }
+            if (targetIdx >= 0) {
+                listState.scrollToItem(targetIdx)
+                val targetRow = rows.getOrNull(targetIdx)
+                activeBookmarkChapterId = anchor.nodeId
+                activeBookmarkBlock = (targetRow as? NovelScrollRow.BlockRow)?.block
+                    ?: targetRow?.chapter?.node?.blocks?.firstOrNull()
+            }
+            onConsumeJumpAnchor(anchor.nonce)
+        }
+
+        LaunchedEffect(activeBookmarkChapterId, activeBookmarkBlock?.id, activeBookmarkProgress, chapterBookmarks) {
+            val bid = activeBookmarkBlock?.id?.takeIf { it.isNotBlank() }
+            val matched = chapterBookmarks.filter { bm ->
+                if (bm.nodeId != activeBookmarkChapterId) {
+                    false
+                } else {
+                    val bmBid = bm.blockId?.takeIf { it.isNotBlank() }
+                    if (bid != null) bmBid == bid else bmBid == null
+                }
+            }
+            latestOnCurrentBookmarkState(
+                CurrentBookmarkSnapshot(
+                    nodeId = activeBookmarkChapterId,
+                    blockId = bid,
+                    charOffset = 0,
+                    progressRatio = activeBookmarkProgress,
+                    excerpt = extractBlockExcerpt(activeBookmarkBlock, 0),
+                ),
+                matched,
+            )
         }
 
         // Dismiss active text selection cleanly when user begins scrolling
@@ -472,6 +540,19 @@ private fun NovelScrollStage(
                     .filterIsInstance<NovelScrollRow.BlockRow>()
                     .filter { it.chapter.node.id == topChapterId }
                     .map { it.block }
+                val firstVisibleBlock = visibleBlocksInChapter.firstOrNull() ?: topChapter.node.blocks.firstOrNull()
+                val lastVisibleBlockId = visibleBlocksInChapter.lastOrNull()?.id
+                val chBlocks = topChapter.node.blocks
+                val chProgress = if (chBlocks.isEmpty()) {
+                    1.0
+                } else {
+                    val lastPos = lastVisibleBlockId?.let { id -> chBlocks.indexOfFirst { it.id == id } } ?: 0
+                    ((lastPos.coerceAtLeast(0) + 1).toDouble() / chBlocks.size.toDouble()).coerceIn(0.0, 1.0)
+                }
+                activeBookmarkChapterId = topChapterId
+                activeBookmarkBlock = firstVisibleBlock
+                activeBookmarkProgress = chProgress
+
                 val firstValidBlock = visibleBlocksInChapter.firstOrNull { it.id in validMap }
                 val unitIds = visibleBlocksInChapter.mapNotNull { validMap[it.id] }.distinct()
                 latestOnVisibleProgress(topChapterId, firstValidBlock?.id, 0.0, unitIds)
@@ -772,6 +853,8 @@ private fun NovelPagedStage(
     initialStartFromEnd: Boolean,
     pendingRestore: PendingChapterRestore?,
     savedAnchor: InChapterMemoryAnchor?,
+    jumpAnchor: ReaderJumpAnchor?,
+    chapterBookmarks: List<InkBookmarkDto>,
     chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
     frozenImageRegistry: ReaderFrozenImageRegistry,
@@ -791,6 +874,7 @@ private fun NovelPagedStage(
     onPrevChapter: (startFromEnd: Boolean) -> Unit,
     onNextChapter: () -> Unit,
     onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
     onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
@@ -799,6 +883,7 @@ private fun NovelPagedStage(
     onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
     onVisibleProgress: (chapterNodeId: String, blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -871,6 +956,12 @@ private fun NovelPagedStage(
         // Preserve exact reading sentence anchor across child navigation, layout prefs & comment updates
         val initialRestorePage = remember(nodeDetail.node.id, initialStartFromEnd) {
             when {
+                jumpAnchor != null && jumpAnchor.nodeId == nodeDetail.node.id && !jumpAnchor.blockId.isNullOrBlank() ->
+                    resolvePageIndexForAnchor(
+                        pages = pages,
+                        anchor = ReadingPageAnchor(jumpAnchor.blockId, jumpAnchor.charOffset.coerceAtLeast(0)),
+                        fallbackPage = 0,
+                    )
                 pendingRestore != null && pendingRestore.episodeNodeId == nodeDetail.node.id ->
                     resolvePageIndexForRestore(pages, pendingRestore.blockId, pendingRestore.offset, fallbackPage = 0)
                 savedAnchor != null ->
@@ -897,6 +988,7 @@ private fun NovelPagedStage(
             }
             mutableStateOf(seed)
         }
+        var appliedJumpNonce by remember { mutableIntStateOf(0) }
         var currentPage by remember(nodeDetail.node.id, initialStartFromEnd) {
             mutableIntStateOf(initialRestorePage)
         }
@@ -908,7 +1000,18 @@ private fun NovelPagedStage(
             extractPageAnchor(pages.getOrNull(targetPage))?.let { pageAnchor = it }
             onConsumeRestore(nodeDetail.node.id, req.token)
         }
-        LaunchedEffect(pages, nodeDetail.node.id) {
+        LaunchedEffect(pages, nodeDetail.node.id, jumpAnchor?.nonce) {
+            val pending = jumpAnchor
+            if (pending != null && pending.nodeId == nodeDetail.node.id && pending.nonce != appliedJumpNonce && pages.isNotEmpty()) {
+                appliedJumpNonce = pending.nonce
+                val targetAnchor = pending.blockId?.takeIf { it.isNotBlank() }?.let { bid ->
+                    ReadingPageAnchor(bid, pending.charOffset.coerceAtLeast(0))
+                }
+                pageAnchor = targetAnchor
+                currentPage = resolvePageIndexForAnchor(pages, targetAnchor, 0)
+                onConsumeJumpAnchor(pending.nonce)
+                return@LaunchedEffect
+            }
             val resolved = resolvePageIndexForAnchor(pages, pageAnchor, currentPage)
             if (resolved != currentPage) {
                 currentPage = resolved
@@ -930,6 +1033,25 @@ private fun NovelPagedStage(
                     charOffset = anchor?.charOffset ?: 0,
                     offset = intraOffset,
                 ),
+            )
+        }
+        LaunchedEffect(nodeDetail.node.id, safePage, pages, chapterBookmarks) {
+            val slice = pages.getOrNull(safePage)
+            val anchor = extractPageAnchor(slice)
+            val ratio = (safePage + 1).toDouble() / pages.size.coerceAtLeast(1).toDouble()
+            val matched = findBookmarksOnNovelPage(
+                slice,
+                chapterBookmarks.filter { it.nodeId == nodeDetail.node.id },
+            )
+            onCurrentBookmarkState(
+                CurrentBookmarkSnapshot(
+                    nodeId = nodeDetail.node.id,
+                    blockId = anchor?.blockId,
+                    charOffset = anchor?.charOffset ?: 0,
+                    progressRatio = ratio.coerceIn(0.0, 1.0),
+                    excerpt = extractPageExcerpt(slice),
+                ),
+                matched,
             )
         }
 

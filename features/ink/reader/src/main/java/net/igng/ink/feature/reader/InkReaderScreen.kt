@@ -61,7 +61,10 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import net.igng.core.data.IgngCacheScope
+import net.igng.core.data.rememberConditionalSwrResource
 import net.igng.core.data.rememberScreenHolder
+import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngDetailSheet
@@ -78,10 +81,17 @@ import net.igng.ink.common.InkDiscussionSheet
 import net.igng.ink.common.InkReportSheet
 import net.igng.ink.common.InkTocSheet
 import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.data.InkCacheKeys
+import net.igng.ink.core.data.InkCachePolicies
+import net.igng.ink.core.data.InkCacheTags
+import net.igng.ink.core.data.InkDiskCodecs
 import net.igng.ink.core.model.InkAppPreferences
+import net.igng.ink.core.model.InkBookmarkDto
+import net.igng.ink.core.model.InkBookmarksResponseDto
 import net.igng.ink.core.model.InkCharacterDto
 import net.igng.ink.core.model.InkComicPageDto
 import net.igng.ink.core.model.InkComicReadMode
+import net.igng.ink.core.model.InkCreateBookmarkRequest
 import net.igng.ink.core.model.InkCreateReportRequest
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkNodeDetailDto
@@ -145,6 +155,10 @@ fun InkReaderScreen(
     workId: Int,
     initialNodeId: String?,
     explicitNode: Boolean = false,
+    initialTargetBlockId: String? = null,
+    initialTargetCharOffset: Int = 0,
+    initialTargetPageId: String? = null,
+    initialTargetPageIndex: Int? = null,
     onBack: () -> Unit,
     onOpenWorkDetail: (Int) -> Unit,
     onOpenEssays: (Int) -> Unit,
@@ -174,7 +188,6 @@ fun InkReaderScreen(
     val holder = rememberScreenHolder(key = "ink_reader_$workId") { _ ->
         InkReaderSessionHolder(container = container, workId = workId)
     }
-
     // Process-death fallback via SavedState
     var savedNodeId by rememberSaveable(workId) { mutableStateOf<String?>(null) }
     var savedBlockId by rememberSaveable(workId) { mutableStateOf<String?>(null) }
@@ -186,6 +199,11 @@ fun InkReaderScreen(
         if (!holder.initialized) {
             holder.initialized = true
             val cachedWork = holder.work
+            val hasInitialBookmarkTarget = !initialNodeId.isNullOrBlank() && (
+                !initialTargetBlockId.isNullOrBlank() ||
+                    !initialTargetPageId.isNullOrBlank() ||
+                    initialTargetPageIndex != null
+                )
             if (!savedNodeId.isNullOrBlank()) {
                 val restoredEp = cachedWork?.resolveEpisodeNodeId(savedNodeId) ?: savedNodeId!!
                 holder.activeNodeId = restoredEp
@@ -194,6 +212,20 @@ fun InkReaderScreen(
                     blockId = savedBlockId,
                     offset = savedOffset,
                     comicPageId = savedComicPageId,
+                )
+            } else if (hasInitialBookmarkTarget) {
+                val targetEp = cachedWork?.resolveEpisodeNodeId(initialNodeId) ?: initialNodeId!!
+                holder.activeNodeId = targetEp
+                holder.pendingRestore = null
+                holder.hasUserNavigatedManually = true
+                holder.requestJumpAnchor(
+                    ReaderJumpAnchor(
+                        nodeId = targetEp,
+                        blockId = initialTargetBlockId,
+                        charOffset = initialTargetCharOffset,
+                        pageId = initialTargetPageId,
+                        pageIndex = initialTargetPageIndex,
+                    ),
                 )
             } else {
                 val resolved = ReaderResumeResolver.resolveInitialTarget(
@@ -238,6 +270,26 @@ fun InkReaderScreen(
 
     var chromeVisible by remember { mutableStateOf(false) }
     var loadingNextScrollChapter by remember { mutableStateOf(false) }
+    var bookmarkBusy by remember(workId) { mutableStateOf(false) }
+    var currentBookmarkSnapshot by remember(workId) { mutableStateOf<CurrentBookmarkSnapshot?>(null) }
+    var matchedBookmarksAtPos by remember(workId) { mutableStateOf<List<InkBookmarkDto>>(emptyList()) }
+
+    val (cloudBookmarksState, _) = rememberConditionalSwrResource<InkBookmarksResponseDto>(
+        cache = container.swrCache,
+        cacheKey = InkCacheKeys.bookmarks(workId),
+        scope = IgngCacheScope.USER_ONLY,
+        policy = InkCachePolicies.Bookmarks,
+        tags = setOf(InkCacheTags.BOOKMARKS, InkCacheTags.work(workId)),
+        diskCodec = InkDiskCodecs.bookmarks(workId),
+        enabled = authed,
+        slotKey = "ink_reader_bookmarks_$workId",
+    ) { etag ->
+        container.libraryRepository.listBookmarksConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
+    }
+    val guestBookmarks by container.settingsRepository
+        .localBookmarksFlow(scopeKey = "guest", workId = workId)
+        .collectAsState(initial = emptyList())
+    val bookmarks = if (authed) cloudBookmarksState.data?.bookmarks.orEmpty() else guestBookmarks
     val bannerController = remember(workId) { ReaderBannerController() }
     var activeBanner by remember(workId) { mutableStateOf<ReaderBannerMessage?>(null) }
 
@@ -252,6 +304,7 @@ fun InkReaderScreen(
             activeBanner = null
         }
     }
+
 
     // Drawers & Sheets
     var showTocSheet by remember { mutableStateOf(false) }
@@ -273,7 +326,6 @@ fun InkReaderScreen(
     val currentIndex = remember(readableNodes, activeNodeId) {
         readableNodes.indexOfFirst { it.id == activeNodeId }.coerceAtLeast(0)
     }
-    val isFavorited = holder.favoriteOverride ?: work?.favorite ?: false
     val isGallery = work?.isGallery == true
     val hasPrevChapter = remember(nodeDetail, readableNodes, currentIndex) {
         nodeDetail?.previous != null || (readableNodes.isNotEmpty() && currentIndex > 0)
@@ -831,17 +883,41 @@ fun InkReaderScreen(
         tracker.clearRemoteSyncEvent(event.eventSeq)
     }
 
-    fun navigateToNode(targetNodeId: String, recordUndo: Boolean = false, fromEnd: Boolean = false) {
-        if (targetNodeId.isBlank() || targetNodeId == holder.activeNodeId) return
+    fun captureUndoAnchor(): ReaderJumpAnchor? {
+        val nid = holder.activeNodeId?.takeIf { it.isNotBlank() } ?: return null
+        val snap = currentBookmarkSnapshot?.takeIf { it.nodeId == nid }
+        return ReaderJumpAnchor(
+            nodeId = nid,
+            blockId = snap?.blockId,
+            charOffset = snap?.charOffset ?: 0,
+            pageId = snap?.pageId,
+            pageIndex = snap?.pageIndex,
+            nonce = 0,
+        )
+    }
+
+    fun navigateToNode(
+        targetNodeId: String,
+        recordUndo: Boolean = false,
+        fromEnd: Boolean = false,
+        targetAnchor: ReaderJumpAnchor? = null,
+    ) {
+        if (targetNodeId.isBlank()) return
         val review = holder.work?.reviews?.get(targetNodeId)
         if (review?.level == "BANNED") {
             showReaderBanner("该章节当前禁止查看", ReaderBannerTone.ERROR)
             return
         }
         holder.hasUserNavigatedManually = true
-        if (recordUndo && !holder.activeNodeId.isNullOrBlank()) {
-            holder.undoJumpNodeId = holder.activeNodeId
+        if (recordUndo) {
+            captureUndoAnchor()?.let { holder.undoJumpAnchor = it }
         }
+        if (targetAnchor != null) {
+            holder.requestJumpAnchor(targetAnchor.copy(nodeId = targetNodeId))
+        } else {
+            holder.pendingJumpAnchor = null
+        }
+        if (targetNodeId == holder.activeNodeId) return
         // Synchronously snapshot & flush previous chapter BEFORE mutating activeNodeId
         tracker.flushAsync(
             authenticated = latestAuthed,
@@ -935,6 +1011,32 @@ fun InkReaderScreen(
                 }
             } finally {
                 loadingNextScrollChapter = false
+            }
+        }
+    }
+
+    fun removeBookmarks(targets: List<InkBookmarkDto>, toastMessage: String = "已移除书签") {
+        if (targets.isEmpty() || bookmarkBusy) return
+        haptic(IgngHapticKind.Confirm)
+        scope.launch {
+            bookmarkBusy = true
+            var firstError: String? = null
+            targets.forEach { bm ->
+                if (authed && !bm.localOnly) {
+                    when (val res = container.libraryRepository.deleteBookmark(workId, bm.id)) {
+                        is ApiResult.Success -> Unit
+                        is ApiResult.Failure -> if (firstError == null) firstError = res.error.message
+                    }
+                } else {
+                    container.settingsRepository.removeLocalBookmark("guest", workId, bm.id)
+                }
+            }
+            bookmarkBusy = false
+            val err = firstError
+            if (err != null) {
+                showReaderBanner(err, ReaderBannerTone.ERROR)
+            } else {
+                showReaderBanner(toastMessage, ReaderBannerTone.NEUTRAL)
             }
         }
     }
@@ -1051,6 +1153,8 @@ fun InkReaderScreen(
                             },
                         ),
                         chromeVisible = chromeVisible,
+                        jumpAnchor = holder.pendingJumpAnchor,
+                        chapterBookmarks = bookmarks,
                         safeInsets = safeInsets,
                         prefs = prefs,
                         pageTurnEvents = pageTurnFlow,
@@ -1082,6 +1186,7 @@ fun InkReaderScreen(
                             }
                         },
                         onConsumeRestore = { epId, token -> holder.consumeRestoreIfMatches(epId, token) },
+                        onConsumeJumpAnchor = { nonce -> holder.consumeJumpAnchorIfMatches(nonce) },
                         onSaveMemoryAnchor = { epId, anchor -> holder.rememberAnchor(epId, anchor) },
                         onOpenWorkDetail = {
                             chromeVisible = false
@@ -1122,6 +1227,10 @@ fun InkReaderScreen(
                             savedComicPageId = pageId
                             holder.bumpPositionRevision()
                         },
+                        onCurrentBookmarkState = { snapshot, matched ->
+                            currentBookmarkSnapshot = snapshot
+                            matchedBookmarksAtPos = matched
+                        },
                     )
                 } else {
                     NovelStage(
@@ -1147,6 +1256,8 @@ fun InkReaderScreen(
                                 currentDetail.node.id
                             },
                         ),
+                        jumpAnchor = holder.pendingJumpAnchor,
+                        chapterBookmarks = bookmarks,
                         chromeVisible = chromeVisible,
                         safeInsets = safeInsets,
                         frozenImageRegistry = frozenImageRegistry,
@@ -1183,6 +1294,7 @@ fun InkReaderScreen(
                             }
                         },
                         onConsumeRestore = { epId, token -> holder.consumeRestoreIfMatches(epId, token) },
+                        onConsumeJumpAnchor = { nonce -> holder.consumeJumpAnchorIfMatches(nonce) },
                         onSaveMemoryAnchor = { epId, anchor -> holder.rememberAnchor(epId, anchor) },
                         onOpenWorkDetail = {
                             chromeVisible = false
@@ -1244,6 +1356,10 @@ fun InkReaderScreen(
                             savedComicPageId = null
                             holder.bumpPositionRevision()
                         },
+                        onCurrentBookmarkState = { snapshot, matched ->
+                            currentBookmarkSnapshot = snapshot
+                            matchedBookmarksAtPos = matched
+                        },
                         onShowMessage = { msg -> showReaderBanner(msg, ReaderBannerTone.NEUTRAL) },
                     )
                 }
@@ -1256,29 +1372,59 @@ fun InkReaderScreen(
             safeInsets = safeInsets,
             workTitle = work?.title.orEmpty(),
             chapterTitle = chapterTitle,
-            isFavorited = isFavorited,
+            isBookmarked = matchedBookmarksAtPos.isNotEmpty(),
+            bookmarkBusy = bookmarkBusy,
             isNight = readerTheme.isDark || isGallery,
             isGallery = isGallery,
             chapterCommentCount = nodeDetail?.commentCounts?.chapter ?: 0,
             onBack = onBack,
-            onToggleFavorite = {
-                if (!authed) {
-                    onRequireLogin()
+            onToggleBookmark = {
+                if (bookmarkBusy) return@ReaderTopChrome
+                val matched = matchedBookmarksAtPos
+                if (matched.isNotEmpty()) {
+                    removeBookmarks(matched, toastMessage = "已移除当前位置书签")
                     return@ReaderTopChrome
                 }
-                val target = !isFavorited
+                val nid = activeNodeId?.takeIf { it.isNotBlank() } ?: return@ReaderTopChrome
+                val snap = currentBookmarkSnapshot?.takeIf { it.nodeId == nid }
+                    ?: CurrentBookmarkSnapshot(nodeId = nid, excerpt = chapterTitle)
+                haptic(IgngHapticKind.Confirm)
                 scope.launch {
-                    holder.favoriteOverride = target
-                    when (val res = container.libraryRepository.setFavorite(workId, target)) {
-                        is ApiResult.Success -> {
-                            holder.favoriteOverride = res.data.favorite
-                            showReaderBanner(if (res.data.favorite) "已加入书架" else "已移出书架", ReaderBannerTone.NEUTRAL)
+                    bookmarkBusy = true
+                    if (authed) {
+                        val req = InkCreateBookmarkRequest(
+                            nodeId = nid,
+                            blockId = snap.blockId,
+                            charOffset = snap.charOffset,
+                            pageId = snap.pageId,
+                            pageIndex = snap.pageIndex,
+                            progressRatio = snap.progressRatio,
+                            chapterTitle = chapterTitle,
+                            excerpt = snap.excerpt,
+                        )
+                        when (val res = container.libraryRepository.createBookmark(workId, req)) {
+                            is ApiResult.Success -> showReaderBanner("已添加书签", ReaderBannerTone.NEUTRAL)
+                            is ApiResult.Failure -> showReaderBanner(res.error.message, ReaderBannerTone.ERROR)
                         }
-                        is ApiResult.Failure -> {
-                            holder.favoriteOverride = null
-                            showReaderBanner(res.error.message, ReaderBannerTone.ERROR)
-                        }
+                    } else {
+                        container.settingsRepository.saveLocalBookmark(
+                            scopeKey = "guest",
+                            bookmark = InkBookmarkDto(
+                                workId = workId,
+                                nodeId = nid,
+                                blockId = snap.blockId,
+                                charOffset = snap.charOffset,
+                                pageId = snap.pageId,
+                                pageIndex = snap.pageIndex,
+                                progressRatio = snap.progressRatio,
+                                chapterTitle = chapterTitle,
+                                excerpt = snap.excerpt,
+                                localOnly = true,
+                            ),
+                        )
+                        showReaderBanner("已添加书签（本机）", ReaderBannerTone.NEUTRAL)
                     }
+                    bookmarkBusy = false
                 }
             },
             onOpenChapterComments = {
@@ -1322,11 +1468,11 @@ fun InkReaderScreen(
             isNight = readerTheme.isDark || isGallery,
             readableNodes = readableNodes,
             currentIndex = currentIndex,
-            canUndoJump = holder.undoJumpNodeId != null,
+            canUndoJump = holder.undoJumpAnchor != null,
             onUndoJump = {
-                val target = holder.undoJumpNodeId ?: return@ReaderBottomChrome
-                holder.undoJumpNodeId = null
-                navigateToNode(target, recordUndo = false)
+                val target = holder.undoJumpAnchor ?: return@ReaderBottomChrome
+                holder.undoJumpAnchor = null
+                navigateToNode(target.nodeId, recordUndo = false, targetAnchor = target)
             },
             onPrevChapter = {
                 val prevId = nodeDetail?.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
@@ -1392,14 +1538,33 @@ fun InkReaderScreen(
         )
     }
 
-    // 1. TOC Drawer
+    // 1. TOC & Bookmarks Drawer
     if (showTocSheet && work != null) {
         InkTocSheet(
             work = work,
             currentNodeId = activeNodeId,
+            bookmarks = bookmarks,
+            showBookmarksTab = true,
             onSelectChapter = { node ->
                 showTocSheet = false
                 navigateToNode(node.id, recordUndo = true)
+            },
+            onSelectBookmark = { bm ->
+                showTocSheet = false
+                navigateToNode(
+                    targetNodeId = bm.nodeId,
+                    recordUndo = true,
+                    targetAnchor = ReaderJumpAnchor(
+                        nodeId = bm.nodeId,
+                        blockId = bm.blockId,
+                        charOffset = bm.charOffset,
+                        pageId = bm.pageId,
+                        pageIndex = bm.pageIndex,
+                    ),
+                )
+            },
+            onDeleteBookmark = { bm ->
+                removeBookmarks(listOf(bm), toastMessage = "已删除书签")
             },
             onOpenVolumeDiscussion = { vol ->
                 showTocSheet = false

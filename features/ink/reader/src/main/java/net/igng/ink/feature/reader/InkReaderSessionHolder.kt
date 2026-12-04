@@ -175,7 +175,9 @@ internal class InkReaderSessionHolder(
     var activeNodeId: String? by mutableStateOf(null)
     var startFromEnd: Boolean by mutableStateOf(false)
     var startFromEndNodeId: String? by mutableStateOf(null)
-    var undoJumpNodeId: String? by mutableStateOf(null)
+    var undoJumpAnchor: ReaderJumpAnchor? by mutableStateOf(null)
+    var pendingJumpAnchor: ReaderJumpAnchor? by mutableStateOf(null)
+    private var jumpNonceSeq: Int = 1
 
     var nodeDetail: InkNodeDetailDto? by mutableStateOf(null)
     var prevNodeDetail: InkNodeDetailDto? by mutableStateOf(null)
@@ -183,7 +185,6 @@ internal class InkReaderSessionHolder(
     var nodeLoading: Boolean by mutableStateOf(true)
     var nodeError: String? by mutableStateOf(null)
     var forceReloadNonce: Int by mutableIntStateOf(0)
-    var favoriteOverride: Boolean? by mutableStateOf(null)
 
     var pendingRestore: PendingChapterRestore? by mutableStateOf(null)
     var lastPositionRevision: Long by mutableLongStateOf(0L)
@@ -204,6 +205,17 @@ internal class InkReaderSessionHolder(
     fun nextRestoreToken(): Long {
         restoreTokenSeq += 1L
         return restoreTokenSeq
+    }
+
+    fun requestJumpAnchor(anchor: ReaderJumpAnchor) {
+        jumpNonceSeq += 1
+        pendingJumpAnchor = anchor.copy(nonce = jumpNonceSeq)
+    }
+
+    fun consumeJumpAnchorIfMatches(nonce: Int) {
+        if (pendingJumpAnchor?.nonce == nonce) {
+            pendingJumpAnchor = null
+        }
     }
 
     fun requestRestore(
