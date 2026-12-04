@@ -643,13 +643,14 @@ fun InkReaderScreen(
         when (val res = container.workRepository.getNode(workId, nid, forceRefresh = isForced)) {
             is ApiResult.Success -> {
                 val payload = res.data
-                if (!payload.redirectNodeId.isNullOrBlank() && payload.redirectNodeId != nid) {
+                val redirectTarget = payload.redirectNodeId?.takeIf { it.isNotBlank() }
+                if (redirectTarget != null && redirectTarget != nid) {
                     val targetPageId = payload.pageId?.takeIf { it.isNotBlank() } ?: nid
                     holder.requestRestore(
-                        episodeNodeId = payload.redirectNodeId,
+                        episodeNodeId = redirectTarget,
                         comicPageId = targetPageId,
                     )
-                    holder.activeNodeId = payload.redirectNodeId
+                    holder.activeNodeId = redirectTarget
                     return@LaunchedEffect
                 }
                 val payloadIsComic = holder.work?.isGallery == true ||

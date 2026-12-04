@@ -418,7 +418,7 @@ fun InkAppRoot(
                                 val prevReader = prevEntry
                                     ?.takeIf { it.destination.hasRoute<InkRoute.Reader>() }
                                     ?.let { runCatching { it.toRoute<InkRoute.Reader>() }.getOrNull() }
-                                if (prevReader?.workId == workId) {
+                                if (prevReader != null && prevReader.workId == workId) {
                                     if (!explicitNode) {
                                         navController.popBackStack()
                                     } else {
