@@ -88,6 +88,7 @@ data class InkAppPreferences(
     val volumeKeyTurn: Boolean = true,
     val leftHandTapMode: Boolean = false,
     val keepScreenAwake: Boolean = false,
+    val hideStatusBarInReader: Boolean = false,
     val followSystemBrightness: Boolean = true,
     val customBrightness: Float = 0.55f,
 ) {

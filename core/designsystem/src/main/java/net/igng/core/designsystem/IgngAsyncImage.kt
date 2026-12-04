@@ -13,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -219,9 +220,14 @@ fun IgngContentImage(
     minPlaceholderHeight: Dp = 148.dp,
     maxPlaceholderHeight: Dp = 260.dp,
     maxKnownPlaceholderHeight: Dp = 540.dp,
+    fixedHeight: Dp? = null,
+    contentScale: ContentScale = ContentScale.Crop,
+    interactive: Boolean = true,
     compactError: Boolean = false,
     uploadingOverlay: Boolean = false,
+    onImageDimensionsResolved: ((width: Int, height: Int) -> Unit)? = null,
     onClick: (() -> Unit)? = null,
+    overlay: (@Composable BoxScope.() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -271,7 +277,7 @@ fun IgngContentImage(
         val containerWidth = maxWidth
         val widthPx = with(density) { containerWidth.roundToPx() }.coerceIn(64, 2048)
 
-        val targetHeight: Dp = when (loadState) {
+        val targetHeight: Dp = fixedHeight ?: when (loadState) {
             IgngImageLoadState.Success -> {
                 val r = resolvedRatio
                     ?: IgngImageAspectRatioCache.sanitizeContentRatio(aspectRatioHint)
@@ -295,8 +301,11 @@ fun IgngContentImage(
             }
         }
 
-        val initialHeight = remember(model, containerWidth, knownRatio) { targetHeight }
-        val shouldAnimateHeight = !fromMemoryCache && !reduced && abs(targetHeight.value - initialHeight.value) > 2f
+        val initialHeight = remember(model, containerWidth, knownRatio, fixedHeight) { targetHeight }
+        val shouldAnimateHeight = fixedHeight == null &&
+            !fromMemoryCache &&
+            !reduced &&
+            abs(targetHeight.value - initialHeight.value) > 2f
         val animatedHeight by animateDpAsState(
             targetValue = targetHeight,
             animationSpec = if (shouldAnimateHeight) {
@@ -306,6 +315,7 @@ fun IgngContentImage(
             },
             label = "igngContentImageHeight",
         )
+        val boxHeight = fixedHeight ?: animatedHeight
 
         val request = remember(model, widthPx, retryNonce) {
             ImageRequest.Builder(context)
@@ -322,6 +332,7 @@ fun IgngContentImage(
         }
 
         val interactiveMod = when {
+            !interactive -> Modifier
             isSuccess && onClick != null && !uploadingOverlay -> Modifier.igngPressScale(
                 haptic = true,
                 onClick = onClick,
@@ -337,7 +348,7 @@ fun IgngContentImage(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(animatedHeight)
+                .height(boxHeight)
                 .clip(shape)
                 .background(if (isError) palette.errorBase else palette.base)
                 .border(
@@ -348,7 +359,7 @@ fun IgngContentImage(
                 .then(interactiveMod)
                 .semantics {
                     this.contentDescription = semanticDesc
-                    if (isError) this.role = Role.Button
+                    if (isError && interactive) this.role = Role.Button
                 },
             contentAlignment = Alignment.Center,
         ) {
@@ -356,7 +367,7 @@ fun IgngContentImage(
             if (isLoading || (isSuccess && imageAlpha < 0.99f)) {
                 IgngQuietImagePlaceholderPlate(
                     palette = palette,
-                    loading = isLoading,
+                    loading = isLoading && interactive,
                     glyphSize = FoldedCoreSize.Md,
                     frameIconSize = 24.dp,
                 )
@@ -367,7 +378,7 @@ fun IgngContentImage(
                     AsyncImage(
                         model = request,
                         contentDescription = null,
-                        contentScale = ContentScale.Crop,
+                        contentScale = contentScale,
                         onState = { state ->
                             when (state) {
                                 is AsyncImagePainter.State.Empty,
@@ -379,6 +390,9 @@ fun IgngContentImage(
                                 }
                                 is AsyncImagePainter.State.Success -> {
                                     val img = state.result.image
+                                    if (img.width > 0 && img.height > 0) {
+                                        onImageDimensionsResolved?.invoke(img.width, img.height)
+                                    }
                                     val ratio = IgngImageAspectRatioCache.sanitizeContentRatio(img.width, img.height)
                                         ?: state.painter.intrinsicSize.takeIf { it.isSpecified && it.width > 0f && it.height > 0f }
                                             ?.let { IgngImageAspectRatioCache.sanitizeContentRatio(it.width / it.height) }
@@ -407,9 +421,11 @@ fun IgngContentImage(
                 IgngImageErrorPlate(
                     compact = compactError,
                     onRetry = {
-                        haptic(IgngHapticKind.Tap)
-                        loadState = IgngImageLoadState.Loading
-                        retryNonce++
+                        if (interactive) {
+                            haptic(IgngHapticKind.Tap)
+                            loadState = IgngImageLoadState.Loading
+                            retryNonce++
+                        }
                     },
                 )
             }
@@ -436,6 +452,8 @@ fun IgngContentImage(
                     }
                 }
             }
+
+            overlay?.invoke(this)
         }
     }
 }

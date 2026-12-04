@@ -98,4 +98,23 @@ class InkDesignContractTest {
         val appRoot = File(root, "apps/ink/src/main/java/net/igng/ink/InkAppRoot.kt").readText()
         assertTrue("Ink NavHost must register InkRoute.LoginDevices", appRoot.contains("igngComposable<InkRoute.LoginDevices>"))
     }
+
+    @Test
+    fun novelReaderPreservesInvariantInsetsAndCleanTapZones() {
+        val root = repoRoot()
+        val novelStage = File(root, "features/ink/reader/src/main/java/net/igng/ink/feature/reader/NovelStage.kt").readText()
+        assertFalse(
+            "NovelStage must use layout-invariant ReaderSafeInsets rather than dynamic statusBarsPadding()",
+            novelStage.contains("statusBarsPadding()"),
+        )
+        assertFalse(
+            "NovelStage must not attach combinedClickable to prose paragraphs (causes border ripples & blocks page taps)",
+            novelStage.contains("combinedClickable"),
+        )
+        val insetsFile = File(root, "features/ink/reader/src/main/java/net/igng/ink/feature/reader/ReaderInsetsAndMetrics.kt").readText()
+        assertTrue(
+            "ReaderInsetsAndMetrics must derive stable top/bottom insets ignoring transient visibility",
+            insetsFile.contains("statusBarsIgnoringVisibility") && insetsFile.contains("navigationBarsIgnoringVisibility"),
+        )
+    }
 }

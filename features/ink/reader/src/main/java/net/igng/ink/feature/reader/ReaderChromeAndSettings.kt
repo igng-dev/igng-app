@@ -15,14 +15,10 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -80,8 +76,9 @@ import kotlin.math.roundToInt
  * Top immersive reader chrome (Fanqie/Qidian style).
  */
 @Composable
-fun ReaderTopChrome(
+internal fun ReaderTopChrome(
     visible: Boolean,
+    safeInsets: ReaderSafeInsets,
     workTitle: String,
     chapterTitle: String,
     isFavorited: Boolean,
@@ -110,7 +107,7 @@ fun ReaderTopChrome(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(barBg)
-                .statusBarsPadding(),
+                .padding(top = safeInsets.top),
         ) {
             Row(
                 modifier = Modifier
@@ -192,8 +189,9 @@ fun ReaderTopChrome(
  * plus 4 Fanqie/Qidian primary buttons (目录 / 角色与设定 / 日夜切换 / 设置 Aa).
  */
 @Composable
-fun ReaderBottomChrome(
+internal fun ReaderBottomChrome(
     visible: Boolean,
+    safeInsets: ReaderSafeInsets,
     isGallery: Boolean,
     isNight: Boolean,
     readableNodes: List<InkDirectoryNodeDto>,
@@ -213,7 +211,7 @@ fun ReaderBottomChrome(
     val ink = if (isNight) Color(0xFFE3E7EE) else Color(0xFF1F2329)
     val muted = if (isNight) Color(0xFF939BA6) else Color(0xFF6B7280)
     val accent = IgngTheme.colors.accent
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val navBottom = safeInsets.bottom
 
     val maxIdx = (readableNodes.size - 1).coerceAtLeast(0)
     var scrubbing by remember { mutableStateOf(false) }
@@ -665,6 +663,12 @@ fun ReaderSettingsSheet(
             subtitle = "左侧下半区点击也触发下一页，方便单手握持",
             checked = prefs.leftHandTapMode,
             onCheckedChange = { v -> onUpdate { it.copy(leftHandTapMode = v) } },
+        )
+        IgngSwitchRow(
+            title = "全屏沉浸（隐藏状态栏）",
+            subtitle = "开启后阅读时隐藏顶部状态栏，正文安全区位置仍保持固定",
+            checked = prefs.hideStatusBarInReader,
+            onCheckedChange = { v -> onUpdate { it.copy(hideStatusBarInReader = v) } },
         )
         IgngSwitchRow(
             title = "阅读时保持屏幕常亮",

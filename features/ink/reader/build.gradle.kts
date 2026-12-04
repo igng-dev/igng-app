@@ -10,4 +10,5 @@ dependencies {
     implementation(project(":features:ink:model"))
     implementation(project(":features:ink:common"))
     implementation(project(":features:ink:data"))
+    testImplementation(libs.junit)
 }

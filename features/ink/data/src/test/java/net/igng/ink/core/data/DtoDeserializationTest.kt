@@ -92,6 +92,27 @@ class DtoDeserializationTest {
         assertEquals(5, novel.node.blocks.size)
         assertEquals(5, novel.commentCounts.blocks["blk_002"])
         assertEquals(8, novel.commentCounts.chapter)
+        assertTrue(novel.mediaDelivery.isEmpty())
+
+        // Verify optional media_delivery CDN direct resolution and fallback
+        val endpoints = net.igng.ink.core.model.InkSiteEndpoints()
+        val withCdn = novel.copy(
+            mediaDelivery = mapOf(
+                "ffffffffffffffffffffffffffffffff" to net.igng.ink.core.model.InkMediaDeliveryDto(
+                    mode = "direct",
+                    url = "https://cdn.igng.net/ink/media/sample.webp",
+                    cacheable = true,
+                ),
+            ),
+        )
+        assertEquals(
+            "https://cdn.igng.net/ink/media/sample.webp",
+            withCdn.resolveMediaUrl(101, "ffffffffffffffffffffffffffffffff", endpoints),
+        )
+        assertEquals(
+            "https://www.igng.net/api/v1/ink/works/101/media/ffffffffffffffffffffffffffffffff",
+            novel.resolveMediaUrl(101, "ffffffffffffffffffffffffffffffff", endpoints),
+        )
 
         val comic = json.decodeFromString(InkNodeDetailDto.serializer(), loadFixture("comic_node.json"))
         assertEquals(2, comic.pages.size)

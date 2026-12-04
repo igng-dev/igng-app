@@ -1,0 +1,767 @@
+package net.igng.ink.feature.reader
+
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
+import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
+import androidx.compose.foundation.text.appendInlineContent
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import net.igng.ink.core.model.InkAppPreferences
+import net.igng.ink.core.model.InkBodyBlockDto
+import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkReaderFontId
+import net.igng.ink.core.model.InkReaderThemeId
+
+internal const val INLINE_COMMENT_BADGE_ID = "ink_inline_comment_badge"
+
+/**
+ * Layout-invariant safe area insets for the immersive reader.
+ * Always reflects full system bar & display cutout bounds regardless of whether
+ * status/navigation bars are transiently hidden, guaranteeing 0px body shift when
+ * toggling reader chrome.
+ */
+@Immutable
+internal data class ReaderSafeInsets(
+    val top: Dp,
+    val bottom: Dp,
+    val start: Dp,
+    val end: Dp,
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun rememberStableReaderInsets(): ReaderSafeInsets {
+    val layoutDirection = LocalLayoutDirection.current
+    val orientation = LocalConfiguration.current.orientation
+
+    val statusPadding = WindowInsets.statusBarsIgnoringVisibility.asPaddingValues()
+    val navPadding = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues()
+    val cutoutPadding = WindowInsets.displayCutout.asPaddingValues()
+
+    val rawTop = maxOf(statusPadding.calculateTopPadding(), cutoutPadding.calculateTopPadding())
+    val rawBottom = maxOf(navPadding.calculateBottomPadding(), cutoutPadding.calculateBottomPadding())
+    val rawStart = maxOf(
+        navPadding.calculateStartPadding(layoutDirection),
+        cutoutPadding.calculateStartPadding(layoutDirection),
+    )
+    val rawEnd = maxOf(
+        navPadding.calculateEndPadding(layoutDirection),
+        cutoutPadding.calculateEndPadding(layoutDirection),
+    )
+
+    // Latch non-zero insets per orientation so API 26-29 devices (where hiding system bars
+    // may temporarily zero out fallback WindowInsetsCompat values) never collapse the canvas.
+    var latchedTop by remember(orientation) { mutableStateOf(rawTop) }
+    var latchedBottom by remember(orientation) { mutableStateOf(rawBottom) }
+    var latchedStart by remember(orientation) { mutableStateOf(rawStart) }
+    var latchedEnd by remember(orientation) { mutableStateOf(rawEnd) }
+
+    if (rawTop > latchedTop) latchedTop = rawTop
+    if (rawBottom > latchedBottom) latchedBottom = rawBottom
+    if (rawStart > latchedStart) latchedStart = rawStart
+    if (rawEnd > latchedEnd) latchedEnd = rawEnd
+
+    return ReaderSafeInsets(
+        top = latchedTop,
+        bottom = latchedBottom,
+        start = latchedStart,
+        end = latchedEnd,
+    )
+}
+
+/**
+ * Single geometric source of truth shared between the pagination engine and rendered page canvas.
+ */
+@Immutable
+internal data class ReaderPageMetrics(
+    val stageWidthDp: Dp,
+    val stageHeightDp: Dp,
+    val safeInsets: ReaderSafeInsets,
+    val horizontalMarginDp: Dp,
+    val topOuterPaddingDp: Dp,
+    val bottomOuterPaddingDp: Dp,
+    val runningHeaderHeightDp: Dp,
+    val runningHeaderGapDp: Dp,
+    val runningFooterHeightDp: Dp,
+    val runningFooterGapDp: Dp,
+    val contentWidthPx: Int,
+    val contentHeightPx: Int,
+    val paraGapPx: Int,
+    val quoteHorizontalPaddingPx: Int,
+    val quoteVerticalPaddingPx: Int,
+    val dividerHeightPx: Int,
+    val chapterFooterCardHeightDp: Dp,
+    val chapterFooterCardHeightPx: Int,
+    val imageCaptionGapPx: Int,
+    val density: Float,
+) {
+    val startPaddingDp: Dp get() = safeInsets.start + horizontalMarginDp
+    val endPaddingDp: Dp get() = safeInsets.end + horizontalMarginDp
+}
+
+internal fun computeReaderPageMetrics(
+    stageWidthDp: Dp,
+    stageHeightDp: Dp,
+    safeInsets: ReaderSafeInsets,
+    prefs: InkAppPreferences,
+    density: Density,
+): ReaderPageMetrics {
+    val horizontalMarginDp = prefs.horizontalMarginDp.dp
+    val topOuterPaddingDp = safeInsets.top + 8.dp
+    val bottomOuterPaddingDp = safeInsets.bottom + 8.dp
+    val runningHeaderHeightDp = 22.dp
+    val runningHeaderGapDp = 8.dp
+    val runningFooterHeightDp = 22.dp
+    val runningFooterGapDp = 8.dp
+    val chapterFooterCardHeightDp = 152.dp
+
+    val contentWidthDp = (stageWidthDp - safeInsets.start - safeInsets.end - horizontalMarginDp * 2)
+        .coerceAtLeast(120.dp)
+    val contentHeightDp = (
+        stageHeightDp -
+            topOuterPaddingDp -
+            bottomOuterPaddingDp -
+            runningHeaderHeightDp -
+            runningHeaderGapDp -
+            runningFooterGapDp -
+            runningFooterHeightDp
+        ).coerceAtLeast(180.dp)
+
+    return with(density) {
+        ReaderPageMetrics(
+            stageWidthDp = stageWidthDp,
+            stageHeightDp = stageHeightDp,
+            safeInsets = safeInsets,
+            horizontalMarginDp = horizontalMarginDp,
+            topOuterPaddingDp = topOuterPaddingDp,
+            bottomOuterPaddingDp = bottomOuterPaddingDp,
+            runningHeaderHeightDp = runningHeaderHeightDp,
+            runningHeaderGapDp = runningHeaderGapDp,
+            runningFooterHeightDp = runningFooterHeightDp,
+            runningFooterGapDp = runningFooterGapDp,
+            contentWidthPx = contentWidthDp.toPx().toInt().coerceAtLeast(120),
+            contentHeightPx = contentHeightDp.toPx().toInt().coerceAtLeast(180),
+            paraGapPx = prefs.paragraphGapDp.dp.toPx().toInt().coerceAtLeast(0),
+            quoteHorizontalPaddingPx = 24.dp.toPx().toInt(),
+            quoteVerticalPaddingPx = 16.dp.toPx().toInt(),
+            dividerHeightPx = 24.dp.toPx().toInt(),
+            chapterFooterCardHeightDp = chapterFooterCardHeightDp,
+            chapterFooterCardHeightPx = (chapterFooterCardHeightDp + 16.dp).toPx().toInt(),
+            imageCaptionGapPx = 6.dp.toPx().toInt(),
+            density = this.density,
+        )
+    }
+}
+
+/**
+ * Frozen pixel geometry for an inline novel illustration, aligned with web `.ink-img-frame--novel`.
+ */
+@Immutable
+internal data class NovelImageBoxPx(
+    val widthPx: Int,
+    val heightPx: Int,
+    val hasKnownDims: Boolean,
+)
+
+internal fun computeNovelImageBoxPx(
+    contentWidthPx: Int,
+    contentHeightPx: Int,
+    density: Float,
+    naturalWidth: Int?,
+    naturalHeight: Int?,
+): NovelImageBoxPx {
+    val safeDensity = density.coerceAtLeast(1f)
+    val safeW = contentWidthPx.coerceAtLeast(120)
+    val safeH = contentHeightPx.coerceAtLeast(160)
+    val maxImgH = minOf(
+        (safeH * 0.56f).toInt(),
+        (460f * safeDensity).toInt(),
+    ).coerceAtLeast((140f * safeDensity).toInt().coerceAtMost(safeH))
+
+    val validDims = naturalWidth != null && naturalWidth > 0 && naturalHeight != null && naturalHeight > 0
+    if (!validDims) {
+        val defaultH = (safeW * 3f / 4f).toInt().coerceIn(
+            (150f * safeDensity).toInt().coerceAtMost(maxImgH),
+            maxImgH,
+        )
+        return NovelImageBoxPx(
+            widthPx = safeW,
+            heightPx = defaultH,
+            hasKnownDims = false,
+        )
+    }
+
+    val ratio = (naturalWidth!!.toFloat() / naturalHeight!!.toFloat()).coerceIn(0.25f, 4.5f)
+    val maxWidthByHeight = (maxImgH * ratio).toInt().coerceAtLeast(1)
+    val minW = (80f * safeDensity).toInt().coerceAtMost(safeW)
+    val targetW = minOf(safeW, maxWidthByHeight).coerceIn(minW, safeW)
+    val minH = (72f * safeDensity).toInt().coerceAtMost(maxImgH)
+    val targetH = (targetW / ratio).toInt().coerceIn(minH, maxImgH)
+    return NovelImageBoxPx(
+        widthPx = targetW,
+        heightPx = targetH,
+        hasKnownDims = true,
+    )
+}
+
+/**
+ * Session-scoped frozen image dimension table matching site `ReaderImageStore.freezeLayoutDimensions`.
+ * Once a chapter is revealed (after initial probe or timeout), its media box dimensions are frozen
+ * permanently so late-arriving legacy images render inside their reserved box (`ContentScale.Fit`)
+ * without ever resizing or reflowing paginated prose.
+ */
+internal class ReaderFrozenImageRegistry {
+    private val frozenByNode = LinkedHashMap<String, Map<String, Pair<Int, Int>?>>()
+    private val probedDims = LinkedHashMap<String, Pair<Int, Int>>()
+
+    fun recordProbedDimension(mediaId: String, width: Int, height: Int) {
+        if (mediaId.isBlank() || width <= 0 || height <= 0) return
+        probedDims[mediaId] = width to height
+    }
+
+    fun getProbedDimension(mediaId: String): Pair<Int, Int>? = probedDims[mediaId]
+
+    fun isChapterFrozen(nodeId: String): Boolean = frozenByNode.containsKey(nodeId)
+
+    fun freezeChapter(nodeDetail: InkNodeDetailDto): Map<String, Pair<Int, Int>?> {
+        val nodeId = nodeDetail.node.id
+        frozenByNode[nodeId]?.let { return it }
+        val snapshot = buildMap<String, Pair<Int, Int>?> {
+            nodeDetail.node.blocks.forEach { block ->
+                if (block.type == "image") {
+                    val mid = block.mediaId?.trim().orEmpty()
+                    if (mid.isNotEmpty()) {
+                        val meta = nodeDetail.mediaMeta[mid]
+                        val dims = when {
+                            meta != null && meta.width > 0 && meta.height > 0 -> meta.width to meta.height
+                            else -> probedDims[mid]
+                        }
+                        put(mid, dims)
+                    }
+                }
+            }
+        }
+        frozenByNode[nodeId] = snapshot
+        return snapshot
+    }
+
+    fun resolveDimensions(
+        nodeDetail: InkNodeDetailDto,
+        mediaId: String,
+    ): Pair<Int, Int>? {
+        val clean = mediaId.trim()
+        if (clean.isEmpty()) return null
+        val frozenMap = frozenByNode[nodeDetail.node.id]
+        if (frozenMap != null && frozenMap.containsKey(clean)) {
+            return frozenMap[clean]
+        }
+        val meta = nodeDetail.mediaMeta[clean]
+        if (meta != null && meta.width > 0 && meta.height > 0) {
+            return meta.width to meta.height
+        }
+        return probedDims[clean]
+    }
+}
+
+internal data class NovelPageSlice(
+    val showChapterHeader: Boolean,
+    val showChapterFooter: Boolean,
+    val items: List<NovelPageItem>,
+)
+
+internal sealed interface NovelPageItem {
+    data class TextChunk(
+        val block: InkBodyBlockDto,
+        val text: AnnotatedString,
+        val isLastSliceOfBlock: Boolean,
+        val blockPlainStart: Int,
+        val blockPlainEnd: Int,
+        val indentPrefixLen: Int,
+        val selectableEndInChunk: Int,
+        val inlineBadgeCount: Int,
+    ) : NovelPageItem
+
+    data class ImageBlock(
+        val block: InkBodyBlockDto,
+        val boxPx: NovelImageBoxPx,
+        val commentCount: Int,
+    ) : NovelPageItem
+
+    data object DividerBlock : NovelPageItem
+}
+
+/**
+ * Stable reading anchor inside a chapter so preference changes (font size, line height, margins)
+ * or comment count updates keep the reader on the exact sentence instead of snapping back to page 0.
+ */
+@Immutable
+internal data class ReadingPageAnchor(
+    val blockId: String,
+    val charOffset: Int = 0,
+)
+
+internal fun extractPageAnchor(slice: NovelPageSlice?): ReadingPageAnchor? {
+    if (slice == null) return null
+    for (item in slice.items) {
+        when (item) {
+            is NovelPageItem.TextChunk -> return ReadingPageAnchor(item.block.id, item.blockPlainStart)
+            is NovelPageItem.ImageBlock -> return ReadingPageAnchor(item.block.id, 0)
+            NovelPageItem.DividerBlock -> Unit
+        }
+    }
+    return null
+}
+
+internal fun resolvePageIndexForAnchor(
+    pages: List<NovelPageSlice>,
+    anchor: ReadingPageAnchor?,
+    fallbackPage: Int,
+): Int {
+    if (pages.isEmpty()) return 0
+    if (anchor == null || anchor.blockId.isBlank()) {
+        return fallbackPage.coerceIn(0, pages.lastIndex)
+    }
+    var firstMatchingBlockPage = -1
+    for (pageIdx in pages.indices) {
+        for (item in pages[pageIdx].items) {
+            when (item) {
+                is NovelPageItem.TextChunk -> {
+                    if (item.block.id == anchor.blockId) {
+                        if (firstMatchingBlockPage < 0) firstMatchingBlockPage = pageIdx
+                        if (anchor.charOffset in item.blockPlainStart..item.blockPlainEnd) {
+                            return pageIdx
+                        }
+                    }
+                }
+                is NovelPageItem.ImageBlock -> {
+                    if (item.block.id == anchor.blockId) return pageIdx
+                }
+                NovelPageItem.DividerBlock -> Unit
+            }
+        }
+    }
+    return if (firstMatchingBlockPage >= 0) {
+        firstMatchingBlockPage
+    } else {
+        fallbackPage.coerceIn(0, pages.lastIndex)
+    }
+}
+
+internal fun resolveReaderFontFamily(fontId: InkReaderFontId): FontFamily = when (fontId) {
+    InkReaderFontId.SERIF -> FontFamily.Serif
+    InkReaderFontId.SANS -> FontFamily.SansSerif
+    InkReaderFontId.KAI -> FontFamily.Cursive
+    InkReaderFontId.MONO -> FontFamily.Monospace
+}
+
+internal fun chapterHeadingStyle(prefs: InkAppPreferences, inkColor: Color): TextStyle = TextStyle(
+    fontFamily = resolveReaderFontFamily(prefs.fontId),
+    fontSize = (prefs.fontSizeSp + 5f).sp,
+    lineHeight = (prefs.fontSizeSp * 1.45f + 6f).sp,
+    fontWeight = FontWeight.Bold,
+    color = inkColor,
+)
+
+internal fun textStyleForBlock(
+    block: InkBodyBlockDto,
+    prefs: InkAppPreferences,
+    inkColor: Color,
+    mutedColor: Color,
+): TextStyle {
+    val family = resolveReaderFontFamily(prefs.fontId)
+    return when {
+        block.style == "heading" && block.level == 2 -> TextStyle(
+            fontFamily = family,
+            fontSize = (prefs.fontSizeSp + 4f).sp,
+            lineHeight = ((prefs.fontSizeSp + 4f) * 1.45f).sp,
+            fontWeight = FontWeight.Bold,
+            color = inkColor,
+        )
+        block.style == "heading" -> TextStyle(
+            fontFamily = family,
+            fontSize = (prefs.fontSizeSp + 2f).sp,
+            lineHeight = ((prefs.fontSizeSp + 2f) * 1.5f).sp,
+            fontWeight = FontWeight.SemiBold,
+            color = inkColor,
+        )
+        block.style == "quote" -> TextStyle(
+            fontFamily = family,
+            fontSize = (prefs.fontSizeSp - 1f).coerceAtLeast(13f).sp,
+            lineHeight = ((prefs.fontSizeSp - 1f).coerceAtLeast(13f) * prefs.lineHeightMultiplier).sp,
+            color = mutedColor,
+        )
+        else -> TextStyle(
+            fontFamily = family,
+            fontSize = prefs.fontSizeSp.sp,
+            lineHeight = (prefs.fontSizeSp * prefs.lineHeightMultiplier).sp,
+            color = inkColor,
+        )
+    }
+}
+
+internal fun inlineCommentBadgePlaceholder(count: Int): Placeholder {
+    val widthSp = when {
+        count >= 1000 -> 40.sp
+        count >= 100 -> 34.sp
+        count >= 10 -> 28.sp
+        else -> 22.sp
+    }
+    return Placeholder(
+        width = widthSp,
+        height = 18.sp,
+        placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+    )
+}
+
+internal data class BuiltBlockAnnotated(
+    val annotated: AnnotatedString,
+    val indentPrefixLen: Int,
+    val selectableEnd: Int,
+    val inlineBadgeCount: Int,
+    val badgeStartInAnnotated: Int,
+    val badgeEndInAnnotated: Int,
+)
+
+internal fun buildBlockAnnotated(
+    block: InkBodyBlockDto,
+    prefs: InkAppPreferences,
+    readerTheme: InkReaderThemeId,
+    inkColor: Color,
+    mutedColor: Color,
+    accentColor: Color,
+    inlineCommentCount: Int = 0,
+): BuiltBlockAnnotated {
+    val shouldIndent = prefs.firstLineIndent && block.style == null && block.type == "text"
+    val indentPrefixLen = if (shouldIndent) 2 else 0
+    val showBadge = prefs.showParagraphComments && inlineCommentCount > 0
+    var selectableEnd = indentPrefixLen
+    var badgeStart = -1
+    var badgeEnd = -1
+
+    val annotated = buildAnnotatedString {
+        if (shouldIndent) {
+            append("\u3000\u3000")
+        }
+        block.runs.forEach { run ->
+            val marks = run.marks
+            if (marks == null) {
+                append(run.text)
+            } else {
+                val decorations = buildList {
+                    if (marks.underline) add(TextDecoration.Underline)
+                    if (marks.strike) add(TextDecoration.LineThrough)
+                }
+                val color = if (prefs.uniformTextColor) {
+                    Color.Unspecified
+                } else {
+                    mapNovelWhitelistColor(marks.color, readerTheme.isDark, accentColor, mutedColor)
+                }
+                val fontFamily = when (marks.font?.lowercase()) {
+                    "serif" -> FontFamily.Serif
+                    "sans" -> FontFamily.SansSerif
+                    "mono" -> FontFamily.Monospace
+                    "kai" -> FontFamily.Cursive
+                    else -> null
+                }
+                val spanStyle = SpanStyle(
+                    fontWeight = if (marks.bold) FontWeight.Bold else null,
+                    fontStyle = if (marks.italic) FontStyle.Italic else null,
+                    textDecoration = if (decorations.isEmpty()) null else TextDecoration.combine(decorations),
+                    color = color,
+                    fontFamily = fontFamily,
+                )
+                pushStyle(spanStyle)
+                append(run.text)
+                pop()
+            }
+        }
+        selectableEnd = length
+        if (showBadge && length > indentPrefixLen) {
+            append(" ")
+            badgeStart = length
+            appendInlineContent(INLINE_COMMENT_BADGE_ID, "\uFFFC")
+            badgeEnd = length
+        }
+    }
+
+    return BuiltBlockAnnotated(
+        annotated = annotated,
+        indentPrefixLen = indentPrefixLen,
+        selectableEnd = selectableEnd,
+        inlineBadgeCount = if (badgeStart >= 0) inlineCommentCount else 0,
+        badgeStartInAnnotated = badgeStart,
+        badgeEndInAnnotated = badgeEnd,
+    )
+}
+
+/**
+ * Maps Ink Body Format v2's 5-color semantic whitelist (both canonical hex tokens from
+ * `packages/ink/body-format.js` and legacy/semantic names) to readable theme-aware ink tones.
+ */
+internal fun mapNovelWhitelistColor(
+    raw: String?,
+    isDark: Boolean,
+    accentColor: Color,
+    mutedColor: Color,
+): Color = when (raw?.lowercase()?.trim()) {
+    "accent" -> accentColor
+    "#dc2626", "red", "crimson", "danger" -> if (isDark) Color(0xFFFCA5A5) else Color(0xFFB91C1C)
+    "#2563eb", "blue", "indigo" -> if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
+    "#16a34a", "green", "emerald" -> if (isDark) Color(0xFF86EFAC) else Color(0xFF15803D)
+    "#9333ea", "purple", "violet" -> if (isDark) Color(0xFFD8B4FE) else Color(0xFF7E22CE)
+    "#64748b", "muted", "gray", "grey" -> if (isDark) Color(0xFFB6C2D1) else Color(0xFF526175)
+    else -> Color.Unspecified
+}
+
+/**
+ * Exact pagination engine driven by [ReaderPageMetrics], [TextMeasurer], and frozen image boxes.
+ */
+internal fun paginateNovelBlocks(
+    nodeDetail: InkNodeDetailDto,
+    chapterTitle: String,
+    prefs: InkAppPreferences,
+    readerTheme: InkReaderThemeId,
+    inkColor: Color,
+    mutedColor: Color,
+    accentColor: Color,
+    metrics: ReaderPageMetrics,
+    textMeasurer: TextMeasurer,
+    captionTextStyle: TextStyle,
+    frozenImageDims: Map<String, Pair<Int, Int>?>,
+): List<NovelPageSlice> {
+    val maxWidthPx = metrics.contentWidthPx
+    val maxHeightPx = metrics.contentHeightPx
+    val paraGapPx = metrics.paraGapPx
+
+    val headerMeasure = textMeasurer.measure(
+        text = AnnotatedString(chapterTitle.ifBlank { "未命名章节" }),
+        style = chapterHeadingStyle(prefs, inkColor),
+        constraints = Constraints(maxWidth = maxWidthPx),
+    )
+    val headerVertPadPx = (12f * metrics.density).toInt()
+    val headerHeightPx = headerMeasure.size.height + headerVertPadPx
+
+    val pages = mutableListOf<NovelPageSlice>()
+    var curItems = mutableListOf<NovelPageItem>()
+    var curHeight = headerHeightPx
+    var isFirstPage = true
+
+    fun nextGapBefore(): Int = if (curItems.isEmpty() && !isFirstPage) 0 else paraGapPx
+
+    fun commitPage(withFooter: Boolean = false) {
+        pages.add(
+            NovelPageSlice(
+                showChapterHeader = isFirstPage,
+                showChapterFooter = withFooter,
+                items = curItems.toList(),
+            ),
+        )
+        curItems = mutableListOf()
+        curHeight = 0
+        isFirstPage = false
+    }
+
+    for (block in nodeDetail.node.blocks) {
+        when (block.type) {
+            "divider" -> {
+                val itemH = metrics.dividerHeightPx
+                if (curItems.isNotEmpty() && curHeight + nextGapBefore() + itemH > maxHeightPx) {
+                    commitPage()
+                }
+                val gap = nextGapBefore()
+                curItems.add(NovelPageItem.DividerBlock)
+                curHeight += gap + itemH
+            }
+
+            "image" -> {
+                val mid = block.mediaId?.trim().orEmpty()
+                val dims = if (frozenImageDims.containsKey(mid)) {
+                    frozenImageDims[mid]
+                } else {
+                    nodeDetail.mediaMeta[mid]?.takeIf { it.width > 0 && it.height > 0 }?.let { it.width to it.height }
+                }
+                val boxPx = computeNovelImageBoxPx(
+                    contentWidthPx = maxWidthPx,
+                    contentHeightPx = maxHeightPx,
+                    density = metrics.density,
+                    naturalWidth = dims?.first,
+                    naturalHeight = dims?.second,
+                )
+                val imgCommentCount = if (prefs.showParagraphComments) {
+                    nodeDetail.commentCounts.blocks[block.id] ?: 0
+                } else {
+                    0
+                }
+                val captionText = block.caption?.trim().orEmpty()
+                val hasCaptionRow = captionText.isNotEmpty() || imgCommentCount > 0
+                val captionHeightPx = if (hasCaptionRow) {
+                    val captionSample = buildString {
+                        if (captionText.isNotEmpty()) append(captionText)
+                        if (imgCommentCount > 0) {
+                            if (isNotEmpty()) append(" ")
+                            append("[$imgCommentCount]")
+                        }
+                    }
+                    val captionMeasure = textMeasurer.measure(
+                        text = AnnotatedString(captionSample),
+                        style = captionTextStyle,
+                        constraints = Constraints(maxWidth = maxWidthPx),
+                    )
+                    metrics.imageCaptionGapPx + maxOf(captionMeasure.size.height, (20f * metrics.density).toInt())
+                } else {
+                    0
+                }
+                val totalItemH = boxPx.heightPx + captionHeightPx
+                if (curItems.isNotEmpty() && curHeight + nextGapBefore() + totalItemH > maxHeightPx) {
+                    commitPage()
+                }
+                val gap = nextGapBefore()
+                curItems.add(
+                    NovelPageItem.ImageBlock(
+                        block = block,
+                        boxPx = boxPx,
+                        commentCount = imgCommentCount,
+                    ),
+                )
+                curHeight += gap + totalItemH
+            }
+
+            else -> {
+                val commentCount = nodeDetail.commentCounts.blocks[block.id] ?: 0
+                val built = buildBlockAnnotated(
+                    block = block,
+                    prefs = prefs,
+                    readerTheme = readerTheme,
+                    inkColor = inkColor,
+                    mutedColor = mutedColor,
+                    accentColor = accentColor,
+                    inlineCommentCount = commentCount,
+                )
+                if (built.selectableEnd <= built.indentPrefixLen) continue
+
+                val isQuote = block.style == "quote"
+                val style = textStyleForBlock(block, prefs, inkColor, mutedColor)
+                val effectiveMaxW = if (isQuote) {
+                    (maxWidthPx - metrics.quoteHorizontalPaddingPx).coerceAtLeast(100)
+                } else {
+                    maxWidthPx
+                }
+                val placeholders = if (built.inlineBadgeCount > 0 && built.badgeStartInAnnotated >= 0) {
+                    listOf(
+                        AnnotatedString.Range(
+                            item = inlineCommentBadgePlaceholder(built.inlineBadgeCount),
+                            start = built.badgeStartInAnnotated,
+                            end = built.badgeEndInAnnotated,
+                        ),
+                    )
+                } else {
+                    emptyList()
+                }
+
+                val layout = textMeasurer.measure(
+                    text = built.annotated,
+                    style = style,
+                    placeholders = placeholders,
+                    constraints = Constraints(maxWidth = effectiveMaxW),
+                )
+                val lineCount = layout.lineCount.coerceAtLeast(1)
+                val extraVerticalPad = if (isQuote) metrics.quoteVerticalPaddingPx else 0
+                var lineCursor = 0
+
+                while (lineCursor < lineCount) {
+                    val gapBefore = if (curItems.isEmpty() && !isFirstPage) 0 else paraGapPx
+                    val remaining = maxHeightPx - curHeight - gapBefore - extraVerticalPad
+                    val singleLineH = (layout.getLineBottom(lineCursor) - layout.getLineTop(lineCursor))
+                        .toInt()
+                        .coerceAtLeast(24)
+                    if (remaining < singleLineH && curItems.isNotEmpty()) {
+                        commitPage()
+                        continue
+                    }
+                    val budget = remaining.coerceAtLeast(singleLineH)
+                    val startTop = layout.getLineTop(lineCursor)
+                    var endLine = lineCursor
+                    while (endLine + 1 < lineCount) {
+                        val candidateBottom = layout.getLineBottom(endLine + 1) - startTop
+                        if (candidateBottom > budget) break
+                        endLine++
+                    }
+
+                    val startChar = layout.getLineStart(lineCursor)
+                    val rawEndChar = layout.getLineEnd(endLine, visibleEnd = false)
+                        .coerceIn(startChar, built.annotated.length)
+                    val isLastSlice = endLine >= lineCount - 1
+                    val endChar = if (isLastSlice) built.annotated.length else rawEndChar
+                    val chunk = built.annotated.subSequence(startChar, endChar)
+                    val chunkIndentLen = (built.indentPrefixLen - startChar).coerceAtLeast(0)
+                    val chunkSelectableEnd = (minOf(endChar, built.selectableEnd) - startChar)
+                        .coerceIn(chunkIndentLen, chunk.length)
+                    val blockPlainStart = (startChar - built.indentPrefixLen).coerceAtLeast(0)
+                    val blockPlainEnd = (minOf(endChar, built.selectableEnd) - built.indentPrefixLen)
+                        .coerceAtLeast(blockPlainStart)
+
+                    curItems.add(
+                        NovelPageItem.TextChunk(
+                            block = block,
+                            text = chunk,
+                            isLastSliceOfBlock = isLastSlice,
+                            blockPlainStart = blockPlainStart,
+                            blockPlainEnd = blockPlainEnd,
+                            indentPrefixLen = chunkIndentLen,
+                            selectableEndInChunk = chunkSelectableEnd,
+                            inlineBadgeCount = if (isLastSlice) built.inlineBadgeCount else 0,
+                        ),
+                    )
+                    val usedH = (layout.getLineBottom(endLine) - startTop).toInt().coerceAtLeast(singleLineH)
+                    curHeight += gapBefore + usedH + extraVerticalPad
+                    lineCursor = endLine + 1
+                    if (!isLastSlice) {
+                        commitPage()
+                    }
+                }
+            }
+        }
+    }
+
+    val footerGap = if (curItems.isEmpty() && !isFirstPage) 0 else paraGapPx
+    if (curHeight + footerGap + metrics.chapterFooterCardHeightPx <= maxHeightPx ||
+        (curItems.isEmpty() && pages.isEmpty())
+    ) {
+        commitPage(withFooter = true)
+    } else {
+        if (curItems.isNotEmpty()) commitPage(withFooter = false)
+        commitPage(withFooter = true)
+    }
+
+    return pages.ifEmpty {
+        listOf(NovelPageSlice(showChapterHeader = true, showChapterFooter = true, items = emptyList()))
+    }
+}

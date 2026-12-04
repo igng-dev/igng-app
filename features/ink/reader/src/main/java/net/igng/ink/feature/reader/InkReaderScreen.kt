@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.view.WindowManager
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,10 +16,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material.icons.rounded.Block
@@ -28,23 +25,20 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -52,10 +46,18 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import coil3.request.ImageRequest
+import coil3.request.SuccessResult
+import coil3.size.Dimension
+import coil3.size.Size as CoilSize
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngDetailSheet
@@ -65,7 +67,6 @@ import net.igng.core.designsystem.IgngImageLightbox
 import net.igng.core.designsystem.IgngLoadingCenter
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTile
-import net.igng.core.designsystem.copyTextToClipboard
 import net.igng.core.designsystem.rememberIgngHaptics
 import net.igng.core.network.ApiResult
 import net.igng.ink.common.InkDiscussionSheet
@@ -73,11 +74,9 @@ import net.igng.ink.common.InkReportSheet
 import net.igng.ink.common.InkTocSheet
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.model.InkAppPreferences
-import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkCharacterDto
 import net.igng.ink.core.model.InkComicPageDto
 import net.igng.ink.core.model.InkCreateReportRequest
-import net.igng.ink.core.model.InkDirectoryNodeDto
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkReaderThemeId
@@ -149,6 +148,8 @@ fun InkReaderScreen(
 
     val systemDark = isSystemInDarkTheme()
     val readerTheme = remember(prefs, systemDark) { prefs.resolveReaderTheme(systemDark) }
+    val safeInsets = rememberStableReaderInsets()
+    val frozenImageRegistry = remember(workId) { ReaderFrozenImageRegistry() }
 
     var work by remember(workId) { mutableStateOf<InkWorkDetailDto?>(null) }
     var workError by remember(workId) { mutableStateOf<String?>(null) }
@@ -157,9 +158,11 @@ fun InkReaderScreen(
     var undoJumpNodeId by remember(workId) { mutableStateOf<String?>(null) }
 
     var nodeDetail by remember(workId) { mutableStateOf<InkNodeDetailDto?>(null) }
+    var prevNodeDetail by remember(workId) { mutableStateOf<InkNodeDetailDto?>(null) }
+    var nextNodeDetail by remember(workId) { mutableStateOf<InkNodeDetailDto?>(null) }
     var nodeLoading by remember(workId) { mutableStateOf(true) }
     var nodeError by remember(workId) { mutableStateOf<String?>(null) }
-    var forceReloadNonce by remember { mutableStateOf(0) }
+    var forceReloadNonce by remember { mutableIntStateOf(0) }
 
     var favoriteOverride by remember(workId) { mutableStateOf<Boolean?>(null) }
     var chromeVisible by remember { mutableStateOf(false) }
@@ -167,9 +170,9 @@ fun InkReaderScreen(
     // Drawers & Sheets
     var showTocSheet by remember { mutableStateOf(false) }
     var showSupplementalSheet by remember { mutableStateOf(false) }
+    var supplementalFocus by remember { mutableStateOf<MatchedSupplementalTarget?>(null) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var discussionTarget by remember { mutableStateOf<DiscussionTarget?>(null) }
-    var longPressedBlock by remember { mutableStateOf<InkBodyBlockDto?>(null) }
     var longPressedComicPage by remember { mutableStateOf<Pair<InkComicPageDto, String>?>(null) }
     var reportTarget by remember { mutableStateOf<Pair<String, String>?>(null) } // targetType to targetId
     var lightboxPayload by remember { mutableStateOf<LightboxPayload?>(null) }
@@ -226,16 +229,24 @@ fun InkReaderScreen(
         }
     }
 
-    // Immersive system bars, screen awake & brightness control
-    DisposableEffect(activity, chromeVisible, readerTheme.isDark, isGallery) {
+    // System bars policy (Scheme 1A): keep status bar visible by default unless user explicitly
+    // enables full-screen hide-status-bar mode; body canvas uses layout-invariant ReaderSafeInsets
+    // so text position never shifts regardless of bar or chrome visibility.
+    DisposableEffect(activity, chromeVisible, prefs.hideStatusBarInReader, readerTheme.isDark, isGallery) {
         val window = activity?.window
         if (window != null) {
             val controller = WindowCompat.getInsetsController(window, window.decorView)
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            if (chromeVisible) {
-                controller.show(WindowInsetsCompat.Type.systemBars())
+            val shouldHideStatusBar = prefs.hideStatusBarInReader && !chromeVisible
+            if (shouldHideStatusBar) {
+                controller.hide(WindowInsetsCompat.Type.statusBars())
             } else {
-                controller.hide(WindowInsetsCompat.Type.systemBars())
+                controller.show(WindowInsetsCompat.Type.statusBars())
+            }
+            if (chromeVisible) {
+                controller.show(WindowInsetsCompat.Type.navigationBars())
+            } else {
+                controller.hide(WindowInsetsCompat.Type.navigationBars())
             }
             val lightIcons = !(readerTheme.isDark || isGallery)
             controller.isAppearanceLightStatusBars = lightIcons
@@ -297,11 +308,29 @@ fun InkReaderScreen(
         }
     }
 
-    // 2. Load active chapter + prefetch adjacent chapters (next +1, +2 and prev -1)
+    fun refreshAdjacentNodePreviews(currentPayload: InkNodeDetailDto) {
+        val idx = readableNodes.indexOfFirst { it.id == currentPayload.node.id }
+        val prevId = currentPayload.previous ?: readableNodes.getOrNull(idx - 1)?.id
+        val nextId = currentPayload.next ?: readableNodes.getOrNull(idx + 1)?.id
+        val prevCached = prevId?.let { container.workRepository.peekNode(workId, it) }
+        val nextCached = nextId?.let { container.workRepository.peekNode(workId, it) }
+        if (!isGallery) {
+            prevCached?.let { frozenImageRegistry.freezeChapter(it) }
+            nextCached?.let { frozenImageRegistry.freezeChapter(it) }
+        }
+        prevNodeDetail = prevCached
+        nextNodeDetail = nextCached
+    }
+
+    // 2. Load active chapter (with missing-dimension pre-reveal probe & layout freeze) + prefetch adjacent chapters
     LaunchedEffect(workId, activeNodeId, forceReloadNonce) {
         val nid = activeNodeId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-        nodeLoading = true
+        val alreadyRendered = nodeDetail?.node?.id == nid && forceReloadNonce == 0
+        if (!alreadyRendered) {
+            nodeLoading = true
+        }
         nodeError = null
+        val isInitialEntry = nodeDetail == null
         when (val res = container.workRepository.getNode(workId, nid, forceRefresh = forceReloadNonce > 0)) {
             is ApiResult.Success -> {
                 val payload = res.data
@@ -309,7 +338,19 @@ fun InkReaderScreen(
                     activeNodeId = payload.redirectNodeId
                     return@LaunchedEffect
                 }
+                if (!isGallery) {
+                    probeMissingChapterImageDimensions(
+                        context = context,
+                        container = container,
+                        workId = workId,
+                        payload = payload,
+                        registry = frozenImageRegistry,
+                        timeoutMs = if (isInitialEntry) 2_500L else 1_500L,
+                    )
+                    frozenImageRegistry.freezeChapter(payload)
+                }
                 nodeDetail = payload
+                refreshAdjacentNodePreviews(payload)
                 tracker.updatePosition(nodeId = payload.node.id)
                 tracker.enqueueTelemetry(
                     type = "CHAPTER_OPEN",
@@ -328,10 +369,20 @@ fun InkReaderScreen(
                     }
                 }.distinct().filterNot { it == payload.node.id }
                 if (prefetchIds.isNotEmpty()) {
-                    scope.launch { container.workRepository.prefetchNodes(workId, prefetchIds) }
+                    scope.launch {
+                        container.workRepository.prefetchNodes(workId, prefetchIds)
+                        if (nodeDetail?.node?.id == payload.node.id) {
+                            refreshAdjacentNodePreviews(payload)
+                        }
+                    }
                 }
             }
-            is ApiResult.Failure -> nodeError = res.error.message
+            is ApiResult.Failure -> {
+                nodeError = res.error.message
+                if (nodeDetail != null) {
+                    onShowMessage(res.error.message)
+                }
+            }
         }
         nodeLoading = false
     }
@@ -408,8 +459,18 @@ fun InkReaderScreen(
             readingMode = modeStr,
             localMeta = currentLocalMeta(),
         )
+        val cached = container.workRepository.peekNode(workId, targetNodeId)
         startFromEnd = fromEnd
         activeNodeId = targetNodeId
+        if (cached != null && cached.redirectNodeId.isNullOrBlank()) {
+            if (!isGallery) {
+                frozenImageRegistry.freezeChapter(cached)
+            }
+            nodeDetail = cached
+            refreshAdjacentNodePreviews(cached)
+            nodeError = null
+            nodeLoading = false
+        }
     }
 
     val confirmedLimited by container.settingsRepository
@@ -490,6 +551,7 @@ fun InkReaderScreen(
                         nodeDetail = currentDetail,
                         episodeIndex = currentIndex,
                         totalEpisodes = readableNodes.size,
+                        safeInsets = safeInsets,
                         prefs = prefs,
                         pageTurnEvents = pageTurnFlow,
                         onToggleChrome = { chromeVisible = !chromeVisible },
@@ -529,15 +591,23 @@ fun InkReaderScreen(
                 } else {
                     NovelStage(
                         workId = workId,
+                        work = work,
                         nodeDetail = currentDetail,
+                        prevNodeDetail = prevNodeDetail,
+                        nextNodeDetail = nextNodeDetail,
                         chapterIndex = currentIndex,
                         totalChapters = readableNodes.size,
                         initialStartFromEnd = startFromEnd,
+                        chromeVisible = chromeVisible,
+                        safeInsets = safeInsets,
+                        frozenImageRegistry = frozenImageRegistry,
                         prefs = prefs,
                         readerTheme = readerTheme,
                         endpoints = container.endpoints,
+                        imageLoader = container.imageLoader,
                         pageTurnEvents = pageTurnFlow,
                         onToggleChrome = { chromeVisible = !chromeVisible },
+                        onCloseChrome = { chromeVisible = false },
                         onPrevChapter = { fromEnd ->
                             val prevId = currentDetail.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
                             if (prevId != null) navigateToNode(prevId, fromEnd = fromEnd) else onShowMessage("已是第一章")
@@ -554,19 +624,25 @@ fun InkReaderScreen(
                                 nodeId = currentDetail.node.id,
                             )
                         },
-                        onOpenBlockComments = { block ->
+                        onOpenBlockComments = { block, selectedQuote, isCrossParagraph ->
+                            val quote = selectedQuote?.takeIf { it.isNotBlank() } ?: block.plainText().take(90)
                             discussionTarget = DiscussionTarget(
                                 targetType = "BLOCK",
                                 title = "本章说",
-                                subtitle = chapterTitle,
-                                quoteExcerpt = block.plainText().take(90),
+                                subtitle = if (isCrossParagraph) "$chapterTitle · 锚定起选段落" else chapterTitle,
+                                quoteExcerpt = quote,
                                 nodeId = currentDetail.node.id,
                                 blockId = block.id,
                             )
                         },
-                        onLongPressBlock = { block ->
-                            haptic(IgngHapticKind.Confirm)
-                            longPressedBlock = block
+                        onOpenSupplementalMatch = { match ->
+                            chromeVisible = false
+                            supplementalFocus = match
+                            showSupplementalSheet = true
+                        },
+                        onReportBlock = { block ->
+                            val targetId = "${currentDetail.node.id}:${block.id}"
+                            if (!authed) onRequireLogin() else reportTarget = "BLOCK" to targetId
                         },
                         onOpenImageLightbox = { url, caption ->
                             lightboxPayload = LightboxPayload(
@@ -579,6 +655,7 @@ fun InkReaderScreen(
                             tracker.updatePosition(currentDetail.node.id, blockId, offset)
                             unitIds.forEach { tracker.recordVisibleUnit(it) }
                         },
+                        onShowMessage = onShowMessage,
                     )
                 }
             }
@@ -587,6 +664,7 @@ fun InkReaderScreen(
         // Top Chrome
         ReaderTopChrome(
             visible = chromeVisible,
+            safeInsets = safeInsets,
             workTitle = work?.title.orEmpty(),
             chapterTitle = chapterTitle,
             isFavorited = isFavorited,
@@ -638,6 +716,7 @@ fun InkReaderScreen(
         // Bottom Chrome
         ReaderBottomChrome(
             visible = chromeVisible,
+            safeInsets = safeInsets,
             isGallery = isGallery,
             isNight = readerTheme.isDark || isGallery,
             readableNodes = readableNodes,
@@ -667,6 +746,7 @@ fun InkReaderScreen(
             },
             onOpenSupplemental = {
                 chromeVisible = false
+                supplementalFocus = null
                 showSupplementalSheet = true
             },
             onToggleNight = {
@@ -723,8 +803,10 @@ fun InkReaderScreen(
             workId = workId,
             currentNodeId = activeNodeId,
             currentNodeTitle = chapterTitle,
+            initialFocus = supplementalFocus,
             onOpenCharacterDiscussion = { character: InkCharacterDto ->
                 showSupplementalSheet = false
+                supplementalFocus = null
                 discussionTarget = DiscussionTarget(
                     targetType = "CHARACTER",
                     title = "角色讨论 · ${character.name}",
@@ -735,7 +817,10 @@ fun InkReaderScreen(
             onOpenImageLightbox = { urls, idx, titles ->
                 lightboxPayload = LightboxPayload(urls = urls, initialIndex = idx, titles = titles)
             },
-            onDismiss = { showSupplementalSheet = false },
+            onDismiss = {
+                showSupplementalSheet = false
+                supplementalFocus = null
+            },
         )
     }
 
@@ -751,62 +836,7 @@ fun InkReaderScreen(
         )
     }
 
-    // 4. Paragraph Long-Press Quick Menu (Write Paragraph Comment / Copy / Report)
-    longPressedBlock?.let { block ->
-        val plain = block.plainText().trim()
-        IgngDetailSheet(
-            onDismiss = { longPressedBlock = null },
-            title = "段落操作",
-            subtitle = plain.take(64).ifBlank { "正文段落" },
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                IgngButton(
-                    text = "写段评 / 查看本章说",
-                    icon = Icons.Outlined.ChatBubbleOutline,
-                    style = IgngButtonStyle.Primary,
-                    onClick = {
-                        val b = block
-                        longPressedBlock = null
-                        discussionTarget = DiscussionTarget(
-                            targetType = "BLOCK",
-                            title = "本章说",
-                            subtitle = chapterTitle,
-                            quoteExcerpt = plain.take(90),
-                            nodeId = nodeDetail?.node?.id,
-                            blockId = b.id,
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (plain.isNotBlank()) {
-                    IgngButton(
-                        text = "复制本段文字",
-                        icon = Icons.Outlined.ContentCopy,
-                        style = IgngButtonStyle.Secondary,
-                        onClick = {
-                            copyTextToClipboard(context, "Ink 段落", plain)
-                            longPressedBlock = null
-                            onShowMessage("已复制到剪贴板")
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                IgngButton(
-                    text = "举报本段内容",
-                    icon = Icons.Outlined.Flag,
-                    style = IgngButtonStyle.Ghost,
-                    onClick = {
-                        val targetId = "${nodeDetail?.node?.id.orEmpty()}:${block.id}"
-                        longPressedBlock = null
-                        if (!authed) onRequireLogin() else reportTarget = "BLOCK" to targetId
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-    }
-
-    // 5. Comic Image Long-Press Quick Menu (Lightbox / Image Comments / Report)
+    // 4. Comic Image Long-Press Quick Menu (Lightbox / Image Comments / Report)
     longPressedComicPage?.let { (page, url) ->
         IgngDetailSheet(
             onDismiss = { longPressedComicPage = null },
@@ -879,7 +909,38 @@ fun InkReaderScreen(
             readingQualification = liveQualification ?: work?.reading,
             onRequireLogin = onRequireLogin,
             onDismiss = { discussionTarget = null },
-            onCommentPosted = { forceReloadNonce++ },
+            onCommentPosted = {
+                val cur = nodeDetail
+                if (cur != null && (target.nodeId == null || target.nodeId == cur.node.id || target.targetType == "IMAGE")) {
+                    val updatedCounts = when (target.targetType) {
+                        "BLOCK" -> {
+                            val bid = target.blockId
+                            if (!bid.isNullOrBlank()) {
+                                val nextMap = cur.commentCounts.blocks.toMutableMap()
+                                nextMap[bid] = (nextMap[bid] ?: 0) + 1
+                                cur.commentCounts.copy(blocks = nextMap)
+                            } else {
+                                cur.commentCounts
+                            }
+                        }
+                        "CHAPTER" -> cur.commentCounts.copy(chapter = cur.commentCounts.chapter + 1)
+                        "IMAGE" -> {
+                            val pid = target.nodeId
+                            if (!pid.isNullOrBlank()) {
+                                val nextMap = cur.commentCounts.images.toMutableMap()
+                                nextMap[pid] = (nextMap[pid] ?: 0) + 1
+                                cur.commentCounts.copy(images = nextMap)
+                            } else {
+                                cur.commentCounts
+                            }
+                        }
+                        else -> cur.commentCounts
+                    }
+                    val updated = cur.copy(commentCounts = updatedCounts)
+                    nodeDetail = updated
+                    container.workRepository.updateCachedNode(workId, cur.node.id, updated)
+                }
+            },
         )
     }
 
@@ -992,6 +1053,49 @@ private fun RestrictedChapterOverlay(
                     )
                 }
             }
+        }
+    }
+}
+
+private suspend fun probeMissingChapterImageDimensions(
+    context: Context,
+    container: InkAppContainer,
+    workId: Int,
+    payload: InkNodeDetailDto,
+    registry: ReaderFrozenImageRegistry,
+    timeoutMs: Long,
+) {
+    if (registry.isChapterFrozen(payload.node.id)) return
+    val missing = payload.node.blocks.asSequence()
+        .filter { it.type == "image" }
+        .mapNotNull { it.mediaId?.trim()?.takeIf { id -> id.isNotEmpty() } }
+        .distinct()
+        .filter { mid ->
+            val meta = payload.mediaMeta[mid]
+            val hasMeta = meta != null && meta.width > 0 && meta.height > 0
+            !hasMeta && registry.getProbedDimension(mid) == null
+        }
+        .take(6)
+        .toList()
+    if (missing.isEmpty()) return
+    withTimeoutOrNull(timeoutMs) {
+        coroutineScope {
+            missing.map { mid ->
+                async {
+                    val url = payload.resolveMediaUrl(workId, mid, container.endpoints) ?: return@async
+                    val req = ImageRequest.Builder(context)
+                        .data(url)
+                        .size(CoilSize(Dimension.Pixels(480), Dimension.Undefined))
+                        .build()
+                    val res = runCatching { container.imageLoader.execute(req) }.getOrNull()
+                    if (res is SuccessResult) {
+                        val img = res.image
+                        if (img.width > 0 && img.height > 0) {
+                            registry.recordProbedDimension(mid, img.width, img.height)
+                        }
+                    }
+                }
+            }.awaitAll()
         }
     }
 }

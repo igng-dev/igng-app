@@ -92,6 +92,13 @@ data class InkMediaMetaDto(
         get() = if (width > 0 && height > 0) (width.toFloat() / height.toFloat()).coerceIn(0.2f, 5f) else null
 }
 
+@Serializable
+data class InkMediaDeliveryDto(
+    val mode: String = "",
+    val url: String? = null,
+    val cacheable: Boolean = false,
+)
+
 // -----------------------------------------------------------------------------
 // Discovery: Works, Recommendations, Tags, Authors
 // -----------------------------------------------------------------------------
@@ -560,9 +567,20 @@ data class InkNodeDetailDto(
     val units: List<InkReadingUnitDto> = emptyList(),
     @SerialName("comment_counts") val commentCounts: InkNodeCommentCountsDto = InkNodeCommentCountsDto(),
     @SerialName("media_meta") val mediaMeta: Map<String, InkMediaMetaDto> = emptyMap(),
+    @SerialName("media_delivery") val mediaDelivery: Map<String, InkMediaDeliveryDto> = emptyMap(),
+    @SerialName("media_urls") val mediaUrls: Map<String, String> = emptyMap(),
     val previous: String? = null,
     val next: String? = null,
-)
+) {
+    fun resolveMediaUrl(workId: Int, mediaId: String, endpoints: InkSiteEndpoints): String? {
+        val clean = mediaId.trim()
+        if (clean.isEmpty()) return null
+        val direct = mediaDelivery[clean]?.url?.takeIf { it.isNotBlank() }
+            ?: mediaUrls[clean]?.takeIf { it.isNotBlank() }
+        return direct?.let { endpoints.resolveMediaUrl(it, workId) }
+            ?: endpoints.workMediaUrl(workId, clean)
+    }
+}
 
 @Serializable
 data class InkNodesBatchDto(
@@ -573,6 +591,8 @@ data class InkNodesBatchDto(
     @SerialName("next_offset") val nextOffset: Int? = null,
     val nodes: Map<String, InkNodeDetailDto> = emptyMap(),
     @SerialName("media_meta") val mediaMeta: Map<String, InkMediaMetaDto> = emptyMap(),
+    @SerialName("media_delivery") val mediaDelivery: Map<String, InkMediaDeliveryDto> = emptyMap(),
+    @SerialName("media_urls") val mediaUrls: Map<String, String> = emptyMap(),
 )
 
 @Serializable

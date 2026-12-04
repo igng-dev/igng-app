@@ -1,0 +1,175 @@
+package net.igng.ink.feature.reader
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import net.igng.ink.core.model.InkAppPreferences
+import net.igng.ink.core.model.InkBodyBlockDto
+import net.igng.ink.core.model.InkMediaMetaDto
+import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkNodePayloadDto
+import net.igng.ink.core.model.InkReaderThemeId
+import net.igng.ink.core.model.InkTextMarksDto
+import net.igng.ink.core.model.InkTextRunDto
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NovelReaderMetricsAndFreezeTest {
+
+    @Test
+    fun readerPageMetricsAreInvariantAcrossFixedSafeInsets() {
+        val insets = ReaderSafeInsets(top = 38.dp, bottom = 24.dp, start = 0.dp, end = 0.dp)
+        val prefs = InkAppPreferences(horizontalMarginDp = 20f, paragraphGapDp = 14f)
+        val density = Density(density = 3f, fontScale = 1f)
+
+        val metrics = computeReaderPageMetrics(
+            stageWidthDp = 390.dp,
+            stageHeightDp = 844.dp,
+            safeInsets = insets,
+            prefs = prefs,
+            density = density,
+        )
+
+        assertEquals(38.dp + 8.dp, metrics.topOuterPaddingDp)
+        assertEquals(24.dp + 8.dp, metrics.bottomOuterPaddingDp)
+        assertEquals(20.dp, metrics.startPaddingDp)
+        assertEquals(20.dp, metrics.endPaddingDp)
+        // Content width = (390 - 40) * 3 = 1050 px
+        assertEquals(1050, metrics.contentWidthPx)
+        // Content height = (844 - 46 - 32 - 22 - 8 - 8 - 22) * 3 = 706 * 3 = 2118 px
+        assertEquals(2118, metrics.contentHeightPx)
+    }
+
+    @Test
+    fun computeNovelImageBoxPxBoundsKnownAndUnknownDimensions() {
+        val density = 3f
+        val contentW = 1050
+        val contentH = 2100
+        val maxH = (contentH * 0.56f).toInt() // 1176 px (< 460*3 = 1380)
+
+        // Landscape image 1600x800 -> ratio 2.0 -> fills contentW, height 525
+        val landscape = computeNovelImageBoxPx(contentW, contentH, density, 1600, 800)
+        assertTrue(landscape.hasKnownDims)
+        assertEquals(1050, landscape.widthPx)
+        assertEquals(525, landscape.heightPx)
+
+        // Tall portrait image 800x2000 -> ratio 0.4 -> height capped at maxH, width scaled down
+        val portrait = computeNovelImageBoxPx(contentW, contentH, density, 800, 2000)
+        assertTrue(portrait.hasKnownDims)
+        assertTrue(portrait.heightPx <= maxH)
+        assertTrue(portrait.widthPx < contentW)
+
+        // Missing dimensions -> deterministic 4:3 fallback box
+        val unknown = computeNovelImageBoxPx(contentW, contentH, density, null, null)
+        assertFalse(unknown.hasKnownDims)
+        assertEquals(contentW, unknown.widthPx)
+        assertEquals((contentW * 3f / 4f).toInt(), unknown.heightPx)
+    }
+
+    @Test
+    fun frozenImageRegistryLocksMissingDimensionsAfterFreeze() {
+        val registry = ReaderFrozenImageRegistry()
+        val detail = InkNodeDetailDto(
+            node = InkNodePayloadDto(
+                id = "ch_01",
+                blocks = listOf(
+                    InkBodyBlockDto(id = "b_known", type = "image", mediaId = "med_known"),
+                    InkBodyBlockDto(id = "b_legacy", type = "image", mediaId = "med_legacy"),
+                ),
+            ),
+            mediaMeta = mapOf(
+                "med_known" to InkMediaMetaDto(width = 1200, height = 800),
+            ),
+        )
+
+        // Freeze chapter before med_legacy finishes decoding (simulates timeout fallback)
+        registry.freezeChapter(detail)
+        assertTrue(registry.isChapterFrozen("ch_01"))
+        assertEquals(1200 to 800, registry.resolveDimensions(detail, "med_known"))
+        assertNull(registry.resolveDimensions(detail, "med_legacy"))
+
+        // Even if med_legacy decodes later, frozen chapter must keep null so box never resizes
+        registry.recordProbedDimension("med_legacy", 900, 1600)
+        assertNull(registry.resolveDimensions(detail, "med_legacy"))
+    }
+
+    @Test
+    fun anchorResolutionFindsExactPageAfterRepagination() {
+        val b1 = InkBodyBlockDto(id = "blk_1", runs = listOf(InkTextRunDto("第一段内容")))
+        val b2 = InkBodyBlockDto(id = "blk_2", runs = listOf(InkTextRunDto("第二段前半部分第二段后半部分")))
+        val pages = listOf(
+            NovelPageSlice(
+                showChapterHeader = true,
+                showChapterFooter = false,
+                items = listOf(
+                    NovelPageItem.TextChunk(b1, AnnotatedString("第一段内容"), true, 0, 5, 0, 5, 0),
+                    NovelPageItem.TextChunk(b2, AnnotatedString("第二段前半部分"), false, 0, 7, 0, 7, 0),
+                ),
+            ),
+            NovelPageSlice(
+                showChapterHeader = false,
+                showChapterFooter = true,
+                items = listOf(
+                    NovelPageItem.TextChunk(b2, AnnotatedString("第二段后半部分"), true, 7, 14, 0, 7, 0),
+                ),
+            ),
+        )
+
+        assertEquals(0, resolvePageIndexForAnchor(pages, ReadingPageAnchor("blk_1", 2), fallbackPage = 1))
+        assertEquals(1, resolvePageIndexForAnchor(pages, ReadingPageAnchor("blk_2", 10), fallbackPage = 0))
+        assertEquals(0, resolvePageIndexForAnchor(pages, ReadingPageAnchor("missing", 0), fallbackPage = 0))
+    }
+
+    @Test
+    fun whitelistColorMapsCanonicalBodyFormatV2HexTokensAndSemanticNames() {
+        val accent = Color(0xFFAA5500)
+        val muted = Color(0xFF666666)
+
+        assertEquals(Color(0xFFB91C1C), mapNovelWhitelistColor("#dc2626", false, accent, muted))
+        assertEquals(Color(0xFFFCA5A5), mapNovelWhitelistColor("#dc2626", true, accent, muted))
+        assertEquals(Color(0xFF1D4ED8), mapNovelWhitelistColor("#2563eb", false, accent, muted))
+        assertEquals(Color(0xFF93C5FD), mapNovelWhitelistColor("#2563eb", true, accent, muted))
+        assertEquals(Color(0xFF15803D), mapNovelWhitelistColor("#16a34a", false, accent, muted))
+        assertEquals(Color(0xFF7E22CE), mapNovelWhitelistColor("#9333ea", false, accent, muted))
+        assertEquals(Color(0xFFD8B4FE), mapNovelWhitelistColor("purple", true, accent, muted))
+        assertEquals(Color(0xFF526175), mapNovelWhitelistColor("#64748b", false, accent, muted))
+        assertEquals(accent, mapNovelWhitelistColor("accent", false, accent, muted))
+        assertEquals(Color.Unspecified, mapNovelWhitelistColor("#000000", false, accent, muted))
+    }
+
+    @Test
+    fun buildBlockAnnotatedSeparatesIndentBodyAndInlineBadgeCleanly() {
+        val block = InkBodyBlockDto(
+            id = "blk_002",
+            type = "text",
+            runs = listOf(
+                InkTextRunDto("监测仪已经七年没有响过，直到"),
+                InkTextRunDto("今夜零点", InkTextMarksDto(bold = true, color = "#2563eb")),
+                InkTextRunDto("。"),
+            ),
+        )
+        val built = buildBlockAnnotated(
+            block = block,
+            prefs = InkAppPreferences(firstLineIndent = true, showParagraphComments = true),
+            readerTheme = InkReaderThemeId.SEPIA,
+            inkColor = Color(0xFF33291E),
+            mutedColor = Color(0xFF786652),
+            accentColor = Color(0xFFA85D2C),
+            inlineCommentCount = 5,
+        )
+
+        assertEquals(2, built.indentPrefixLen)
+        assertEquals(5, built.inlineBadgeCount)
+        assertTrue(built.badgeStartInAnnotated > built.selectableEnd)
+        assertEquals(
+            "监测仪已经七年没有响过，直到今夜零点。",
+            built.annotated.text.substring(built.indentPrefixLen, built.selectableEnd),
+        )
+        assertNotEquals(built.annotated.length, built.selectableEnd)
+    }
+}
