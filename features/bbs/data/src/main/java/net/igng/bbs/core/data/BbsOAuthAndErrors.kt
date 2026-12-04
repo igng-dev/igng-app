@@ -64,9 +64,6 @@ class BbsOAuthManager(
         fun oauthConfig(endpoints: SiteEndpoints, appVersion: String) = OAuthClientConfig(
             clientId = SiteEndpoints.CLIENT_ID,
             redirectUri = SiteEndpoints.OAUTH_REDIRECT_URI,
-            callbackScheme = "igngbbs",
-            callbackHost = "auth",
-            callbackPath = "/callback",
             scopes = null,
             deviceName = "IGNG BBS Android",
             endpoints = endpoints,

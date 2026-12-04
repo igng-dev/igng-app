@@ -28,14 +28,14 @@
             </intent-filter>
 
             <!-- OAuth 2.1 PKCE callback -->
-            <intent-filter>
+            <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
-                    android:host="auth"
-                    android:pathPrefix="/callback"
-                    android:scheme="igngink" />
+                    android:scheme="https"
+                    android:host="igng.net"
+                    android:path="/oauth/android/ink" />
             </intent-filter>
 
             <!-- Internal shortcut deep links -->

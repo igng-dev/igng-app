@@ -68,7 +68,7 @@ data class SiteEndpoints(
         const val DEFAULT_BBS_WEB_BASE_URL = "https://www.igngbbs.net"
         const val DEFAULT_BBS_BASE_URL = DEFAULT_BBS_WEB_BASE_URL
         const val CLIENT_ID = "igng_bbs_android"
-        const val OAUTH_REDIRECT_URI = "igngbbs://auth/callback"
+        const val OAUTH_REDIRECT_URI = "https://igng.net/oauth/android/bbs"
         private val LEGACY_MEDIA_RE = Regex("/api/media/files/([a-fA-F0-9]{32})/content")
         private val RAW_HEX_ID_RE = Regex("^[a-fA-F0-9]{32}$")
         private val MANAGED_MEDIA_HEX_RE = Regex(

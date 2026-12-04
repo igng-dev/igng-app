@@ -75,9 +75,6 @@ sealed interface OAuthCallbackResult {
 data class OAuthClientConfig(
     val clientId: String,
     val redirectUri: String,
-    val callbackScheme: String,
-    val callbackHost: String = "auth",
-    val callbackPath: String = "/callback",
     val scopes: String? = null,
     val deviceName: String,
     val endpoints: IgngCoreEndpoints,
@@ -197,9 +194,10 @@ class IgngOAuthClient(
 
     fun isMatchingCallback(uri: Uri?): Boolean {
         if (uri == null) return false
-        return uri.scheme == config.callbackScheme &&
-            uri.host == config.callbackHost &&
-            uri.path == config.callbackPath
+        val callback = Uri.parse(config.redirectUri)
+        return uri.scheme == callback.scheme &&
+            uri.encodedAuthority == callback.encodedAuthority &&
+            uri.encodedPath == callback.encodedPath
     }
 
     suspend fun handleCallbackUri(uri: Uri?): OAuthCallbackResult {
@@ -230,13 +228,17 @@ class IgngOAuthClient(
         }
     }
 
-    suspend fun exchangeAuthorizationCode(code: String, codeVerifier: String): SavedAccount =
+    suspend fun exchangeAuthorizationCode(
+        code: String,
+        codeVerifier: String,
+        redirectUri: String = config.redirectUri,
+    ): SavedAccount =
         withContext(Dispatchers.IO) {
             val payload = OAuthExchangeBody(
                 grantType = "authorization_code",
                 clientId = config.clientId,
                 code = code,
-                redirectUri = config.redirectUri,
+                redirectUri = redirectUri,
                 codeVerifier = codeVerifier,
             )
             val resp = postTokenEndpoint(payload)

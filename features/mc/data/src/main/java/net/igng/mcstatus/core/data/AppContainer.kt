@@ -211,9 +211,6 @@ class IgngAppContainer(
         oauthConfig = OAuthClientConfig(
             clientId = AuthRepository.CLIENT_ID,
             redirectUri = AuthRepository.REDIRECT_URI,
-            callbackScheme = AuthRepository.CALLBACK_SCHEME,
-            callbackHost = AuthRepository.CALLBACK_HOST,
-            callbackPath = AuthRepository.CALLBACK_PATH,
             scopes = null,
             deviceName = "IGNG MC Android",
             endpoints = endpoints,
