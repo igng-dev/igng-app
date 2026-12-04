@@ -16,28 +16,27 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.rounded.ChevronLeft
-import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,20 +50,25 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import coil3.request.ImageRequest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
-import net.igng.core.designsystem.IgngHairlineDivider
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngThumbnailImage
 import net.igng.ink.core.data.InkAppContainer
@@ -73,66 +77,93 @@ import net.igng.ink.core.model.InkComicPageDto
 import net.igng.ink.core.model.InkComicReadMode
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkWorkDetailDto
 import kotlin.math.abs
+
+private sealed interface ComicStripRow {
+    val key: String
+    val episode: InkNodeDetailDto
+
+    data class PageRow(
+        override val key: String,
+        override val episode: InkNodeDetailDto,
+        val episodeTitle: String,
+        val page: InkComicPageDto,
+        val pageIndexInEpisode: Int,
+        val pageUrl: String,
+    ) : ComicStripRow
+
+    data class EpisodeEndRow(
+        override val key: String,
+        override val episode: InkNodeDetailDto,
+        val episodeTitle: String,
+        val episodeIndex: Int,
+        val hasNextEpisode: Boolean,
+    ) : ComicStripRow
+}
 
 /**
  * Native Ink Comic (GALLERY) Reader Stage supporting:
- * - Strip scroll mode (`SCROLL`, default) with pre-sized aspect ratios, pinch/double-tap zoom, & Coil 4-page ahead prefetch
+ * - Continuous strip scroll mode (`SCROLL`, default) with seamless next-episode streaming,
+ *   pre-sized aspect ratios, pinch/double-tap zoom, & Coil 4-page ahead prefetch
  * - Single-page LTR & RTL Japanese manga modes (`PAGE_LTR`, `PAGE_RTL`) via HorizontalPager
- * - Quiet floating image comment pills (only shown when count > 0) + long-press image quick menu
+ *   with direct swipe/tap/volume cross-episode turning (no trailing button slide)
+ * - Exact page-ID restoration across child navigation and cross-device sync
  */
 @Composable
 internal fun ComicStage(
     container: InkAppContainer,
     workId: Int,
+    work: InkWorkDetailDto?,
     nodeDetail: InkNodeDetailDto,
+    scrollEpisodes: List<InkNodeDetailDto>,
+    loadingNextEpisode: Boolean,
     episodeIndex: Int,
     totalEpisodes: Int,
+    initialStartFromEnd: Boolean,
+    pendingRestore: PendingChapterRestore?,
+    savedAnchor: InChapterMemoryAnchor?,
     chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
     prefs: InkAppPreferences,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
     onCloseChrome: () -> Unit,
-    onPrevEpisode: () -> Unit,
+    onPrevEpisode: (startFromEnd: Boolean) -> Unit,
     onNextEpisode: () -> Unit,
-    onOpenEpisodeComments: () -> Unit,
-    onOpenImageComments: (InkComicPageDto) -> Unit,
-    onLongPressPage: (InkComicPageDto, String) -> Unit,
-    onVisibleProgress: (pageNodeId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onAppendNextScrollEpisode: () -> Unit,
+    onActiveScrollEpisodeChanged: (InkNodeDetailDto) -> Unit,
+    onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
+    onOpenWorkDetail: () -> Unit,
+    onOpenEpisodeComments: (episodeNodeId: String, episodeTitle: String) -> Unit,
+    onOpenImageComments: (InkComicPageDto, episodeTitle: String) -> Unit,
+    onLongPressPage: (InkComicPageDto, String, InkNodeDetailDto) -> Unit,
+    onVisibleProgress: (episodeNodeId: String, episodeKind: String, pageId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val pages = nodeDetail.pages
-    val episodeTitle = remember(nodeDetail.node) { InkFormatters.displayNodeTitle(nodeDetail.node) }
-    val pageUrls = remember(pages, workId, nodeDetail.mediaDelivery, nodeDetail.mediaUrls) {
-        pages.map { page ->
-            page.url?.let { container.endpoints.resolveMediaUrl(it, workId) }
-                ?: nodeDetail.resolveMediaUrl(workId, page.mediaId, container.endpoints)
-                ?: ""
-        }
-    }
-    val unitByNodeId = remember(nodeDetail.units) {
-        nodeDetail.units.mapNotNull { u -> (u.nodeId ?: u.blockId)?.let { it to u.id } }.toMap()
-    }
-
     if (prefs.comicReadMode == InkComicReadMode.SCROLL) {
         ComicStripScrollStage(
             container = container,
             workId = workId,
+            work = work,
             nodeDetail = nodeDetail,
-            episodeTitle = episodeTitle,
+            scrollEpisodes = scrollEpisodes,
+            loadingNextEpisode = loadingNextEpisode,
             episodeIndex = episodeIndex,
             totalEpisodes = totalEpisodes,
+            pendingRestore = pendingRestore,
+            savedAnchor = savedAnchor,
             chromeVisible = chromeVisible,
             safeInsets = safeInsets,
-            pages = pages,
-            pageUrls = pageUrls,
-            unitByNodeId = unitByNodeId,
             pageTurnEvents = pageTurnEvents,
             onToggleChrome = onToggleChrome,
             onCloseChrome = onCloseChrome,
-            onPrevEpisode = onPrevEpisode,
-            onNextEpisode = onNextEpisode,
+            onAppendNextScrollEpisode = onAppendNextScrollEpisode,
+            onActiveScrollEpisodeChanged = onActiveScrollEpisodeChanged,
+            onConsumeRestore = onConsumeRestore,
+            onSaveMemoryAnchor = onSaveMemoryAnchor,
+            onOpenWorkDetail = onOpenWorkDetail,
             onOpenEpisodeComments = onOpenEpisodeComments,
             onOpenImageComments = onOpenImageComments,
             onLongPressPage = onLongPressPage,
@@ -144,21 +175,19 @@ internal fun ComicStage(
             container = container,
             workId = workId,
             nodeDetail = nodeDetail,
-            episodeTitle = episodeTitle,
-            episodeIndex = episodeIndex,
-            totalEpisodes = totalEpisodes,
+            initialStartFromEnd = initialStartFromEnd,
+            pendingRestore = pendingRestore,
+            savedAnchor = savedAnchor,
             chromeVisible = chromeVisible,
             safeInsets = safeInsets,
-            pages = pages,
-            pageUrls = pageUrls,
             rtl = prefs.comicReadMode == InkComicReadMode.PAGE_RTL,
-            unitByNodeId = unitByNodeId,
             pageTurnEvents = pageTurnEvents,
             onToggleChrome = onToggleChrome,
             onCloseChrome = onCloseChrome,
             onPrevEpisode = onPrevEpisode,
             onNextEpisode = onNextEpisode,
-            onOpenEpisodeComments = onOpenEpisodeComments,
+            onConsumeRestore = onConsumeRestore,
+            onSaveMemoryAnchor = onSaveMemoryAnchor,
             onOpenImageComments = onOpenImageComments,
             onLongPressPage = onLongPressPage,
             onVisibleProgress = onVisibleProgress,
@@ -172,175 +201,329 @@ internal fun ComicStage(
 private fun ComicStripScrollStage(
     container: InkAppContainer,
     workId: Int,
+    work: InkWorkDetailDto?,
     nodeDetail: InkNodeDetailDto,
-    episodeTitle: String,
+    scrollEpisodes: List<InkNodeDetailDto>,
+    loadingNextEpisode: Boolean,
     episodeIndex: Int,
     totalEpisodes: Int,
+    pendingRestore: PendingChapterRestore?,
+    savedAnchor: InChapterMemoryAnchor?,
     chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
-    pages: List<InkComicPageDto>,
-    pageUrls: List<String>,
-    unitByNodeId: Map<String, String>,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
     onCloseChrome: () -> Unit,
-    onPrevEpisode: () -> Unit,
-    onNextEpisode: () -> Unit,
-    onOpenEpisodeComments: () -> Unit,
-    onOpenImageComments: (InkComicPageDto) -> Unit,
-    onLongPressPage: (InkComicPageDto, String) -> Unit,
-    onVisibleProgress: (pageNodeId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onAppendNextScrollEpisode: () -> Unit,
+    onActiveScrollEpisodeChanged: (InkNodeDetailDto) -> Unit,
+    onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
+    onOpenWorkDetail: () -> Unit,
+    onOpenEpisodeComments: (episodeNodeId: String, episodeTitle: String) -> Unit,
+    onOpenImageComments: (InkComicPageDto, episodeTitle: String) -> Unit,
+    onLongPressPage: (InkComicPageDto, String, InkNodeDetailDto) -> Unit,
+    onVisibleProgress: (episodeNodeId: String, episodeKind: String, pageId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val listState = rememberLazyListState()
     val navBottom = safeInsets.bottom
     val bgColor = Color(0xFF0E1013)
     val accent = IgngTheme.colors.accent
 
-    var stripZoom by remember(nodeDetail.node.id) { mutableFloatStateOf(1f) }
-    var stripPanX by remember(nodeDetail.node.id) { mutableFloatStateOf(0f) }
-
-    LaunchedEffect(nodeDetail.node.id) {
-        listState.scrollToItem(0)
+    val effectiveEpisodes = remember(scrollEpisodes, nodeDetail) {
+        if (scrollEpisodes.isNotEmpty()) scrollEpisodes else listOf(nodeDetail)
     }
-
-    LaunchedEffect(pageTurnEvents, nodeDetail.node.id) {
-        pageTurnEvents.collect { dir ->
-            val next = (listState.firstVisibleItemIndex + if (dir > 0) 1 else -1).coerceIn(0, pages.size)
-            listState.animateScrollToItem(next)
+    val streamRootId = effectiveEpisodes.first().node.id
+    val readableIds = remember(work?.nodes, work?.readingSequence) {
+        work?.readableDirectoryNodes()?.map { it.id }.orEmpty()
+    }
+    val rows = remember(effectiveEpisodes, readableIds, workId, episodeIndex) {
+        buildList<ComicStripRow> {
+            effectiveEpisodes.forEach { ep ->
+                val epId = ep.node.id
+                val epTitle = InkFormatters.displayNodeTitle(ep.node)
+                val resolvedIdx = readableIds.indexOf(epId).takeIf { it >= 0 } ?: episodeIndex
+                val hasNext = ep.next != null || (resolvedIdx in readableIds.indices && resolvedIdx + 1 < readableIds.size)
+                ep.pages.forEachIndexed { pIdx, page ->
+                    val url = page.url?.let { container.endpoints.resolveMediaUrl(it, workId) }
+                        ?: ep.resolveMediaUrl(workId, page.mediaId, container.endpoints)
+                        ?: ""
+                    add(
+                        ComicStripRow.PageRow(
+                            key = "pg_${epId}_${page.id.ifBlank { pIdx.toString() }}",
+                            episode = ep,
+                            episodeTitle = epTitle,
+                            page = page,
+                            pageIndexInEpisode = pIdx,
+                            pageUrl = url,
+                        ),
+                    )
+                }
+                add(
+                    ComicStripRow.EpisodeEndRow(
+                        key = "ep_end_$epId",
+                        episode = ep,
+                        episodeTitle = epTitle,
+                        episodeIndex = resolvedIdx,
+                        hasNextEpisode = hasNext,
+                    ),
+                )
+            }
+        }
+    }
+    val unitsByEpisodeId = remember(effectiveEpisodes) {
+        effectiveEpisodes.associate { ep ->
+            ep.node.id to ep.units.mapNotNull { u -> (u.nodeId ?: u.blockId)?.let { it to u.id } }.toMap()
         }
     }
 
-    // Track visible comic pages & prefetch next 4 pages into Coil cache
-    LaunchedEffect(listState, nodeDetail.node.id, pageUrls) {
-        snapshotFlow { listState.layoutInfo.visibleItemsInfo.map { it.index } }
-            .collect { indices ->
-                val valid = indices.filter { it in pages.indices }
-                if (valid.isNotEmpty()) {
-                    val lastIdx = valid.last()
-                    val unitIds = valid.mapNotNull { unitByNodeId[pages[it].id] }
-                    val progress = (lastIdx + 1).toDouble() / pages.size.coerceAtLeast(1).toDouble()
-                    onVisibleProgress(pages[valid.first()].id, progress.coerceIn(0.0, 1.0), unitIds)
+    val latestAppendNext by rememberUpdatedState(onAppendNextScrollEpisode)
+    val latestActiveEpChanged by rememberUpdatedState(onActiveScrollEpisodeChanged)
+    val latestOnVisibleProgress by rememberUpdatedState(onVisibleProgress)
+    val latestOnSaveAnchor by rememberUpdatedState(onSaveMemoryAnchor)
 
-                    // Prefetch next 4 comic panels
-                    for (ahead in (lastIdx + 1)..(lastIdx + 4).coerceAtMost(pageUrls.lastIndex)) {
-                        val req = ImageRequest.Builder(context)
-                            .data(pageUrls[ahead])
-                            .build()
-                        container.imageLoader.enqueue(req)
-                    }
-                    // When nearing episode end, warm up the first 4 panels of the next episode
-                    val nextNodeId = nodeDetail.next
-                    if (!nextNodeId.isNullOrBlank() && lastIdx >= (pages.lastIndex - 3).coerceAtLeast(0)) {
-                        container.prefetchComicEpisodeImages(workId, nextNodeId)
-                    }
+    key(streamRootId) {
+        val listState = rememberLazyListState(
+            initialFirstVisibleItemIndex = savedAnchor?.scrollItemIndex?.coerceAtLeast(0) ?: 0,
+            initialFirstVisibleItemScrollOffset = savedAnchor?.scrollItemOffsetPx?.coerceAtLeast(0) ?: 0,
+        )
+        var stripZoom by remember(streamRootId) { mutableFloatStateOf(1f) }
+        var stripPanX by remember(streamRootId) { mutableFloatStateOf(0f) }
+        var lastReportedEpisodeId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
+
+        // Restore specific comic page from cloud/local position
+        LaunchedEffect(pendingRestore?.token, rows) {
+            val req = pendingRestore ?: return@LaunchedEffect
+            if (rows.none { it.episode.node.id == req.episodeNodeId }) return@LaunchedEffect
+            val targetIdx = if (!req.comicPageId.isNullOrBlank()) {
+                rows.indexOfFirst {
+                    it is ComicStripRow.PageRow &&
+                        it.episode.node.id == req.episodeNodeId &&
+                        it.page.id == req.comicPageId
                 }
+            } else {
+                rows.indexOfFirst { it.episode.node.id == req.episodeNodeId }
             }
-    }
+            if (targetIdx >= 0) {
+                listState.scrollToItem(targetIdx)
+            }
+            onConsumeRestore(req.episodeNodeId, req.token)
+        }
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(bgColor)
-            .pointerInput(nodeDetail.node.id) {
-                detectComicPinchOrZoomedPan(
-                    currentZoom = { stripZoom },
-                    singleFingerPanHorizontalOnly = true,
-                    onTransform = { pan, zoom ->
-                        val nextZoom = (stripZoom * zoom).coerceIn(1f, 2.8f)
-                        stripZoom = nextZoom
-                        stripPanX = if (nextZoom <= 1.02f) 0f else {
-                            val limit = (size.width * (nextZoom - 1f)) / 2f
-                            (stripPanX + pan.x).coerceIn(-limit, limit)
-                        }
-                    },
+        LaunchedEffect(pageTurnEvents, rows.size) {
+            pageTurnEvents.collect { dir ->
+                val next = (listState.firstVisibleItemIndex + if (dir > 0) 1 else -1)
+                    .coerceIn(0, (rows.size - 1).coerceAtLeast(0))
+                listState.animateScrollToItem(next)
+            }
+        }
+
+        // Track visible panels, prefetch upcoming panels, persist pixel anchor & seamlessly append next episode
+        LaunchedEffect(listState, rows, effectiveEpisodes) {
+            snapshotFlow {
+                Triple(
+                    listState.layoutInfo.visibleItemsInfo.map { it.index },
+                    listState.firstVisibleItemIndex,
+                    listState.firstVisibleItemScrollOffset,
                 )
-            },
-    ) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    scaleX = stripZoom
-                    scaleY = stripZoom
-                    translationX = stripPanX
-                },
-            contentPadding = PaddingValues(bottom = 36.dp + navBottom),
-        ) {
-            itemsIndexed(
-                items = pages,
-                key = { idx, page -> "${nodeDetail.node.id}_${page.id.ifBlank { idx.toString() }}" },
-            ) { idx, page ->
-                val url = pageUrls[idx]
-                val aspect = resolveComicPageAspectRatio(page, nodeDetail)
-                val imgCommentCount = nodeDetail.commentCounts.images[page.id] ?: 0
+            }.collect { (indices, firstIdx, firstOffsetPx) ->
+                if (indices.isEmpty()) return@collect
+                val visibleRows = indices.mapNotNull { rows.getOrNull(it) }
+                if (visibleRows.isEmpty()) return@collect
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .combinedClickable(
-                            onClick = { if (chromeVisible) onCloseChrome() else onToggleChrome() },
-                            onDoubleClick = {
-                                stripZoom = if (stripZoom > 1.2f) 1f else 2f
-                                if (stripZoom == 1f) stripPanX = 0f
-                            },
-                            onLongClick = { onLongPressPage(page, url) },
-                        ),
-                ) {
-                    IgngThumbnailImage(
-                        model = url,
-                        contentDescription = page.alt ?: page.caption ?: "$episodeTitle 第 ${idx + 1} 页",
-                        shape = RoundedCornerShape(0.dp),
-                        contentScale = ContentScale.FillWidth,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(aspect),
+                val topEpisode = visibleRows.first().episode
+                val topEpId = topEpisode.node.id
+                if (topEpId != lastReportedEpisodeId) {
+                    lastReportedEpisodeId = topEpId
+                    latestActiveEpChanged(topEpisode)
+                }
+
+                val visiblePagesInEp = visibleRows
+                    .filterIsInstance<ComicStripRow.PageRow>()
+                    .filter { it.episode.node.id == topEpId }
+                val firstPage = visiblePagesInEp.firstOrNull()?.page
+                    ?: topEpisode.pages.firstOrNull()
+                val unitMap = unitsByEpisodeId[topEpId].orEmpty()
+                val unitIds = visiblePagesInEp.mapNotNull { unitMap[it.page.id] }.distinct()
+                latestOnVisibleProgress(
+                    topEpId,
+                    topEpisode.node.kind,
+                    firstPage?.id,
+                    0.0,
+                    unitIds,
+                )
+                latestOnSaveAnchor(
+                    streamRootId,
+                    InChapterMemoryAnchor(
+                        scrollItemIndex = firstIdx,
+                        scrollItemOffsetPx = firstOffsetPx,
+                        comicPageId = firstPage?.id,
+                    ),
+                )
+                if (topEpId != streamRootId && firstPage != null) {
+                    latestOnSaveAnchor(
+                        topEpId,
+                        InChapterMemoryAnchor(comicPageId = firstPage.id),
                     )
+                }
 
-                    if (imgCommentCount > 0) {
-                        Row(
+                // Prefetch next 4 visible panels across the stream
+                val lastVisibleIdx = indices.last()
+                for (ahead in (lastVisibleIdx + 1)..(lastVisibleIdx + 4).coerceAtMost(rows.lastIndex)) {
+                    val pageRow = rows[ahead] as? ComicStripRow.PageRow ?: continue
+                    if (pageRow.pageUrl.isNotBlank()) {
+                        container.imageLoader.enqueue(
+                            ImageRequest.Builder(context)
+                                .data(pageRow.pageUrl)
+                                .build(),
+                        )
+                    }
+                }
+
+                // Warm up & seamlessly append next episode when nearing end of stream
+                val lastEp = effectiveEpisodes.lastOrNull()
+                val lastEpIdx = lastEp?.let { readableIds.indexOf(it.node.id) } ?: -1
+                val nextEpId = lastEp?.next ?: readableIds.getOrNull(lastEpIdx + 1)
+                if (!nextEpId.isNullOrBlank() && lastVisibleIdx >= (rows.lastIndex - 3).coerceAtLeast(0)) {
+                    container.prefetchComicEpisodeImages(workId, nextEpId)
+                    latestAppendNext()
+                }
+            }
+        }
+
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(bgColor)
+                .pointerInput(streamRootId) {
+                    detectComicPinchOrZoomedPan(
+                        currentZoom = { stripZoom },
+                        singleFingerPanHorizontalOnly = true,
+                        onTransform = { pan, zoom ->
+                            val nextZoom = (stripZoom * zoom).coerceIn(1f, 2.8f)
+                            stripZoom = nextZoom
+                            stripPanX = if (nextZoom <= 1.02f) 0f else {
+                                val limit = (size.width * (nextZoom - 1f)) / 2f
+                                (stripPanX + pan.x).coerceIn(-limit, limit)
+                            }
+                        },
+                    )
+                },
+        ) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = stripZoom
+                        scaleY = stripZoom
+                        translationX = stripPanX
+                    },
+                contentPadding = PaddingValues(bottom = 36.dp + navBottom),
+            ) {
+                items(
+                    items = rows,
+                    key = { it.key },
+                ) { row ->
+                    when (row) {
+                        is ComicStripRow.PageRow -> {
+                            val page = row.page
+                            val aspect = resolveComicPageAspectRatio(page, row.episode)
+                            val imgCommentCount = row.episode.commentCounts.images[page.id] ?: 0
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .combinedClickable(
+                                        onClick = { if (chromeVisible) onCloseChrome() else onToggleChrome() },
+                                        onDoubleClick = {
+                                            stripZoom = if (stripZoom > 1.2f) 1f else 2f
+                                            if (stripZoom == 1f) stripPanX = 0f
+                                        },
+                                        onLongClick = { onLongPressPage(page, row.pageUrl, row.episode) },
+                                    ),
+                            ) {
+                                IgngThumbnailImage(
+                                    model = row.pageUrl,
+                                    contentDescription = page.alt ?: page.caption ?: "${row.episodeTitle} 第 ${row.pageIndexInEpisode + 1} 页",
+                                    shape = RoundedCornerShape(0.dp),
+                                    contentScale = ContentScale.FillWidth,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(aspect),
+                                )
+
+                                if (imgCommentCount > 0) {
+                                    Row(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(10.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(Color.Black.copy(alpha = 0.62f))
+                                            .border(0.6.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
+                                            .clickable { onOpenImageComments(page, row.episodeTitle) }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.ChatBubbleOutline,
+                                            contentDescription = "查看图评",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                        Text(
+                                            text = "$imgCommentCount",
+                                            style = IgngTheme.type.badge,
+                                            color = Color.White,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        is ComicStripRow.EpisodeEndRow -> {
+                            if (row.hasNextEpisode) {
+                                ComicEpisodeEndMark(
+                                    episodeTitle = row.episodeTitle,
+                                    episodeCommentCount = row.episode.commentCounts.chapter,
+                                    onOpenEpisodeComments = {
+                                        onOpenEpisodeComments(row.episode.node.id, row.episodeTitle)
+                                    },
+                                )
+                            } else {
+                                ComicSeriesEndFooter(
+                                    isCompleted = work?.metadata?.completion == "COMPLETED",
+                                    episodeTitle = row.episodeTitle,
+                                    episodeIndex = row.episodeIndex,
+                                    totalEpisodes = totalEpisodes,
+                                    episodeCommentCount = row.episode.commentCounts.chapter,
+                                    accent = accent,
+                                    onOpenEpisodeComments = {
+                                        onOpenEpisodeComments(row.episode.node.id, row.episodeTitle)
+                                    },
+                                    onOpenWorkDetail = onOpenWorkDetail,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (loadingNextEpisode) {
+                    item(key = "comic_next_loading") {
+                        Box(
                             modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(10.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(Color.Black.copy(alpha = 0.62f))
-                                .border(0.6.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
-                                .clickable { onOpenImageComments(page) }
-                                .padding(horizontal = 9.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                .fillMaxWidth()
+                                .padding(vertical = 20.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.ChatBubbleOutline,
-                                contentDescription = "查看图评",
-                                tint = Color.White,
-                                modifier = Modifier.size(13.dp),
-                            )
                             Text(
-                                text = "$imgCommentCount",
-                                style = IgngTheme.type.badge,
-                                color = Color.White,
+                                text = "正在加载下一话…",
+                                style = IgngTheme.type.meta,
+                                color = Color(0xFF9AA3B2),
                             )
                         }
                     }
                 }
-            }
-
-            item(key = "comic_footer_${nodeDetail.node.id}") {
-                ComicEpisodeFooter(
-                    episodeTitle = episodeTitle,
-                    episodeIndex = episodeIndex,
-                    totalEpisodes = totalEpisodes,
-                    episodeCommentCount = nodeDetail.commentCounts.chapter,
-                    hasPrev = nodeDetail.previous != null,
-                    hasNext = nodeDetail.next != null,
-                    accent = accent,
-                    onOpenEpisodeComments = onOpenEpisodeComments,
-                    onPrevEpisode = onPrevEpisode,
-                    onNextEpisode = onNextEpisode,
-                )
             }
         }
     }
@@ -351,240 +534,395 @@ private fun ComicSinglePageStage(
     container: InkAppContainer,
     workId: Int,
     nodeDetail: InkNodeDetailDto,
-    episodeTitle: String,
-    episodeIndex: Int,
-    totalEpisodes: Int,
+    initialStartFromEnd: Boolean,
+    pendingRestore: PendingChapterRestore?,
+    savedAnchor: InChapterMemoryAnchor?,
     chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
-    pages: List<InkComicPageDto>,
-    pageUrls: List<String>,
     rtl: Boolean,
-    unitByNodeId: Map<String, String>,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
     onCloseChrome: () -> Unit,
-    onPrevEpisode: () -> Unit,
+    onPrevEpisode: (startFromEnd: Boolean) -> Unit,
     onNextEpisode: () -> Unit,
-    onOpenEpisodeComments: () -> Unit,
-    onOpenImageComments: (InkComicPageDto) -> Unit,
-    onLongPressPage: (InkComicPageDto, String) -> Unit,
-    onVisibleProgress: (pageNodeId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
+    onOpenImageComments: (InkComicPageDto, episodeTitle: String) -> Unit,
+    onLongPressPage: (InkComicPageDto, String, InkNodeDetailDto) -> Unit,
+    onVisibleProgress: (episodeNodeId: String, episodeKind: String, pageId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
-    val totalSlides = pages.size + 1 // +1 for episode end card
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { totalSlides.coerceAtLeast(1) })
+    val pages = nodeDetail.pages
+    val episodeTitle = remember(nodeDetail.node) { InkFormatters.displayNodeTitle(nodeDetail.node) }
+    val pageUrls = remember(pages, workId, nodeDetail.mediaDelivery, nodeDetail.mediaUrls) {
+        pages.map { page ->
+            page.url?.let { container.endpoints.resolveMediaUrl(it, workId) }
+                ?: nodeDetail.resolveMediaUrl(workId, page.mediaId, container.endpoints)
+                ?: ""
+        }
+    }
+    val unitByNodeId = remember(nodeDetail.units) {
+        nodeDetail.units.mapNotNull { u -> (u.nodeId ?: u.blockId)?.let { it to u.id } }.toMap()
+    }
     val navBottom = safeInsets.bottom
     val bgColor = Color(0xFF0E1013)
-    val accent = IgngTheme.colors.accent
+    val totalSlides = pages.size.coerceAtLeast(1)
+
+    val initialPageIndex = remember(nodeDetail.node.id, pages.size, initialStartFromEnd) {
+        val lastIdx = (pages.size - 1).coerceAtLeast(0)
+        when {
+            pendingRestore != null && pendingRestore.episodeNodeId == nodeDetail.node.id && !pendingRestore.comicPageId.isNullOrBlank() ->
+                pages.indexOfFirst { it.id == pendingRestore.comicPageId }.takeIf { it >= 0 } ?: 0
+            savedAnchor?.comicPageId != null ->
+                pages.indexOfFirst { it.id == savedAnchor.comicPageId }.takeIf { it >= 0 }
+                    ?: savedAnchor.pageIndex.coerceIn(0, lastIdx)
+            savedAnchor != null -> savedAnchor.pageIndex.coerceIn(0, lastIdx)
+            initialStartFromEnd -> lastIdx
+            else -> 0
+        }
+    }
+
     val latestChromeVisible by rememberUpdatedState(chromeVisible)
     val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
     val latestOnCloseChrome by rememberUpdatedState(onCloseChrome)
+    val latestOnPrevEpisode by rememberUpdatedState(onPrevEpisode)
+    val latestOnNextEpisode by rememberUpdatedState(onNextEpisode)
 
-    LaunchedEffect(nodeDetail.node.id) {
-        pagerState.scrollToPage(0)
-    }
+    key(nodeDetail.node.id) {
+        val pagerState = rememberPagerState(
+            initialPage = initialPageIndex.coerceIn(0, (totalSlides - 1).coerceAtLeast(0)),
+            pageCount = { totalSlides },
+        )
+        var currentPageZoomed by remember { mutableStateOf(false) }
 
-    LaunchedEffect(pageTurnEvents, nodeDetail.node.id, totalSlides) {
-        pageTurnEvents.collect { dir ->
-            val target = pagerState.currentPage + if (dir >= 0) 1 else -1
-            when {
-                target < 0 -> onPrevEpisode()
-                target >= totalSlides -> onNextEpisode()
-                else -> pagerState.animateScrollToPage(target)
+        // Apply pending restore (e.g. cloud sync / comic page redirect)
+        LaunchedEffect(pendingRestore?.token, nodeDetail.node.id, pages) {
+            val req = pendingRestore ?: return@LaunchedEffect
+            if (req.episodeNodeId != nodeDetail.node.id) return@LaunchedEffect
+            val targetIdx = req.comicPageId?.let { pid ->
+                pages.indexOfFirst { it.id == pid }.takeIf { it >= 0 }
+            }
+            if (targetIdx != null && targetIdx in pages.indices && targetIdx != pagerState.currentPage) {
+                pagerState.scrollToPage(targetIdx)
+            }
+            onConsumeRestore(nodeDetail.node.id, req.token)
+        }
+
+        LaunchedEffect(pageTurnEvents, nodeDetail.node.id, totalSlides) {
+            pageTurnEvents.collect { dir ->
+                val target = pagerState.currentPage + if (dir >= 0) 1 else -1
+                when {
+                    target < 0 -> latestOnPrevEpisode(true)
+                    target >= totalSlides -> latestOnNextEpisode()
+                    else -> pagerState.animateScrollToPage(target)
+                }
             }
         }
-    }
 
-    LaunchedEffect(pagerState.currentPage, nodeDetail.node.id) {
-        val idx = pagerState.currentPage
-        if (idx in pages.indices) {
-            val page = pages[idx]
-            val unitIds = listOfNotNull(unitByNodeId[page.id])
-            val progress = (idx + 1).toDouble() / pages.size.coerceAtLeast(1).toDouble()
-            onVisibleProgress(page.id, progress.coerceIn(0.0, 1.0), unitIds)
-            for (ahead in (idx + 1)..(idx + 3).coerceAtMost(pageUrls.lastIndex)) {
-                container.imageLoader.enqueue(ImageRequest.Builder(context).data(pageUrls[ahead]).build())
-            }
-            val nextNodeId = nodeDetail.next
-            if (!nextNodeId.isNullOrBlank() && idx >= (pages.lastIndex - 2).coerceAtLeast(0)) {
-                container.prefetchComicEpisodeImages(workId, nextNodeId)
+        LaunchedEffect(pagerState.currentPage, nodeDetail.node.id, pages) {
+            currentPageZoomed = false
+            val idx = pagerState.currentPage
+            if (idx in pages.indices) {
+                val page = pages[idx]
+                val unitIds = listOfNotNull(unitByNodeId[page.id])
+                onVisibleProgress(nodeDetail.node.id, nodeDetail.node.kind, page.id, 0.0, unitIds)
+                onSaveMemoryAnchor(
+                    nodeDetail.node.id,
+                    InChapterMemoryAnchor(pageIndex = idx, comicPageId = page.id),
+                )
+                for (ahead in (idx + 1)..(idx + 3).coerceAtMost(pageUrls.lastIndex)) {
+                    container.imageLoader.enqueue(ImageRequest.Builder(context).data(pageUrls[ahead]).build())
+                }
+                val nextNodeId = nodeDetail.next
+                if (!nextNodeId.isNullOrBlank() && idx >= (pages.lastIndex - 2).coerceAtLeast(0)) {
+                    container.prefetchComicEpisodeImages(workId, nextNodeId)
+                }
             }
         }
-    }
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(bgColor),
-    ) {
-        HorizontalPager(
-            state = pagerState,
-            reverseLayout = rtl,
-            modifier = Modifier.fillMaxSize(),
-        ) { slideIdx ->
-            if (slideIdx in pages.indices) {
-                val page = pages[slideIdx]
-                val url = pageUrls[slideIdx]
-                val aspect = resolveComicPageAspectRatio(page, nodeDetail)
-                val imgCommentCount = nodeDetail.commentCounts.images[page.id] ?: 0
-                var zoom by remember(page.id) { mutableFloatStateOf(1f) }
-                var pan by remember(page.id) { mutableStateOf(Offset.Zero) }
+        // Direct edge-swipe across episodes when pulling past first or last page of the current episode
+        val thresholdPx = with(density) { 56.dp.toPx() }
+        val boundarySwipeConnection = remember(nodeDetail.node.id, rtl, pages.size, thresholdPx) {
+            object : NestedScrollConnection {
+                private var unconsumedForwardPx = 0f
+                private var triggeredInGesture = false
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(page.id, slideIdx, rtl) {
-                            detectTapGestures(
-                                onDoubleTap = {
-                                    if (zoom > 1.2f) {
-                                        zoom = 1f
-                                        pan = Offset.Zero
-                                    } else {
-                                        zoom = 2.2f
-                                    }
-                                },
-                                onLongPress = { onLongPressPage(page, url) },
-                                onTap = { pos ->
-                                    if (latestChromeVisible) {
-                                        latestOnCloseChrome()
-                                        return@detectTapGestures
-                                    }
-                                    val rx = pos.x / size.width.coerceAtLeast(1)
-                                    val delta = when {
-                                        rx in 0.30f..0.70f -> 0
-                                        rx < 0.30f -> if (rtl) +1 else -1
-                                        else -> if (rtl) -1 else +1
-                                    }
-                                    if (delta == 0) {
-                                        latestOnToggleChrome()
-                                    } else {
-                                        val target = slideIdx + delta
-                                        when {
-                                            target < 0 -> onPrevEpisode()
-                                            target >= totalSlides -> onNextEpisode()
-                                            else -> scope.launch { pagerState.animateScrollToPage(target) }
-                                        }
-                                    }
-                                },
-                            )
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource,
+                ): Offset {
+                    if (source != NestedScrollSource.UserInput || currentPageZoomed || triggeredInGesture) {
+                        return Offset.Zero
+                    }
+                    // LTR: dragging left (available.x < 0) goes forward; RTL: dragging right (available.x > 0) goes forward
+                    val forwardDelta = if (rtl) available.x else -available.x
+                    val atLast = pagerState.currentPage >= (pages.size - 1).coerceAtLeast(0)
+                    val atFirst = pagerState.currentPage <= 0
+
+                    when {
+                        atLast && forwardDelta > 0f -> {
+                            unconsumedForwardPx = if (unconsumedForwardPx < 0f) forwardDelta else unconsumedForwardPx + forwardDelta
+                            if (unconsumedForwardPx >= thresholdPx) {
+                                triggeredInGesture = true
+                                unconsumedForwardPx = 0f
+                                latestOnNextEpisode()
+                            }
                         }
-                        .pointerInput(page.id) {
-                            detectComicPinchOrZoomedPan(
-                                currentZoom = { zoom },
-                                singleFingerPanHorizontalOnly = false,
-                                onTransform = { panChange, zoomChange ->
-                                    val next = (zoom * zoomChange).coerceIn(1f, 3.2f)
-                                    zoom = next
-                                    if (next <= 1.02f) {
-                                        pan = Offset.Zero
-                                    } else {
-                                        val maxX = (size.width * (next - 1f)) / 2f
-                                        val maxY = (size.height * (next - 1f)) / 2f
-                                        pan = Offset(
-                                            x = (pan.x + panChange.x).coerceIn(-maxX, maxX),
-                                            y = (pan.y + panChange.y).coerceIn(-maxY, maxY),
-                                        )
-                                    }
-                                },
-                            )
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    IgngThumbnailImage(
-                        model = url,
-                        contentDescription = page.alt ?: "$episodeTitle 第 ${slideIdx + 1} 页",
-                        shape = RoundedCornerShape(0.dp),
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(aspect)
-                            .graphicsLayer {
-                                scaleX = zoom
-                                scaleY = zoom
-                                translationX = pan.x
-                                translationY = pan.y
-                            },
-                    )
-                    if (imgCommentCount > 0) {
-                        Row(
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(end = 14.dp, bottom = 44.dp + navBottom)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(Color.Black.copy(alpha = 0.65f))
-                                .clickable { onOpenImageComments(page) }
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.ChatBubbleOutline,
-                                contentDescription = "查看图评",
-                                tint = Color.White,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text("$imgCommentCount", style = IgngTheme.type.badge, color = Color.White)
+                        atFirst && forwardDelta < 0f -> {
+                            unconsumedForwardPx = if (unconsumedForwardPx > 0f) forwardDelta else unconsumedForwardPx + forwardDelta
+                            if (unconsumedForwardPx <= -thresholdPx) {
+                                triggeredInGesture = true
+                                unconsumedForwardPx = 0f
+                                latestOnPrevEpisode(true)
+                            }
+                        }
+                        else -> {
+                            unconsumedForwardPx = 0f
+                            triggeredInGesture = false
                         }
                     }
+                    return Offset.Zero
                 }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clickable(onClick = onToggleChrome)
-                        .padding(horizontal = 20.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    ComicEpisodeFooter(
-                        episodeTitle = episodeTitle,
-                        episodeIndex = episodeIndex,
-                        totalEpisodes = totalEpisodes,
-                        episodeCommentCount = nodeDetail.commentCounts.chapter,
-                        hasPrev = nodeDetail.previous != null,
-                        hasNext = nodeDetail.next != null,
-                        accent = accent,
-                        onOpenEpisodeComments = onOpenEpisodeComments,
-                        onPrevEpisode = onPrevEpisode,
-                        onNextEpisode = onNextEpisode,
-                    )
+
+                override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                    unconsumedForwardPx = 0f
+                    triggeredInGesture = false
+                    return Velocity.Zero
                 }
             }
         }
 
-        // Minimal bottom-left page indicator
-        if (pages.isNotEmpty() && pagerState.currentPage in pages.indices) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = 12.dp, bottom = 10.dp + navBottom)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color.Black.copy(alpha = 0.55f))
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-            ) {
-                Text(
-                    text = "${pagerState.currentPage + 1} / ${pages.size}" + if (rtl) " · 日漫" else "",
-                    style = IgngTheme.type.mono,
-                    color = Color.White.copy(alpha = 0.88f),
-                )
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(bgColor)
+                .nestedScroll(boundarySwipeConnection),
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                reverseLayout = rtl,
+                userScrollEnabled = !currentPageZoomed,
+                modifier = Modifier.fillMaxSize(),
+            ) { slideIdx ->
+                if (slideIdx in pages.indices) {
+                    val page = pages[slideIdx]
+                    val url = pageUrls[slideIdx]
+                    val aspect = resolveComicPageAspectRatio(page, nodeDetail)
+                    val imgCommentCount = nodeDetail.commentCounts.images[page.id] ?: 0
+                    var zoom by remember(page.id) { mutableFloatStateOf(1f) }
+                    var pan by remember(page.id) { mutableStateOf(Offset.Zero) }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(page.id, slideIdx, rtl, totalSlides) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        if (zoom > 1.2f) {
+                                            zoom = 1f
+                                            pan = Offset.Zero
+                                            currentPageZoomed = false
+                                        } else {
+                                            zoom = 2.2f
+                                            currentPageZoomed = true
+                                        }
+                                    },
+                                    onLongPress = { onLongPressPage(page, url, nodeDetail) },
+                                    onTap = { pos ->
+                                        if (latestChromeVisible) {
+                                            latestOnCloseChrome()
+                                            return@detectTapGestures
+                                        }
+                                        val rx = pos.x / size.width.coerceAtLeast(1)
+                                        val delta = when {
+                                            rx in 0.30f..0.70f -> 0
+                                            rx < 0.30f -> if (rtl) +1 else -1
+                                            else -> if (rtl) -1 else +1
+                                        }
+                                        if (delta == 0) {
+                                            latestOnToggleChrome()
+                                        } else {
+                                            val target = slideIdx + delta
+                                            when {
+                                                target < 0 -> latestOnPrevEpisode(true)
+                                                target >= totalSlides -> latestOnNextEpisode()
+                                                else -> scope.launch { pagerState.animateScrollToPage(target) }
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                            .pointerInput(page.id) {
+                                detectComicPinchOrZoomedPan(
+                                    currentZoom = { zoom },
+                                    singleFingerPanHorizontalOnly = false,
+                                    onTransform = { panChange, zoomChange ->
+                                        val next = (zoom * zoomChange).coerceIn(1f, 3.2f)
+                                        zoom = next
+                                        currentPageZoomed = next > 1.05f
+                                        if (next <= 1.02f) {
+                                            pan = Offset.Zero
+                                        } else {
+                                            val maxX = (size.width * (next - 1f)) / 2f
+                                            val maxY = (size.height * (next - 1f)) / 2f
+                                            pan = Offset(
+                                                x = (pan.x + panChange.x).coerceIn(-maxX, maxX),
+                                                y = (pan.y + panChange.y).coerceIn(-maxY, maxY),
+                                            )
+                                        }
+                                    },
+                                )
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        IgngThumbnailImage(
+                            model = url,
+                            contentDescription = page.alt ?: "$episodeTitle 第 ${slideIdx + 1} 页",
+                            shape = RoundedCornerShape(0.dp),
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(aspect)
+                                .graphicsLayer {
+                                    scaleX = zoom
+                                    scaleY = zoom
+                                    translationX = pan.x
+                                    translationY = pan.y
+                                },
+                        )
+                        if (imgCommentCount > 0) {
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 14.dp, bottom = 44.dp + navBottom)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(Color.Black.copy(alpha = 0.65f))
+                                    .clickable { onOpenImageComments(page, episodeTitle) }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ChatBubbleOutline,
+                                    contentDescription = "查看图评",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text("$imgCommentCount", style = IgngTheme.type.badge, color = Color.White)
+                            }
+                        }
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable(onClick = onToggleChrome),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "本话暂无画页",
+                            style = IgngTheme.type.body,
+                            color = Color(0xFF9AA3B2),
+                        )
+                    }
+                }
+            }
+
+            // Minimal bottom-left page indicator
+            if (pages.isNotEmpty() && pagerState.currentPage in pages.indices) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 12.dp, bottom = 10.dp + navBottom)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = "${pagerState.currentPage + 1} / ${pages.size}" + if (rtl) " · 日漫" else "",
+                        style = IgngTheme.type.mono,
+                        color = Color.White.copy(alpha = 0.88f),
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ComicEpisodeFooter(
+private fun ComicEpisodeEndMark(
+    episodeTitle: String,
+    episodeCommentCount: Int,
+    onOpenEpisodeComments: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 18.dp, horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(28.dp)
+                    .height(0.75.dp)
+                    .background(Color.White.copy(alpha = 0.22f)),
+            )
+            Text(
+                text = "$episodeTitle · 本话完",
+                style = IgngTheme.type.meta,
+                color = Color(0xFF9AA3B2),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Box(
+                modifier = Modifier
+                    .width(28.dp)
+                    .height(0.75.dp)
+                    .background(Color.White.copy(alpha = 0.22f)),
+            )
+        }
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .clickable(onClick = onOpenEpisodeComments)
+                .padding(horizontal = 10.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ChatBubbleOutline,
+                contentDescription = null,
+                tint = Color(0xFFB4BDCB),
+                modifier = Modifier.size(13.dp),
+            )
+            Text(
+                text = if (episodeCommentCount > 0) "本话讨论（$episodeCommentCount）" else "发表本话评论",
+                style = IgngTheme.type.meta,
+                color = Color(0xFFB4BDCB),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ComicSeriesEndFooter(
+    isCompleted: Boolean,
     episodeTitle: String,
     episodeIndex: Int,
     totalEpisodes: Int,
     episodeCommentCount: Int,
-    hasPrev: Boolean,
-    hasNext: Boolean,
     accent: Color,
     onOpenEpisodeComments: () -> Unit,
-    onPrevEpisode: () -> Unit,
-    onNextEpisode: () -> Unit,
+    onOpenWorkDetail: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -594,69 +932,39 @@ private fun ComicEpisodeFooter(
             .background(Color(0xFF1A1E25))
             .border(0.75.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(14.dp))
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
-            text = "$episodeTitle · 第 ${episodeIndex + 1} / ${totalEpisodes.coerceAtLeast(1)} 话",
+            text = if (isCompleted) "全作完结" else "已读到最新一话",
             style = IgngTheme.type.cardTitle,
             color = Color(0xFFEAECEF),
+        )
+        Text(
+            text = "$episodeTitle · 第 ${episodeIndex + 1} / ${totalEpisodes.coerceAtLeast(1)} 话",
+            style = IgngTheme.type.meta,
+            color = Color(0xFF9AA3B2),
+            textAlign = TextAlign.Center,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color(0xFF232833))
-                .clickable(onClick = onOpenEpisodeComments)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.ChatBubbleOutline,
-                    contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = if (episodeCommentCount > 0) "本话评论（$episodeCommentCount 条）" else "发表本话评论",
-                    style = IgngTheme.type.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    color = Color(0xFFEAECEF),
-                )
-            }
-            Icon(
-                imageVector = Icons.Rounded.ChevronRight,
-                contentDescription = null,
-                tint = Color(0xFF9AA3B2),
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        IgngHairlineDivider()
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             IgngButton(
-                text = "上一话",
-                icon = Icons.Rounded.ChevronLeft,
+                text = if (episodeCommentCount > 0) "本话讨论 ($episodeCommentCount)" else "本话讨论",
+                icon = Icons.Outlined.ChatBubbleOutline,
                 style = IgngButtonStyle.Secondary,
-                enabled = hasPrev,
                 compact = true,
-                onClick = onPrevEpisode,
+                onClick = onOpenEpisodeComments,
                 modifier = Modifier.weight(1f),
             )
             IgngButton(
-                text = if (hasNext) "下一话" else "已到最新话",
-                icon = Icons.Rounded.ChevronRight,
-                style = if (hasNext) IgngButtonStyle.Primary else IgngButtonStyle.Secondary,
-                enabled = hasNext,
+                text = "作品详情",
+                style = IgngButtonStyle.Primary,
                 compact = true,
-                onClick = onNextEpisode,
+                onClick = onOpenWorkDetail,
                 modifier = Modifier.weight(1f),
             )
         }

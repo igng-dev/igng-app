@@ -26,20 +26,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.rounded.ChevronLeft
-import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -80,7 +79,6 @@ import kotlinx.coroutines.launch
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngContentImage
-import net.igng.core.designsystem.IgngHairlineDivider
 import net.igng.core.designsystem.IgngHapticKind
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.copyTextToClipboard
@@ -105,18 +103,46 @@ private data class PageCanvasSpec(
     val pageCount: Int,
     val chapterIndex: Int,
     val chapterTitle: String,
+    val hasNextChapter: Boolean,
     val isCrossChapter: Boolean = false,
 )
+
+private sealed interface NovelScrollRow {
+    val key: String
+    val chapter: InkNodeDetailDto
+
+    data class HeaderRow(
+        override val key: String,
+        override val chapter: InkNodeDetailDto,
+        val chapterTitle: String,
+        val chapterIndex: Int,
+    ) : NovelScrollRow
+
+    data class BlockRow(
+        override val key: String,
+        override val chapter: InkNodeDetailDto,
+        val block: InkBodyBlockDto,
+        val orderIndex: Int,
+    ) : NovelScrollRow
+
+    data class ChapterEndRow(
+        override val key: String,
+        override val chapter: InkNodeDetailDto,
+        val chapterTitle: String,
+        val hasNextChapter: Boolean,
+    ) : NovelScrollRow
+}
 
 /**
  * Native Ink Novel Stage supporting:
  * - Layout-invariant safe insets (0px body shift when toggling reader chrome or system bars)
  * - Site-aligned layout freeze (exact frozen image boxes, `ContentScale.Fit`, Scheme B floating
  *   image discussion entry, inline paragraph comment badges, isolated running footer clock)
+ * - Direct cross-chapter page turning (paged modes) & continuous multi-chapter streaming (scroll mode)
+ *   without intrusive "上一章 / 下一章" button cards
+ * - Exact intra-chapter anchor & cloud/local restore across child navigation and cross-device sync
  * - Clean 3-zone tap (left 30% prev, center 40% chrome, right 30% next) + full-stage horizontal
- *   drag page turn without paragraph highlight borders
- * - Native free-range text selection (long-press + sweep or teardrop drag handles) with rich
- *   floating actions (copy, paragraph comments, select paragraph, share, lookup, supplemental jump, report)
+ *   drag page turn + native free-range text selection with floating actions
  */
 @Composable
 internal fun NovelStage(
@@ -125,11 +151,17 @@ internal fun NovelStage(
     nodeDetail: InkNodeDetailDto,
     prevNodeDetail: InkNodeDetailDto?,
     nextNodeDetail: InkNodeDetailDto?,
-    chapterIndex: Int,
-    totalChapters: Int,
+    canPeekPrev: Boolean,
+    canPeekNext: Boolean,
     hasPrevChapter: Boolean,
     hasNextChapter: Boolean,
+    scrollChapters: List<InkNodeDetailDto>,
+    loadingNextScrollChapter: Boolean,
+    chapterIndex: Int,
+    totalChapters: Int,
     initialStartFromEnd: Boolean,
+    pendingRestore: PendingChapterRestore?,
+    savedAnchor: InChapterMemoryAnchor?,
     chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
     frozenImageRegistry: ReaderFrozenImageRegistry,
@@ -142,12 +174,17 @@ internal fun NovelStage(
     onCloseChrome: () -> Unit,
     onPrevChapter: (startFromEnd: Boolean) -> Unit,
     onNextChapter: () -> Unit,
-    onOpenChapterComments: () -> Unit,
-    onOpenBlockComments: (block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
+    onAppendNextScrollChapter: () -> Unit,
+    onActiveScrollChapterChanged: (InkNodeDetailDto) -> Unit,
+    onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
+    onOpenWorkDetail: () -> Unit,
+    onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
+    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
-    onReportBlock: (InkBodyBlockDto) -> Unit,
+    onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
-    onVisibleProgress: (blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onVisibleProgress: (chapterNodeId: String, blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -167,9 +204,12 @@ internal fun NovelStage(
             workId = workId,
             work = work,
             nodeDetail = nodeDetail,
-            chapterTitle = chapterTitle,
+            scrollChapters = scrollChapters,
+            loadingNextScrollChapter = loadingNextScrollChapter,
             chapterIndex = chapterIndex,
             totalChapters = totalChapters,
+            pendingRestore = pendingRestore,
+            savedAnchor = savedAnchor,
             chromeVisible = chromeVisible,
             safeInsets = safeInsets,
             frozenImageRegistry = frozenImageRegistry,
@@ -181,12 +221,14 @@ internal fun NovelStage(
             mutedColor = mutedColor,
             accentColor = accentColor,
             endpoints = endpoints,
-            unitByBlockId = unitByBlockId,
             pageTurnEvents = pageTurnEvents,
             onToggleChrome = onToggleChrome,
             onCloseChrome = onCloseChrome,
-            onPrevChapter = { onPrevChapter(false) },
-            onNextChapter = onNextChapter,
+            onAppendNextScrollChapter = onAppendNextScrollChapter,
+            onActiveScrollChapterChanged = onActiveScrollChapterChanged,
+            onConsumeRestore = onConsumeRestore,
+            onSaveMemoryAnchor = onSaveMemoryAnchor,
+            onOpenWorkDetail = onOpenWorkDetail,
             onOpenChapterComments = onOpenChapterComments,
             onOpenBlockComments = onOpenBlockComments,
             onOpenSupplementalMatch = onOpenSupplementalMatch,
@@ -203,12 +245,16 @@ internal fun NovelStage(
             nodeDetail = nodeDetail,
             prevNodeDetail = prevNodeDetail,
             nextNodeDetail = nextNodeDetail,
+            canPeekPrev = canPeekPrev,
+            canPeekNext = canPeekNext,
+            hasPrevChapter = hasPrevChapter,
+            hasNextChapter = hasNextChapter,
             chapterTitle = chapterTitle,
             chapterIndex = chapterIndex,
             totalChapters = totalChapters,
-            hasPrevChapter = hasPrevChapter,
-            hasNextChapter = hasNextChapter,
             initialStartFromEnd = initialStartFromEnd,
+            pendingRestore = pendingRestore,
+            savedAnchor = savedAnchor,
             chromeVisible = chromeVisible,
             safeInsets = safeInsets,
             frozenImageRegistry = frozenImageRegistry,
@@ -227,6 +273,9 @@ internal fun NovelStage(
             onCloseChrome = onCloseChrome,
             onPrevChapter = onPrevChapter,
             onNextChapter = onNextChapter,
+            onConsumeRestore = onConsumeRestore,
+            onSaveMemoryAnchor = onSaveMemoryAnchor,
+            onOpenWorkDetail = onOpenWorkDetail,
             onOpenChapterComments = onOpenChapterComments,
             onOpenBlockComments = onOpenBlockComments,
             onOpenSupplementalMatch = onOpenSupplementalMatch,
@@ -244,9 +293,12 @@ private fun NovelScrollStage(
     workId: Int,
     work: InkWorkDetailDto?,
     nodeDetail: InkNodeDetailDto,
-    chapterTitle: String,
+    scrollChapters: List<InkNodeDetailDto>,
+    loadingNextScrollChapter: Boolean,
     chapterIndex: Int,
     totalChapters: Int,
+    pendingRestore: PendingChapterRestore?,
+    savedAnchor: InChapterMemoryAnchor?,
     chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
     frozenImageRegistry: ReaderFrozenImageRegistry,
@@ -258,282 +310,447 @@ private fun NovelScrollStage(
     mutedColor: Color,
     accentColor: Color,
     endpoints: InkSiteEndpoints,
-    unitByBlockId: Map<String, String>,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
     onCloseChrome: () -> Unit,
-    onPrevChapter: () -> Unit,
-    onNextChapter: () -> Unit,
-    onOpenChapterComments: () -> Unit,
-    onOpenBlockComments: (block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
+    onAppendNextScrollChapter: () -> Unit,
+    onActiveScrollChapterChanged: (InkNodeDetailDto) -> Unit,
+    onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
+    onOpenWorkDetail: () -> Unit,
+    onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
+    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
-    onReportBlock: (InkBodyBlockDto) -> Unit,
+    onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
-    onVisibleProgress: (blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onVisibleProgress: (chapterNodeId: String, blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val haptic = rememberIgngHaptics()
-    val blocks = nodeDetail.node.blocks
-    val listState = rememberLazyListState()
-    val registry = remember(nodeDetail.node.id) { NovelSelectableRegistry() }
 
-    var selectionRange by remember(nodeDetail.node.id) { mutableStateOf<TextSelectionRange?>(null) }
-    var stageSize by remember { mutableStateOf(IntSize.Zero) }
-
-    val latestSelection by rememberUpdatedState(selectionRange)
-    val latestChromeVisible by rememberUpdatedState(chromeVisible)
-    val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
-    val latestOnCloseChrome by rememberUpdatedState(onCloseChrome)
-
-    // Reset scroll & selection on chapter switch
-    LaunchedEffect(nodeDetail.node.id) {
-        selectionRange = null
-        listState.scrollToItem(0)
+    val effectiveChapters = remember(scrollChapters, nodeDetail) {
+        if (scrollChapters.isNotEmpty()) scrollChapters else listOf(nodeDetail)
     }
-
-    // Dismiss active text selection cleanly when user begins scrolling
-    LaunchedEffect(listState.isScrollInProgress) {
-        if (listState.isScrollInProgress && selectionRange != null) {
-            selectionRange = null
-        }
+    val streamRootId = effectiveChapters.first().node.id
+    val readableIds = remember(work?.nodes, work?.readingSequence) {
+        work?.readableDirectoryNodes()?.map { it.id }.orEmpty()
     }
-
-    // Volume key scroll support
-    LaunchedEffect(pageTurnEvents, nodeDetail.node.id) {
-        pageTurnEvents.collect { dir ->
-            selectionRange = null
-            val targetIdx = (listState.firstVisibleItemIndex + if (dir > 0) 3 else -3)
-                .coerceIn(0, (blocks.size + 1).coerceAtLeast(0))
-            listState.animateScrollToItem(targetIdx)
-        }
-    }
-
-    // Report visible blocks for reading coverage heartbeat
-    LaunchedEffect(listState, nodeDetail.node.id) {
-        snapshotFlow { listState.layoutInfo.visibleItemsInfo.map { it.index } }
-            .collect { indices ->
-                val blockIndices = indices.mapNotNull { idx -> (idx - 1).takeIf { it in blocks.indices } }
-                val firstBlock = blockIndices.firstOrNull()?.let { blocks[it] }
-                val unitIds = blockIndices.mapNotNull { unitByBlockId[blocks[it].id] }
-                val progress = if (blocks.isEmpty()) 1.0 else {
-                    ((blockIndices.lastOrNull() ?: 0) + 1).toDouble() / blocks.size.toDouble()
+    val rows = remember(effectiveChapters, readableIds, chapterIndex) {
+        var globalOrder = 0
+        buildList<NovelScrollRow> {
+            effectiveChapters.forEach { ch ->
+                val chId = ch.node.id
+                val chTitle = InkFormatters.displayNodeTitle(ch.node)
+                val resolvedIdx = readableIds.indexOf(chId).takeIf { it >= 0 } ?: chapterIndex
+                val hasNext = ch.next != null || (resolvedIdx in readableIds.indices && resolvedIdx + 1 < readableIds.size)
+                add(
+                    NovelScrollRow.HeaderRow(
+                        key = "hdr_$chId",
+                        chapter = ch,
+                        chapterTitle = chTitle,
+                        chapterIndex = resolvedIdx,
+                    ),
+                )
+                ch.node.blocks.forEachIndexed { bIdx, block ->
+                    add(
+                        NovelScrollRow.BlockRow(
+                            key = "blk_${chId}_${block.id.ifBlank { bIdx.toString() }}",
+                            chapter = ch,
+                            block = block,
+                            orderIndex = globalOrder++,
+                        ),
+                    )
                 }
-                onVisibleProgress(firstBlock?.id, progress.coerceIn(0.0, 1.0), unitIds)
+                add(
+                    NovelScrollRow.ChapterEndRow(
+                        key = "end_$chId",
+                        chapter = ch,
+                        chapterTitle = chTitle,
+                        hasNextChapter = hasNext,
+                    ),
+                )
             }
-    }
-
-    registry.trackRevision = selectionRange != null
-    val resolvedSelection = if (selectionRange == null) {
-        null
-    } else {
-        val rev = registry.revision
-        remember(selectionRange, rev) {
-            registry.resolveSelection(selectionRange)
         }
     }
-
-    BoxWithConstraints(
-        modifier = modifier
-            .fillMaxSize()
-            .background(bgColor)
-            .onGloballyPositioned { registry.stageCoordinates = it }
-            .onSizeChanged { stageSize = it },
-    ) {
-        val contentWidthPx = with(density) {
-            (maxWidth - safeInsets.start - safeInsets.end - (prefs.horizontalMarginDp * 2).dp)
-                .toPx()
-                .toInt()
-                .coerceAtLeast(120)
+    val unitsByChapterId = remember(effectiveChapters) {
+        effectiveChapters.associate { ch ->
+            ch.node.id to ch.units.mapNotNull { u -> u.blockId?.let { it to u.id } }.toMap()
         }
-        val contentHeightPx = with(density) {
-            (maxHeight - safeInsets.top - safeInsets.bottom)
-                .toPx()
-                .toInt()
-                .coerceAtLeast(240)
+    }
+    val chapterByBlockId = remember(effectiveChapters) {
+        buildMap<String, InkNodeDetailDto> {
+            effectiveChapters.forEach { ch ->
+                ch.node.blocks.forEach { blk ->
+                    if (blk.id.isNotBlank()) put(blk.id, ch)
+                }
+            }
+        }
+    }
+
+    val latestAppendNext by rememberUpdatedState(onAppendNextScrollChapter)
+    val latestActiveChapterChanged by rememberUpdatedState(onActiveScrollChapterChanged)
+    val latestOnVisibleProgress by rememberUpdatedState(onVisibleProgress)
+    val latestOnSaveAnchor by rememberUpdatedState(onSaveMemoryAnchor)
+
+    key(streamRootId) {
+        val listState = rememberLazyListState(
+            initialFirstVisibleItemIndex = savedAnchor?.scrollItemIndex?.coerceAtLeast(0) ?: 0,
+            initialFirstVisibleItemScrollOffset = savedAnchor?.scrollItemOffsetPx?.coerceAtLeast(0) ?: 0,
+        )
+        val registry = remember(streamRootId) { NovelSelectableRegistry() }
+
+        var selectionRange by remember(streamRootId) { mutableStateOf<TextSelectionRange?>(null) }
+        var stageSize by remember { mutableStateOf(IntSize.Zero) }
+        var lastReportedChapterId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
+
+        val latestSelection by rememberUpdatedState(selectionRange)
+        val latestChromeVisible by rememberUpdatedState(chromeVisible)
+        val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
+        val latestOnCloseChrome by rememberUpdatedState(onCloseChrome)
+
+        // Restore saved/cloud block position inside the active continuous scroll stream
+        LaunchedEffect(pendingRestore?.token, rows) {
+            val req = pendingRestore ?: return@LaunchedEffect
+            if (rows.none { it.chapter.node.id == req.episodeNodeId }) return@LaunchedEffect
+            val targetIdx = if (!req.blockId.isNullOrBlank()) {
+                rows.indexOfFirst {
+                    it is NovelScrollRow.BlockRow &&
+                        it.chapter.node.id == req.episodeNodeId &&
+                        it.block.id == req.blockId
+                }
+            } else {
+                rows.indexOfFirst { it.chapter.node.id == req.episodeNodeId }
+            }
+            if (targetIdx >= 0) {
+                listState.scrollToItem(targetIdx)
+            }
+            onConsumeRestore(req.episodeNodeId, req.token)
         }
 
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
+        // Dismiss active text selection cleanly when user begins scrolling
+        LaunchedEffect(listState.isScrollInProgress) {
+            if (listState.isScrollInProgress && selectionRange != null) {
+                selectionRange = null
+            }
+        }
+
+        // Volume key scroll support
+        LaunchedEffect(pageTurnEvents, rows.size) {
+            pageTurnEvents.collect { dir ->
+                selectionRange = null
+                val targetIdx = (listState.firstVisibleItemIndex + if (dir > 0) 3 else -3)
+                    .coerceIn(0, (rows.size - 1).coerceAtLeast(0))
+                listState.animateScrollToItem(targetIdx)
+            }
+        }
+
+        // Track active chapter, report server-valid block/unit coverage, persist pixel anchor & auto-append next chapter
+        LaunchedEffect(listState, rows, effectiveChapters) {
+            snapshotFlow {
+                Triple(
+                    listState.layoutInfo.visibleItemsInfo.map { it.index },
+                    listState.firstVisibleItemIndex,
+                    listState.firstVisibleItemScrollOffset,
+                )
+            }.collect { (indices, firstIdx, firstOffsetPx) ->
+                if (indices.isEmpty()) return@collect
+                val visibleRows = indices.mapNotNull { rows.getOrNull(it) }
+                if (visibleRows.isEmpty()) return@collect
+
+                val topChapter = visibleRows.first().chapter
+                val topChapterId = topChapter.node.id
+                if (topChapterId != lastReportedChapterId) {
+                    lastReportedChapterId = topChapterId
+                    latestActiveChapterChanged(topChapter)
+                }
+
+                val validMap = unitsByChapterId[topChapterId].orEmpty()
+                val visibleBlocksInChapter = visibleRows
+                    .filterIsInstance<NovelScrollRow.BlockRow>()
+                    .filter { it.chapter.node.id == topChapterId }
+                    .map { it.block }
+                val firstValidBlock = visibleBlocksInChapter.firstOrNull { it.id in validMap }
+                val unitIds = visibleBlocksInChapter.mapNotNull { validMap[it.id] }.distinct()
+                latestOnVisibleProgress(topChapterId, firstValidBlock?.id, 0.0, unitIds)
+                latestOnSaveAnchor(
+                    streamRootId,
+                    InChapterMemoryAnchor(
+                        blockId = firstValidBlock?.id,
+                        scrollItemIndex = firstIdx,
+                        scrollItemOffsetPx = firstOffsetPx,
+                    ),
+                )
+                if (topChapterId != streamRootId && firstValidBlock != null) {
+                    latestOnSaveAnchor(
+                        topChapterId,
+                        InChapterMemoryAnchor(blockId = firstValidBlock.id),
+                    )
+                }
+
+                val lastVisibleIdx = indices.lastOrNull() ?: -1
+                val lastChapter = effectiveChapters.lastOrNull()
+                val lastIdxInWork = lastChapter?.let { readableIds.indexOf(it.node.id) } ?: -1
+                val hasMoreAfterLast = lastChapter != null && (
+                    lastChapter.next != null ||
+                        (lastIdxInWork >= 0 && lastIdxInWork + 1 < readableIds.size)
+                    )
+                if (hasMoreAfterLast && lastVisibleIdx >= (rows.lastIndex - 3).coerceAtLeast(0)) {
+                    latestAppendNext()
+                }
+            }
+        }
+
+        registry.trackRevision = selectionRange != null
+        val resolvedSelection = if (selectionRange == null) {
+            null
+        } else {
+            val rev = registry.revision
+            remember(selectionRange, rev) {
+                registry.resolveSelection(selectionRange)
+            }
+        }
+
+        BoxWithConstraints(
+            modifier = modifier
                 .fillMaxSize()
-                .pointerInput(registry) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = true)
-                        val pointerId = down.id
-                        val startPos = down.position
-                        val touchSlop = viewConfiguration.touchSlop
-                        val longPressMs = viewConfiguration.longPressTimeoutMillis
-                        var pointerUp: PointerInputChange? = null
+                .background(bgColor)
+                .onGloballyPositioned { registry.stageCoordinates = it }
+                .onSizeChanged { stageSize = it },
+        ) {
+            val contentWidthPx = with(density) {
+                (maxWidth - safeInsets.start - safeInsets.end - (prefs.horizontalMarginDp * 2).dp)
+                    .toPx()
+                    .toInt()
+                    .coerceAtLeast(120)
+            }
+            val contentHeightPx = with(density) {
+                (maxHeight - safeInsets.top - safeInsets.bottom)
+                    .toPx()
+                    .toInt()
+                    .coerceAtLeast(240)
+            }
 
-                        val endedBeforeTimeout = this.withTimeoutOrNull(longPressMs) {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                                if (change.isConsumed) return@withTimeoutOrNull false
-                                if (!change.pressed) {
-                                    pointerUp = change
-                                    return@withTimeoutOrNull false
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(registry) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = true)
+                            val pointerId = down.id
+                            val startPos = down.position
+                            val touchSlop = viewConfiguration.touchSlop
+                            val longPressMs = viewConfiguration.longPressTimeoutMillis
+                            var pointerUp: PointerInputChange? = null
+
+                            val endedBeforeTimeout = this.withTimeoutOrNull(longPressMs) {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    if (change.isConsumed) return@withTimeoutOrNull false
+                                    if (!change.pressed) {
+                                        pointerUp = change
+                                        return@withTimeoutOrNull false
+                                    }
+                                    if (hypot(change.position.x - startPos.x, change.position.y - startPos.y) > touchSlop) {
+                                        return@withTimeoutOrNull false
+                                    }
                                 }
-                                if (hypot(change.position.x - startPos.x, change.position.y - startPos.y) > touchSlop) {
-                                    return@withTimeoutOrNull false
-                                }
+                                false
                             }
-                            false
-                        }
 
-                        if (endedBeforeTimeout == null) {
-                            if (!latestChromeVisible) {
-                                val hit = registry.findInitialSelectionAt(
-                                    stageOffset = startPos,
-                                    verticalTolerancePx = with(density) { 20.dp.toPx() },
-                                )
-                                if (hit != null) {
-                                    haptic(IgngHapticKind.Confirm)
-                                    selectionRange = hit
-                                    val anchor = hit.anchor
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                                        if (!change.pressed) {
+                            if (endedBeforeTimeout == null) {
+                                if (!latestChromeVisible) {
+                                    val hit = registry.findInitialSelectionAt(
+                                        stageOffset = startPos,
+                                        verticalTolerancePx = with(density) { 20.dp.toPx() },
+                                    )
+                                    if (hit != null) {
+                                        haptic(IgngHapticKind.Confirm)
+                                        selectionRange = hit
+                                        val anchor = hit.anchor
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                            if (!change.pressed) {
+                                                change.consume()
+                                                break
+                                            }
                                             change.consume()
-                                            break
-                                        }
-                                        change.consume()
-                                        val focus = registry.resolveClosestPoint(change.position, isEndHandle = true)
-                                        if (focus != null) {
-                                            val candidate = TextSelectionRange(anchor, focus)
-                                            if (!candidate.isEmpty && candidate != selectionRange) {
-                                                haptic(IgngHapticKind.Tick)
-                                                selectionRange = candidate
+                                            val focus = registry.resolveClosestPoint(change.position, isEndHandle = true)
+                                            if (focus != null) {
+                                                val candidate = TextSelectionRange(anchor, focus)
+                                                if (!candidate.isEmpty && candidate != selectionRange) {
+                                                    haptic(IgngHapticKind.Tick)
+                                                    selectionRange = candidate
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                return@awaitEachGesture
                             }
-                            return@awaitEachGesture
+
+                            val up = pointerUp ?: return@awaitEachGesture
+                            if (up.isConsumed) return@awaitEachGesture
+                            when {
+                                latestSelection != null -> selectionRange = null
+                                latestChromeVisible -> latestOnCloseChrome()
+                                else -> latestOnToggleChrome()
+                            }
+                        }
+                    },
+                contentPadding = PaddingValues(
+                    start = safeInsets.start + prefs.horizontalMarginDp.dp,
+                    end = safeInsets.end + prefs.horizontalMarginDp.dp,
+                    top = safeInsets.top + 18.dp,
+                    bottom = 48.dp + safeInsets.bottom,
+                ),
+                verticalArrangement = Arrangement.spacedBy(prefs.paragraphGapDp.dp),
+            ) {
+                items(
+                    items = rows,
+                    key = { it.key },
+                ) { row ->
+                    when (row) {
+                        is NovelScrollRow.HeaderRow -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 10.dp, bottom = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = row.chapterTitle,
+                                    style = chapterHeadingStyle(prefs, inkColor),
+                                )
+                                Text(
+                                    text = "第 ${row.chapterIndex + 1} / ${totalChapters.coerceAtLeast(1)} 章",
+                                    style = IgngTheme.type.meta,
+                                    color = mutedColor,
+                                )
+                            }
                         }
 
-                        val up = pointerUp ?: return@awaitEachGesture
-                        if (up.isConsumed) return@awaitEachGesture
-                        when {
-                            latestSelection != null -> selectionRange = null
-                            latestChromeVisible -> latestOnCloseChrome()
-                            else -> latestOnToggleChrome()
+                        is NovelScrollRow.BlockRow -> {
+                            val ch = row.chapter
+                            val chTitle = InkFormatters.displayNodeTitle(ch.node)
+                            val count = if (prefs.showParagraphComments) {
+                                ch.commentCounts.blocks[row.block.id] ?: 0
+                            } else {
+                                0
+                            }
+                            NovelScrollBlockView(
+                                chunkKey = "scroll_${row.key}",
+                                orderIndex = row.orderIndex,
+                                workId = workId,
+                                block = row.block,
+                                nodeDetail = ch,
+                                contentWidthPx = contentWidthPx,
+                                contentHeightPx = contentHeightPx,
+                                frozenImageRegistry = frozenImageRegistry,
+                                prefs = prefs,
+                                readerTheme = readerTheme,
+                                inkColor = inkColor,
+                                mutedColor = mutedColor,
+                                accentColor = accentColor,
+                                surfaceColor = surfaceColor,
+                                endpoints = endpoints,
+                                commentCount = count,
+                                registry = registry,
+                                onOpenBlockComments = {
+                                    onOpenBlockComments(ch.node.id, chTitle, row.block, row.block.plainText().take(120), false)
+                                },
+                                onOpenImageLightbox = onOpenImageLightbox,
+                            )
+                        }
+
+                        is NovelScrollRow.ChapterEndRow -> {
+                            if (row.hasNextChapter) {
+                                ChapterEndMark(
+                                    chapterCommentCount = row.chapter.commentCounts.chapter,
+                                    mutedColor = mutedColor,
+                                    interactive = true,
+                                    onOpenChapterComments = {
+                                        onOpenChapterComments(row.chapter.node.id, row.chapterTitle)
+                                    },
+                                )
+                            } else {
+                                BookEndFooter(
+                                    isCompleted = work?.metadata?.completion == "COMPLETED",
+                                    chapterCommentCount = row.chapter.commentCounts.chapter,
+                                    inkColor = inkColor,
+                                    mutedColor = mutedColor,
+                                    surfaceColor = surfaceColor,
+                                    accentColor = accentColor,
+                                    interactive = true,
+                                    onOpenChapterComments = {
+                                        onOpenChapterComments(row.chapter.node.id, row.chapterTitle)
+                                    },
+                                    onOpenWorkDetail = onOpenWorkDetail,
+                                )
+                            }
                         }
                     }
-                },
-            contentPadding = PaddingValues(
-                start = safeInsets.start + prefs.horizontalMarginDp.dp,
-                end = safeInsets.end + prefs.horizontalMarginDp.dp,
-                top = safeInsets.top + 18.dp,
-                bottom = 48.dp + safeInsets.bottom,
-            ),
-            verticalArrangement = Arrangement.spacedBy(prefs.paragraphGapDp.dp),
-        ) {
-            item(key = "chapter_header_${nodeDetail.node.id}") {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp, bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = chapterTitle,
-                        style = chapterHeadingStyle(prefs, inkColor),
-                    )
-                    Text(
-                        text = "第 ${chapterIndex + 1} / ${totalChapters.coerceAtLeast(1)} 章",
-                        style = IgngTheme.type.meta,
-                        color = mutedColor,
-                    )
+                }
+
+                if (loadingNextScrollChapter) {
+                    item(key = "scroll_next_loading") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 18.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "正在加载下一章…",
+                                style = IgngTheme.type.meta,
+                                color = mutedColor,
+                            )
+                        }
+                    }
                 }
             }
 
-            itemsIndexed(
-                items = blocks,
-                key = { idx, block -> "${nodeDetail.node.id}_${block.id.ifBlank { idx.toString() }}" },
-            ) { idx, block ->
-                val count = if (prefs.showParagraphComments) {
-                    nodeDetail.commentCounts.blocks[block.id] ?: 0
-                } else {
-                    0
-                }
-                val chunkKey = "scroll_${nodeDetail.node.id}_${block.id.ifBlank { idx.toString() }}"
-                NovelScrollBlockView(
-                    chunkKey = chunkKey,
-                    orderIndex = idx,
-                    workId = workId,
-                    block = block,
-                    nodeDetail = nodeDetail,
-                    contentWidthPx = contentWidthPx,
-                    contentHeightPx = contentHeightPx,
-                    frozenImageRegistry = frozenImageRegistry,
-                    prefs = prefs,
-                    readerTheme = readerTheme,
-                    inkColor = inkColor,
-                    mutedColor = mutedColor,
-                    accentColor = accentColor,
-                    surfaceColor = surfaceColor,
-                    endpoints = endpoints,
-                    commentCount = count,
+            if (resolvedSelection != null) {
+                val selChapter = chapterByBlockId[resolvedSelection.primaryBlock.id] ?: nodeDetail
+                val selChapterTitle = InkFormatters.displayNodeTitle(selChapter.node)
+                val primaryCount = selChapter.commentCounts.blocks[resolvedSelection.primaryBlock.id] ?: 0
+                NovelSelectionOverlay(
+                    selection = resolvedSelection,
                     registry = registry,
-                    onOpenBlockComments = {
-                        onOpenBlockComments(block, block.plainText().take(120), false)
+                    stageSize = stageSize,
+                    safeInsets = safeInsets,
+                    readerTheme = readerTheme,
+                    work = work,
+                    chapterTitle = selChapterTitle,
+                    primaryBlockCommentCount = primaryCount,
+                    onUpdateRange = { selectionRange = it },
+                    onDismiss = { selectionRange = null },
+                    onCopy = { text ->
+                        copyTextToClipboard(context, "Ink 摘录", text)
+                        onShowMessage("已复制 ${text.length} 字")
                     },
-                    onOpenImageLightbox = onOpenImageLightbox,
+                    onCopyExcerptWithSource = { formatted ->
+                        copyTextToClipboard(context, "Ink 摘录", formatted)
+                        onShowMessage("已复制带出处摘录")
+                    },
+                    onShare = { formatted -> launchTextShare(context, formatted) },
+                    onOpenBlockComments = { block, quote, isCross ->
+                        onOpenBlockComments(selChapter.node.id, selChapterTitle, block, quote, isCross)
+                    },
+                    onSelectWholeParagraph = {
+                        selectionRange?.let { selectionRange = registry.selectWholeParagraphRange(it) }
+                    },
+                    onOpenSupplementalMatch = onOpenSupplementalMatch,
+                    onLookupText = { q -> launchTextLookup(context, q, readerTheme.isDark) },
+                    onWebSearch = { q -> launchWebSearch(context, q, readerTheme.isDark) },
+                    onReportBlock = { block -> onReportBlock(selChapter.node.id, block) },
                 )
             }
-
-            item(key = "chapter_footer_${nodeDetail.node.id}") {
-                ChapterEndFooter(
-                    chapterCommentCount = nodeDetail.commentCounts.chapter,
-                    hasPrev = nodeDetail.previous != null,
-                    hasNext = nodeDetail.next != null,
-                    inkColor = inkColor,
-                    mutedColor = mutedColor,
-                    surfaceColor = surfaceColor,
-                    accentColor = accentColor,
-                    onOpenChapterComments = onOpenChapterComments,
-                    onPrevChapter = onPrevChapter,
-                    onNextChapter = onNextChapter,
-                )
-            }
-        }
-
-        if (resolvedSelection != null) {
-            val primaryCount = nodeDetail.commentCounts.blocks[resolvedSelection.primaryBlock.id] ?: 0
-            NovelSelectionOverlay(
-                selection = resolvedSelection,
-                registry = registry,
-                stageSize = stageSize,
-                safeInsets = safeInsets,
-                readerTheme = readerTheme,
-                work = work,
-                chapterTitle = chapterTitle,
-                primaryBlockCommentCount = primaryCount,
-                onUpdateRange = { selectionRange = it },
-                onDismiss = { selectionRange = null },
-                onCopy = { text ->
-                    copyTextToClipboard(context, "Ink 摘录", text)
-                    onShowMessage("已复制 ${text.length} 字")
-                },
-                onCopyExcerptWithSource = { formatted ->
-                    copyTextToClipboard(context, "Ink 摘录", formatted)
-                    onShowMessage("已复制带出处摘录")
-                },
-                onShare = { formatted -> launchTextShare(context, formatted) },
-                onOpenBlockComments = onOpenBlockComments,
-                onSelectWholeParagraph = {
-                    selectionRange?.let { selectionRange = registry.selectWholeParagraphRange(it) }
-                },
-                onOpenSupplementalMatch = onOpenSupplementalMatch,
-                onLookupText = { q -> launchTextLookup(context, q, readerTheme.isDark) },
-                onWebSearch = { q -> launchWebSearch(context, q, readerTheme.isDark) },
-                onReportBlock = onReportBlock,
-            )
         }
     }
 }
@@ -545,12 +762,16 @@ private fun NovelPagedStage(
     nodeDetail: InkNodeDetailDto,
     prevNodeDetail: InkNodeDetailDto?,
     nextNodeDetail: InkNodeDetailDto?,
+    canPeekPrev: Boolean,
+    canPeekNext: Boolean,
+    hasPrevChapter: Boolean,
+    hasNextChapter: Boolean,
     chapterTitle: String,
     chapterIndex: Int,
     totalChapters: Int,
-    hasPrevChapter: Boolean,
-    hasNextChapter: Boolean,
     initialStartFromEnd: Boolean,
+    pendingRestore: PendingChapterRestore?,
+    savedAnchor: InChapterMemoryAnchor?,
     chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
     frozenImageRegistry: ReaderFrozenImageRegistry,
@@ -569,12 +790,15 @@ private fun NovelPagedStage(
     onCloseChrome: () -> Unit,
     onPrevChapter: (startFromEnd: Boolean) -> Unit,
     onNextChapter: () -> Unit,
-    onOpenChapterComments: () -> Unit,
-    onOpenBlockComments: (block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
+    onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
+    onOpenWorkDetail: () -> Unit,
+    onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
+    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
-    onReportBlock: (InkBodyBlockDto) -> Unit,
+    onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
-    onVisibleProgress: (blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onVisibleProgress: (chapterNodeId: String, blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -615,6 +839,7 @@ private fun NovelPagedStage(
             nodeDetail.node.id,
             nodeDetail.node.blocks,
             nodeDetail.commentCounts.blocks,
+            hasNextChapter,
             metrics,
             prefs.fontSizeSp,
             prefs.fontId,
@@ -639,13 +864,49 @@ private fun NovelPagedStage(
                 textMeasurer = textMeasurer,
                 captionTextStyle = captionTextStyle,
                 frozenImageDims = frozenDims,
+                hasNextChapter = hasNextChapter,
             )
         }
 
-        // Preserve exact reading sentence anchor across layout preference changes / comment count updates
-        var pageAnchor by remember(nodeDetail.node.id) { mutableStateOf<ReadingPageAnchor?>(null) }
+        // Preserve exact reading sentence anchor across child navigation, layout prefs & comment updates
+        val initialRestorePage = remember(nodeDetail.node.id, initialStartFromEnd) {
+            when {
+                pendingRestore != null && pendingRestore.episodeNodeId == nodeDetail.node.id ->
+                    resolvePageIndexForRestore(pages, pendingRestore.blockId, pendingRestore.offset, fallbackPage = 0)
+                savedAnchor != null ->
+                    if (!savedAnchor.blockId.isNullOrBlank()) {
+                        resolvePageIndexForAnchor(
+                            pages = pages,
+                            anchor = ReadingPageAnchor(savedAnchor.blockId, savedAnchor.charOffset),
+                            fallbackPage = savedAnchor.pageIndex,
+                        )
+                    } else {
+                        savedAnchor.pageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                    }
+                initialStartFromEnd -> (pages.size - 1).coerceAtLeast(0)
+                else -> 0
+            }
+        }
+        var pageAnchor by remember(nodeDetail.node.id) {
+            val seed = if (pendingRestore != null && pendingRestore.episodeNodeId == nodeDetail.node.id) {
+                extractPageAnchor(pages.getOrNull(initialRestorePage))
+            } else {
+                savedAnchor
+                    ?.takeIf { !it.blockId.isNullOrBlank() }
+                    ?.let { ReadingPageAnchor(it.blockId!!, it.charOffset) }
+            }
+            mutableStateOf(seed)
+        }
         var currentPage by remember(nodeDetail.node.id, initialStartFromEnd) {
-            mutableIntStateOf(if (initialStartFromEnd) (pages.size - 1).coerceAtLeast(0) else 0)
+            mutableIntStateOf(initialRestorePage)
+        }
+        LaunchedEffect(pendingRestore?.token, nodeDetail.node.id, pages) {
+            val req = pendingRestore ?: return@LaunchedEffect
+            if (req.episodeNodeId != nodeDetail.node.id) return@LaunchedEffect
+            val targetPage = resolvePageIndexForRestore(pages, req.blockId, req.offset, fallbackPage = currentPage)
+            currentPage = targetPage
+            extractPageAnchor(pages.getOrNull(targetPage))?.let { pageAnchor = it }
+            onConsumeRestore(nodeDetail.node.id, req.token)
         }
         LaunchedEffect(pages, nodeDetail.node.id) {
             val resolved = resolvePageIndexForAnchor(pages, pageAnchor, currentPage)
@@ -655,7 +916,21 @@ private fun NovelPagedStage(
         }
         val safePage = currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
         LaunchedEffect(nodeDetail.node.id, safePage, pages) {
-            extractPageAnchor(pages.getOrNull(safePage))?.let { pageAnchor = it }
+            val slice = pages.getOrNull(safePage)
+            val anchor = extractPageAnchor(slice)
+            if (anchor != null) {
+                pageAnchor = anchor
+            }
+            val (_, intraOffset) = extractValidProgressFromSlice(slice, unitByBlockId.keys)
+            onSaveMemoryAnchor(
+                nodeDetail.node.id,
+                InChapterMemoryAnchor(
+                    pageIndex = safePage,
+                    blockId = anchor?.blockId,
+                    charOffset = anchor?.charOffset ?: 0,
+                    offset = intraOffset,
+                ),
+            )
         }
 
         // Lazily paginate adjacent chapters only when at chapter boundary for seamless cross-chapter drag preview
@@ -664,6 +939,7 @@ private fun NovelPagedStage(
         }
         val prevPages = remember(
             prevNodeDetail?.node?.id,
+            canPeekPrev,
             safePage == 0,
             metrics,
             prefs.fontSizeSp,
@@ -676,7 +952,7 @@ private fun NovelPagedStage(
             readerTheme,
             prevFrozenDims,
         ) {
-            if (safePage == 0 && prevNodeDetail != null) {
+            if (safePage == 0 && canPeekPrev && prevNodeDetail != null) {
                 paginateNovelBlocks(
                     nodeDetail = prevNodeDetail,
                     chapterTitle = InkFormatters.displayNodeTitle(prevNodeDetail.node),
@@ -689,6 +965,7 @@ private fun NovelPagedStage(
                     textMeasurer = textMeasurer,
                     captionTextStyle = captionTextStyle,
                     frozenImageDims = prevFrozenDims,
+                    hasNextChapter = true,
                 )
             } else {
                 emptyList()
@@ -700,6 +977,7 @@ private fun NovelPagedStage(
         }
         val nextPages = remember(
             nextNodeDetail?.node?.id,
+            canPeekNext,
             safePage >= pages.lastIndex,
             metrics,
             prefs.fontSizeSp,
@@ -712,7 +990,7 @@ private fun NovelPagedStage(
             readerTheme,
             nextFrozenDims,
         ) {
-            if (safePage >= pages.lastIndex && nextNodeDetail != null) {
+            if (safePage >= pages.lastIndex && canPeekNext && nextNodeDetail != null) {
                 paginateNovelBlocks(
                     nodeDetail = nextNodeDetail,
                     chapterTitle = InkFormatters.displayNodeTitle(nextNodeDetail.node),
@@ -725,6 +1003,7 @@ private fun NovelPagedStage(
                     textMeasurer = textMeasurer,
                     captionTextStyle = captionTextStyle,
                     frozenImageDims = nextFrozenDims,
+                    hasNextChapter = nextNodeDetail.next != null,
                 )
             } else {
                 emptyList()
@@ -809,15 +1088,17 @@ private fun NovelPagedStage(
                 pageCount = pages.size,
                 chapterIndex = chapterIndex,
                 chapterTitle = chapterTitle,
+                hasNextChapter = hasNextChapter,
                 isCrossChapter = false,
             )
-            delta > 0 && nextNodeDetail != null && nextPages.isNotEmpty() -> PageCanvasSpec(
+            delta > 0 && canPeekNext && nextNodeDetail != null && nextPages.isNotEmpty() -> PageCanvasSpec(
                 nodeDetail = nextNodeDetail,
                 slice = nextPages.first(),
                 pageIndex = 0,
                 pageCount = nextPages.size,
                 chapterIndex = (chapterIndex + 1).coerceAtMost((totalChapters - 1).coerceAtLeast(0)),
                 chapterTitle = InkFormatters.displayNodeTitle(nextNodeDetail.node),
+                hasNextChapter = nextNodeDetail.next != null,
                 isCrossChapter = true,
             )
             delta < 0 && fromPage - 1 >= 0 -> PageCanvasSpec(
@@ -827,15 +1108,17 @@ private fun NovelPagedStage(
                 pageCount = pages.size,
                 chapterIndex = chapterIndex,
                 chapterTitle = chapterTitle,
+                hasNextChapter = hasNextChapter,
                 isCrossChapter = false,
             )
-            delta < 0 && prevNodeDetail != null && prevPages.isNotEmpty() -> PageCanvasSpec(
+            delta < 0 && canPeekPrev && prevNodeDetail != null && prevPages.isNotEmpty() -> PageCanvasSpec(
                 nodeDetail = prevNodeDetail,
                 slice = prevPages.last(),
                 pageIndex = prevPages.lastIndex,
                 pageCount = prevPages.size,
                 chapterIndex = (chapterIndex - 1).coerceAtLeast(0),
                 chapterTitle = InkFormatters.displayNodeTitle(prevNodeDetail.node),
+                hasNextChapter = true,
                 isCrossChapter = true,
             )
             else -> null
@@ -1122,8 +1405,8 @@ private fun NovelPagedStage(
             }
         }
 
-        // Report visible units on current page for reading coverage
-        LaunchedEffect(nodeDetail.node.id, safePage, pages.size) {
+        // Report visible units on current page for server-valid reading coverage & intra-block anchor
+        LaunchedEffect(nodeDetail.node.id, safePage, pages.size, unitByBlockId) {
             val slice = pages.getOrNull(safePage) ?: return@LaunchedEffect
             val pageBlocks = slice.items.mapNotNull { item ->
                 when (item) {
@@ -1133,8 +1416,8 @@ private fun NovelPagedStage(
                 }
             }
             val unitIds = pageBlocks.mapNotNull { unitByBlockId[it.id] }.distinct()
-            val progress = (safePage + 1).toDouble() / pages.size.coerceAtLeast(1).toDouble()
-            onVisibleProgress(pageBlocks.firstOrNull()?.id, progress.coerceIn(0.0, 1.0), unitIds)
+            val (validBlockId, intraOffset) = extractValidProgressFromSlice(slice, unitByBlockId.keys)
+            onVisibleProgress(nodeDetail.node.id, validBlockId, intraOffset, unitIds)
         }
 
         val activeSecondarySpec = when {
@@ -1175,6 +1458,7 @@ private fun NovelPagedStage(
             pageCount = pages.size,
             chapterIndex = chapterIndex,
             chapterTitle = chapterTitle,
+            hasNextChapter = hasNextChapter,
         )
 
         // Protect the lower-middle thumb swipe strips on left/right edges from Android System Back
@@ -1397,6 +1681,7 @@ private fun NovelPagedStage(
                     }
                     NovelPageCanvas(
                         spec = activeSecondarySpec,
+                        work = work,
                         totalChapters = totalChapters,
                         workId = workId,
                         metrics = metrics,
@@ -1413,8 +1698,7 @@ private fun NovelPagedStage(
                         onOpenChapterComments = onOpenChapterComments,
                         onOpenBlockComments = onOpenBlockComments,
                         onOpenImageLightbox = onOpenImageLightbox,
-                        onPrevChapter = { onPrevChapter(false) },
-                        onNextChapter = onNextChapter,
+                        onOpenWorkDetail = onOpenWorkDetail,
                         modifier = underModifier,
                     )
                 }
@@ -1480,6 +1764,7 @@ private fun NovelPagedStage(
 
                 NovelPageCanvas(
                     spec = currentSpec,
+                    work = work,
                     totalChapters = totalChapters,
                     workId = workId,
                     metrics = metrics,
@@ -1496,8 +1781,7 @@ private fun NovelPagedStage(
                     onOpenChapterComments = onOpenChapterComments,
                     onOpenBlockComments = onOpenBlockComments,
                     onOpenImageLightbox = onOpenImageLightbox,
-                    onPrevChapter = { onPrevChapter(false) },
-                    onNextChapter = onNextChapter,
+                    onOpenWorkDetail = onOpenWorkDetail,
                     modifier = topModifier,
                 )
 
@@ -1524,6 +1808,7 @@ private fun NovelPagedStage(
                         }
                     NovelPageCanvas(
                         spec = activeSecondarySpec,
+                        work = work,
                         totalChapters = totalChapters,
                         workId = workId,
                         metrics = metrics,
@@ -1540,8 +1825,7 @@ private fun NovelPagedStage(
                         onOpenChapterComments = onOpenChapterComments,
                         onOpenBlockComments = onOpenBlockComments,
                         onOpenImageLightbox = onOpenImageLightbox,
-                        onPrevChapter = { onPrevChapter(false) },
-                        onNextChapter = onNextChapter,
+                        onOpenWorkDetail = onOpenWorkDetail,
                         modifier = prevOverlayMod,
                     )
                 }
@@ -1570,14 +1854,16 @@ private fun NovelPagedStage(
                         onShowMessage("已复制带出处摘录")
                     },
                     onShare = { formatted -> launchTextShare(context, formatted) },
-                    onOpenBlockComments = onOpenBlockComments,
+                    onOpenBlockComments = { block, quote, isCross ->
+                        onOpenBlockComments(nodeDetail.node.id, chapterTitle, block, quote, isCross)
+                    },
                     onSelectWholeParagraph = {
                         selectionRange?.let { selectionRange = registry.selectWholeParagraphRange(it) }
                     },
                     onOpenSupplementalMatch = onOpenSupplementalMatch,
                     onLookupText = { q -> launchTextLookup(context, q, readerTheme.isDark) },
                     onWebSearch = { q -> launchWebSearch(context, q, readerTheme.isDark) },
-                    onReportBlock = onReportBlock,
+                    onReportBlock = { block -> onReportBlock(nodeDetail.node.id, block) },
                 )
             }
         }
@@ -1587,6 +1873,7 @@ private fun NovelPagedStage(
 @Composable
 private fun NovelPageCanvas(
     spec: PageCanvasSpec,
+    work: InkWorkDetailDto?,
     totalChapters: Int,
     workId: Int,
     metrics: ReaderPageMetrics,
@@ -1600,11 +1887,10 @@ private fun NovelPageCanvas(
     endpoints: InkSiteEndpoints,
     registry: NovelSelectableRegistry?,
     isPeek: Boolean,
-    onOpenChapterComments: () -> Unit,
-    onOpenBlockComments: (block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
+    onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
+    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
-    onPrevChapter: () -> Unit,
-    onNextChapter: () -> Unit,
+    onOpenWorkDetail: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val slice = spec.slice
@@ -1675,7 +1961,7 @@ private fun NovelPageCanvas(
                                             surfaceColor = surfaceColor,
                                             interactive = !isPeek,
                                             onClick = {
-                                                onOpenBlockComments(block, block.plainText().take(120), false)
+                                                onOpenBlockComments(nodeDetail.node.id, spec.chapterTitle, block, block.plainText().take(120), false)
                                             },
                                         )
                                     },
@@ -1761,6 +2047,8 @@ private fun NovelPageCanvas(
                             onOpenImageLightbox = onOpenImageLightbox,
                             onOpenImageComments = {
                                 onOpenBlockComments(
+                                    nodeDetail.node.id,
+                                    spec.chapterTitle,
                                     item.block,
                                     item.block.caption?.takeIf { it.isNotBlank() } ?: item.block.alt ?: "正文插图",
                                     false,
@@ -1788,19 +2076,30 @@ private fun NovelPageCanvas(
             }
 
             if (slice.showChapterFooter) {
-                ChapterEndFooter(
-                    chapterCommentCount = nodeDetail.commentCounts.chapter,
-                    hasPrev = nodeDetail.previous != null,
-                    hasNext = nodeDetail.next != null,
-                    inkColor = inkColor,
-                    mutedColor = mutedColor,
-                    surfaceColor = surfaceColor,
-                    accentColor = accentColor,
-                    interactive = !isPeek,
-                    onOpenChapterComments = onOpenChapterComments,
-                    onPrevChapter = onPrevChapter,
-                    onNextChapter = onNextChapter,
-                )
+                if (spec.hasNextChapter) {
+                    ChapterEndMark(
+                        chapterCommentCount = nodeDetail.commentCounts.chapter,
+                        mutedColor = mutedColor,
+                        interactive = !isPeek,
+                        onOpenChapterComments = {
+                            onOpenChapterComments(nodeDetail.node.id, spec.chapterTitle)
+                        },
+                    )
+                } else {
+                    BookEndFooter(
+                        isCompleted = work?.metadata?.completion == "COMPLETED",
+                        chapterCommentCount = nodeDetail.commentCounts.chapter,
+                        inkColor = inkColor,
+                        mutedColor = mutedColor,
+                        surfaceColor = surfaceColor,
+                        accentColor = accentColor,
+                        interactive = !isPeek,
+                        onOpenChapterComments = {
+                            onOpenChapterComments(nodeDetail.node.id, spec.chapterTitle)
+                        },
+                        onOpenWorkDetail = onOpenWorkDetail,
+                    )
+                }
             }
         }
 
@@ -2172,81 +2471,116 @@ private fun InlineParagraphCommentBadge(
 }
 
 @Composable
-private fun ChapterEndFooter(
+private fun ChapterEndMark(
     chapterCommentCount: Int,
-    hasPrev: Boolean,
-    hasNext: Boolean,
+    mutedColor: Color,
+    interactive: Boolean = true,
+    onOpenChapterComments: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(28.dp)
+                    .height(0.75.dp)
+                    .background(mutedColor.copy(alpha = 0.28f)),
+            )
+            Text(
+                text = "本章完",
+                style = IgngTheme.type.meta,
+                color = mutedColor.copy(alpha = 0.72f),
+            )
+            Box(
+                modifier = Modifier
+                    .width(28.dp)
+                    .height(0.75.dp)
+                    .background(mutedColor.copy(alpha = 0.28f)),
+            )
+        }
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .then(if (interactive) Modifier.clickable(onClick = onOpenChapterComments) else Modifier)
+                .padding(horizontal = 10.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ChatBubbleOutline,
+                contentDescription = null,
+                tint = mutedColor.copy(alpha = 0.85f),
+                modifier = Modifier.size(13.dp),
+            )
+            Text(
+                text = if (chapterCommentCount > 0) "本章讨论（$chapterCommentCount）" else "发表本章感想",
+                style = IgngTheme.type.meta,
+                color = mutedColor.copy(alpha = 0.85f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun BookEndFooter(
+    isCompleted: Boolean,
+    chapterCommentCount: Int,
     inkColor: Color,
     mutedColor: Color,
     surfaceColor: Color,
     accentColor: Color,
     interactive: Boolean = true,
     onOpenChapterComments: () -> Unit,
-    onPrevChapter: () -> Unit,
-    onNextChapter: () -> Unit,
+    onOpenWorkDetail: () -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 8.dp, bottom = 8.dp)
+            .padding(top = 10.dp, bottom = 6.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(surfaceColor.copy(alpha = 0.72f))
+            .background(surfaceColor.copy(alpha = 0.65f))
             .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .then(if (interactive) Modifier.clickable(onClick = onOpenChapterComments) else Modifier)
-                .padding(vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.ChatBubbleOutline,
-                    contentDescription = null,
-                    tint = accentColor,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = if (chapterCommentCount > 0) "本章讨论（$chapterCommentCount 条）" else "发表本章感想",
-                    style = IgngTheme.type.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    color = inkColor,
-                )
-            }
-            Icon(
-                imageVector = Icons.Rounded.ChevronRight,
-                contentDescription = null,
-                tint = mutedColor,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        IgngHairlineDivider()
+        Text(
+            text = if (isCompleted) "全书完" else "已读到最新一章",
+            style = IgngTheme.type.bodyMedium.copy(fontWeight = FontWeight.Medium),
+            color = inkColor,
+        )
+        Text(
+            text = if (isCompleted) "感谢阅读完本作品，欢迎分享你的书评与感想。" else "已读到公开内容的结尾，作者更新后会第一时间提醒。",
+            style = IgngTheme.type.meta,
+            color = mutedColor,
+            textAlign = TextAlign.Center,
+        )
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             IgngButton(
-                text = "上一章",
-                icon = Icons.Rounded.ChevronLeft,
+                text = if (chapterCommentCount > 0) "本章讨论 ($chapterCommentCount)" else "本章讨论",
+                icon = Icons.Outlined.ChatBubbleOutline,
                 style = IgngButtonStyle.Secondary,
-                enabled = interactive && hasPrev,
+                enabled = interactive,
                 compact = true,
-                onClick = onPrevChapter,
+                onClick = onOpenChapterComments,
                 modifier = Modifier.weight(1f),
             )
             IgngButton(
-                text = if (hasNext) "下一章" else "已到最新章",
-                icon = Icons.Rounded.ChevronRight,
-                style = if (hasNext) IgngButtonStyle.Primary else IgngButtonStyle.Secondary,
-                enabled = interactive && hasNext,
+                text = "作品详情",
+                style = IgngButtonStyle.Primary,
+                enabled = interactive,
                 compact = true,
-                onClick = onNextChapter,
+                onClick = onOpenWorkDetail,
                 modifier = Modifier.weight(1f),
             )
         }

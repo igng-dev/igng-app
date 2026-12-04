@@ -20,6 +20,67 @@ import java.io.File
 
 private val Context.inkPrefsDataStore: DataStore<Preferences> by preferencesDataStore(name = "igng_ink_preferences")
 
+/**
+ * Pure local reading history merge & sync-flag helpers shared by [InkSettingsRepository] and unit tests.
+ */
+object InkLocalReadHistoryLogic {
+    fun storageKeyName(userId: Long?): String =
+        if (userId != null && userId > 0L) "local_read_history_u${userId}_v1" else "local_read_history_v1"
+
+    fun mergeRecord(
+        existing: List<InkLocalReadRecord>,
+        record: InkLocalReadRecord,
+        secondsDelta: Int = 0,
+        nowMs: Long = System.currentTimeMillis(),
+        maxEntries: Int = 60,
+    ): List<InkLocalReadRecord> {
+        val prev = existing.find { it.workId == record.workId }
+        val nextNodeId = record.nodeId?.takeIf { it.isNotBlank() } ?: prev?.nodeId
+        val sameNode = prev != null && !nextNodeId.isNullOrBlank() && prev.nodeId == nextNodeId
+        val nextEpisodeNodeId = record.episodeNodeId?.takeIf { it.isNotBlank() }
+            ?: (if (sameNode) prev?.episodeNodeId else null)
+            ?: nextNodeId
+        val nextBlockId = when {
+            !record.blockId.isNullOrBlank() -> record.blockId
+            sameNode -> prev?.blockId
+            else -> null
+        }
+        val merged = InkLocalReadRecord(
+            workId = record.workId,
+            title = record.title.ifBlank { prev?.title ?: "作品 #${record.workId}" },
+            type = record.type.ifBlank { prev?.type ?: "MANUSCRIPT" },
+            coverUrl = record.coverUrl ?: prev?.coverUrl,
+            authorName = record.authorName ?: prev?.authorName,
+            nodeId = nextNodeId,
+            episodeNodeId = nextEpisodeNodeId,
+            nodeTitle = record.nodeTitle?.takeIf { it.isNotBlank() } ?: (if (sameNode) prev?.nodeTitle else null),
+            nodeIndex = record.nodeIndex ?: (if (sameNode) prev?.nodeIndex else null),
+            nodeTotal = record.nodeTotal ?: prev?.nodeTotal,
+            blockId = nextBlockId,
+            offset = record.offset.coerceIn(0.0, 1.0),
+            seconds = (prev?.seconds ?: 0) + secondsDelta.coerceAtLeast(0),
+            updatedAtMs = nowMs,
+            pendingSync = record.pendingSync,
+        )
+        return (listOf(merged) + existing.filterNot { it.workId == record.workId }).take(maxEntries)
+    }
+
+    fun markSynced(
+        existing: List<InkLocalReadRecord>,
+        syncedWorkTimestamps: Map<Int, Long>,
+    ): List<InkLocalReadRecord> {
+        if (syncedWorkTimestamps.isEmpty()) return existing
+        return existing.map { item ->
+            val syncedAt = syncedWorkTimestamps[item.workId]
+            if (item.pendingSync && syncedAt != null && item.updatedAtMs <= syncedAt) {
+                item.copy(pendingSync = false)
+            } else {
+                item
+            }
+        }
+    }
+}
+
 class InkSettingsRepository(
     private val context: Context,
 ) {
@@ -30,6 +91,13 @@ class InkSettingsRepository(
     private val keyLocalHistory = stringPreferencesKey("local_read_history_v1")
     private val keySpoilerWorks = stringPreferencesKey("spoiler_works_v1")
     private val keyLimitedConfirmed = stringPreferencesKey("limited_confirmed_v1")
+
+    private fun historyKey(userId: Long?): Preferences.Key<String> =
+        if (userId != null && userId > 0L) {
+            stringPreferencesKey(InkLocalReadHistoryLogic.storageKeyName(userId))
+        } else {
+            keyLocalHistory
+        }
 
     val preferences: Flow<InkAppPreferences> = context.inkPrefsDataStore.data.map { store ->
         store[keyPrefs]?.let { raw ->
@@ -43,10 +111,15 @@ class InkSettingsRepository(
         }.orEmpty()
     }
 
-    val localReadHistory: Flow<List<InkLocalReadRecord>> = context.inkPrefsDataStore.data.map { store ->
-        store[keyLocalHistory]?.let { raw ->
-            runCatching { json.decodeFromString(ListSerializer(InkLocalReadRecord.serializer()), raw) }.getOrNull()
-        }.orEmpty().sortedByDescending { it.updatedAtMs }
+    val localReadHistory: Flow<List<InkLocalReadRecord>> = localReadHistoryFlow(userId = null)
+
+    fun localReadHistoryFlow(userId: Long?): Flow<List<InkLocalReadRecord>> {
+        val key = historyKey(userId)
+        return context.inkPrefsDataStore.data.map { store ->
+            store[key]?.let { raw ->
+                runCatching { json.decodeFromString(ListSerializer(InkLocalReadRecord.serializer()), raw) }.getOrNull()
+            }.orEmpty().sortedByDescending { it.updatedAtMs }
+        }
     }
 
     fun showSpoilersFlow(workId: Int): Flow<Boolean> = context.inkPrefsDataStore.data.map { store ->
@@ -103,49 +176,64 @@ class InkSettingsRepository(
         }
     }
 
-    suspend fun saveLocalReadProgress(record: InkLocalReadRecord, secondsDelta: Int = 0) {
+    suspend fun saveLocalReadProgress(
+        record: InkLocalReadRecord,
+        secondsDelta: Int = 0,
+        userId: Long? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val key = historyKey(userId)
         context.inkPrefsDataStore.edit { store ->
-            val existing = store[keyLocalHistory]?.let { raw ->
+            val existing = store[key]?.let { raw ->
                 runCatching { json.decodeFromString(ListSerializer(InkLocalReadRecord.serializer()), raw) }.getOrNull()
             }.orEmpty()
-            val prev = existing.find { it.workId == record.workId }
-            val merged = InkLocalReadRecord(
-                workId = record.workId,
-                title = record.title.ifBlank { prev?.title ?: "作品 #${record.workId}" },
-                type = record.type.ifBlank { prev?.type ?: "MANUSCRIPT" },
-                coverUrl = record.coverUrl ?: prev?.coverUrl,
-                authorName = record.authorName ?: prev?.authorName,
-                nodeId = record.nodeId ?: prev?.nodeId,
-                nodeTitle = record.nodeTitle ?: prev?.nodeTitle,
-                nodeIndex = record.nodeIndex ?: prev?.nodeIndex,
-                nodeTotal = record.nodeTotal ?: prev?.nodeTotal,
-                blockId = record.blockId ?: prev?.blockId,
-                offset = record.offset,
-                seconds = (prev?.seconds ?: 0) + secondsDelta.coerceAtLeast(0),
-                updatedAtMs = System.currentTimeMillis(),
+            val next = InkLocalReadHistoryLogic.mergeRecord(
+                existing = existing,
+                record = record,
+                secondsDelta = secondsDelta,
+                nowMs = nowMs,
             )
-            val next = (listOf(merged) + existing.filterNot { it.workId == record.workId }).take(60)
-            store[keyLocalHistory] = json.encodeToString(ListSerializer(InkLocalReadRecord.serializer()), next)
+            store[key] = json.encodeToString(ListSerializer(InkLocalReadRecord.serializer()), next)
         }
     }
 
-    suspend fun removeLocalReadRecord(workId: Int) {
+    suspend fun markLocalReadRecordsSynced(
+        syncedWorkTimestamps: Map<Int, Long>,
+        userId: Long?,
+    ) {
+        if (syncedWorkTimestamps.isEmpty()) return
+        val key = historyKey(userId)
         context.inkPrefsDataStore.edit { store ->
-            val existing = store[keyLocalHistory]?.let { raw ->
+            val existing = store[key]?.let { raw ->
+                runCatching { json.decodeFromString(ListSerializer(InkLocalReadRecord.serializer()), raw) }.getOrNull()
+            }.orEmpty()
+            val next = InkLocalReadHistoryLogic.markSynced(existing, syncedWorkTimestamps)
+            if (next != existing) {
+                store[key] = json.encodeToString(ListSerializer(InkLocalReadRecord.serializer()), next)
+            }
+        }
+    }
+
+    suspend fun removeLocalReadRecord(workId: Int, userId: Long? = null) {
+        val key = historyKey(userId)
+        context.inkPrefsDataStore.edit { store ->
+            val existing = store[key]?.let { raw ->
                 runCatching { json.decodeFromString(ListSerializer(InkLocalReadRecord.serializer()), raw) }.getOrNull()
             }.orEmpty()
             val next = existing.filterNot { it.workId == workId }
-            store[keyLocalHistory] = json.encodeToString(ListSerializer(InkLocalReadRecord.serializer()), next)
+            store[key] = json.encodeToString(ListSerializer(InkLocalReadRecord.serializer()), next)
         }
     }
 
-    suspend fun clearLocalReadHistory() {
+    suspend fun clearLocalReadHistory(userId: Long? = null) {
+        val key = historyKey(userId)
         context.inkPrefsDataStore.edit { store ->
-            store.remove(keyLocalHistory)
+            store.remove(key)
         }
     }
 
-    suspend fun snapshotLocalReadHistory(): List<InkLocalReadRecord> = localReadHistory.first()
+    suspend fun snapshotLocalReadHistory(userId: Long? = null): List<InkLocalReadRecord> =
+        localReadHistoryFlow(userId).first()
 
     fun cacheSizeBytes(): Long {
         val dir = File(context.cacheDir, "igngink_chapter_cache")

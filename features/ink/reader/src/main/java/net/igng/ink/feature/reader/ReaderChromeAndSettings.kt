@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.MoreVert
@@ -176,8 +177,11 @@ internal fun ReaderTopChrome(
     chapterTitle: String,
     isFavorited: Boolean,
     isNight: Boolean,
+    isGallery: Boolean = false,
+    chapterCommentCount: Int = 0,
     onBack: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onOpenChapterComments: () -> Unit = {},
     onOpenWorkDetail: () -> Unit,
     onOpenEssays: () -> Unit,
     onRefreshChapter: () -> Unit,
@@ -239,6 +243,14 @@ internal fun ReaderTopChrome(
                         )
                     }
                 }
+                IconButton(onClick = onOpenChapterComments, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        imageVector = Icons.Outlined.ChatBubbleOutline,
+                        contentDescription = if (isGallery) "本话讨论" else "本章讨论",
+                        tint = if (chapterCommentCount > 0) accent else ink,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
                 IconButton(onClick = onToggleFavorite, modifier = Modifier.size(40.dp)) {
                     Icon(
                         imageVector = if (isFavorited) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
@@ -258,6 +270,14 @@ internal fun ReaderTopChrome(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false },
                     ) {
+                        DropdownMenuItem(
+                            text = {
+                                val unitLabel = if (isGallery) "本话" else "本章"
+                                val label = if (chapterCommentCount > 0) "${unitLabel}讨论（$chapterCommentCount）" else "${unitLabel}讨论"
+                                Text(label, style = IgngTheme.type.bodyMedium)
+                            },
+                            onClick = { menuExpanded = false; onOpenChapterComments() },
+                        )
                         DropdownMenuItem(
                             text = { Text("作品详情页", style = IgngTheme.type.bodyMedium) },
                             onClick = { menuExpanded = false; onOpenWorkDetail() },

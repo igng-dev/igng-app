@@ -118,8 +118,10 @@ internal data class ReaderPageMetrics(
     val quoteHorizontalPaddingPx: Int,
     val quoteVerticalPaddingPx: Int,
     val dividerHeightPx: Int,
-    val chapterFooterCardHeightDp: Dp,
-    val chapterFooterCardHeightPx: Int,
+    val chapterEndMarkHeightDp: Dp,
+    val chapterEndMarkHeightPx: Int,
+    val bookEndCardHeightDp: Dp,
+    val bookEndCardHeightPx: Int,
     val imageCaptionGapPx: Int,
     val density: Float,
 ) {
@@ -141,7 +143,8 @@ internal fun computeReaderPageMetrics(
     val runningHeaderGapDp = 8.dp
     val runningFooterHeightDp = 22.dp
     val runningFooterGapDp = 8.dp
-    val chapterFooterCardHeightDp = 152.dp
+    val chapterEndMarkHeightDp = 52.dp
+    val bookEndCardHeightDp = 128.dp
 
     val contentWidthDp = (stageWidthDp - safeInsets.start - safeInsets.end - horizontalMarginDp * 2)
         .coerceAtLeast(120.dp)
@@ -173,8 +176,10 @@ internal fun computeReaderPageMetrics(
             quoteHorizontalPaddingPx = 24.dp.toPx().toInt(),
             quoteVerticalPaddingPx = 16.dp.toPx().toInt(),
             dividerHeightPx = 24.dp.toPx().toInt(),
-            chapterFooterCardHeightDp = chapterFooterCardHeightDp,
-            chapterFooterCardHeightPx = (chapterFooterCardHeightDp + 16.dp).toPx().toInt(),
+            chapterEndMarkHeightDp = chapterEndMarkHeightDp,
+            chapterEndMarkHeightPx = (chapterEndMarkHeightDp + 8.dp).toPx().toInt(),
+            bookEndCardHeightDp = bookEndCardHeightDp,
+            bookEndCardHeightPx = (bookEndCardHeightDp + 12.dp).toPx().toInt(),
             imageCaptionGapPx = 6.dp.toPx().toInt(),
             density = this.density,
         )
@@ -375,6 +380,75 @@ internal fun resolvePageIndexForAnchor(
     }
 }
 
+/**
+ * Resolves a persisted cloud/local `(blockId, offset)` reading position to its exact page index.
+ * Matches web `Reader.js` semantics where `offset` is the intra-block fraction `[0.0, 1.0)`.
+ */
+internal fun resolvePageIndexForRestore(
+    pages: List<NovelPageSlice>,
+    blockId: String?,
+    offset: Double,
+    fallbackPage: Int = 0,
+): Int {
+    if (pages.isEmpty()) return 0
+    val cleanBlock = blockId?.trim()?.takeIf { it.isNotEmpty() }
+    if (cleanBlock != null) {
+        var totalBlockChars = 0
+        for (slice in pages) {
+            for (item in slice.items) {
+                if (item is NovelPageItem.TextChunk && item.block.id == cleanBlock) {
+                    totalBlockChars = maxOf(totalBlockChars, item.blockPlainEnd)
+                }
+            }
+        }
+        val charOffset = if (totalBlockChars > 0) {
+            (offset.coerceIn(0.0, 0.999) * totalBlockChars.toDouble()).toInt()
+        } else {
+            0
+        }
+        return resolvePageIndexForAnchor(
+            pages = pages,
+            anchor = ReadingPageAnchor(cleanBlock, charOffset),
+            fallbackPage = fallbackPage,
+        )
+    }
+    if (offset > 0.0 && pages.size > 1) {
+        return ((pages.size - 1) * offset.coerceIn(0.0, 1.0)).toInt().coerceIn(0, pages.lastIndex)
+    }
+    return fallbackPage.coerceIn(0, pages.lastIndex)
+}
+
+/**
+ * Extracts the server-valid `(blockId, intraBlockOffset)` for a paginated novel page slice,
+ * filtering out dividers and blocks without reading units so heartbeats are never rejected.
+ */
+internal fun extractValidProgressFromSlice(
+    slice: NovelPageSlice?,
+    validUnitBlockIds: Set<String>,
+): Pair<String?, Double> {
+    if (slice == null) return null to 0.0
+    for (item in slice.items) {
+        when (item) {
+            is NovelPageItem.TextChunk -> {
+                val bid = item.block.id
+                if (bid.isNotBlank() && bid in validUnitBlockIds) {
+                    val totalChars = item.block.plainText().length.coerceAtLeast(1)
+                    val fraction = (item.blockPlainStart.toDouble() / totalChars.toDouble()).coerceIn(0.0, 0.999)
+                    return bid to fraction
+                }
+            }
+            is NovelPageItem.ImageBlock -> {
+                val bid = item.block.id
+                if (bid.isNotBlank() && bid in validUnitBlockIds) {
+                    return bid to 0.0
+                }
+            }
+            NovelPageItem.DividerBlock -> Unit
+        }
+    }
+    return null to 0.0
+}
+
 internal fun resolveReaderFontFamily(fontId: InkReaderFontId): FontFamily = when (fontId) {
     InkReaderFontId.SERIF -> FontFamily.Serif
     InkReaderFontId.SANS -> FontFamily.SansSerif
@@ -556,6 +630,7 @@ internal fun paginateNovelBlocks(
     textMeasurer: TextMeasurer,
     captionTextStyle: TextStyle,
     frozenImageDims: Map<String, Pair<Int, Int>?>,
+    hasNextChapter: Boolean = nodeDetail.next != null,
 ): List<NovelPageSlice> {
     val maxWidthPx = metrics.contentWidthPx
     val maxHeightPx = metrics.contentHeightPx
@@ -752,13 +827,25 @@ internal fun paginateNovelBlocks(
     }
 
     val footerGap = if (curItems.isEmpty() && !isFirstPage) 0 else paraGapPx
-    if (curHeight + footerGap + metrics.chapterFooterCardHeightPx <= maxHeightPx ||
-        (curItems.isEmpty() && pages.isEmpty())
-    ) {
-        commitPage(withFooter = true)
+    if (hasNextChapter) {
+        // Intermediate chapters NEVER spawn an awkward trailing blank button page:
+        // render the subtle "— 本章完 —" + chapter discussion link inline if it fits on the
+        // final prose page, otherwise end cleanly on the last line and flip straight into next chapter.
+        val fitsEndMark = curHeight + footerGap + metrics.chapterEndMarkHeightPx <= maxHeightPx ||
+            (curItems.isEmpty() && pages.isEmpty())
+        if (curItems.isNotEmpty() || pages.isEmpty()) {
+            commitPage(withFooter = fitsEndMark)
+        }
     } else {
-        if (curItems.isNotEmpty()) commitPage(withFooter = false)
-        commitPage(withFooter = true)
+        // Final chapter of the work shows a calm end-of-book section (discussion + work detail).
+        if (curHeight + footerGap + metrics.bookEndCardHeightPx <= maxHeightPx ||
+            (curItems.isEmpty() && pages.isEmpty())
+        ) {
+            commitPage(withFooter = true)
+        } else {
+            if (curItems.isNotEmpty()) commitPage(withFooter = false)
+            commitPage(withFooter = true)
+        }
     }
 
     return pages.ifEmpty {

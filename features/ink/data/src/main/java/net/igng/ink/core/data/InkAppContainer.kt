@@ -222,28 +222,78 @@ class InkAppContainer(
         swrCache.updateSessionStamp(currentSessionStamp())
     }
 
+    fun activeUserIdOrNull(): Long? =
+        activeAccount.value?.userId?.takeIf { sessionAuthStatus.value == SessionAuthStatus.ACTIVE }
+
     private suspend fun maybeMergeGuestHistoryOnLogin() {
-        val uid = activeAccount.value?.userId ?: return
-        if (sessionAuthStatus.value != SessionAuthStatus.ACTIVE) return
+        val uid = activeUserIdOrNull() ?: return
         if (mergedForUserId == uid) return
-        val local = settingsRepository.snapshotLocalReadHistory()
-        if (local.isEmpty()) {
-            mergedForUserId = uid
-            return
-        }
-        val payload = local.map {
-            InkLocalProgressMergeEntry(
-                workId = it.workId,
-                nodeId = it.nodeId,
-                blockId = it.blockId,
-                offset = it.offset,
-                seconds = it.seconds,
-                updatedAt = it.updatedAtMs,
-            )
-        }
-        if (libraryRepository.mergeLocalProgress(payload) is ApiResult.Success) {
+        val synced = syncPendingLocalProgress(includeGuestHistory = true)
+        if (synced) {
             mergedForUserId = uid
         }
+    }
+
+    /**
+     * Uploads strictly un-synced offline local progress (and optionally migrates guest history
+     * once upon login) via server-side timestamp LWW (`/api/v1/ink/library/merge`).
+     * Never re-uploads already-synced records so other devices' newer progress is never clobbered.
+     */
+    suspend fun syncPendingLocalProgress(
+        workIdFilter: Int? = null,
+        includeGuestHistory: Boolean = false,
+    ): Boolean {
+        val uid = activeUserIdOrNull() ?: return false
+        var allSucceeded = true
+
+        if (includeGuestHistory) {
+            val guestRecords = settingsRepository.snapshotLocalReadHistory(userId = null)
+                .filter { !it.nodeId.isNullOrBlank() }
+            if (guestRecords.isNotEmpty()) {
+                val guestPayload = guestRecords.map {
+                    InkLocalProgressMergeEntry(
+                        workId = it.workId,
+                        nodeId = it.nodeId,
+                        blockId = it.blockId,
+                        offset = it.offset,
+                        seconds = it.seconds,
+                        updatedAt = it.updatedAtMs,
+                    )
+                }
+                if (libraryRepository.mergeLocalProgress(guestPayload) is ApiResult.Success) {
+                    settingsRepository.clearLocalReadHistory(userId = null)
+                } else {
+                    allSucceeded = false
+                }
+            }
+        }
+
+        val dirtyRecords = settingsRepository.snapshotLocalReadHistory(userId = uid)
+            .filter {
+                it.pendingSync &&
+                    !it.nodeId.isNullOrBlank() &&
+                    (workIdFilter == null || it.workId == workIdFilter)
+            }
+        if (dirtyRecords.isNotEmpty()) {
+            val dirtyTimestamps = dirtyRecords.associate { it.workId to it.updatedAtMs }
+            val dirtyPayload = dirtyRecords.map {
+                InkLocalProgressMergeEntry(
+                    workId = it.workId,
+                    nodeId = it.nodeId,
+                    blockId = it.blockId,
+                    offset = it.offset,
+                    seconds = it.seconds,
+                    updatedAt = it.updatedAtMs,
+                )
+            }
+            if (libraryRepository.mergeLocalProgress(dirtyPayload) is ApiResult.Success) {
+                settingsRepository.markLocalReadRecordsSynced(dirtyTimestamps, userId = uid)
+            } else {
+                allSucceeded = false
+            }
+        }
+
+        return allSucceeded
     }
 
     /**
@@ -455,16 +505,19 @@ class InkAppContainer(
 
     /**
      * Performs a silent conditional revalidation of the bookshelf (used on foreground resume).
+     * When [forceConditional] is true, bypasses the local 5-minute TTL and sends `If-None-Match`
+     * so cross-device reading updates propagate immediately while unchanged shelves return 304.
      */
-    suspend fun revalidateShelfSilentlyIfStale() {
+    suspend fun revalidateShelfSilentlyIfStale(forceConditional: Boolean = false) {
         val authed = activeAccount.value != null && sessionAuthStatus.value == SessionAuthStatus.ACTIVE
         if (!authed) return
+        syncPendingLocalProgress()
         swrCache.fetchConditional(
             key = InkCacheKeys.LIBRARY,
             scope = IgngCacheScope.USER_ONLY,
             policy = InkCachePolicies.Shelf,
             tags = setOf(InkCacheTags.LIBRARY),
-            force = false,
+            force = forceConditional,
             diskCodec = InkDiskCodecs.LIBRARY,
         ) { etag ->
             libraryRepository.getLibraryConditional(ifNoneMatch = etag).toConditionalFetchResult()
@@ -630,6 +683,7 @@ class InkAppContainer(
 
     suspend fun switchAccount(userId: Long) {
         evictRestrictedCovers()
+        mergedForUserId = null
         sessionManager.switchAccount(userId) ?: return
         syncSessionStampNow()
         warmCoreDiskCaches()
@@ -639,6 +693,7 @@ class InkAppContainer(
     suspend fun logoutActive(expectedUserId: Long? = null): Boolean {
         val targetUserId = expectedUserId ?: activeAccount.value?.userId
         evictRestrictedCovers()
+        mergedForUserId = null
         val revoked = sessionManager.logoutActive(expectedUserId)
         syncSessionStampNow()
         if (targetUserId != null) {

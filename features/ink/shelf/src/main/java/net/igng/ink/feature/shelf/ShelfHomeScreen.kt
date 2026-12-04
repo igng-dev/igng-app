@@ -61,6 +61,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import java.time.Instant
 import kotlinx.coroutines.launch
 import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.rememberConditionalSwrResource
@@ -123,12 +124,15 @@ fun ShelfHomeScreen(
     val haptics = rememberIgngHaptics()
     val scope = rememberCoroutineScope()
     val prefs by container.settingsRepository.preferences.collectAsState(initial = InkAppPreferences())
-    val localHistory by container.settingsRepository.localReadHistory.collectAsState(initial = emptyList())
     val activeAccount by container.activeAccount.collectAsState()
     val sessionAuthStatus by container.sessionAuthStatus.collectAsState()
     val familyAccounts by container.familyAccounts.collectAsState()
 
     val isAuthenticated = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
+    val scopedUserId = if (isAuthenticated) activeAccount?.userId else null
+    val localHistory by remember(scopedUserId) {
+        container.settingsRepository.localReadHistoryFlow(scopedUserId)
+    }.collectAsState(initial = emptyList())
 
     val (libraryState, libraryHandle) = rememberConditionalSwrResource<InkLibraryDto>(
         cache = container.swrCache,
@@ -163,6 +167,7 @@ fun ShelfHomeScreen(
     val followingUpdates = library?.followingUpdates.orEmpty()
 
     val progressByWorkId = remember(cloudProgress) { cloudProgress.associateBy { it.work.id } }
+    val localByWorkId = remember(localHistory) { localHistory.associateBy { it.workId } }
     val updatedCount = remember(favorites) { favorites.count { it.hasUpdate && it.available } }
 
     val filteredFavorites = remember(favorites, filter) {
@@ -174,12 +179,31 @@ fun ShelfHomeScreen(
         }
     }
 
-    // Most recent reading item (cloud first when logged in, fallback to local guest record)
-    val latestProgress = remember(isAuthenticated, cloudProgress, localHistory) {
+    // Most recent reading item (cloud + unsynced local offline fallback when logged in; local record when guest)
+    val latestProgress = remember(isAuthenticated, cloudProgress) {
         if (isAuthenticated && cloudProgress.isNotEmpty()) {
             cloudProgress.firstOrNull { it.work.available }
         } else {
             null
+        }
+    }
+    val latestPendingLocal = remember(isAuthenticated, localHistory) {
+        if (isAuthenticated) {
+            localHistory.firstOrNull { it.pendingSync && !it.nodeId.isNullOrBlank() }
+        } else {
+            null
+        }
+    }
+    val preferPendingLocalHero = remember(latestPendingLocal, latestProgress) {
+        if (latestPendingLocal == null) {
+            false
+        } else if (latestProgress == null) {
+            true
+        } else {
+            val cloudMs = latestProgress.lastReadAt
+                ?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+                ?: 0L
+            latestPendingLocal.updatedAtMs > cloudMs
         }
     }
     val latestGuestRecord = remember(isAuthenticated, localHistory) {
@@ -194,8 +218,9 @@ fun ShelfHomeScreen(
         if (item.hasUpdate && isAuthenticated) {
             scope.launch { container.libraryRepository.markSeen(item.id) }
         }
-        val progNode = progressByWorkId[item.id]?.targetNodeId
-        val targetNode = item.targetNodeId ?: progNode
+        val pendingLocalNode = localByWorkId[item.id]?.takeIf { it.pendingSync }?.nodeId?.takeIf { it.isNotBlank() }
+        val progNode = progressByWorkId[item.id]?.targetNodeId?.takeIf { it.isNotBlank() }
+        val targetNode = pendingLocalNode ?: progNode ?: item.progressNodeId ?: item.firstNodeId
         if (!targetNode.isNullOrBlank()) {
             onOpenReader(item.id, targetNode)
         } else {
@@ -280,7 +305,12 @@ fun ShelfHomeScreen(
                     isRevalidating = false,
                     onRefresh = {
                         container.syncFamilyAccountsAndAutoSignIn(forceRetry = true)
-                        if (isAuthenticated) libraryHandle.refresh()
+                        if (isAuthenticated) {
+                            scope.launch {
+                                container.syncPendingLocalProgress()
+                                libraryHandle.refresh()
+                            }
+                        }
                     },
                     modifier = Modifier.fillMaxSize(),
                 ) {
@@ -328,18 +358,41 @@ fun ShelfHomeScreen(
                             }
                         }
 
-                        // Continue Reading Card (cloud or local guest)
-                        if (latestProgress != null && !manageMode) {
+                        // Continue Reading Card (pending local offline progress, cloud progress, or local guest record)
+                        if (preferPendingLocalHero && latestPendingLocal != null && !manageMode) {
+                            item(key = "continue_pending_local") {
+                                val ratio = if (latestPendingLocal.nodeIndex != null && latestPendingLocal.nodeTotal != null && latestPendingLocal.nodeTotal!! > 0) {
+                                    (latestPendingLocal.nodeIndex!!.toFloat() / latestPendingLocal.nodeTotal!!.toFloat()).coerceIn(0f, 1f)
+                                } else null
+                                ContinueReadingCard(
+                                    title = latestPendingLocal.title,
+                                    coverUrl = latestPendingLocal.coverUrl,
+                                    isGallery = latestPendingLocal.type == "GALLERY",
+                                    chapterLabel = latestPendingLocal.nodeTitle ?: "继续阅读",
+                                    progressRatio = ratio,
+                                    durationSec = latestPendingLocal.seconds,
+                                    endpoints = container.endpoints,
+                                    onContinue = { onOpenReader(latestPendingLocal.workId, latestPendingLocal.nodeId) },
+                                    onOpenDetail = { onOpenWorkDetail(latestPendingLocal.workId) },
+                                )
+                            }
+                        } else if (latestProgress != null && !manageMode) {
                             item(key = "continue_cloud") {
+                                val localPending = localByWorkId[latestProgress.work.id]?.takeIf { it.pendingSync }
                                 ContinueReadingCard(
                                     title = latestProgress.work.title,
                                     coverUrl = latestProgress.work.coverUrl,
                                     isGallery = latestProgress.work.isGallery,
-                                    chapterLabel = latestProgress.nodeTitle ?: "继续阅读",
+                                    chapterLabel = localPending?.nodeTitle ?: latestProgress.nodeTitle ?: "继续阅读",
                                     progressRatio = latestProgress.progressRatio,
-                                    durationSec = latestProgress.seconds,
+                                    durationSec = maxOf(latestProgress.seconds, localPending?.seconds ?: 0),
                                     endpoints = container.endpoints,
-                                    onContinue = { onOpenReader(latestProgress.work.id, latestProgress.targetNodeId) },
+                                    onContinue = {
+                                        onOpenReader(
+                                            latestProgress.work.id,
+                                            localPending?.nodeId ?: latestProgress.targetNodeId,
+                                        )
+                                    },
                                     onOpenDetail = { onOpenWorkDetail(latestProgress.work.id) },
                                 )
                             }
@@ -612,6 +665,7 @@ fun ShelfHomeScreen(
     // Long-press quick action sheet (Qidian / Fanqie style)
     actionSheetBook?.let { book ->
         val prog = progressByWorkId[book.id]
+        val localPending = localByWorkId[book.id]?.takeIf { it.pendingSync }
         IgngDetailSheet(
             onDismiss = { actionSheetBook = null },
             title = book.title.ifBlank { "未命名作品" },
@@ -624,8 +678,8 @@ fun ShelfHomeScreen(
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (book.available) {
                     IgngListRow(
-                        title = if (book.hasProgress || prog != null) "继续阅读" else "开始阅读",
-                        subtitle = prog?.nodeTitle,
+                        title = if (book.hasProgress || prog != null || localPending != null) "继续阅读" else "开始阅读",
+                        subtitle = localPending?.nodeTitle ?: prog?.nodeTitle,
                         icon = Icons.Outlined.AutoStories,
                         onClick = {
                             actionSheetBook = null

@@ -12,7 +12,9 @@ import net.igng.core.network.IgngClientConfig
 import net.igng.core.network.IgngHttpClient
 import net.igng.ink.core.model.InkLibraryDto
 import net.igng.ink.core.model.InkLibraryFavoriteDto
+import net.igng.ink.core.model.InkLocalReadRecord
 import net.igng.ink.core.model.InkSiteEndpoints
+import net.igng.ink.core.model.InkWorkDetailDto
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
@@ -112,8 +114,15 @@ class InkCacheLogicTest {
                 diskCodec = InkDiskCodecs.LIBRARY,
                 etag = "\"ink-lib-u42-initial\"",
             )
+            swr.put(
+                key = InkCacheKeys.workDetail(101),
+                data = InkWorkDetailDto(id = 101, type = "MANUSCRIPT"),
+                scope = IgngCacheScope.SESSION_AWARE,
+                tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(101)),
+                diskCodec = InkDiskCodecs.workDetail(101),
+            )
 
-            // 1. Optimistic reading progress bubbles work 101 to top and clears update dot
+            // 1. Optimistic reading progress bubbles work 101 to top, clears update dot & patches cached workDetail.position
             repo.optimisticUpdateReadingProgress(
                 workId = 101,
                 workTitle = "星海残卷",
@@ -125,14 +134,25 @@ class InkCacheLogicTest {
                 nodeIndex = 6,
                 nodeTotal = 24,
                 secondsDelta = 45,
+                positionNodeId = "ch_6",
+                blockId = "blk_4",
+                offset = 0.35,
             )
             val afterRead = swr.peek<InkLibraryDto>(InkCacheKeys.LIBRARY, IgngCacheScope.USER_ONLY)?.data
             assertNotNull(afterRead)
             assertEquals("ch_6", afterRead!!.progress.first().nodeId)
             assertEquals("第 6 章 新航道", afterRead.progress.first().nodeTitle)
             assertEquals(45, afterRead.progress.first().seconds)
+            assertNotNull(afterRead.progress.first().lastReadAt)
+            assertNotNull(afterRead.progress.first().updatedAt)
             assertFalse(afterRead.favorites.first { it.id == 101 }.hasUpdate)
             assertEquals("ch_6", afterRead.favorites.first { it.id == 101 }.readNodeId)
+
+            val patchedWork = swr.peek<InkWorkDetailDto>(InkCacheKeys.workDetail(101), IgngCacheScope.SESSION_AWARE)?.data
+            assertNotNull(patchedWork?.position)
+            assertEquals("ch_6", patchedWork!!.position!!.nodeId)
+            assertEquals("blk_4", patchedWork.position!!.blockId)
+            assertEquals(0.35, patchedWork.position!!.offset, 0.0001)
 
             // 2. Optimistic remove favorite removes 102 immediately
             repo.optimisticRemoveFavorite(102)
@@ -247,5 +267,74 @@ class InkCacheLogicTest {
         } finally {
             contentDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun localReadHistoryLogicIsolatesUsersPreventsCrossChapterBlockLeakAndTracksSync() {
+        assertEquals("local_read_history_v1", InkLocalReadHistoryLogic.storageKeyName(null))
+        assertEquals("local_read_history_u42_v1", InkLocalReadHistoryLogic.storageKeyName(42L))
+        assertEquals("local_read_history_u99_v1", InkLocalReadHistoryLogic.storageKeyName(99L))
+
+        val step1 = InkLocalReadHistoryLogic.mergeRecord(
+            existing = emptyList(),
+            record = InkLocalReadRecord(
+                workId = 101,
+                title = "星海残卷",
+                nodeId = "ch_1",
+                episodeNodeId = "ch_1",
+                blockId = "blk_old",
+                offset = 0.5,
+                pendingSync = true,
+            ),
+            secondsDelta = 30,
+            nowMs = 1_000L,
+        )
+        assertEquals(1, step1.size)
+        assertEquals("blk_old", step1.first().blockId)
+        assertTrue(step1.first().pendingSync)
+
+        // Same chapter with null blockId keeps previous blockId
+        val step2 = InkLocalReadHistoryLogic.mergeRecord(
+            existing = step1,
+            record = InkLocalReadRecord(
+                workId = 101,
+                title = "星海残卷",
+                nodeId = "ch_1",
+                episodeNodeId = "ch_1",
+                blockId = null,
+                offset = 0.6,
+                pendingSync = true,
+            ),
+            secondsDelta = 15,
+            nowMs = 2_000L,
+        )
+        assertEquals("blk_old", step2.first().blockId)
+        assertEquals(45, step2.first().seconds)
+
+        // Advancing to ch_2 with null blockId MUST NOT leak ch_1's old blockId
+        val step3 = InkLocalReadHistoryLogic.mergeRecord(
+            existing = step2,
+            record = InkLocalReadRecord(
+                workId = 101,
+                title = "星海残卷",
+                nodeId = "ch_2",
+                episodeNodeId = "ch_2",
+                blockId = null,
+                offset = 0.0,
+                pendingSync = true,
+            ),
+            secondsDelta = 10,
+            nowMs = 3_000L,
+        )
+        assertEquals("ch_2", step3.first().nodeId)
+        assertEquals(null, step3.first().blockId)
+
+        // Older sync ack (2000ms < 3000ms) keeps pendingSync = true
+        val afterStaleAck = InkLocalReadHistoryLogic.markSynced(step3, mapOf(101 to 2_000L))
+        assertTrue(afterStaleAck.first().pendingSync)
+
+        // Current sync ack (3000ms >= 3000ms) clears pendingSync
+        val afterFreshAck = InkLocalReadHistoryLogic.markSynced(step3, mapOf(101 to 3_000L))
+        assertFalse(afterFreshAck.first().pendingSync)
     }
 }

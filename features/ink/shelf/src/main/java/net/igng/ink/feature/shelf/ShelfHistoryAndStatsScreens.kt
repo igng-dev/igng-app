@@ -75,8 +75,12 @@ fun ReadingHistoryScreen(
     val scope = rememberCoroutineScope()
     val activeAccount by container.activeAccount.collectAsState()
     val sessionAuthStatus by container.sessionAuthStatus.collectAsState()
-    val localHistory by container.settingsRepository.localReadHistory.collectAsState(initial = emptyList())
     val isAuthenticated = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
+    val scopedUserId = if (isAuthenticated) activeAccount?.userId else null
+    val localHistory by remember(scopedUserId) {
+        container.settingsRepository.localReadHistoryFlow(scopedUserId)
+    }.collectAsState(initial = emptyList())
+    val localByWorkId = remember(localHistory) { localHistory.associateBy { it.workId } }
 
     val (libState, libHandle) = rememberConditionalSwrResource<InkLibraryDto>(
         cache = container.swrCache,
@@ -146,8 +150,12 @@ fun ReadingHistoryScreen(
                                 .background(colors.tile)
                                 .border(0.75.dp, colors.line, RoundedCornerShape(10.dp))
                                 .clickable {
-                                    if (row.work.available) onOpenReader(row.work.id, row.targetNodeId)
-                                    else onOpenWorkDetail(row.work.id)
+                                    if (row.work.available) {
+                                        val pendingNode = localByWorkId[row.work.id]?.takeIf { it.pendingSync }?.nodeId
+                                        onOpenReader(row.work.id, pendingNode ?: row.targetNodeId)
+                                    } else {
+                                        onOpenWorkDetail(row.work.id)
+                                    }
                                 }
                                 .padding(10.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -187,6 +195,7 @@ fun ReadingHistoryScreen(
                                 onClick = {
                                     scope.launch {
                                         container.libraryRepository.removeHistoryItem(row.work.id)
+                                        container.settingsRepository.removeLocalReadRecord(row.work.id, userId = scopedUserId)
                                         libHandle.silentRefresh()
                                     }
                                 },
@@ -234,7 +243,7 @@ fun ReadingHistoryScreen(
                             }
                             IconButton(
                                 onClick = {
-                                    scope.launch { container.settingsRepository.removeLocalReadRecord(row.workId) }
+                                    scope.launch { container.settingsRepository.removeLocalReadRecord(row.workId, userId = null) }
                                 },
                             ) {
                                 Icon(Icons.Outlined.DeleteOutline, contentDescription = "移出", tint = colors.textMuted)
@@ -258,9 +267,10 @@ fun ReadingHistoryScreen(
                 scope.launch {
                     if (isAuthenticated) {
                         container.libraryRepository.clearAllHistory()
+                        container.settingsRepository.clearLocalReadHistory(userId = scopedUserId)
                         libHandle.silentRefresh()
                     } else {
-                        container.settingsRepository.clearLocalReadHistory()
+                        container.settingsRepository.clearLocalReadHistory(userId = null)
                     }
                 }
             },

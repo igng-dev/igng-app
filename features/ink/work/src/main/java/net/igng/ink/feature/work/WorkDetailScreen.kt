@@ -80,6 +80,7 @@ import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTile
 import net.igng.core.designsystem.IgngTopBar
 import net.igng.core.designsystem.rememberIgngHaptics
+import net.igng.core.model.SessionAuthStatus
 import net.igng.core.network.ApiResult
 import net.igng.ink.common.InkCoverArt
 import net.igng.ink.common.InkDiscussionSheet
@@ -104,7 +105,7 @@ fun WorkDetailScreen(
     container: InkAppContainer,
     workId: Int,
     onBack: () -> Unit,
-    onOpenReader: (workId: Int, nodeId: String?) -> Unit,
+    onOpenReader: (workId: Int, nodeId: String?, explicitNode: Boolean) -> Unit,
     onOpenAuthor: (Int) -> Unit,
     onOpenTag: (type: String, tag: String) -> Unit,
     onOpenEssays: (Int) -> Unit,
@@ -120,8 +121,12 @@ fun WorkDetailScreen(
     val activeAccount by container.activeAccount.collectAsState()
     val sessionAuthStatus by container.sessionAuthStatus.collectAsState()
     val bootstrap by container.bootstrap.collectAsState()
-    val localHistory by container.settingsRepository.localReadHistory.collectAsState(initial = emptyList())
     val authed = activeAccount != null && !sessionAuthStatus.requiresReauth
+    val isAuthenticated = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
+    val scopedUserId = if (isAuthenticated) activeAccount?.userId else null
+    val localHistory by remember(scopedUserId) {
+        container.settingsRepository.localReadHistoryFlow(scopedUserId)
+    }.collectAsState(initial = emptyList())
 
     val (workState, workHandle) = rememberConditionalSwrResource<InkWorkDetailDto>(
         cache = container.swrCache,
@@ -186,30 +191,37 @@ fun WorkDetailScreen(
     val isFavorited = favoriteOverride ?: work?.favorite ?: false
     val localRecord = remember(localHistory, workId) { localHistory.firstOrNull { it.workId == workId } }
 
-    // Resolve resume chapter node + readable chapter list
-    val readableNodes = remember(work?.nodes, work?.readingSequence) {
-        if (work == null) {
-            emptyList()
-        } else {
-            val map = work.nodes.associateBy { it.id }
-            val seq = if (work.readingSequence.isNotEmpty()) {
-                work.readingSequence.mapNotNull { map[it] }.filter { it.kind != "VOLUME" }
-            } else {
-                work.nodes.filter { it.kind != "VOLUME" }.sortedBy { it.order }
-            }
-            seq
-        }
+    // Resolve resume chapter/episode node + readable chapter list (comic IMAGE page IDs map cleanly to their parent episode)
+    val readableNodes = remember(work) {
+        work?.readableDirectoryNodes().orEmpty()
     }
 
-    val resumeNodeId = remember(work, localRecord, readableNodes) {
-        work?.position?.nodeId?.takeIf { it.isNotBlank() }
-            ?: localRecord?.nodeId?.takeIf { it.isNotBlank() }
-            ?: readableNodes.firstOrNull()?.id
+    val rawResumeNodeId = remember(work, localRecord, readableNodes, isAuthenticated) {
+        when {
+            !isAuthenticated ->
+                localRecord?.nodeId?.takeIf { it.isNotBlank() }
+                    ?: readableNodes.firstOrNull()?.id
+            localRecord?.pendingSync == true ->
+                localRecord.nodeId?.takeIf { it.isNotBlank() }
+                    ?: work?.position?.nodeId?.takeIf { it.isNotBlank() }
+                    ?: readableNodes.firstOrNull()?.id
+            else ->
+                work?.position?.nodeId?.takeIf { it.isNotBlank() }
+                    ?: localRecord?.nodeId?.takeIf { it.isNotBlank() }
+                    ?: readableNodes.firstOrNull()?.id
+        }
     }
-    val resumeNode = remember(resumeNodeId, readableNodes) {
-        readableNodes.firstOrNull { it.id == resumeNodeId }
+    val resumeEpisodeId = remember(work, rawResumeNodeId, localRecord, readableNodes) {
+        val resolved = work?.resolveEpisodeNodeId(rawResumeNodeId)
+        resolved?.takeIf { id -> readableNodes.any { it.id == id } }
+            ?: localRecord?.effectiveEpisodeNodeId?.takeIf { id -> readableNodes.any { it.id == id } }
+            ?: rawResumeNodeId
     }
-    val hasStartedReading = (work?.position?.nodeId != null) || (localRecord?.nodeId != null)
+    val resumeNode = remember(resumeEpisodeId, readableNodes) {
+        readableNodes.firstOrNull { it.id == resumeEpisodeId }
+    }
+    val hasStartedReading = (isAuthenticated && !work?.position?.nodeId.isNullOrBlank()) ||
+        (!localRecord?.nodeId.isNullOrBlank())
     val latestNode = readableNodes.lastOrNull()
     val unitLabel = InkFormatters.episodeUnitLabel(work?.type, work?.metadata?.galleryFormat)
 
@@ -273,9 +285,14 @@ fun WorkDetailScreen(
                     isRefreshing = workState.isUserRefreshing,
                     isRevalidating = false,
                     onRefresh = {
-                        workHandle.refresh()
-                        essaysHandle.silentRefresh()
-                        reviewsHandle.silentRefresh()
+                        scope.launch {
+                            if (isAuthenticated) {
+                                container.syncPendingLocalProgress(workIdFilter = workId)
+                            }
+                            workHandle.refresh()
+                            essaysHandle.silentRefresh()
+                            reviewsHandle.silentRefresh()
+                        }
                     },
                     modifier = Modifier.weight(1f),
                 ) {
@@ -384,7 +401,7 @@ fun WorkDetailScreen(
                                         if (review?.level == "BANNED") {
                                             onShowMessage("该章节当前禁止查看")
                                         } else {
-                                            onOpenReader(work.id, node.id)
+                                            onOpenReader(work.id, node.id, true)
                                         }
                                     },
                                 )
@@ -489,7 +506,7 @@ fun WorkDetailScreen(
                     },
                     onPrimaryRead = {
                         haptic(IgngHapticKind.Confirm)
-                        onOpenReader(work.id, resumeNodeId)
+                        onOpenReader(work.id, rawResumeNodeId, false)
                     },
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
@@ -500,10 +517,10 @@ fun WorkDetailScreen(
     if (showTocSheet && work != null) {
         InkTocSheet(
             work = work,
-            currentNodeId = if (hasStartedReading) resumeNodeId else null,
+            currentNodeId = if (hasStartedReading) resumeEpisodeId else null,
             onSelectChapter = { node ->
                 showTocSheet = false
-                onOpenReader(work.id, node.id)
+                onOpenReader(work.id, node.id, true)
             },
             onOpenVolumeDiscussion = { vol ->
                 showTocSheet = false

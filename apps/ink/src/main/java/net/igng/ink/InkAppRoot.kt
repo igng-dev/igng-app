@@ -177,10 +177,14 @@ fun InkAppRoot(
             container.refreshBootstrap(force = isTransition)
         }
 
-        // Foreground resume silent refresh (after >= 2 min in background)
+        // Cross-device reading progress sync on foreground resume (cheap ETag 304 when unchanged)
+        LaunchedAppForegroundResumeEffect(minBackgroundMs = 20_000L) {
+            container.revalidateShelfSilentlyIfStale(forceConditional = true)
+        }
+
+        // Foreground resume silent bootstrap refresh (after >= 2 min in background)
         LaunchedAppForegroundResumeEffect(minBackgroundMs = 120_000L) {
             container.refreshBootstrapIfStale()
-            container.revalidateShelfSilentlyIfStale()
         }
 
         // Cold-start idle prefetch for Novels, Comics & Tags tabs
@@ -291,7 +295,9 @@ fun InkAppRoot(
                         ShelfHomeScreen(
                             container = container,
                             bottomPadding = topLevelBottomDp,
-                            onOpenReader = { workId, nodeId -> navController.navigate(InkRoute.Reader(workId, nodeId)) },
+                            onOpenReader = { workId, nodeId ->
+                                navController.navigate(InkRoute.Reader(workId, nodeId, explicitNode = false))
+                            },
                             onOpenWorkDetail = { workId -> navController.navigate(InkRoute.WorkDetail(workId)) },
                             onOpenSearch = { navController.navigate(InkRoute.Search()) },
                             onOpenHistory = { navController.navigate(InkRoute.History) },
@@ -360,7 +366,9 @@ fun InkAppRoot(
                         ReadingHistoryScreen(
                             container = container,
                             onBack = { navController.popBackStack() },
-                            onOpenReader = { workId, nodeId -> navController.navigate(InkRoute.Reader(workId, nodeId)) },
+                            onOpenReader = { workId, nodeId ->
+                                navController.navigate(InkRoute.Reader(workId, nodeId, explicitNode = false))
+                            },
                             onOpenWorkDetail = { workId -> navController.navigate(InkRoute.WorkDetail(workId)) },
                         )
                     }
@@ -405,7 +413,27 @@ fun InkAppRoot(
                             container = container,
                             workId = route.workId,
                             onBack = { navController.popBackStack() },
-                            onOpenReader = { workId, nodeId -> navController.navigate(InkRoute.Reader(workId, nodeId)) },
+                            onOpenReader = { workId, nodeId, explicitNode ->
+                                val prevEntry = navController.previousBackStackEntry
+                                val prevReader = prevEntry
+                                    ?.takeIf { it.destination.hasRoute<InkRoute.Reader>() }
+                                    ?.let { runCatching { it.toRoute<InkRoute.Reader>() }.getOrNull() }
+                                if (prevReader?.workId == workId) {
+                                    if (!explicitNode) {
+                                        navController.popBackStack()
+                                    } else {
+                                        navController.navigate(
+                                            InkRoute.Reader(workId = workId, nodeId = nodeId, explicitNode = true),
+                                        ) {
+                                            popUpTo(prevReader) { inclusive = true }
+                                        }
+                                    }
+                                } else {
+                                    navController.navigate(
+                                        InkRoute.Reader(workId = workId, nodeId = nodeId, explicitNode = explicitNode),
+                                    )
+                                }
+                            },
                             onOpenAuthor = { authorId -> navController.navigate(InkRoute.Author(authorId)) },
                             onOpenTag = { type, tag ->
                                 val target = if (type == "GALLERY") InkRoute.Comics(initialTag = tag) else InkRoute.Novels(initialTag = tag)
@@ -425,6 +453,7 @@ fun InkAppRoot(
                             container = container,
                             workId = route.workId,
                             initialNodeId = route.nodeId,
+                            explicitNode = route.explicitNode,
                             onBack = { navController.popBackStack() },
                             onOpenWorkDetail = { workId -> navController.navigate(InkRoute.WorkDetail(workId)) },
                             onOpenEssays = { workId -> navController.navigate(InkRoute.Essays(workId)) },
