@@ -347,9 +347,11 @@ private fun BookmarkTocRow(
 ) {
     val colors = IgngTheme.colors
     val title = bookmark.chapterTitle.ifBlank { fallbackTitle }
-    val progressLabel = when {
-        bookmark.pageIndex != null -> "第 ${bookmark.pageIndex + 1} 页"
-        else -> "${(bookmark.progressRatio.coerceIn(0.0, 1.0) * 100.0).roundToInt()}%"
+    val pageIdx = bookmark.pageIndex
+    val progressLabel = if (pageIdx != null) {
+        "第 ${pageIdx + 1} 页"
+    } else {
+        "${(bookmark.progressRatio.coerceIn(0.0, 1.0) * 100.0).roundToInt()}%"
     }
     val timeLabel = InkFormatters.relativeTime(bookmark.createdAt)
     val metaLine = buildList {
