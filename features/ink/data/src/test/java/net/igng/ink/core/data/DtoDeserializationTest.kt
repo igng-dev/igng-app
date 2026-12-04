@@ -122,6 +122,13 @@ class DtoDeserializationTest {
         assertEquals(2, comic.pages.size)
         assertEquals(1080, comic.pages[0].width)
         assertEquals(3, comic.commentCounts.images["pg_00000001"])
+
+        val redirect = json.decodeFromString(
+            InkNodeDetailDto.serializer(),
+            """{"redirect_node_id":"ep_00000001","page_id":"pg_00000002"}""",
+        )
+        assertEquals("ep_00000001", redirect.redirectNodeId)
+        assertEquals("pg_00000002", redirect.pageId)
     }
 
     @Test

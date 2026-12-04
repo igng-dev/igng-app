@@ -172,4 +172,44 @@ class NovelReaderMetricsAndFreezeTest {
         )
         assertNotEquals(built.annotated.length, built.selectableEnd)
     }
+
+    @Test
+    fun restoreAndValidProgressExtractIntraBlockOffsetAndSkipInvalidBlocks() {
+        val divider = NovelPageItem.DividerBlock
+        val nonUnitBlock = InkBodyBlockDto(id = "blk_notice", runs = listOf(InkTextRunDto("作者公告")))
+        val longBlock = InkBodyBlockDto(id = "blk_body", runs = listOf(InkTextRunDto("0123456789abcdefghij")))
+        val pages = listOf(
+            NovelPageSlice(
+                showChapterHeader = true,
+                showChapterFooter = false,
+                items = listOf(
+                    divider,
+                    NovelPageItem.TextChunk(nonUnitBlock, AnnotatedString("作者公告"), true, 0, 4, 0, 4, 0),
+                    NovelPageItem.TextChunk(longBlock, AnnotatedString("0123456789"), false, 0, 10, 0, 10, 0),
+                ),
+            ),
+            NovelPageSlice(
+                showChapterHeader = false,
+                showChapterFooter = true,
+                items = listOf(
+                    NovelPageItem.TextChunk(longBlock, AnnotatedString("abcdefghij"), true, 10, 20, 0, 10, 0),
+                ),
+            ),
+        )
+
+        val validUnits = setOf("blk_body")
+        val (p0Block, p0Offset) = extractValidProgressFromSlice(pages[0], validUnits)
+        assertEquals("blk_body", p0Block)
+        assertEquals(0.0, p0Offset, 0.001)
+
+        val (p1Block, p1Offset) = extractValidProgressFromSlice(pages[1], validUnits)
+        assertEquals("blk_body", p1Block)
+        assertEquals(0.5, p1Offset, 0.001)
+
+        // Restore using blockId + intra-block fraction
+        assertEquals(0, resolvePageIndexForRestore(pages, "blk_body", 0.15, fallbackPage = 1))
+        assertEquals(1, resolvePageIndexForRestore(pages, "blk_body", 0.75, fallbackPage = 0))
+        // Fallback ratio when blockId is null
+        assertEquals(1, resolvePageIndexForRestore(pages, null, 1.0, fallbackPage = 0))
+    }
 }

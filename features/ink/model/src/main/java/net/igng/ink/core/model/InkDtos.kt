@@ -290,6 +290,7 @@ data class InkLibraryFavoriteDto(
 ) {
     val isGallery: Boolean get() = type == "GALLERY"
     val targetNodeId: String? get() = readNodeId ?: firstNodeId
+    val progressNodeId: String? get() = readNodeId?.takeIf { hasProgress && it.isNotBlank() }
 }
 
 @Serializable
@@ -484,6 +485,52 @@ data class InkWorkDetailDto(
 ) {
     val isGallery: Boolean get() = type == "GALLERY"
     val title: String get() = metadata.title.ifBlank { "未命名作品" }
+
+    /**
+     * Ordered readable chapters (novels) or episodes (comics) derived from `readingSequence`
+     * with safe fallback when `readingSequence` is absent.
+     */
+    fun readableDirectoryNodes(): List<InkDirectoryNodeDto> {
+        val map = nodes.associateBy { it.id }
+        return if (readingSequence.isNotEmpty()) {
+            readingSequence.mapNotNull { map[it] }.filter { it.kind != "VOLUME" }
+        } else {
+            nodes.filter { node ->
+                node.kind != "VOLUME" &&
+                    if (isGallery) {
+                        node.kind == "FOLDER" || (node.kind == "IMAGE" && node.parentId.isNullOrBlank())
+                    } else {
+                        node.kind != "FOLDER"
+                    }
+            }.sortedBy { it.order }
+        }
+    }
+
+    /**
+     * Resolves a chapter/episode/comic-page `nodeId` to its readable chapter/episode ID.
+     * For comics, server progress stores `IMAGE` page IDs (`pg_...`) whose `parentId` is the episode (`ep_...`).
+     */
+    fun resolveEpisodeNodeId(rawNodeId: String?): String? {
+        val clean = rawNodeId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val readable = readableDirectoryNodes()
+        if (readable.any { it.id == clean }) return clean
+        val matched = nodes.firstOrNull { it.id == clean }
+        if (matched != null && !matched.parentId.isNullOrBlank() && readable.any { it.id == matched.parentId }) {
+            return matched.parentId
+        }
+        return clean
+    }
+
+    /**
+     * Extracts the specific comic page ID (`pg_...`) when `rawNodeId` points to an `IMAGE` node
+     * nested inside a comic episode `FOLDER`.
+     */
+    fun resolveComicPageId(rawNodeId: String?): String? {
+        if (!isGallery) return null
+        val clean = rawNodeId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val matched = nodes.firstOrNull { it.id == clean } ?: return null
+        return if (matched.kind == "IMAGE" && !matched.parentId.isNullOrBlank()) matched.id else null
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -564,6 +611,7 @@ data class InkNodeDetailDto(
     @SerialName("edition_version") val editionVersion: Int = 1,
     @SerialName("revision_id") val revisionId: Int = 1,
     @SerialName("redirect_node_id") val redirectNodeId: String? = null,
+    @SerialName("page_id") val pageId: String? = null,
     val node: InkNodePayloadDto = InkNodePayloadDto(),
     val review: InkNodeReviewStatusDto = InkNodeReviewStatusDto("PASSED", null),
     val pages: List<InkComicPageDto> = emptyList(),

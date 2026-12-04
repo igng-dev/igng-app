@@ -30,10 +30,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,8 +58,10 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import net.igng.core.data.rememberScreenHolder
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngDetailSheet
@@ -68,21 +72,23 @@ import net.igng.core.designsystem.IgngLoadingCenter
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTile
 import net.igng.core.designsystem.rememberIgngHaptics
+import net.igng.core.model.SessionAuthStatus
 import net.igng.core.network.ApiResult
 import net.igng.ink.common.InkDiscussionSheet
 import net.igng.ink.common.InkReportSheet
 import net.igng.ink.common.InkTocSheet
 import net.igng.ink.core.data.InkAppContainer
-import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkCharacterDto
 import net.igng.ink.core.model.InkComicPageDto
+import net.igng.ink.core.model.InkComicReadMode
 import net.igng.ink.core.model.InkCreateReportRequest
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkNovelFlipMode
 import net.igng.ink.core.model.InkReaderThemeId
 import net.igng.ink.core.model.InkReaderThemeMode
-import net.igng.ink.core.model.InkWorkDetailDto
+import net.igng.ink.core.model.InkReadingPositionDto
 
 /**
  * Hardware volume-key bridge provided by MainActivity so Reader can consume VolUp (-1) / VolDown (+1)
@@ -120,14 +126,25 @@ private data class LightboxPayload(
     val titles: List<String> = emptyList(),
 )
 
+private data class LongPressedComicTarget(
+    val page: InkComicPageDto,
+    val url: String,
+    val episode: InkNodeDetailDto,
+)
+
 /**
  * Unified Full-Screen Immersive Reader for both Novels (MANUSCRIPT) and Comics (GALLERY).
+ *
+ * State is retained in [InkReaderSessionHolder] (ViewModel scoped to `NavBackStackEntry`) plus
+ * `rememberSaveable` backups so opening child screens (Essays, WorkDetail, Backstage), rotating,
+ * or switching apps never resets progress back to Chapter 1.
  */
 @Composable
 fun InkReaderScreen(
     container: InkAppContainer,
     workId: Int,
     initialNodeId: String?,
+    explicitNode: Boolean = false,
     onBack: () -> Unit,
     onOpenWorkDetail: (Int) -> Unit,
     onOpenEssays: (Int) -> Unit,
@@ -146,23 +163,81 @@ fun InkReaderScreen(
     val activeAccount by container.activeAccount.collectAsState()
     val sessionAuthStatus by container.sessionAuthStatus.collectAsState()
     val bootstrap by container.bootstrap.collectAsState()
-    val authed = activeAccount != null && !sessionAuthStatus.requiresReauth
+    val authed = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
+    val scopedUserId = if (authed) activeAccount?.userId else null
 
     val systemDark = isSystemInDarkTheme()
     val readerTheme = remember(prefs, systemDark) { prefs.resolveReaderTheme(systemDark) }
     val safeInsets = rememberStableReaderInsets()
-    val frozenImageRegistry = remember(workId) { ReaderFrozenImageRegistry() }
 
-    var work by remember(workId) {
-        mutableStateOf<InkWorkDetailDto?>(
-            container.swrCache.peek<InkWorkDetailDto>(InkCacheKeys.workDetail(workId))?.data,
-        )
+    // ViewModel-backed session holder: survives Essays / WorkDetail push-pop & configuration changes
+    val holder = rememberScreenHolder(key = "ink_reader_$workId") { _ ->
+        InkReaderSessionHolder(container = container, workId = workId)
     }
-    var workError by remember(workId) { mutableStateOf<String?>(null) }
-    var activeNodeId by remember(workId, initialNodeId) { mutableStateOf(initialNodeId) }
-    var startFromEnd by remember { mutableStateOf(false) }
-    var startFromEndNodeId by remember(workId) { mutableStateOf<String?>(null) }
-    var undoJumpNodeId by remember(workId) { mutableStateOf<String?>(null) }
+
+    // Process-death fallback via SavedState
+    var savedNodeId by rememberSaveable(workId) { mutableStateOf<String?>(null) }
+    var savedBlockId by rememberSaveable(workId) { mutableStateOf<String?>(null) }
+    var savedOffset by rememberSaveable(workId) { mutableDoubleStateOf(0.0) }
+    var savedComicPageId by rememberSaveable(workId) { mutableStateOf<String?>(null) }
+
+    // One-time initialization of the retained holder on first creation (or after process death)
+    remember(holder) {
+        if (!holder.initialized) {
+            holder.initialized = true
+            val cachedWork = holder.work
+            if (!savedNodeId.isNullOrBlank()) {
+                val restoredEp = cachedWork?.resolveEpisodeNodeId(savedNodeId) ?: savedNodeId!!
+                holder.activeNodeId = restoredEp
+                holder.requestRestore(
+                    episodeNodeId = restoredEp,
+                    blockId = savedBlockId,
+                    offset = savedOffset,
+                    comicPageId = savedComicPageId,
+                )
+            } else {
+                val resolved = ReaderResumeResolver.resolveInitialTarget(
+                    explicitNode = explicitNode,
+                    routeNodeId = initialNodeId,
+                    work = cachedWork,
+                    localNodeId = null,
+                    localEpisodeNodeId = null,
+                    localBlockId = null,
+                    localOffset = 0.0,
+                    localPendingSync = false,
+                    authenticated = authed,
+                    token = holder.nextRestoreToken(),
+                )
+                holder.activeNodeId = resolved.episodeNodeId
+                holder.pendingRestore = resolved.restore
+            }
+            holder.activeNodeId?.takeIf { it.isNotBlank() }?.let { nid ->
+                val seed = container.workRepository.peekNode(workId, nid)
+                if (seed != null && seed.redirectNodeId.isNullOrBlank()) {
+                    holder.nodeDetail = seed
+                    holder.nodeLoading = false
+                }
+            }
+            if (!authed) {
+                holder.initialCloudSyncReady = true
+            }
+        }
+        true
+    }
+
+    val tracker = holder.tracker
+    val frozenImageRegistry = holder.frozenImageRegistry
+    val work = holder.work
+    val workError = holder.workError
+    val activeNodeId = holder.activeNodeId
+    val nodeDetail = holder.nodeDetail
+    val prevNodeDetail = holder.prevNodeDetail
+    val nextNodeDetail = holder.nextNodeDetail
+    val nodeLoading = holder.nodeLoading
+    val nodeError = holder.nodeError
+
+    var chromeVisible by remember { mutableStateOf(false) }
+    var loadingNextScrollChapter by remember { mutableStateOf(false) }
     val bannerController = remember(workId) { ReaderBannerController() }
     var activeBanner by remember(workId) { mutableStateOf<ReaderBannerMessage?>(null) }
 
@@ -178,64 +253,156 @@ fun InkReaderScreen(
         }
     }
 
-    var nodeDetail by remember(workId) {
-        val seed = initialNodeId?.takeIf { it.isNotBlank() }?.let { nid ->
-            container.workRepository.peekNode(workId, nid)
-        }
-        mutableStateOf<InkNodeDetailDto?>(seed)
-    }
-    var prevNodeDetail by remember(workId) { mutableStateOf<InkNodeDetailDto?>(null) }
-    var nextNodeDetail by remember(workId) { mutableStateOf<InkNodeDetailDto?>(null) }
-    var nodeLoading by remember(workId) { mutableStateOf(nodeDetail == null) }
-    var nodeError by remember(workId) { mutableStateOf<String?>(null) }
-    var forceReloadNonce by remember { mutableIntStateOf(0) }
-
-    var favoriteOverride by remember(workId) { mutableStateOf<Boolean?>(null) }
-    var chromeVisible by remember { mutableStateOf(false) }
-
     // Drawers & Sheets
     var showTocSheet by remember { mutableStateOf(false) }
     var showSupplementalSheet by remember { mutableStateOf(false) }
     var supplementalFocus by remember { mutableStateOf<MatchedSupplementalTarget?>(null) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var discussionTarget by remember { mutableStateOf<DiscussionTarget?>(null) }
-    var longPressedComicPage by remember { mutableStateOf<Pair<InkComicPageDto, String>?>(null) }
-    var reportTarget by remember { mutableStateOf<Pair<String, String>?>(null) } // targetType to targetId
+    var longPressedComicPage by remember { mutableStateOf<LongPressedComicTarget?>(null) }
+    var reportTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var lightboxPayload by remember { mutableStateOf<LightboxPayload?>(null) }
 
-    val tracker = remember(workId) { ReadingHeartbeatTracker(container, workId, scope) }
     val liveQualification by tracker.qualification.collectAsState()
-    val sessionReplaced by tracker.sessionReplaced.collectAsState()
+    val remoteSyncEvent by tracker.remotePositionSync.collectAsState()
     val pageTurnFlow = remember { MutableSharedFlow<Int>(extraBufferCapacity = 4) }
 
-    val readableNodes = remember(work?.nodes, work?.readingSequence) {
-        val w = work ?: return@remember emptyList()
-        val map = w.nodes.associateBy { it.id }
-        if (w.readingSequence.isNotEmpty()) {
-            w.readingSequence.mapNotNull { map[it] }.filter { it.kind != "VOLUME" }
-        } else {
-            w.nodes.filter { it.kind != "VOLUME" }.sortedBy { it.order }
-        }
+    val readableNodes = remember(work?.nodes, work?.readingSequence, work?.type) {
+        work?.readableDirectoryNodes().orEmpty()
     }
     val currentIndex = remember(readableNodes, activeNodeId) {
         readableNodes.indexOfFirst { it.id == activeNodeId }.coerceAtLeast(0)
     }
-    val isFavorited = favoriteOverride ?: work?.favorite ?: false
+    val isFavorited = holder.favoriteOverride ?: work?.favorite ?: false
     val isGallery = work?.isGallery == true
+    val hasPrevChapter = remember(nodeDetail, readableNodes, currentIndex) {
+        nodeDetail?.previous != null || (readableNodes.isNotEmpty() && currentIndex > 0)
+    }
+    val hasNextChapter = remember(nodeDetail, readableNodes, currentIndex) {
+        nodeDetail?.next != null || (readableNodes.isNotEmpty() && currentIndex < readableNodes.lastIndex)
+    }
 
-    fun currentLocalMeta(): ReadingHeartbeatTracker.LocalProgressMeta? {
-        val w = work ?: return null
-        val title = nodeDetail?.node?.let { InkFormatters.displayNodeTitle(it) }
-            ?: readableNodes.getOrNull(currentIndex)?.let { InkFormatters.displayNodeTitle(it) }
-        return ReadingHeartbeatTracker.LocalProgressMeta(
-            workTitle = w.title,
-            workType = w.type,
-            coverUrl = w.coverUrl,
-            authorName = w.author.displayName,
-            nodeTitle = title,
-            nodeIndex = currentIndex + 1,
-            nodeTotal = readableNodes.size.takeIf { it > 0 },
-        )
+    val latestAuthed by rememberUpdatedState(authed)
+    val latestScopedUserId by rememberUpdatedState(scopedUserId)
+    val latestPrefs by rememberUpdatedState(prefs)
+
+    fun currentModeString(): String =
+        if (holder.work?.isGallery == true) latestPrefs.comicReadMode.id else latestPrefs.novelFlipMode.id
+
+    fun refreshAdjacentNodePreviews(currentPayload: InkNodeDetailDto) {
+        val currentReadable = holder.currentReadableNodes()
+        val idx = currentReadable.indexOfFirst { it.id == currentPayload.node.id }
+        val prevId = currentPayload.previous ?: currentReadable.getOrNull(idx - 1)?.id
+        val nextId = currentPayload.next ?: currentReadable.getOrNull(idx + 1)?.id
+        val gallery = holder.work?.isGallery == true
+
+        val prevMem = prevId?.let { container.workRepository.peekNode(workId, it) }
+        val nextMem = nextId?.let { container.workRepository.peekNode(workId, it) }
+        if (!gallery) {
+            prevMem?.let { frozenImageRegistry.freezeChapter(it) }
+            nextMem?.let { frozenImageRegistry.freezeChapter(it) }
+        }
+        holder.prevNodeDetail = prevMem
+        holder.nextNodeDetail = nextMem
+
+        // Hydrate cache-missed adjacent chapters from disk asynchronously so offline & cold-start turns animate smoothly
+        if ((prevId != null && prevMem == null) || (nextId != null && nextMem == null)) {
+            scope.launch {
+                val hydratedPrev = if (prevId != null && prevMem == null) {
+                    container.workRepository.hydrateNode(workId, prevId)
+                } else {
+                    prevMem
+                }
+                val hydratedNext = if (nextId != null && nextMem == null) {
+                    container.workRepository.hydrateNode(workId, nextId)
+                } else {
+                    nextMem
+                }
+                if (holder.nodeDetail?.node?.id == currentPayload.node.id) {
+                    if (!gallery) {
+                        hydratedPrev?.let { frozenImageRegistry.freezeChapter(it) }
+                        hydratedNext?.let { frozenImageRegistry.freezeChapter(it) }
+                    }
+                    if (hydratedPrev != null) holder.prevNodeDetail = hydratedPrev
+                    if (hydratedNext != null) holder.nextNodeDetail = hydratedNext
+                }
+            }
+        }
+    }
+
+    fun applyCloudPosition(
+        serverPos: InkReadingPositionDto,
+        notifyToast: Boolean,
+    ) {
+        val resolved = holder.buildPositionFromServer(serverPos) ?: return
+        val (targetEp, restore) = resolved
+        val previousEp = holder.activeNodeId
+        val chapterChanged = !previousEp.isNullOrBlank() && previousEp != targetEp
+
+        holder.clearAnchor(targetEp)
+        holder.startFromEnd = false
+        holder.startFromEndNodeId = null
+        holder.pendingRestore = restore
+        if (chapterChanged) {
+            holder.scrollNovelChapters = emptyList()
+            holder.scrollComicEpisodes = emptyList()
+            holder.activeNodeId = targetEp
+            val cached = container.workRepository.peekNode(workId, targetEp)
+            if (cached != null && cached.redirectNodeId.isNullOrBlank()) {
+                if (holder.work?.isGallery != true && cached.pages.isEmpty() && cached.node.kind != "FOLDER") {
+                    frozenImageRegistry.freezeChapter(cached)
+                }
+                holder.nodeDetail = cached
+                refreshAdjacentNodePreviews(cached)
+                holder.nodeError = null
+                holder.nodeLoading = false
+            }
+        } else if (holder.activeNodeId.isNullOrBlank()) {
+            holder.activeNodeId = targetEp
+        }
+        savedNodeId = targetEp
+        savedBlockId = restore.blockId
+        savedOffset = restore.offset
+        savedComicPageId = restore.comicPageId
+
+        if (notifyToast) {
+            val targetNodeTitle = holder.currentReadableNodes()
+                .firstOrNull { it.id == targetEp }
+                ?.let { InkFormatters.displayNodeTitle(it) }
+            val msg = if (chapterChanged && !targetNodeTitle.isNullOrBlank()) {
+                "已同步其他设备进度：$targetNodeTitle"
+            } else {
+                "已同步云端最新阅读位置"
+            }
+            showReaderBanner(msg, ReaderBannerTone.NEUTRAL)
+        }
+    }
+
+    fun triggerPrefetchForNode(payload: InkNodeDetailDto) {
+        val currentReadable = holder.currentReadableNodes()
+        val idx = currentReadable.indexOfFirst { it.id == payload.node.id }
+        val nextEpisodeId = payload.next ?: currentReadable.getOrNull(idx + 1)?.id
+        val gallery = holder.work?.isGallery == true
+        val prefetchIds = buildList {
+            payload.next?.let { add(it) }
+            payload.previous?.let { add(it) }
+            if (idx >= 0) {
+                currentReadable.getOrNull(idx + 1)?.id?.let { add(it) }
+                currentReadable.getOrNull(idx + 2)?.id?.let { add(it) }
+                currentReadable.getOrNull(idx - 1)?.id?.let { add(it) }
+            }
+        }.distinct().filterNot { it == payload.node.id }
+        if (prefetchIds.isNotEmpty()) {
+            scope.launch {
+                container.workRepository.prefetchNodes(workId, prefetchIds)
+                if (holder.nodeDetail?.node?.id == payload.node.id) {
+                    refreshAdjacentNodePreviews(payload)
+                }
+                if ((gallery || payload.pages.isNotEmpty()) && !nextEpisodeId.isNullOrBlank()) {
+                    container.prefetchComicEpisodeImages(workId, nextEpisodeId)
+                }
+            }
+        }
     }
 
     // Bind hardware volume-key bridge while reader is open
@@ -255,9 +422,7 @@ fun InkReaderScreen(
         }
     }
 
-    // System bars policy (Scheme 1A): keep status bar visible by default unless user explicitly
-    // enables full-screen hide-status-bar mode; body canvas uses layout-invariant ReaderSafeInsets
-    // so text position never shifts regardless of bar or chrome visibility.
+    // System bars policy (Scheme 1A): layout-invariant safe area
     DisposableEffect(activity, chromeVisible, prefs.hideStatusBarInReader, readerTheme.isDark, isGallery) {
         val window = activity?.window
         if (window != null) {
@@ -312,48 +477,137 @@ fun InkReaderScreen(
         }
     }
 
-    // 1. Load work metadata via SWR (0ms instant reuse from Shelf/Detail + conditional ETag check)
-    LaunchedEffect(workId, authed) {
-        workError = null
-        when (val res = container.workRepository.getWorkDetailCached(workId)) {
-            is ApiResult.Success -> {
-                work = res.data
-                if (activeNodeId.isNullOrBlank()) {
-                    val map = res.data.nodes.associateBy { it.id }
-                    val firstId = res.data.position?.nodeId
-                        ?: res.data.readingSequence.firstOrNull { map[it]?.kind != "VOLUME" }
-                        ?: res.data.nodes.firstOrNull { it.kind != "VOLUME" }?.id
-                    activeNodeId = firstId
+    // 1. Load work metadata + reconcile scoped local history & live cloud reading session
+    LaunchedEffect(workId, authed, scopedUserId) {
+        holder.workError = null
+        val localRecord = container.settingsRepository
+            .snapshotLocalReadHistory(userId = scopedUserId)
+            .firstOrNull { it.workId == workId }
+
+        // If entering in resume mode and we have a local/offline record before work loads, seed it immediately
+        if (!explicitNode && !holder.hasUserNavigatedManually && localRecord != null) {
+            val shouldSeedLocal = holder.activeNodeId.isNullOrBlank() ||
+                !authed ||
+                localRecord.pendingSync ||
+                (holder.pendingRestore == null &&
+                    holder.getAnchor(holder.activeNodeId.orEmpty()) == null &&
+                    (localRecord.effectiveEpisodeNodeId == holder.activeNodeId || localRecord.nodeId == holder.activeNodeId))
+            if (shouldSeedLocal) {
+                val target = ReaderResumeResolver.resolveInitialTarget(
+                    explicitNode = false,
+                    routeNodeId = holder.activeNodeId ?: initialNodeId,
+                    work = holder.work,
+                    localNodeId = localRecord.nodeId,
+                    localEpisodeNodeId = localRecord.episodeNodeId,
+                    localBlockId = localRecord.blockId,
+                    localOffset = localRecord.offset,
+                    localPendingSync = localRecord.pendingSync,
+                    authenticated = authed,
+                    token = holder.nextRestoreToken(),
+                )
+                if (!target.episodeNodeId.isNullOrBlank()) {
+                    holder.activeNodeId = target.episodeNodeId
+                    if (target.restore != null) {
+                        holder.pendingRestore = target.restore
+                    }
                 }
             }
-            is ApiResult.Failure -> if (work == null) workError = res.error.message
         }
+
+        when (val res = container.workRepository.getWorkDetailCached(workId)) {
+            is ApiResult.Success -> {
+                val loadedWork = res.data
+                holder.work = loadedWork
+                val curActive = holder.activeNodeId
+                if (curActive.isNullOrBlank()) {
+                    val target = ReaderResumeResolver.resolveInitialTarget(
+                        explicitNode = explicitNode,
+                        routeNodeId = initialNodeId,
+                        work = loadedWork,
+                        localNodeId = localRecord?.nodeId,
+                        localEpisodeNodeId = localRecord?.episodeNodeId,
+                        localBlockId = localRecord?.blockId,
+                        localOffset = localRecord?.offset ?: 0.0,
+                        localPendingSync = localRecord?.pendingSync == true,
+                        authenticated = authed,
+                        token = holder.nextRestoreToken(),
+                    )
+                    holder.activeNodeId = target.episodeNodeId
+                    if (target.restore != null && holder.pendingRestore == null) {
+                        holder.pendingRestore = target.restore
+                    }
+                } else if (loadedWork.isGallery) {
+                    // Normalize comic page ID (`pg_...`) into `(episodeId, pendingRestore(comicPageId))`
+                    val resolvedEp = loadedWork.resolveEpisodeNodeId(curActive)
+                    val resolvedPage = loadedWork.resolveComicPageId(curActive)
+                    if (!resolvedEp.isNullOrBlank() && resolvedEp != curActive) {
+                        holder.requestRestore(
+                            episodeNodeId = resolvedEp,
+                            comicPageId = resolvedPage ?: curActive,
+                        )
+                        holder.activeNodeId = resolvedEp
+                    }
+                }
+            }
+            is ApiResult.Failure -> if (holder.work == null) holder.workError = res.error.message
+        }
+
         if (authed) {
-            tracker.openSession(authenticated = true)
+            // Upload any dirty offline read for this work BEFORE opening session so server LWW keeps newer offline read
+            if (localRecord?.pendingSync == true) {
+                container.syncPendingLocalProgress(workIdFilter = workId)
+            }
+            val needFreshOpen = holder.lastSyncedUserId != scopedUserId || !holder.initialCloudSyncReady
+            val outcome = tracker.openSession(authenticated = true, forceReopen = needFreshOpen)
+            holder.lastSyncedUserId = scopedUserId
+
+            val serverPos = outcome?.serverPosition
+            if (serverPos != null && !serverPos.nodeId.isNullOrBlank() && !explicitNode && !holder.hasUserNavigatedManually && needFreshOpen) {
+                val hasInMemoryAnchor = holder.activeNodeId?.let { holder.getAnchor(it) != null } == true
+                val resolvedTarget = holder.buildPositionFromServer(serverPos)
+                val chapterDiffers = resolvedTarget != null &&
+                    !holder.activeNodeId.isNullOrBlank() &&
+                    resolvedTarget.first != holder.activeNodeId
+                if (chapterDiffers || !hasInMemoryAnchor) {
+                    applyCloudPosition(serverPos, notifyToast = chapterDiffers)
+                }
+            }
+            holder.initialCloudSyncReady = true
             container.libraryRepository.markSeen(workId)
+        } else {
+            holder.initialCloudSyncReady = true
         }
     }
 
-    fun refreshAdjacentNodePreviews(currentPayload: InkNodeDetailDto) {
-        val idx = readableNodes.indexOfFirst { it.id == currentPayload.node.id }
-        val prevId = currentPayload.previous ?: readableNodes.getOrNull(idx - 1)?.id
-        val nextId = currentPayload.next ?: readableNodes.getOrNull(idx + 1)?.id
-        val prevCached = prevId?.let { container.workRepository.peekNode(workId, it) }
-        val nextCached = nextId?.let { container.workRepository.peekNode(workId, it) }
-        if (!isGallery) {
-            prevCached?.let { frozenImageRegistry.freezeChapter(it) }
-            nextCached?.let { frozenImageRegistry.freezeChapter(it) }
-        }
-        prevNodeDetail = prevCached
-        nextNodeDetail = nextCached
-    }
-
-    // 2. Load active chapter (zero-flash instant swap on cache hit + missing-dimension probe & layout freeze) + deduplicated prefetch
-    LaunchedEffect(workId, activeNodeId, forceReloadNonce) {
+    // 2. Load active chapter (zero-flash cache hit + disk hydration + redirect page preservation + prefetch)
+    LaunchedEffect(workId, activeNodeId, holder.forceReloadNonce) {
         val nid = activeNodeId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-        val isForced = forceReloadNonce > 0
-        val peeked = if (!isForced) container.workRepository.peekNode(workId, nid) else null
-        val peekedHasUnprobedImages = peeked != null && !isGallery && peeked.node.blocks.any { block ->
+        val isForced = holder.forceReloadNonce > 0
+        val gallery = holder.work?.isGallery == true
+
+        // Skip redundant re-fetch when scrolling seamlessly across already-appended chapters
+        val alreadyInScrollStream = !isForced &&
+            holder.nodeDetail?.node?.id == nid &&
+            if (gallery) {
+                holder.scrollComicEpisodes.any { it.node.id == nid }
+            } else {
+                holder.scrollNovelChapters.any { it.node.id == nid }
+            }
+        if (alreadyInScrollStream) {
+            val activePayload = holder.nodeDetail!!
+            refreshAdjacentNodePreviews(activePayload)
+            tracker.enqueueTelemetry(
+                type = "CHAPTER_OPEN",
+                targetId = activePayload.node.id,
+                label = InkFormatters.displayNodeTitle(activePayload.node),
+            )
+            triggerPrefetchForNode(activePayload)
+            return@LaunchedEffect
+        }
+
+        val peeked = if (!isForced) container.workRepository.hydrateNode(workId, nid) else null
+        val peekedIsComic = gallery || (peeked != null && (peeked.pages.isNotEmpty() || peeked.node.kind == "FOLDER"))
+        val peekedHasUnprobedImages = peeked != null && !peekedIsComic && peeked.node.blocks.any { block ->
             if (block.type != "image") {
                 false
             } else {
@@ -362,28 +616,47 @@ fun InkReaderScreen(
             }
         }
         if (peeked != null && peeked.redirectNodeId.isNullOrBlank() && !peekedHasUnprobedImages) {
-            if (!isGallery) {
+            if (!peekedIsComic) {
                 frozenImageRegistry.freezeChapter(peeked)
             }
-            nodeDetail = peeked
+            holder.nodeDetail = peeked
+            if (peekedIsComic) {
+                if (holder.scrollComicEpisodes.none { it.node.id == peeked.node.id }) {
+                    holder.scrollComicEpisodes = listOf(peeked)
+                }
+            } else {
+                if (holder.scrollNovelChapters.none { it.node.id == peeked.node.id }) {
+                    holder.scrollNovelChapters = listOf(peeked)
+                }
+            }
             refreshAdjacentNodePreviews(peeked)
-            nodeLoading = false
-            nodeError = null
-        } else if (nodeDetail?.node?.id != nid) {
-            nodeLoading = true
-            nodeError = null
+            holder.nodeLoading = false
+            holder.nodeError = null
+        } else if (holder.nodeDetail?.node?.id != nid) {
+            holder.nodeLoading = true
+            holder.nodeError = null
         } else {
-            nodeError = null
+            holder.nodeError = null
         }
-        val isInitialEntry = nodeDetail == null
+
+        val isInitialEntry = holder.nodeDetail == null
         when (val res = container.workRepository.getNode(workId, nid, forceRefresh = isForced)) {
             is ApiResult.Success -> {
                 val payload = res.data
-                if (!payload.redirectNodeId.isNullOrBlank() && payload.redirectNodeId != nid) {
-                    activeNodeId = payload.redirectNodeId
+                val redirectTarget = payload.redirectNodeId?.takeIf { it.isNotBlank() }
+                if (redirectTarget != null && redirectTarget != nid) {
+                    val targetPageId = payload.pageId?.takeIf { it.isNotBlank() } ?: nid
+                    holder.requestRestore(
+                        episodeNodeId = redirectTarget,
+                        comicPageId = targetPageId,
+                    )
+                    holder.activeNodeId = redirectTarget
                     return@LaunchedEffect
                 }
-                if (!isGallery) {
+                val payloadIsComic = holder.work?.isGallery == true ||
+                    payload.pages.isNotEmpty() ||
+                    payload.node.kind == "FOLDER"
+                if (!payloadIsComic) {
                     probeMissingChapterImageDimensions(
                         context = context,
                         container = container,
@@ -394,51 +667,79 @@ fun InkReaderScreen(
                     )
                     frozenImageRegistry.freezeChapter(payload)
                 }
-                nodeDetail = payload
+                holder.nodeDetail = payload
+                savedNodeId = payload.node.id
+                if (payloadIsComic) {
+                    val existingIdx = holder.scrollComicEpisodes.indexOfFirst { it.node.id == payload.node.id }
+                    holder.scrollComicEpisodes = if (existingIdx >= 0) {
+                        holder.scrollComicEpisodes.toMutableList().apply { set(existingIdx, payload) }
+                    } else {
+                        listOf(payload)
+                    }
+                    val firstPageId = payload.pages.firstOrNull()?.id
+                    tracker.seedPositionIfChapterChanged(
+                        ReadingHeartbeatProtocol.normalizeComicPosition(
+                            episodeNodeId = payload.node.id,
+                            pageId = firstPageId,
+                            episodeKind = payload.node.kind,
+                            offset = 0.0,
+                        ),
+                    )
+                } else {
+                    val existingIdx = holder.scrollNovelChapters.indexOfFirst { it.node.id == payload.node.id }
+                    holder.scrollNovelChapters = if (existingIdx >= 0) {
+                        holder.scrollNovelChapters.toMutableList().apply { set(existingIdx, payload) }
+                    } else {
+                        listOf(payload)
+                    }
+                    val validBlockIds = payload.units.mapNotNull { it.blockId }.toSet()
+                    val firstValidBlockId = payload.node.blocks.firstOrNull { it.id in validBlockIds }?.id
+                    tracker.seedPositionIfChapterChanged(
+                        ReadingHeartbeatProtocol.normalizeNovelPosition(
+                            chapterNodeId = payload.node.id,
+                            blockId = firstValidBlockId,
+                            validUnitBlockIds = validBlockIds,
+                            intraBlockOffset = 0.0,
+                        ),
+                    )
+                }
                 refreshAdjacentNodePreviews(payload)
-                tracker.updatePosition(nodeId = payload.node.id)
                 tracker.enqueueTelemetry(
                     type = "CHAPTER_OPEN",
                     targetId = payload.node.id,
                     label = InkFormatters.displayNodeTitle(payload.node),
                 )
-                // Deduplicated background prefetch for adjacent chapters (+1, +2, -1)
-                val idx = readableNodes.indexOfFirst { it.id == payload.node.id }
-                val nextEpisodeId = payload.next ?: readableNodes.getOrNull(idx + 1)?.id
-                val prefetchIds = buildList {
-                    payload.next?.let { add(it) }
-                    payload.previous?.let { add(it) }
-                    if (idx >= 0) {
-                        readableNodes.getOrNull(idx + 1)?.id?.let { add(it) }
-                        readableNodes.getOrNull(idx + 2)?.id?.let { add(it) }
-                        readableNodes.getOrNull(idx - 1)?.id?.let { add(it) }
-                    }
-                }.distinct().filterNot { it == payload.node.id }
-                if (prefetchIds.isNotEmpty()) {
-                    scope.launch {
-                        container.workRepository.prefetchNodes(workId, prefetchIds)
-                        if (nodeDetail?.node?.id == payload.node.id) {
-                            refreshAdjacentNodePreviews(payload)
-                        }
-                        if ((isGallery || payload.pages.isNotEmpty()) && !nextEpisodeId.isNullOrBlank()) {
-                            container.prefetchComicEpisodeImages(workId, nextEpisodeId)
-                        }
-                    }
-                }
+                triggerPrefetchForNode(payload)
             }
             is ApiResult.Failure -> {
-                if (nodeDetail == null || nodeDetail?.node?.id != nid) {
-                    nodeError = res.error.message
+                if (holder.nodeDetail == null || holder.nodeDetail?.node?.id != nid) {
+                    holder.nodeError = res.error.message
                 } else {
                     showReaderBanner(res.error.message, ReaderBannerTone.ERROR)
                 }
             }
         }
-        nodeLoading = false
+        holder.nodeLoading = false
     }
 
-    // 3. Periodic active-reading ticker (1s tick, 15s server heartbeat)
-    LaunchedEffect(workId, authed, isGallery, prefs.novelFlipMode, prefs.comicReadMode) {
+    // 3. Debounced position persistence (~1.8s after any page turn / chapter switch)
+    LaunchedEffect(holder.lastPositionRevision, authed, scopedUserId, holder.initialCloudSyncReady) {
+        if (holder.lastPositionRevision <= 0L || !holder.initialCloudSyncReady) return@LaunchedEffect
+        delay(1_800L)
+        if (tracker.hasPositionChangedSinceLastFlush()) {
+            tracker.flushAsync(
+                authenticated = latestAuthed,
+                userId = latestScopedUserId,
+                active = true,
+                readingMode = currentModeString(),
+                localMeta = holder.buildLocalMeta(),
+                allowServerWrite = true,
+            )
+        }
+    }
+
+    // 4. Periodic active-reading ticker (1s tick, 15s server heartbeat) with live holder metadata
+    LaunchedEffect(holder) {
         var counter = 0
         while (true) {
             delay(1000L)
@@ -448,85 +749,220 @@ fun InkReaderScreen(
             counter++
             if (counter >= 15) {
                 counter = 0
-                val modeStr = if (isGallery) prefs.comicReadMode.id else prefs.novelFlipMode.id
                 tracker.flush(
-                    authenticated = authed,
+                    authenticated = latestAuthed,
+                    userId = latestScopedUserId,
                     active = true,
-                    readingMode = modeStr,
-                    localMeta = currentLocalMeta(),
+                    readingMode = currentModeString(),
+                    localMeta = holder.buildLocalMeta(),
+                    allowServerWrite = holder.initialCloudSyncReady,
                 )
             }
         }
     }
 
-    // 4. Flush reading heartbeat on app background & screen exit
-    DisposableEffect(lifecycleOwner, authed) {
+    // 5. Lifecycle save (ON_PAUSE / ON_STOP / onDispose on appScope) + cross-device sync on ON_RESUME
+    DisposableEffect(lifecycleOwner, holder) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                val modeStr = if (isGallery) prefs.comicReadMode.id else prefs.novelFlipMode.id
-                tracker.flushAsync(
-                    authenticated = authed,
-                    active = false,
-                    readingMode = modeStr,
-                    localMeta = currentLocalMeta(),
-                )
+            when (event) {
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    if (holder.lastPausedAtMs == 0L || event == Lifecycle.Event.ON_PAUSE) {
+                        holder.lastPausedAtMs = System.currentTimeMillis()
+                    }
+                    tracker.flushAsync(
+                        authenticated = latestAuthed,
+                        userId = latestScopedUserId,
+                        active = false,
+                        readingMode = currentModeString(),
+                        localMeta = holder.buildLocalMeta(),
+                        allowServerWrite = holder.initialCloudSyncReady,
+                    )
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    val pausedAt = holder.lastPausedAtMs
+                    val awayMs = if (pausedAt > 0L) System.currentTimeMillis() - pausedAt else 0L
+                    holder.lastPausedAtMs = 0L
+                    if (latestAuthed && awayMs >= 8_000L) {
+                        scope.launch {
+                            container.syncPendingLocalProgress(workIdFilter = workId)
+                            val outcome = tracker.openSession(authenticated = true, forceReopen = true)
+                            val remotePos = outcome?.serverPosition ?: return@launch
+                            val resolved = holder.buildPositionFromServer(remotePos) ?: return@launch
+                            val (remoteEp, remoteRestore) = resolved
+                            val curEp = holder.activeNodeId
+                            val curAnchor = curEp?.let { holder.getAnchor(it) }
+                            val remoteChanged = when {
+                                remoteEp != curEp -> true
+                                holder.work?.isGallery == true &&
+                                    !remoteRestore.comicPageId.isNullOrBlank() &&
+                                    remoteRestore.comicPageId != curAnchor?.comicPageId -> true
+                                holder.work?.isGallery != true &&
+                                    !remoteRestore.blockId.isNullOrBlank() &&
+                                    remoteRestore.blockId != curAnchor?.blockId -> true
+                                else -> false
+                            }
+                            if (remoteChanged) {
+                                applyCloudPosition(remotePos, notifyToast = true)
+                            }
+                        }
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            val modeStr = if (isGallery) prefs.comicReadMode.id else prefs.novelFlipMode.id
             tracker.flushAsync(
-                authenticated = authed,
+                authenticated = latestAuthed,
+                userId = latestScopedUserId,
                 active = false,
-                readingMode = modeStr,
-                localMeta = currentLocalMeta(),
+                readingMode = currentModeString(),
+                localMeta = holder.buildLocalMeta(),
+                allowServerWrite = holder.initialCloudSyncReady,
             )
         }
     }
 
-    LaunchedEffect(sessionReplaced) {
-        if (sessionReplaced) {
-            showReaderBanner("已在其他设备继续阅读，本设备将重新同步进度", ReaderBannerTone.NEUTRAL)
-            tracker.openSession(authenticated = authed)
-        }
+    // 6. Apply real cross-device divergence detected on 409 session_replaced
+    LaunchedEffect(remoteSyncEvent?.eventSeq) {
+        val event = remoteSyncEvent ?: return@LaunchedEffect
+        applyCloudPosition(event.position, notifyToast = true)
+        tracker.clearRemoteSyncEvent(event.eventSeq)
     }
 
     fun navigateToNode(targetNodeId: String, recordUndo: Boolean = false, fromEnd: Boolean = false) {
-        if (targetNodeId.isBlank() || targetNodeId == activeNodeId) return
-        val review = work?.reviews?.get(targetNodeId)
+        if (targetNodeId.isBlank() || targetNodeId == holder.activeNodeId) return
+        val review = holder.work?.reviews?.get(targetNodeId)
         if (review?.level == "BANNED") {
             showReaderBanner("该章节当前禁止查看", ReaderBannerTone.ERROR)
             return
         }
-        if (recordUndo && !activeNodeId.isNullOrBlank()) {
-            undoJumpNodeId = activeNodeId
+        holder.hasUserNavigatedManually = true
+        if (recordUndo && !holder.activeNodeId.isNullOrBlank()) {
+            holder.undoJumpNodeId = holder.activeNodeId
         }
-        val modeStr = if (isGallery) prefs.comicReadMode.id else prefs.novelFlipMode.id
+        // Synchronously snapshot & flush previous chapter BEFORE mutating activeNodeId
         tracker.flushAsync(
-            authenticated = authed,
+            authenticated = latestAuthed,
+            userId = latestScopedUserId,
             active = true,
-            readingMode = modeStr,
-            localMeta = currentLocalMeta(),
+            readingMode = currentModeString(),
+            localMeta = holder.buildLocalMeta(),
+            allowServerWrite = holder.initialCloudSyncReady,
         )
+        holder.clearAnchor(targetNodeId)
+        holder.pendingRestore = null
+        holder.startFromEnd = fromEnd
+        holder.startFromEndNodeId = if (fromEnd) targetNodeId else null
+        holder.scrollNovelChapters = emptyList()
+        holder.scrollComicEpisodes = emptyList()
+        holder.activeNodeId = targetNodeId
+        savedNodeId = targetNodeId
+        savedBlockId = null
+        savedOffset = 0.0
+        savedComicPageId = null
+
         val cached = container.workRepository.peekNode(workId, targetNodeId)
-        startFromEnd = fromEnd
-        startFromEndNodeId = if (fromEnd) targetNodeId else null
-        activeNodeId = targetNodeId
         if (cached != null && cached.redirectNodeId.isNullOrBlank()) {
-            if (!isGallery) {
+            val gallery = holder.work?.isGallery == true
+            if (!gallery) {
                 frozenImageRegistry.freezeChapter(cached)
             }
-            nodeDetail = cached
+            holder.nodeDetail = cached
+            if (gallery) {
+                holder.scrollComicEpisodes = listOf(cached)
+            } else {
+                holder.scrollNovelChapters = listOf(cached)
+            }
             refreshAdjacentNodePreviews(cached)
-            nodeError = null
-            nodeLoading = false
+            holder.nodeError = null
+            holder.nodeLoading = false
         }
     }
 
-    val confirmedLimited by container.settingsRepository
-        .isLimitedConfirmedFlow(workId, activeNodeId.orEmpty())
-        .collectAsState(initial = false)
+    fun appendNextScrollNode() {
+        if (loadingNextScrollChapter) return
+        val gallery = holder.work?.isGallery == true
+        val currentList = if (gallery) holder.scrollComicEpisodes else holder.scrollNovelChapters
+        val tail = currentList.lastOrNull() ?: holder.nodeDetail ?: return
+        val currentReadable = holder.currentReadableNodes()
+        val tailIdx = currentReadable.indexOfFirst { it.id == tail.node.id }
+        val nextId = tail.next ?: currentReadable.getOrNull(tailIdx + 1)?.id ?: return
+        if (currentList.any { it.node.id == nextId }) return
+
+        // Do not auto-append restricted chapters silently; let user confirm or navigate explicitly
+        val nextReview = holder.work?.reviews?.get(nextId)?.level
+        if (nextReview == "BANNED" || nextReview == "LIMITED") return
+        val expectedTailId = tail.node.id
+
+        loadingNextScrollChapter = true
+        scope.launch {
+            try {
+                when (val res = container.workRepository.getNode(workId, nextId)) {
+                    is ApiResult.Success -> {
+                        val payload = res.data
+                        if (!payload.redirectNodeId.isNullOrBlank()) return@launch
+                        if (payload.review.level == "BANNED" || payload.review.level == "LIMITED") return@launch
+                        if (!gallery) {
+                            probeMissingChapterImageDimensions(
+                                context = context,
+                                container = container,
+                                workId = workId,
+                                payload = payload,
+                                registry = frozenImageRegistry,
+                                timeoutMs = 1_500L,
+                            )
+                            frozenImageRegistry.freezeChapter(payload)
+                            if (holder.scrollNovelChapters.lastOrNull()?.node?.id == expectedTailId &&
+                                holder.scrollNovelChapters.none { it.node.id == payload.node.id }
+                            ) {
+                                holder.scrollNovelChapters = holder.scrollNovelChapters + payload
+                            }
+                        } else {
+                            if (holder.scrollComicEpisodes.lastOrNull()?.node?.id == expectedTailId &&
+                                holder.scrollComicEpisodes.none { it.node.id == payload.node.id }
+                            ) {
+                                holder.scrollComicEpisodes = holder.scrollComicEpisodes + payload
+                            }
+                            payload.next?.let { afterNext ->
+                                container.prefetchComicEpisodeImages(workId, afterNext)
+                            }
+                        }
+                        triggerPrefetchForNode(payload)
+                    }
+                    is ApiResult.Failure -> Unit
+                }
+            } finally {
+                loadingNextScrollChapter = false
+            }
+        }
+    }
+
+    val activeLimitedKey = activeNodeId.orEmpty()
+    val confirmedLimited by remember(workId, activeLimitedKey) {
+        if (activeLimitedKey.isNotBlank()) container.settingsRepository.isLimitedConfirmedFlow(workId, activeLimitedKey)
+        else flowOf(false)
+    }.collectAsState(initial = false)
+    val prevPreviewId = prevNodeDetail?.node?.id.orEmpty()
+    val nextPreviewId = nextNodeDetail?.node?.id.orEmpty()
+    val confirmedLimitedPrev by remember(workId, prevPreviewId) {
+        if (prevPreviewId.isNotBlank()) container.settingsRepository.isLimitedConfirmedFlow(workId, prevPreviewId)
+        else flowOf(false)
+    }.collectAsState(initial = false)
+    val confirmedLimitedNext by remember(workId, nextPreviewId) {
+        if (nextPreviewId.isNotBlank()) container.settingsRepository.isLimitedConfirmedFlow(workId, nextPreviewId)
+        else flowOf(false)
+    }.collectAsState(initial = false)
+
+    val canPeekPrev = remember(prevNodeDetail, work?.reviews, confirmedLimitedPrev) {
+        val lvl = prevNodeDetail?.review?.level ?: work?.reviews?.get(prevPreviewId)?.level
+        lvl != "BANNED" && (lvl != "LIMITED" || confirmedLimitedPrev)
+    }
+    val canPeekNext = remember(nextNodeDetail, work?.reviews, confirmedLimitedNext) {
+        val lvl = nextNodeDetail?.review?.level ?: work?.reviews?.get(nextPreviewId)?.level
+        lvl != "BANNED" && (lvl != "LIMITED" || confirmedLimitedNext)
+    }
 
     val stageBg = if (isGallery) Color(0xFF0E1013) else Color(readerTheme.bgHex)
     val chapterTitle = nodeDetail?.node?.let { InkFormatters.displayNodeTitle(it) }
@@ -549,8 +985,8 @@ fun InkReaderScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 IgngErrorTile(
-                    message = workError!!,
-                    onRetry = { forceReloadNonce++ },
+                    message = workError,
+                    onRetry = { holder.forceReloadNonce++ },
                 )
             }
 
@@ -568,8 +1004,8 @@ fun InkReaderScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 IgngErrorTile(
-                    message = nodeError!!,
-                    onRetry = { forceReloadNonce++ },
+                    message = nodeError,
+                    onRetry = { holder.forceReloadNonce++ },
                 )
             }
 
@@ -599,62 +1035,118 @@ fun InkReaderScreen(
                     ComicStage(
                         container = container,
                         workId = workId,
+                        work = work,
                         nodeDetail = currentDetail,
+                        scrollEpisodes = holder.scrollComicEpisodes,
+                        loadingNextEpisode = loadingNextScrollChapter,
                         episodeIndex = currentIndex,
                         totalEpisodes = readableNodes.size,
+                        initialStartFromEnd = holder.startFromEnd && holder.startFromEndNodeId == currentDetail.node.id,
+                        pendingRestore = holder.pendingRestore,
+                        savedAnchor = holder.getAnchor(
+                            if (prefs.comicReadMode == InkComicReadMode.SCROLL) {
+                                holder.scrollComicEpisodes.firstOrNull()?.node?.id ?: currentDetail.node.id
+                            } else {
+                                currentDetail.node.id
+                            },
+                        ),
                         chromeVisible = chromeVisible,
                         safeInsets = safeInsets,
                         prefs = prefs,
                         pageTurnEvents = pageTurnFlow,
                         onToggleChrome = { chromeVisible = !chromeVisible },
                         onCloseChrome = { chromeVisible = false },
-                        onPrevEpisode = {
+                        onPrevEpisode = { fromEnd ->
                             val prevId = currentDetail.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
-                            if (prevId != null) navigateToNode(prevId) else showReaderBanner("已是第一话", ReaderBannerTone.BOUNDARY)
+                            if (prevId != null) navigateToNode(prevId, fromEnd = fromEnd) else showReaderBanner("已是第一话", ReaderBannerTone.BOUNDARY)
                         },
                         onNextEpisode = {
                             val nextId = currentDetail.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
-                            if (nextId != null) navigateToNode(nextId) else showReaderBanner("已读到最新一话", ReaderBannerTone.BOUNDARY)
+                            if (nextId != null) navigateToNode(nextId, fromEnd = false) else showReaderBanner("已读到最新一话", ReaderBannerTone.BOUNDARY)
                         },
-                        onOpenEpisodeComments = {
+                        onAppendNextScrollEpisode = { appendNextScrollNode() },
+                        onActiveScrollEpisodeChanged = { ep ->
+                            holder.hasUserNavigatedManually = true
+                            if (holder.activeNodeId != ep.node.id) {
+                                tracker.flushAsync(
+                                    authenticated = latestAuthed,
+                                    userId = latestScopedUserId,
+                                    active = true,
+                                    readingMode = currentModeString(),
+                                    localMeta = holder.buildLocalMeta(),
+                                    allowServerWrite = holder.initialCloudSyncReady,
+                                )
+                                holder.nodeDetail = ep
+                                holder.activeNodeId = ep.node.id
+                                savedNodeId = ep.node.id
+                            }
+                        },
+                        onConsumeRestore = { epId, token -> holder.consumeRestoreIfMatches(epId, token) },
+                        onSaveMemoryAnchor = { epId, anchor -> holder.rememberAnchor(epId, anchor) },
+                        onOpenWorkDetail = {
+                            chromeVisible = false
+                            onOpenWorkDetail(workId)
+                        },
+                        onOpenEpisodeComments = { epId, epTitle ->
                             discussionTarget = DiscussionTarget(
                                 targetType = "CHAPTER",
                                 title = "本话讨论",
-                                subtitle = chapterTitle,
-                                nodeId = currentDetail.node.id,
+                                subtitle = epTitle,
+                                nodeId = epId,
                             )
                         },
-                        onOpenImageComments = { page ->
+                        onOpenImageComments = { page, epTitle ->
                             discussionTarget = DiscussionTarget(
                                 targetType = "IMAGE",
                                 title = "图片评论",
-                                subtitle = page.name.ifBlank { chapterTitle },
+                                subtitle = page.name.ifBlank { epTitle },
                                 nodeId = page.id,
                             )
                         },
-                        onLongPressPage = { page, url ->
+                        onLongPressPage = { page, url, ep ->
                             haptic(IgngHapticKind.Confirm)
-                            longPressedComicPage = page to url
+                            longPressedComicPage = LongPressedComicTarget(page = page, url = url, episode = ep)
                         },
-                        onVisibleProgress = { pageId, offset, unitIds ->
-                            tracker.updatePosition(currentDetail.node.id, pageId, offset)
+                        onVisibleProgress = { epId, epKind, pageId, offset, unitIds ->
+                            val normalized = ReadingHeartbeatProtocol.normalizeComicPosition(
+                                episodeNodeId = epId,
+                                pageId = pageId,
+                                episodeKind = epKind,
+                                offset = offset,
+                            )
+                            tracker.updatePosition(normalized)
                             unitIds.forEach { tracker.recordVisibleUnit(it) }
+                            savedNodeId = epId
+                            savedBlockId = null
+                            savedOffset = normalized.offset
+                            savedComicPageId = pageId
+                            holder.bumpPositionRevision()
                         },
                     )
                 } else {
-                    val hasPrevChapter = currentDetail.previous != null || readableNodes.getOrNull(currentIndex - 1) != null
-                    val hasNextChapter = currentDetail.next != null || readableNodes.getOrNull(currentIndex + 1) != null
                     NovelStage(
                         workId = workId,
                         work = work,
                         nodeDetail = currentDetail,
                         prevNodeDetail = prevNodeDetail,
                         nextNodeDetail = nextNodeDetail,
-                        chapterIndex = currentIndex,
-                        totalChapters = readableNodes.size,
+                        canPeekPrev = canPeekPrev,
+                        canPeekNext = canPeekNext,
                         hasPrevChapter = hasPrevChapter,
                         hasNextChapter = hasNextChapter,
-                        initialStartFromEnd = startFromEnd && startFromEndNodeId == currentDetail.node.id,
+                        scrollChapters = holder.scrollNovelChapters,
+                        loadingNextScrollChapter = loadingNextScrollChapter,
+                        chapterIndex = currentIndex,
+                        totalChapters = readableNodes.size,
+                        initialStartFromEnd = holder.startFromEnd && holder.startFromEndNodeId == currentDetail.node.id,
+                        pendingRestore = holder.pendingRestore,
+                        savedAnchor = holder.getAnchor(
+                            if (prefs.novelFlipMode == InkNovelFlipMode.SCROLL) {
+                                holder.scrollNovelChapters.firstOrNull()?.node?.id ?: currentDetail.node.id
+                            } else {
+                                currentDetail.node.id
+                            },
+                        ),
                         chromeVisible = chromeVisible,
                         safeInsets = safeInsets,
                         frozenImageRegistry = frozenImageRegistry,
@@ -673,22 +1165,45 @@ fun InkReaderScreen(
                             val nextId = currentDetail.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
                             if (nextId != null) navigateToNode(nextId, fromEnd = false) else showReaderBanner("已读到最新一章", ReaderBannerTone.BOUNDARY)
                         },
-                        onOpenChapterComments = {
+                        onAppendNextScrollChapter = { appendNextScrollNode() },
+                        onActiveScrollChapterChanged = { ch ->
+                            holder.hasUserNavigatedManually = true
+                            if (holder.activeNodeId != ch.node.id) {
+                                tracker.flushAsync(
+                                    authenticated = latestAuthed,
+                                    userId = latestScopedUserId,
+                                    active = true,
+                                    readingMode = currentModeString(),
+                                    localMeta = holder.buildLocalMeta(),
+                                    allowServerWrite = holder.initialCloudSyncReady,
+                                )
+                                holder.nodeDetail = ch
+                                holder.activeNodeId = ch.node.id
+                                savedNodeId = ch.node.id
+                            }
+                        },
+                        onConsumeRestore = { epId, token -> holder.consumeRestoreIfMatches(epId, token) },
+                        onSaveMemoryAnchor = { epId, anchor -> holder.rememberAnchor(epId, anchor) },
+                        onOpenWorkDetail = {
+                            chromeVisible = false
+                            onOpenWorkDetail(workId)
+                        },
+                        onOpenChapterComments = { chId, chTitle ->
                             discussionTarget = DiscussionTarget(
                                 targetType = "CHAPTER",
                                 title = "本章讨论",
-                                subtitle = chapterTitle,
-                                nodeId = currentDetail.node.id,
+                                subtitle = chTitle,
+                                nodeId = chId,
                             )
                         },
-                        onOpenBlockComments = { block, selectedQuote, isCrossParagraph ->
+                        onOpenBlockComments = { chId, chTitle, block, selectedQuote, isCrossParagraph ->
                             val quote = selectedQuote?.takeIf { it.isNotBlank() } ?: block.plainText().take(90)
                             discussionTarget = DiscussionTarget(
                                 targetType = "BLOCK",
                                 title = "本章说",
-                                subtitle = if (isCrossParagraph) "$chapterTitle · 锚定起选段落" else chapterTitle,
+                                subtitle = if (isCrossParagraph) "$chTitle · 锚定起选段落" else chTitle,
                                 quoteExcerpt = quote,
-                                nodeId = currentDetail.node.id,
+                                nodeId = chId,
                                 blockId = block.id,
                             )
                         },
@@ -697,8 +1212,8 @@ fun InkReaderScreen(
                             supplementalFocus = match
                             showSupplementalSheet = true
                         },
-                        onReportBlock = { block ->
-                            val targetId = "${currentDetail.node.id}:${block.id}"
+                        onReportBlock = { chId, block ->
+                            val targetId = "$chId:${block.id}"
                             if (!authed) onRequireLogin() else reportTarget = "BLOCK" to targetId
                         },
                         onOpenImageLightbox = { url, caption ->
@@ -708,9 +1223,26 @@ fun InkReaderScreen(
                                 titles = listOf(caption ?: chapterTitle),
                             )
                         },
-                        onVisibleProgress = { blockId, offset, unitIds ->
-                            tracker.updatePosition(currentDetail.node.id, blockId, offset)
+                        onVisibleProgress = { chId, validBlockId, intraOffset, unitIds ->
+                            val chDetail = if (currentDetail.node.id == chId) {
+                                currentDetail
+                            } else {
+                                holder.scrollNovelChapters.firstOrNull { it.node.id == chId } ?: currentDetail
+                            }
+                            val validBlockIds = chDetail.units.mapNotNull { it.blockId }.toSet()
+                            val normalized = ReadingHeartbeatProtocol.normalizeNovelPosition(
+                                chapterNodeId = chId,
+                                blockId = validBlockId,
+                                validUnitBlockIds = validBlockIds,
+                                intraBlockOffset = intraOffset,
+                            )
+                            tracker.updatePosition(normalized)
                             unitIds.forEach { tracker.recordVisibleUnit(it) }
+                            savedNodeId = chId
+                            savedBlockId = normalized.blockId
+                            savedOffset = normalized.offset
+                            savedComicPageId = null
+                            holder.bumpPositionRevision()
                         },
                         onShowMessage = { msg -> showReaderBanner(msg, ReaderBannerTone.NEUTRAL) },
                     )
@@ -726,6 +1258,8 @@ fun InkReaderScreen(
             chapterTitle = chapterTitle,
             isFavorited = isFavorited,
             isNight = readerTheme.isDark || isGallery,
+            isGallery = isGallery,
+            chapterCommentCount = nodeDetail?.commentCounts?.chapter ?: 0,
             onBack = onBack,
             onToggleFavorite = {
                 if (!authed) {
@@ -734,18 +1268,28 @@ fun InkReaderScreen(
                 }
                 val target = !isFavorited
                 scope.launch {
-                    favoriteOverride = target
+                    holder.favoriteOverride = target
                     when (val res = container.libraryRepository.setFavorite(workId, target)) {
                         is ApiResult.Success -> {
-                            favoriteOverride = res.data.favorite
+                            holder.favoriteOverride = res.data.favorite
                             showReaderBanner(if (res.data.favorite) "已加入书架" else "已移出书架", ReaderBannerTone.NEUTRAL)
                         }
                         is ApiResult.Failure -> {
-                            favoriteOverride = null
+                            holder.favoriteOverride = null
                             showReaderBanner(res.error.message, ReaderBannerTone.ERROR)
                         }
                     }
                 }
+            },
+            onOpenChapterComments = {
+                val curId = nodeDetail?.node?.id ?: activeNodeId ?: return@ReaderTopChrome
+                chromeVisible = false
+                discussionTarget = DiscussionTarget(
+                    targetType = "CHAPTER",
+                    title = if (isGallery) "本话讨论" else "本章讨论",
+                    subtitle = chapterTitle,
+                    nodeId = curId,
+                )
             },
             onOpenWorkDetail = {
                 chromeVisible = false
@@ -757,7 +1301,7 @@ fun InkReaderScreen(
             },
             onRefreshChapter = {
                 chromeVisible = false
-                forceReloadNonce++
+                holder.forceReloadNonce++
             },
             onReportChapter = {
                 chromeVisible = false
@@ -778,10 +1322,10 @@ fun InkReaderScreen(
             isNight = readerTheme.isDark || isGallery,
             readableNodes = readableNodes,
             currentIndex = currentIndex,
-            canUndoJump = undoJumpNodeId != null,
+            canUndoJump = holder.undoJumpNodeId != null,
             onUndoJump = {
-                val target = undoJumpNodeId ?: return@ReaderBottomChrome
-                undoJumpNodeId = null
+                val target = holder.undoJumpNodeId ?: return@ReaderBottomChrome
+                holder.undoJumpNodeId = null
                 navigateToNode(target, recordUndo = false)
             },
             onPrevChapter = {
@@ -851,7 +1395,7 @@ fun InkReaderScreen(
     // 1. TOC Drawer
     if (showTocSheet && work != null) {
         InkTocSheet(
-            work = work!!,
+            work = work,
             currentNodeId = activeNodeId,
             onSelectChapter = { node ->
                 showTocSheet = false
@@ -910,12 +1454,13 @@ fun InkReaderScreen(
         )
     }
 
-    // 4. Comic Image Long-Press Quick Menu (Lightbox / Image Comments / Report)
-    longPressedComicPage?.let { (page, url) ->
+    // 4. Comic Image Long-Press Quick Menu
+    longPressedComicPage?.let { target ->
+        val epTitle = InkFormatters.displayNodeTitle(target.episode.node)
         IgngDetailSheet(
             onDismiss = { longPressedComicPage = null },
-            title = page.name.ifBlank { "漫画画页" },
-            subtitle = chapterTitle,
+            title = target.page.name.ifBlank { "漫画画页" },
+            subtitle = epTitle,
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 IgngButton(
@@ -924,15 +1469,15 @@ fun InkReaderScreen(
                     style = IgngButtonStyle.Primary,
                     onClick = {
                         longPressedComicPage = null
-                        val allUrls = nodeDetail?.pages.orEmpty().mapNotNull { p ->
+                        val allUrls = target.episode.pages.mapNotNull { p ->
                             p.url?.let { container.endpoints.resolveMediaUrl(it) }
                                 ?: container.endpoints.workMediaUrl(workId, p.mediaId)
                         }
-                        val idx = allUrls.indexOf(url).coerceAtLeast(0)
+                        val idx = allUrls.indexOf(target.url).coerceAtLeast(0)
                         lightboxPayload = LightboxPayload(
-                            urls = allUrls.ifEmpty { listOf(url) },
+                            urls = allUrls.ifEmpty { listOf(target.url) },
                             initialIndex = idx,
-                            titles = nodeDetail?.pages.orEmpty().map { it.name.ifBlank { chapterTitle } },
+                            titles = target.episode.pages.map { it.name.ifBlank { epTitle } },
                         )
                     },
                     modifier = Modifier.fillMaxWidth(),
@@ -946,8 +1491,8 @@ fun InkReaderScreen(
                         discussionTarget = DiscussionTarget(
                             targetType = "IMAGE",
                             title = "图片评论",
-                            subtitle = page.name.ifBlank { chapterTitle },
-                            nodeId = page.id,
+                            subtitle = target.page.name.ifBlank { epTitle },
+                            nodeId = target.page.id,
                         )
                     },
                     modifier = Modifier.fillMaxWidth(),
@@ -958,7 +1503,7 @@ fun InkReaderScreen(
                     style = IgngButtonStyle.Ghost,
                     onClick = {
                         longPressedComicPage = null
-                        if (!authed) onRequireLogin() else reportTarget = "IMAGE" to page.id
+                        if (!authed) onRequireLogin() else reportTarget = "IMAGE" to target.page.id
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -966,7 +1511,7 @@ fun InkReaderScreen(
         }
     }
 
-    // 6. Unified Discussion Sheet (CHAPTER / BLOCK / IMAGE / CHARACTER / VOLUME)
+    // 6. Unified Discussion Sheet
     discussionTarget?.let { target ->
         InkDiscussionSheet(
             container = container,
@@ -984,35 +1529,51 @@ fun InkReaderScreen(
             onRequireLogin = onRequireLogin,
             onDismiss = { discussionTarget = null },
             onCommentPosted = {
-                val cur = nodeDetail
-                if (cur != null && (target.nodeId == null || target.nodeId == cur.node.id || target.targetType == "IMAGE")) {
+                val targetNodeForUpdate = when {
+                    target.targetType == "IMAGE" -> holder.scrollComicEpisodes.firstOrNull { ep ->
+                        ep.pages.any { it.id == target.nodeId }
+                    } ?: holder.nodeDetail
+                    !target.nodeId.isNullOrBlank() -> holder.scrollNovelChapters.firstOrNull { it.node.id == target.nodeId }
+                        ?: holder.scrollComicEpisodes.firstOrNull { it.node.id == target.nodeId }
+                        ?: holder.nodeDetail?.takeIf { it.node.id == target.nodeId }
+                    else -> holder.nodeDetail
+                }
+                if (targetNodeForUpdate != null) {
                     val updatedCounts = when (target.targetType) {
                         "BLOCK" -> {
                             val bid = target.blockId
                             if (!bid.isNullOrBlank()) {
-                                val nextMap = cur.commentCounts.blocks.toMutableMap()
+                                val nextMap = targetNodeForUpdate.commentCounts.blocks.toMutableMap()
                                 nextMap[bid] = (nextMap[bid] ?: 0) + 1
-                                cur.commentCounts.copy(blocks = nextMap)
+                                targetNodeForUpdate.commentCounts.copy(blocks = nextMap)
                             } else {
-                                cur.commentCounts
+                                targetNodeForUpdate.commentCounts
                             }
                         }
-                        "CHAPTER" -> cur.commentCounts.copy(chapter = cur.commentCounts.chapter + 1)
+                        "CHAPTER" -> targetNodeForUpdate.commentCounts.copy(chapter = targetNodeForUpdate.commentCounts.chapter + 1)
                         "IMAGE" -> {
                             val pid = target.nodeId
                             if (!pid.isNullOrBlank()) {
-                                val nextMap = cur.commentCounts.images.toMutableMap()
+                                val nextMap = targetNodeForUpdate.commentCounts.images.toMutableMap()
                                 nextMap[pid] = (nextMap[pid] ?: 0) + 1
-                                cur.commentCounts.copy(images = nextMap)
+                                targetNodeForUpdate.commentCounts.copy(images = nextMap)
                             } else {
-                                cur.commentCounts
+                                targetNodeForUpdate.commentCounts
                             }
                         }
-                        else -> cur.commentCounts
+                        else -> targetNodeForUpdate.commentCounts
                     }
-                    val updated = cur.copy(commentCounts = updatedCounts)
-                    nodeDetail = updated
-                    container.workRepository.updateCachedNode(workId, cur.node.id, updated)
+                    val updated = targetNodeForUpdate.copy(commentCounts = updatedCounts)
+                    if (holder.nodeDetail?.node?.id == updated.node.id) {
+                        holder.nodeDetail = updated
+                    }
+                    holder.scrollNovelChapters = holder.scrollNovelChapters.map {
+                        if (it.node.id == updated.node.id) updated else it
+                    }
+                    holder.scrollComicEpisodes = holder.scrollComicEpisodes.map {
+                        if (it.node.id == updated.node.id) updated else it
+                    }
+                    container.workRepository.updateCachedNode(workId, updated.node.id, updated)
                 }
             },
         )

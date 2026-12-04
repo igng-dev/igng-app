@@ -20,7 +20,7 @@ sealed interface InkRoute {
 
     // Work Detail, Reader, Essays & Backstage
     @Serializable data class WorkDetail(val workId: Int) : InkRoute
-    @Serializable data class Reader(val workId: Int, val nodeId: String? = null) : InkRoute
+    @Serializable data class Reader(val workId: Int, val nodeId: String? = null, val explicitNode: Boolean = false) : InkRoute
     @Serializable data class Essays(val workId: Int) : InkRoute
     @Serializable data class EssayDetail(val workId: Int, val essayId: Int) : InkRoute
     @Serializable data class Backstage(val workId: Int) : InkRoute
@@ -65,7 +65,14 @@ object AppRoutes {
                 "works" -> {
                     val workId = segments.getOrNull(1)?.toIntOrNull() ?: return null
                     when (segments.getOrNull(2)?.lowercase()) {
-                        "read" -> InkRoute.Reader(workId = workId, nodeId = segments.getOrNull(3))
+                        "read" -> {
+                            val targetNodeId = segments.getOrNull(3)
+                            InkRoute.Reader(
+                                workId = workId,
+                                nodeId = targetNodeId,
+                                explicitNode = !targetNodeId.isNullOrBlank(),
+                            )
+                        }
                         "essays" -> {
                             val essayId = segments.getOrNull(3)?.toIntOrNull()
                             if (essayId != null) InkRoute.EssayDetail(workId, essayId) else InkRoute.Essays(workId)

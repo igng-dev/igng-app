@@ -117,4 +117,24 @@ class InkDesignContractTest {
             insetsFile.contains("statusBarsIgnoringVisibility") && insetsFile.contains("navigationBarsIgnoringVisibility"),
         )
     }
+
+    @Test
+    fun readerUsesSeamlessChapterTransitionsAndViewModelStateRetention() {
+        val root = repoRoot()
+        val novelStage = File(root, "features/ink/reader/src/main/java/net/igng/ink/feature/reader/NovelStage.kt").readText()
+        assertFalse(
+            "NovelStage must not render intrusive end-of-chapter next-chapter button cards",
+            novelStage.contains("ChapterEndFooter") || novelStage.contains("\"下一章\""),
+        )
+        val comicStage = File(root, "features/ink/reader/src/main/java/net/igng/ink/feature/reader/ComicStage.kt").readText()
+        assertFalse(
+            "ComicStage single-page pager must not append a trailing +1 navigation button slide",
+            comicStage.contains("pages.size + 1") || comicStage.contains("\"下一话\""),
+        )
+        val readerScreen = File(root, "features/ink/reader/src/main/java/net/igng/ink/feature/reader/InkReaderScreen.kt").readText()
+        assertTrue(
+            "InkReaderScreen must retain reading session state in a ViewModel-backed holder across child navigation",
+            readerScreen.contains("rememberScreenHolder("),
+        )
+    }
 }

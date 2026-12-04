@@ -1,5 +1,6 @@
 package net.igng.ink.core.data
 
+import java.time.Instant
 import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.IgngSwrCache
 import net.igng.core.data.toConditionalFetchResult
@@ -40,6 +41,7 @@ import net.igng.ink.core.model.InkRatingSubmitResponseDto
 import net.igng.ink.core.model.InkReadingHeartbeatRequest
 import net.igng.ink.core.model.InkReadingHeartbeatResponseDto
 import net.igng.ink.core.model.InkReadingOpenDto
+import net.igng.ink.core.model.InkReadingPositionDto
 import net.igng.ink.core.model.InkRecommendResponseDto
 import net.igng.ink.core.model.InkShelfWorkRefDto
 import net.igng.ink.core.model.InkSubmitRatingRequest
@@ -364,8 +366,8 @@ class InkLibraryRepository(
 
     /**
      * Immediately reflects the latest reading position inside the cached bookshelf snapshot
-     * (and persists to disk) so leaving the reader updates "继续阅读" and chapter progress on Frame 0
-     * with zero loading bar.
+     * AND work detail snapshot (and persists both to disk) so leaving the reader or opening
+     * WorkDetail updates "继续阅读" and chapter progress on Frame 0 with zero loading bar.
      */
     fun optimisticUpdateReadingProgress(
         workId: Int,
@@ -378,7 +380,13 @@ class InkLibraryRepository(
         nodeIndex: Int?,
         nodeTotal: Int?,
         secondsDelta: Int,
+        positionNodeId: String = nodeId,
+        blockId: String? = null,
+        offset: Double = 0.0,
+        markWorkDetailStale: Boolean = true,
     ) {
+        val canonicalPosNodeId = positionNodeId.ifBlank { nodeId }
+        val nowIso = Instant.now().toString()
         swrCache.patchAndPersist<InkLibraryDto>(
             key = InkCacheKeys.LIBRARY,
             scope = IgngCacheScope.USER_ONLY,
@@ -414,27 +422,43 @@ class InkLibraryRepository(
 
             val updatedProgress = InkLibraryProgressDto(
                 work = baseWorkRef,
-                nodeId = nodeId,
-                readNodeId = nodeId,
+                nodeId = canonicalPosNodeId,
+                readNodeId = canonicalPosNodeId,
                 nodeTitle = nodeTitle ?: existingProgress?.nodeTitle,
                 nodeIndex = nodeIndex ?: existingProgress?.nodeIndex,
                 nodeTotal = nodeTotal ?: existingProgress?.nodeTotal,
                 seconds = (existingProgress?.seconds ?: 0) + secondsDelta.coerceAtLeast(0),
                 completedNodeCount = existingProgress?.completedNodeCount ?: 0,
                 isFinished = existingProgress?.isFinished ?: false,
-                lastReadAt = existingProgress?.lastReadAt,
-                updatedAt = existingProgress?.updatedAt,
+                lastReadAt = nowIso,
+                updatedAt = nowIso,
             )
 
             val nextProgress = listOf(updatedProgress) + lib.progress.filterNot { it.work.id == workId }
             val nextFavorites = lib.favorites.map { fav ->
                 if (fav.id == workId) {
-                    fav.copy(readNodeId = nodeId, hasProgress = true, hasUpdate = false)
+                    fav.copy(readNodeId = canonicalPosNodeId, hasProgress = true, hasUpdate = false)
                 } else {
                     fav
                 }
             }
             lib.copy(progress = nextProgress, favorites = nextFavorites)
+        }
+        swrCache.patchAndPersist<InkWorkDetailDto>(
+            key = InkCacheKeys.workDetail(workId),
+            scope = IgngCacheScope.SESSION_AWARE,
+            diskCodec = InkDiskCodecs.workDetail(workId),
+        ) { detail ->
+            detail.copy(
+                position = InkReadingPositionDto(
+                    nodeId = canonicalPosNodeId,
+                    blockId = blockId,
+                    offset = offset.coerceIn(0.0, 1.0),
+                ),
+            )
+        }
+        if (markWorkDetailStale) {
+            swrCache.markKeyStale(InkCacheKeys.workDetail(workId))
         }
         swrCache.markStale(InkCacheTags.STATS)
     }
@@ -456,6 +480,21 @@ class InkWorkRepository(
         return swrCache.peek<InkNodeDetailDto>(
             key = InkCacheKeys.nodeDetail(workId, nodeId),
             scope = IgngCacheScope.SESSION_AWARE,
+        )?.data
+    }
+
+    /**
+     * Returns cached chapter payload from memory, falling back to bounded content disk cache
+     * so adjacent chapter previews and offline cross-chapter page turns work seamlessly.
+     */
+    suspend fun hydrateNode(workId: Int, nodeId: String): InkNodeDetailDto? {
+        if (nodeId.isBlank()) return null
+        peekNode(workId, nodeId)?.let { return it }
+        return swrCache.hydrateFromDisk(
+            key = InkCacheKeys.nodeDetail(workId, nodeId),
+            scope = IgngCacheScope.SESSION_AWARE,
+            tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
+            diskCodec = InkDiskCodecs.chapterNode(workId, nodeId),
         )?.data
     }
 

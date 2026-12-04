@@ -107,6 +107,7 @@ data class InkLocalReadRecord(
     val coverUrl: String? = null,
     val authorName: String? = null,
     val nodeId: String? = null,
+    val episodeNodeId: String? = null,
     val nodeTitle: String? = null,
     val nodeIndex: Int? = null,
     val nodeTotal: Int? = null,
@@ -114,7 +115,11 @@ data class InkLocalReadRecord(
     val offset: Double = 0.0,
     val seconds: Int = 0,
     val updatedAtMs: Long = System.currentTimeMillis(),
-)
+    val pendingSync: Boolean = false,
+) {
+    val effectiveEpisodeNodeId: String?
+        get() = episodeNodeId?.takeIf { it.isNotBlank() } ?: nodeId?.takeIf { it.isNotBlank() }
+}
 
 object InkFormatters {
     private val localZone = ZoneId.systemDefault()
