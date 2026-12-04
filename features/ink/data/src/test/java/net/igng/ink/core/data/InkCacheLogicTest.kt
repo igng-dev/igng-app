@@ -1,0 +1,251 @@
+package net.igng.ink.core.data
+
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.test.runTest
+import net.igng.core.data.IgngCacheScope
+import net.igng.core.data.IgngLocalJsonCache
+import net.igng.core.data.IgngSwrCache
+import net.igng.core.network.ApiResult
+import net.igng.core.network.IgngClientConfig
+import net.igng.core.network.IgngHttpClient
+import net.igng.ink.core.model.InkLibraryDto
+import net.igng.ink.core.model.InkLibraryFavoriteDto
+import net.igng.ink.core.model.InkSiteEndpoints
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class InkCacheLogicTest {
+
+    private fun testHttpClient(handler: Interceptor): IgngHttpClient = IgngHttpClient(
+        config = IgngClientConfig(
+            clientId = InkSiteEndpoints.CLIENT_ID,
+            clientVersion = "3.15.2",
+            userAgent = "IGNGInk-Android/3.15.2",
+            endpoints = InkSiteEndpoints(),
+        ),
+        deviceIdProvider = { "dev_ink_cache_test" },
+        tokenProvider = { "test_token" },
+        extraInterceptor = handler,
+    )
+
+    @Test
+    fun cachePoliciesAndDiskBucketsMatchDesign() {
+        assertEquals(300_000L, InkCachePolicies.Shelf.freshTtlMs)
+        assertEquals(900_000L, InkCachePolicies.Bootstrap.freshTtlMs)
+        assertEquals(900_000L, InkCachePolicies.Explore.freshTtlMs)
+        assertEquals(1_800_000L, InkCachePolicies.Recommend.freshTtlMs)
+        assertEquals(21_600_000L, InkCachePolicies.Tags.freshTtlMs)
+        assertEquals(86_400_000L, InkCachePolicies.Node.freshTtlMs)
+
+        // Core user-only buckets opt in to persistent filesDir storage
+        assertTrue(InkDiskCodecs.LIBRARY.allowUserOnlyDisk)
+        assertFalse(InkDiskCodecs.LIBRARY.useContentDisk)
+        assertTrue(InkDiskCodecs.LIBRARY_STATS_30.allowUserOnlyDisk)
+        assertTrue(InkDiskCodecs.FOLLOWING_AUTHORS.allowUserOnlyDisk)
+        assertTrue(InkDiskCodecs.MODERATION.allowUserOnlyDisk)
+
+        // Heavy content buckets route into bounded cacheDir LRU
+        assertTrue(InkDiskCodecs.workDetail(101).useContentDisk)
+        assertTrue(InkDiskCodecs.chapterNode(101, "ch_1").useContentDisk)
+        assertTrue(InkDiskCodecs.authorPage(12).useContentDisk)
+        assertTrue(InkDiskCodecs.essays(101).useContentDisk)
+        assertTrue(InkDiskCodecs.essayDetail(101, 5).useContentDisk)
+        assertTrue(InkDiskCodecs.materialRepoTree(101).useContentDisk)
+        assertTrue(InkDiskCodecs.materialRepoFile(101, "docs/world/timeline.md").useContentDisk)
+    }
+
+    @Test
+    fun libraryOptimisticMutationsUpdateMemoryAndPersistAcrossRestart() = runTest {
+        val coreDir = Files.createTempDirectory("ink-lib-opt-test").toFile()
+        try {
+            val now = AtomicLong(2_000_000L)
+            val disk = IgngLocalJsonCache(coreDir)
+            val swr = IgngSwrCache(diskCache = disk, clockMs = { now.get() }, cacheScope = backgroundScope)
+            swr.updateSessionStamp(IgngSwrCache.buildSessionStamp(42L, 1, "ACTIVE"))
+            val http = testHttpClient { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("{\"ok\":true}".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            val repo = InkLibraryRepository(http, swr)
+
+            val initial = InkLibraryDto(
+                favorites = listOf(
+                    InkLibraryFavoriteDto(
+                        id = 101,
+                        title = "星海残卷",
+                        editionVersion = 5,
+                        hasUpdate = true,
+                        nodeCount = 24,
+                        firstNodeId = "ch_1",
+                    ),
+                    InkLibraryFavoriteDto(
+                        id = 102,
+                        title = "雨季纸船",
+                        type = "GALLERY",
+                        editionVersion = 3,
+                        hasUpdate = false,
+                        nodeCount = 12,
+                        firstNodeId = "ep_1",
+                    ),
+                ),
+            )
+            swr.put(
+                key = InkCacheKeys.LIBRARY,
+                data = initial,
+                scope = IgngCacheScope.USER_ONLY,
+                tags = setOf(InkCacheTags.LIBRARY),
+                diskCodec = InkDiskCodecs.LIBRARY,
+                etag = "\"ink-lib-u42-initial\"",
+            )
+
+            // 1. Optimistic reading progress bubbles work 101 to top and clears update dot
+            repo.optimisticUpdateReadingProgress(
+                workId = 101,
+                workTitle = "星海残卷",
+                workType = "MANUSCRIPT",
+                coverUrl = null,
+                authorName = "星海记书人",
+                nodeId = "ch_6",
+                nodeTitle = "第 6 章 新航道",
+                nodeIndex = 6,
+                nodeTotal = 24,
+                secondsDelta = 45,
+            )
+            val afterRead = swr.peek<InkLibraryDto>(InkCacheKeys.LIBRARY, IgngCacheScope.USER_ONLY)?.data
+            assertNotNull(afterRead)
+            assertEquals("ch_6", afterRead!!.progress.first().nodeId)
+            assertEquals("第 6 章 新航道", afterRead.progress.first().nodeTitle)
+            assertEquals(45, afterRead.progress.first().seconds)
+            assertFalse(afterRead.favorites.first { it.id == 101 }.hasUpdate)
+            assertEquals("ch_6", afterRead.favorites.first { it.id == 101 }.readNodeId)
+
+            // 2. Optimistic remove favorite removes 102 immediately
+            repo.optimisticRemoveFavorite(102)
+            val afterRemove = swr.peek<InkLibraryDto>(InkCacheKeys.LIBRARY, IgngCacheScope.USER_ONLY)?.data!!
+            assertEquals(1, afterRemove.favorites.size)
+            assertEquals(101, afterRemove.favorites.first().id)
+
+            // Wait briefly for background disk write inside backgroundScope
+            kotlinx.coroutines.delay(50L)
+
+            // 3. Cold-start cache instance synchronously hydrates the patched shelf
+            val coldSwr = IgngSwrCache(diskCache = disk, clockMs = { now.get() }, cacheScope = backgroundScope)
+            coldSwr.updateSessionStamp(IgngSwrCache.buildSessionStamp(42L, 2, "ACTIVE"))
+            val hydrated = coldSwr.hydrateFromDiskSync(
+                key = InkCacheKeys.LIBRARY,
+                scope = IgngCacheScope.USER_ONLY,
+                tags = setOf(InkCacheTags.LIBRARY),
+                diskCodec = InkDiskCodecs.LIBRARY,
+            )
+            assertNotNull(hydrated)
+            assertEquals(1, hydrated!!.data.favorites.size)
+            assertEquals("ch_6", hydrated.data.progress.first().nodeId)
+        } finally {
+            coreDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun workRepositoryDeduplicatesPrefetchAndRevalidatesChapterVia304() = runTest {
+        val contentDir = Files.createTempDirectory("ink-node-cache-test").toFile()
+        try {
+            val now = AtomicLong(5_000_000L)
+            val contentDisk = IgngLocalJsonCache(contentDir, maxBytes = 8L * 1024L * 1024L, maxFiles = 64)
+            val swr = IgngSwrCache(contentDiskCache = contentDisk, clockMs = { now.get() }, cacheScope = backgroundScope)
+            swr.updateSessionStamp(IgngSwrCache.buildSessionStamp(42L, 1, "ACTIVE"))
+
+            val singleHits = AtomicInteger(0)
+            val batchHits = AtomicInteger(0)
+            val batchRequestedIds = mutableListOf<String>()
+            val receivedIfNoneMatch = mutableListOf<String?>()
+
+            val http = testHttpClient { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                when {
+                    url.contains("/nodes/ch_1") -> {
+                        singleHits.incrementAndGet()
+                        val inm = req.header("If-None-Match")
+                        receivedIfNoneMatch += inm
+                        if (inm == "\"ink-node-101_ch_1-v1\"") {
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(304)
+                                .message("Not Modified")
+                                .header("ETag", "\"ink-node-101_ch_1-v1\"")
+                                .body("".toResponseBody(null))
+                                .build()
+                        } else {
+                            val body = """{"edition_version":5,"revision_id":10,"node":{"id":"ch_1","name":"第一章","format_version":2,"blocks":[]},"previous":null,"next":"ch_2"}"""
+                            Response.Builder()
+                                .request(req)
+                                .protocol(Protocol.HTTP_1_1)
+                                .code(200)
+                                .message("OK")
+                                .header("ETag", "\"ink-node-101_ch_1-v1\"")
+                                .body(body.toResponseBody("application/json".toMediaType()))
+                                .build()
+                        }
+                    }
+                    url.contains("/nodes?ids=") -> {
+                        batchHits.incrementAndGet()
+                        val ids = req.url.queryParameter("ids").orEmpty()
+                        batchRequestedIds += ids
+                        val body = """{"edition_version":5,"revision_id":10,"total":1,"has_more":false,"nodes":{"ch_2":{"edition_version":5,"revision_id":11,"node":{"id":"ch_2","name":"第二章","format_version":2,"blocks":[]},"previous":"ch_1","next":"ch_3"}}}"""
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(body.toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    else -> error("Unexpected URL in test: $url")
+                }
+            }
+
+            val repo = InkWorkRepository(http, swr)
+
+            // 1. Cold chapter fetch -> 200 with ETag
+            val ch1 = repo.getNode(101, "ch_1")
+            assertTrue(ch1 is ApiResult.Success)
+            assertEquals("第一章", (ch1 as ApiResult.Success).data.node.name)
+            assertEquals(1, singleHits.get())
+
+            // 2. Prefetch [ch_1, ch_2] -> skips ch_1 (already fresh!), only requests ch_2
+            repo.prefetchNodes(101, listOf("ch_1", "ch_2"))
+            assertEquals(1, batchHits.get())
+            assertEquals(listOf("ch_2"), batchRequestedIds)
+
+            // 3. Repeat prefetch [ch_1, ch_2] -> 0 network requests!
+            repo.prefetchNodes(101, listOf("ch_1", "ch_2"))
+            assertEquals(1, batchHits.get())
+
+            // 4. Advance past 24h TTL -> getNode sends If-None-Match and renews via 304
+            now.addAndGet(90_000_000L)
+            val ch1Revalidated = repo.getNode(101, "ch_1")
+            assertTrue(ch1Revalidated is ApiResult.Success)
+            assertEquals("第一章", (ch1Revalidated as ApiResult.Success).data.node.name)
+            assertEquals(2, singleHits.get())
+            assertEquals(listOf<String?>(null, "\"ink-node-101_ch_1-v1\""), receivedIfNoneMatch)
+        } finally {
+            contentDir.deleteRecursively()
+        }
+    }
+}

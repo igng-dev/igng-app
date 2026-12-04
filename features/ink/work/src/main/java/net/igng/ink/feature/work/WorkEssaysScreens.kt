@@ -25,8 +25,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import net.igng.core.data.IgngCacheScope
-import net.igng.core.data.rememberSwrResource
-import net.igng.core.data.toKotlinResult
+import net.igng.core.data.rememberConditionalSwrResource
+import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.designsystem.IgngAmbientCanvas
 import net.igng.core.designsystem.IgngBadge
 import net.igng.core.designsystem.IgngBadgeTone
@@ -45,6 +45,7 @@ import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
 import net.igng.ink.core.data.InkCacheTags
+import net.igng.ink.core.data.InkDiskCodecs
 import net.igng.ink.core.model.InkEssayDetailDto
 import net.igng.ink.core.model.InkEssaysResponseDto
 import net.igng.ink.core.model.InkFormatters
@@ -57,15 +58,16 @@ fun WorkEssaysListScreen(
     onOpenEssay: (essayId: Int) -> Unit,
 ) {
     val colors = IgngTheme.colors
-    val (state, handle) = rememberSwrResource<InkEssaysResponseDto>(
+    val (state, handle) = rememberConditionalSwrResource<InkEssaysResponseDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.essays(workId),
         scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.Detail,
-        tags = setOf(InkCacheTags.WORKS),
+        policy = InkCachePolicies.Essays,
+        tags = setOf(InkCacheTags.ESSAYS, InkCacheTags.work(workId)),
+        diskCodec = InkDiskCodecs.essays(workId),
         slotKey = "ink_work_essays_$workId",
-    ) {
-        container.workRepository.listEssays(workId).toKotlinResult()
+    ) { etag ->
+        container.workRepository.listEssaysConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
     }
 
     val essays = state.data?.essays.orEmpty()
@@ -84,7 +86,7 @@ fun WorkEssaysListScreen(
 
             IgngPullToRefreshBox(
                 isRefreshing = state.isUserRefreshing,
-                isRevalidating = state.isRevalidating,
+                isRevalidating = false,
                 onRefresh = { handle.refresh() },
                 modifier = Modifier.weight(1f),
             ) {
@@ -163,15 +165,16 @@ fun WorkEssayDetailScreen(
     onOpenLink: (String) -> Unit,
 ) {
     val colors = IgngTheme.colors
-    val (state, handle) = rememberSwrResource<InkEssayDetailDto>(
+    val (state, handle) = rememberConditionalSwrResource<InkEssayDetailDto>(
         cache = container.swrCache,
-        cacheKey = "ink:essay:$workId:$essayId",
+        cacheKey = InkCacheKeys.essayDetail(workId, essayId),
         scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.Detail,
-        tags = setOf(InkCacheTags.WORKS),
+        policy = InkCachePolicies.EssayDetail,
+        tags = setOf(InkCacheTags.ESSAYS, InkCacheTags.work(workId)),
+        diskCodec = InkDiskCodecs.essayDetail(workId, essayId),
         slotKey = "ink_essay_detail_${workId}_$essayId",
-    ) {
-        container.workRepository.getEssay(workId, essayId).toKotlinResult()
+    ) { etag ->
+        container.workRepository.getEssayConditional(workId, essayId, ifNoneMatch = etag).toConditionalFetchResult()
     }
 
     val essay = state.data
@@ -200,7 +203,7 @@ fun WorkEssayDetailScreen(
 
             IgngPullToRefreshBox(
                 isRefreshing = state.isUserRefreshing,
-                isRevalidating = state.isRevalidating,
+                isRevalidating = false,
                 onRefresh = { handle.refresh() },
                 modifier = Modifier.weight(1f),
             ) {

@@ -41,7 +41,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,7 +58,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import net.igng.core.data.IgngCacheScope
+import net.igng.core.data.rememberConditionalSwrResource
 import net.igng.core.data.rememberSwrResource
+import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.data.toKotlinResult
 import net.igng.core.designsystem.IgngAmbientCanvas
 import net.igng.core.designsystem.IgngAvatar
@@ -88,10 +89,12 @@ import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
 import net.igng.ink.core.data.InkCacheTags
+import net.igng.ink.core.data.InkDiskCodecs
 import net.igng.ink.core.model.InkCommentItemDto
+import net.igng.ink.core.model.InkCommentsResponseDto
 import net.igng.ink.core.model.InkCreateReportRequest
 import net.igng.ink.core.model.InkDirectoryNodeDto
-import net.igng.ink.core.model.InkEssaySummaryDto
+import net.igng.ink.core.model.InkEssaysResponseDto
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkWorkDetailDto
 
@@ -120,15 +123,16 @@ fun WorkDetailScreen(
     val localHistory by container.settingsRepository.localReadHistory.collectAsState(initial = emptyList())
     val authed = activeAccount != null && !sessionAuthStatus.requiresReauth
 
-    val (workState, workHandle) = rememberSwrResource<InkWorkDetailDto>(
+    val (workState, workHandle) = rememberConditionalSwrResource<InkWorkDetailDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.workDetail(workId),
         scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.Detail,
-        tags = setOf(InkCacheTags.WORKS),
+        policy = InkCachePolicies.WorkDetail,
+        tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
+        diskCodec = InkDiskCodecs.workDetail(workId),
         slotKey = "ink_work_detail_$workId",
-    ) {
-        container.workRepository.getWorkDetail(workId).toKotlinResult()
+    ) { etag ->
+        container.workRepository.getWorkDetailConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
     }
 
     val work = workState.data
@@ -136,33 +140,42 @@ fun WorkDetailScreen(
     var favoriteBusy by remember { mutableStateOf(false) }
     var synopsisExpanded by remember { mutableStateOf(false) }
 
-    // Non-blocking secondary previews: essays (only displayed if non-empty) + non-spoiler review snippets
-    var essays by remember(workId) { mutableStateOf<List<InkEssaySummaryDto>>(emptyList()) }
-    var reviewPreviews by remember(workId) { mutableStateOf<List<InkCommentItemDto>>(emptyList()) }
-    var totalReviewHint by remember(workId) { mutableStateOf(0) }
-
-    LaunchedEffect(workId) {
-        when (val res = container.workRepository.listEssays(workId)) {
-            is ApiResult.Success -> essays = res.data.essays
-            is ApiResult.Failure -> Unit
-        }
-        when (
-            val res = container.workRepository.listComments(
-                workId = workId,
-                targetType = "WORK",
-                includeSpoilers = false,
-            )
-        ) {
-            is ApiResult.Success -> {
-                val clean = res.data.comments.filter { !it.spoiler && !it.redacted && !it.text.isNullOrBlank() }
-                // Author comments first, then top rated/liked previews
-                val sorted = clean.sortedWith(compareByDescending<InkCommentItemDto> { it.isAuthor }.thenByDescending { it.counts.likes })
-                reviewPreviews = sorted.take(3)
-                totalReviewHint = res.data.comments.size
-            }
-            is ApiResult.Failure -> Unit
-        }
+    // Non-blocking SWR-backed secondary previews shared with WorkEssaysListScreen & InkDiscussionSheet
+    val (essaysState, essaysHandle) = rememberConditionalSwrResource<InkEssaysResponseDto>(
+        cache = container.swrCache,
+        cacheKey = InkCacheKeys.essays(workId),
+        scope = IgngCacheScope.SESSION_AWARE,
+        policy = InkCachePolicies.Essays,
+        tags = setOf(InkCacheTags.ESSAYS, InkCacheTags.work(workId)),
+        diskCodec = InkDiskCodecs.essays(workId),
+        slotKey = "ink_work_detail_essays_$workId",
+    ) { etag ->
+        container.workRepository.listEssaysConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
     }
+
+    val (reviewsState, reviewsHandle) = rememberSwrResource<InkCommentsResponseDto>(
+        cache = container.swrCache,
+        cacheKey = InkCacheKeys.comments(workId = workId, targetType = "WORK", includeSpoilers = false),
+        scope = IgngCacheScope.SESSION_AWARE,
+        policy = InkCachePolicies.Comments,
+        tags = setOf(InkCacheTags.COMMENTS, InkCacheTags.work(workId)),
+        slotKey = "ink_work_detail_reviews_$workId",
+    ) {
+        container.workRepository.listComments(
+            workId = workId,
+            targetType = "WORK",
+            includeSpoilers = false,
+        ).toKotlinResult()
+    }
+
+    val essays = essaysState.data?.essays.orEmpty()
+    val reviewPreviews = remember(reviewsState.data?.comments) {
+        reviewsState.data?.comments.orEmpty()
+            .filter { !it.spoiler && !it.redacted && !it.text.isNullOrBlank() }
+            .sortedWith(compareByDescending<InkCommentItemDto> { it.isAuthor }.thenByDescending { it.counts.likes })
+            .take(3)
+    }
+    val totalReviewHint = reviewsState.data?.comments?.size ?: 0
 
     var showTocSheet by remember { mutableStateOf(false) }
     var showReviewsSheet by remember { mutableStateOf(false) }
@@ -258,8 +271,12 @@ fun WorkDetailScreen(
 
                 IgngPullToRefreshBox(
                     isRefreshing = workState.isUserRefreshing,
-                    isRevalidating = workState.isRevalidating,
-                    onRefresh = { workHandle.refresh() },
+                    isRevalidating = false,
+                    onRefresh = {
+                        workHandle.refresh()
+                        essaysHandle.silentRefresh()
+                        reviewsHandle.silentRefresh()
+                    },
                     modifier = Modifier.weight(1f),
                 ) {
                     when {
@@ -510,16 +527,7 @@ fun WorkDetailScreen(
             onDismiss = { showReviewsSheet = false },
             onCommentPosted = {
                 workHandle.silentRefresh()
-                scope.launch {
-                    val res = container.workRepository.listComments(work.id, targetType = "WORK", includeSpoilers = false)
-                    if (res is ApiResult.Success) {
-                        reviewPreviews = res.data.comments
-                            .filter { !it.spoiler && !it.redacted && !it.text.isNullOrBlank() }
-                            .sortedWith(compareByDescending<InkCommentItemDto> { it.isAuthor }.thenByDescending { it.counts.likes })
-                            .take(3)
-                        totalReviewHint = res.data.comments.size
-                    }
-                }
+                reviewsHandle.silentRefresh()
             },
         )
     }

@@ -48,6 +48,8 @@ class DtoDeserializationTest {
         assertFalse(works.works[0].isGallery)
         assertTrue(works.works[1].isGallery)
         assertEquals(24, works.works[0].nodeCount)
+        assertEquals(5, works.works[0].editionVersion)
+        assertEquals(3, works.works[1].editionVersion)
 
         val rec = json.decodeFromString(InkRecommendResponseDto.serializer(), loadFixture("recommend.json"))
         assertEquals(1, rec.entries.size)
@@ -70,7 +72,9 @@ class DtoDeserializationTest {
         val lib = json.decodeFromString(InkLibraryDto.serializer(), loadFixture("library.json"))
         assertEquals(1, lib.favorites.size)
         assertTrue(lib.favorites[0].hasUpdate)
+        assertEquals(5, lib.favorites[0].editionVersion)
         assertEquals(1, lib.progress.size)
+        assertEquals(5, lib.progress[0].work.editionVersion)
         assertEquals(1, lib.followingUpdates.size)
 
         val stats = json.decodeFromString(InkLibraryStatsDto.serializer(), loadFixture("library_stats.json"))

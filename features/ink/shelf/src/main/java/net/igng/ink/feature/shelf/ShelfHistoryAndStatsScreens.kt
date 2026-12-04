@@ -39,8 +39,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import net.igng.core.data.IgngCacheScope
-import net.igng.core.data.rememberSwrResource
-import net.igng.core.data.toKotlinResult
+import net.igng.core.data.rememberConditionalSwrResource
+import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.designsystem.IgngAmbientCanvas
 import net.igng.core.designsystem.IgngBarMetric
 import net.igng.core.designsystem.IgngConfirmDialog
@@ -59,6 +59,7 @@ import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
 import net.igng.ink.core.data.InkCacheTags
+import net.igng.ink.core.data.InkDiskCodecs
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkLibraryDto
 import net.igng.ink.core.model.InkLibraryStatsDto
@@ -77,16 +78,17 @@ fun ReadingHistoryScreen(
     val localHistory by container.settingsRepository.localReadHistory.collectAsState(initial = emptyList())
     val isAuthenticated = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
 
-    val (libState, libHandle) = rememberSwrResource<InkLibraryDto>(
+    val (libState, libHandle) = rememberConditionalSwrResource<InkLibraryDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.LIBRARY,
         scope = IgngCacheScope.USER_ONLY,
-        policy = InkCachePolicies.Realtime,
+        policy = InkCachePolicies.Shelf,
         tags = setOf(InkCacheTags.LIBRARY),
+        diskCodec = InkDiskCodecs.LIBRARY,
         enabled = isAuthenticated,
         slotKey = "ink_history_library",
-    ) {
-        container.libraryRepository.getLibrary().toKotlinResult()
+    ) { etag ->
+        container.libraryRepository.getLibraryConditional(ifNoneMatch = etag).toConditionalFetchResult()
     }
 
     var query by remember { mutableStateOf("") }
@@ -185,7 +187,7 @@ fun ReadingHistoryScreen(
                                 onClick = {
                                     scope.launch {
                                         container.libraryRepository.removeHistoryItem(row.work.id)
-                                        libHandle.refresh()
+                                        libHandle.silentRefresh()
                                     }
                                 },
                             ) {
@@ -256,7 +258,7 @@ fun ReadingHistoryScreen(
                 scope.launch {
                     if (isAuthenticated) {
                         container.libraryRepository.clearAllHistory()
-                        libHandle.refresh()
+                        libHandle.silentRefresh()
                     } else {
                         container.settingsRepository.clearLocalReadHistory()
                     }
@@ -277,16 +279,17 @@ fun ReadingStatsScreen(
     val sessionAuthStatus by container.sessionAuthStatus.collectAsState()
     val isAuthenticated = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
 
-    val (statsState, statsHandle) = rememberSwrResource<InkLibraryStatsDto>(
+    val (statsState, statsHandle) = rememberConditionalSwrResource<InkLibraryStatsDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.libraryStats(30),
         scope = IgngCacheScope.USER_ONLY,
-        policy = InkCachePolicies.Standard,
+        policy = InkCachePolicies.Stats,
         tags = setOf(InkCacheTags.STATS),
+        diskCodec = InkDiskCodecs.LIBRARY_STATS_30,
         enabled = isAuthenticated,
         slotKey = "ink_reading_stats",
-    ) {
-        container.libraryRepository.getReadingStats(30).toKotlinResult()
+    ) { etag ->
+        container.libraryRepository.getReadingStatsConditional(days = 30, ifNoneMatch = etag).toConditionalFetchResult()
     }
 
     IgngAmbientCanvas {

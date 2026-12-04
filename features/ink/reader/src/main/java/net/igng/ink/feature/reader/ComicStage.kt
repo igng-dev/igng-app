@@ -108,6 +108,7 @@ internal fun ComicStage(
     if (prefs.comicReadMode == InkComicReadMode.SCROLL) {
         ComicStripScrollStage(
             container = container,
+            workId = workId,
             nodeDetail = nodeDetail,
             episodeTitle = episodeTitle,
             episodeIndex = episodeIndex,
@@ -129,6 +130,7 @@ internal fun ComicStage(
     } else {
         ComicSinglePageStage(
             container = container,
+            workId = workId,
             nodeDetail = nodeDetail,
             episodeTitle = episodeTitle,
             episodeIndex = episodeIndex,
@@ -155,6 +157,7 @@ internal fun ComicStage(
 @Composable
 private fun ComicStripScrollStage(
     container: InkAppContainer,
+    workId: Int,
     nodeDetail: InkNodeDetailDto,
     episodeTitle: String,
     episodeIndex: Int,
@@ -210,6 +213,11 @@ private fun ComicStripScrollStage(
                             .data(pageUrls[ahead])
                             .build()
                         container.imageLoader.enqueue(req)
+                    }
+                    // When nearing episode end, warm up the first 4 panels of the next episode
+                    val nextNodeId = nodeDetail.next
+                    if (!nextNodeId.isNullOrBlank() && lastIdx >= (pages.lastIndex - 3).coerceAtLeast(0)) {
+                        container.prefetchComicEpisodeImages(workId, nextNodeId)
                     }
                 }
             }
@@ -321,6 +329,7 @@ private fun ComicStripScrollStage(
 @Composable
 private fun ComicSinglePageStage(
     container: InkAppContainer,
+    workId: Int,
     nodeDetail: InkNodeDetailDto,
     episodeTitle: String,
     episodeIndex: Int,
@@ -372,6 +381,10 @@ private fun ComicSinglePageStage(
             onVisibleProgress(page.id, progress.coerceIn(0.0, 1.0), unitIds)
             for (ahead in (idx + 1)..(idx + 3).coerceAtMost(pageUrls.lastIndex)) {
                 container.imageLoader.enqueue(ImageRequest.Builder(context).data(pageUrls[ahead]).build())
+            }
+            val nextNodeId = nodeDetail.next
+            if (!nextNodeId.isNullOrBlank() && idx >= (pages.lastIndex - 2).coerceAtLeast(0)) {
+                container.prefetchComicEpisodeImages(workId, nextNodeId)
             }
         }
     }

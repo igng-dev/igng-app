@@ -28,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,7 +36,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import net.igng.core.data.IgngCacheScope
-import net.igng.core.data.rememberSwrResource
+import net.igng.core.data.rememberConditionalSwrResource
+import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.data.toKotlinResult
 import net.igng.core.designsystem.IgngAmbientCanvas
 import net.igng.core.designsystem.IgngAvatar
@@ -54,9 +56,11 @@ import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
 import net.igng.ink.core.data.InkCacheTags
+import net.igng.ink.core.data.InkDiskCodecs
 import net.igng.ink.core.model.InkAuthorPageDto
 import net.igng.ink.core.model.InkTagsResponseDto
 import net.igng.ink.core.model.InkWorkSummaryDto
+import net.igng.ink.core.model.InkWorksListDto
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -70,55 +74,96 @@ fun InkSearchScreen(
     val scope = rememberCoroutineScope()
     val history by container.settingsRepository.searchHistory.collectAsState(initial = emptyList())
 
-    var queryText by remember { mutableStateOf("") }
-    var submittedQuery by remember { mutableStateOf("") }
-    var typeScope by remember { mutableStateOf(initialType ?: "ALL") }
+    var queryText by rememberSaveable { mutableStateOf("") }
+    var submittedQuery by rememberSaveable { mutableStateOf("") }
+    var typeScope by rememberSaveable(initialType) { mutableStateOf(initialType ?: "ALL") }
     var results by remember { mutableStateOf<List<InkWorkSummaryDto>>(emptyList()) }
     var nextCursor by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    val (tagsState, _) = rememberSwrResource<InkTagsResponseDto>(
+    val (tagsState, _) = rememberConditionalSwrResource<InkTagsResponseDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.TAGS,
         scope = IgngCacheScope.PUBLIC,
-        policy = InkCachePolicies.Static,
+        policy = InkCachePolicies.Tags,
         tags = setOf(InkCacheTags.TAGS),
+        diskCodec = InkDiskCodecs.TAGS,
         slotKey = "ink_search_tags",
-    ) {
-        container.discoverRepository.listTags().toKotlinResult()
+    ) { etag ->
+        container.discoverRepository.listTagsConditional(ifNoneMatch = etag).toConditionalFetchResult()
     }
 
-    fun executeSearch(term: String, scopeType: String, cursor: String? = null) {
+    fun executeSearch(term: String, scopeType: String, cursor: String? = null, forceRefresh: Boolean = false) {
         val clean = term.trim()
         if (clean.isEmpty()) return
-        scope.launch {
-            if (cursor == null) {
-                submittedQuery = clean
+        val effectiveType = if (scopeType == "ALL") null else scopeType
+        val cacheKey = InkCacheKeys.search(effectiveType, clean)
+        if (cursor == null) {
+            submittedQuery = clean
+            val peeked = if (!forceRefresh) container.swrCache.peek<InkWorksListDto>(cacheKey) else null
+            if (peeked != null) {
+                results = peeked.data.works
+                nextCursor = peeked.data.nextCursor
+                error = null
+                loading = false
+            } else {
                 loading = true
                 error = null
-                container.settingsRepository.recordSearchQuery(clean)
-            } else {
-                loadingMore = true
             }
-            when (
-                val res = container.discoverRepository.listWorks(
-                    type = if (scopeType == "ALL") null else scopeType,
-                    q = clean,
-                    sortBy = "updated",
-                    cursor = cursor,
-                )
-            ) {
-                is ApiResult.Success -> {
-                    results = if (cursor == null) res.data.works else results + res.data.works
-                    nextCursor = res.data.nextCursor
-                    error = null
+        } else {
+            loadingMore = true
+        }
+        scope.launch {
+            if (cursor == null) {
+                container.settingsRepository.recordSearchQuery(clean)
+                val fetched = container.swrCache.fetch(
+                    key = cacheKey,
+                    scope = IgngCacheScope.SESSION_AWARE,
+                    policy = InkCachePolicies.Search,
+                    tags = setOf(InkCacheTags.SEARCH),
+                    force = forceRefresh,
+                ) {
+                    container.discoverRepository.listWorks(
+                        type = effectiveType,
+                        q = clean,
+                        sortBy = "updated",
+                    ).toKotlinResult()
                 }
-                is ApiResult.Failure -> error = res.error.message
+                fetched.onSuccess { data ->
+                    results = data.works
+                    nextCursor = data.nextCursor
+                    error = null
+                    container.reconcileWorksSnapshot(data.works)
+                }.onFailure { err ->
+                    if (results.isEmpty()) error = err.message ?: "搜索失败"
+                }
+            } else {
+                when (
+                    val res = container.discoverRepository.listWorks(
+                        type = effectiveType,
+                        q = clean,
+                        sortBy = "updated",
+                        cursor = cursor,
+                    )
+                ) {
+                    is ApiResult.Success -> {
+                        results = results + res.data.works
+                        nextCursor = res.data.nextCursor
+                        error = null
+                    }
+                    is ApiResult.Failure -> error = res.error.message
+                }
             }
             loading = false
             loadingMore = false
+        }
+    }
+
+    LaunchedEffect(submittedQuery, typeScope) {
+        if (submittedQuery.isNotBlank() && results.isEmpty()) {
+            executeSearch(submittedQuery, typeScope)
         }
     }
 
@@ -255,7 +300,7 @@ fun InkSearchScreen(
                     loading -> IgngLoadingBlock()
                     !error.isNullOrBlank() && results.isEmpty() -> {
                         Box(modifier = Modifier.padding(16.dp)) {
-                            IgngErrorTile(title = "搜索失败", message = error!!, onRetry = { executeSearch(submittedQuery, typeScope) })
+                            IgngErrorTile(title = "搜索失败", message = error!!, onRetry = { executeSearch(submittedQuery, typeScope, forceRefresh = true) })
                         }
                     }
                     results.isEmpty() -> {
@@ -308,15 +353,16 @@ fun InkAuthorScreen(
     val scope = rememberCoroutineScope()
     val activeAccount by container.activeAccount.collectAsState()
 
-    val (authorState, authorHandle) = rememberSwrResource<InkAuthorPageDto>(
+    val (authorState, authorHandle) = rememberConditionalSwrResource<InkAuthorPageDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.authorPage(authorId),
         scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.Detail,
+        policy = InkCachePolicies.Author,
         tags = setOf(InkCacheTags.AUTHORS),
+        diskCodec = InkDiskCodecs.authorPage(authorId),
         slotKey = "ink_author_$authorId",
-    ) {
-        container.discoverRepository.getAuthorPage(authorId).toKotlinResult()
+    ) { etag ->
+        container.discoverRepository.getAuthorPageConditional(authorId, ifNoneMatch = etag).toConditionalFetchResult()
     }
 
     var followBusy by remember { mutableStateOf(false) }
@@ -324,6 +370,7 @@ fun InkAuthorScreen(
     var followersDelta by remember(authorId) { mutableStateOf(0) }
 
     LaunchedEffect(authorState.data) {
+        authorState.data?.works?.let { container.reconcileWorksSnapshot(it) }
         followOverride = null
         followersDelta = 0
     }

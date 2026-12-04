@@ -2,8 +2,13 @@ package net.igng.ink.core.data
 
 import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.IgngSwrCache
+import net.igng.core.data.toConditionalFetchResult
+import net.igng.core.data.toKotlinResult
+import net.igng.core.network.ApiException
 import net.igng.core.network.ApiResult
+import net.igng.core.network.ConditionalJsonResponse
 import net.igng.core.network.IgngHttpClient
+import net.igng.ink.core.model.InkAuthorBriefDto
 import net.igng.ink.core.model.InkAuthorPageDto
 import net.igng.ink.core.model.InkBootstrapDto
 import net.igng.ink.core.model.InkCommentItemDto
@@ -21,6 +26,7 @@ import net.igng.ink.core.model.InkFollowAuthorRequest
 import net.igng.ink.core.model.InkFollowToggleResponseDto
 import net.igng.ink.core.model.InkFollowingAuthorsDto
 import net.igng.ink.core.model.InkLibraryDto
+import net.igng.ink.core.model.InkLibraryProgressDto
 import net.igng.ink.core.model.InkLibraryStatsDto
 import net.igng.ink.core.model.InkLocalProgressMergeEntry
 import net.igng.ink.core.model.InkMaterialRepoFileDto
@@ -35,6 +41,7 @@ import net.igng.ink.core.model.InkReadingHeartbeatRequest
 import net.igng.ink.core.model.InkReadingHeartbeatResponseDto
 import net.igng.ink.core.model.InkReadingOpenDto
 import net.igng.ink.core.model.InkRecommendResponseDto
+import net.igng.ink.core.model.InkShelfWorkRefDto
 import net.igng.ink.core.model.InkSubmitRatingRequest
 import net.igng.ink.core.model.InkTagsResponseDto
 import net.igng.ink.core.model.InkTelemetryBatchRequest
@@ -48,6 +55,9 @@ class InkDiscoverRepository(
     suspend fun fetchBootstrap(): ApiResult<InkBootstrapDto> =
         http.get("ink/bootstrap", requireAuth = false)
 
+    suspend fun fetchBootstrapConditional(ifNoneMatch: String?): ApiResult<ConditionalJsonResponse<InkBootstrapDto>> =
+        http.getConditional("ink/bootstrap", ifNoneMatch = ifNoneMatch, requireAuth = false)
+
     suspend fun listWorks(
         type: String? = null,
         q: String? = null,
@@ -59,16 +69,24 @@ class InkDiscoverRepository(
         limit: Int = 24,
     ): ApiResult<InkWorksListDto> = http.get(
         path = "ink/works",
-        query = buildMap {
-            if (!type.isNullOrBlank()) put("type", type)
-            if (!q.isNullOrBlank()) put("q", q.trim())
-            if (!tag.isNullOrBlank()) put("tag", tag.trim())
-            if (authorId != null && authorId > 0) put("author_id", authorId.toString())
-            put("sort_by", sortBy)
-            if (includeAiFull) put("include_ai_full", "true")
-            if (!cursor.isNullOrBlank()) put("cursor", cursor)
-            put("limit", limit.toString())
-        },
+        query = buildWorksQuery(type, q, tag, authorId, sortBy, includeAiFull, cursor, limit),
+        requireAuth = false,
+    )
+
+    suspend fun listWorksConditional(
+        type: String? = null,
+        q: String? = null,
+        tag: String? = null,
+        authorId: Int? = null,
+        sortBy: String = "updated",
+        includeAiFull: Boolean = false,
+        cursor: String? = null,
+        limit: Int = 24,
+        ifNoneMatch: String? = null,
+    ): ApiResult<ConditionalJsonResponse<InkWorksListDto>> = http.getConditional(
+        path = "ink/works",
+        query = buildWorksQuery(type, q, tag, authorId, sortBy, includeAiFull, cursor, limit),
+        ifNoneMatch = ifNoneMatch,
         requireAuth = false,
     )
 
@@ -79,10 +97,32 @@ class InkDiscoverRepository(
             requireAuth = false,
         )
 
+    suspend fun listRecommendedConditional(
+        type: String? = null,
+        ifNoneMatch: String? = null,
+    ): ApiResult<ConditionalJsonResponse<InkRecommendResponseDto>> =
+        http.getConditional(
+            path = "ink/recommend",
+            query = if (!type.isNullOrBlank()) mapOf("type" to type) else emptyMap(),
+            ifNoneMatch = ifNoneMatch,
+            requireAuth = false,
+        )
+
     suspend fun listTags(q: String? = null): ApiResult<InkTagsResponseDto> =
         http.get(
             path = "ink/tags",
             query = if (!q.isNullOrBlank()) mapOf("q" to q.trim()) else emptyMap(),
+            requireAuth = false,
+        )
+
+    suspend fun listTagsConditional(
+        q: String? = null,
+        ifNoneMatch: String? = null,
+    ): ApiResult<ConditionalJsonResponse<InkTagsResponseDto>> =
+        http.getConditional(
+            path = "ink/tags",
+            query = if (!q.isNullOrBlank()) mapOf("q" to q.trim()) else emptyMap(),
+            ifNoneMatch = ifNoneMatch,
             requireAuth = false,
         )
 
@@ -93,11 +133,20 @@ class InkDiscoverRepository(
         cursor: String? = null,
     ): ApiResult<InkAuthorPageDto> = http.get(
         path = "ink/authors/$authorId",
-        query = buildMap {
-            if (!type.isNullOrBlank()) put("type", type)
-            put("sort_by", sortBy)
-            if (!cursor.isNullOrBlank()) put("cursor", cursor)
-        },
+        query = buildAuthorQuery(type, sortBy, cursor),
+        requireAuth = false,
+    )
+
+    suspend fun getAuthorPageConditional(
+        authorId: Int,
+        type: String? = null,
+        sortBy: String = "updated",
+        cursor: String? = null,
+        ifNoneMatch: String? = null,
+    ): ApiResult<ConditionalJsonResponse<InkAuthorPageDto>> = http.getConditional(
+        path = "ink/authors/$authorId",
+        query = buildAuthorQuery(type, sortBy, cursor),
+        ifNoneMatch = ifNoneMatch,
         requireAuth = false,
     )
 
@@ -108,6 +157,26 @@ class InkDiscoverRepository(
             requireAuth = true,
         )
         if (res is ApiResult.Success) {
+            swrCache.patchAndPersist<InkAuthorPageDto>(
+                key = InkCacheKeys.authorPage(authorId),
+                scope = IgngCacheScope.SESSION_AWARE,
+                diskCodec = InkDiskCodecs.authorPage(authorId),
+            ) { current ->
+                val delta = if (current.following == res.data.following) 0 else if (res.data.following) 1 else -1
+                current.copy(
+                    following = res.data.following,
+                    followers = (current.followers + delta).coerceAtLeast(0),
+                )
+            }
+            if (!res.data.following) {
+                swrCache.patchAndPersist<InkFollowingAuthorsDto>(
+                    key = InkCacheKeys.FOLLOWING_AUTHORS,
+                    scope = IgngCacheScope.USER_ONLY,
+                    diskCodec = InkDiskCodecs.FOLLOWING_AUTHORS,
+                ) { current ->
+                    current.copy(authors = current.authors.filterNot { it.id == authorId })
+                }
+            }
             swrCache.markStale(InkCacheTags.AUTHORS, InkCacheTags.LIBRARY, InkCacheTags.BOOTSTRAP)
         }
         return res
@@ -115,6 +184,41 @@ class InkDiscoverRepository(
 
     suspend fun listFollowingAuthors(): ApiResult<InkFollowingAuthorsDto> =
         http.get("ink/me/following-authors", requireAuth = true)
+
+    suspend fun listFollowingAuthorsConditional(
+        ifNoneMatch: String? = null,
+    ): ApiResult<ConditionalJsonResponse<InkFollowingAuthorsDto>> =
+        http.getConditional("ink/me/following-authors", ifNoneMatch = ifNoneMatch, requireAuth = true)
+
+    private fun buildWorksQuery(
+        type: String?,
+        q: String?,
+        tag: String?,
+        authorId: Int?,
+        sortBy: String,
+        includeAiFull: Boolean,
+        cursor: String?,
+        limit: Int,
+    ): Map<String, String?> = buildMap {
+        if (!type.isNullOrBlank()) put("type", type)
+        if (!q.isNullOrBlank()) put("q", q.trim())
+        if (!tag.isNullOrBlank()) put("tag", tag.trim())
+        if (authorId != null && authorId > 0) put("author_id", authorId.toString())
+        put("sort_by", sortBy)
+        if (includeAiFull) put("include_ai_full", "true")
+        if (!cursor.isNullOrBlank()) put("cursor", cursor)
+        put("limit", limit.toString())
+    }
+
+    private fun buildAuthorQuery(
+        type: String?,
+        sortBy: String,
+        cursor: String?,
+    ): Map<String, String?> = buildMap {
+        if (!type.isNullOrBlank()) put("type", type)
+        put("sort_by", sortBy)
+        if (!cursor.isNullOrBlank()) put("cursor", cursor)
+    }
 }
 
 class InkLibraryRepository(
@@ -124,8 +228,22 @@ class InkLibraryRepository(
     suspend fun getLibrary(): ApiResult<InkLibraryDto> =
         http.get("ink/library", requireAuth = true)
 
+    suspend fun getLibraryConditional(ifNoneMatch: String?): ApiResult<ConditionalJsonResponse<InkLibraryDto>> =
+        http.getConditional("ink/library", ifNoneMatch = ifNoneMatch, requireAuth = true)
+
     suspend fun getReadingStats(days: Int = 30): ApiResult<InkLibraryStatsDto> =
         http.get("ink/library/stats", query = mapOf("days" to days.toString()), requireAuth = true)
+
+    suspend fun getReadingStatsConditional(
+        days: Int = 30,
+        ifNoneMatch: String? = null,
+    ): ApiResult<ConditionalJsonResponse<InkLibraryStatsDto>> =
+        http.getConditional(
+            path = "ink/library/stats",
+            query = mapOf("days" to days.toString()),
+            ifNoneMatch = ifNoneMatch,
+            requireAuth = true,
+        )
 
     suspend fun mergeLocalProgress(entries: List<InkLocalProgressMergeEntry>): ApiResult<InkOkResponseDto> {
         if (entries.isEmpty()) return ApiResult.Success(InkOkResponseDto(true))
@@ -146,13 +264,19 @@ class InkLibraryRepository(
             query = mapOf("work_id" to workId.toString()),
             requireAuth = true,
         )
-        if (res is ApiResult.Success) swrCache.markStale(InkCacheTags.LIBRARY)
+        if (res is ApiResult.Success) {
+            optimisticRemoveHistory(workId)
+            swrCache.markStale(InkCacheTags.LIBRARY)
+        }
         return res
     }
 
     suspend fun clearAllHistory(): ApiResult<Unit> {
         val res = http.deleteNoContent(path = "ink/library/history", requireAuth = true)
-        if (res is ApiResult.Success) swrCache.markStale(InkCacheTags.LIBRARY)
+        if (res is ApiResult.Success) {
+            optimisticClearHistory()
+            swrCache.markStale(InkCacheTags.LIBRARY)
+        }
         return res
     }
 
@@ -163,20 +287,156 @@ class InkLibraryRepository(
             requireAuth = true,
         )
         if (res is ApiResult.Success) {
-            swrCache.markStale(InkCacheTags.LIBRARY, InkCacheTags.WORKS, InkCacheTags.BOOTSTRAP)
+            if (!res.data.favorite) {
+                optimisticRemoveFavorite(workId)
+            }
+            swrCache.patchAndPersist<InkWorkDetailDto>(
+                key = InkCacheKeys.workDetail(workId),
+                scope = IgngCacheScope.SESSION_AWARE,
+                diskCodec = InkDiskCodecs.workDetail(workId),
+            ) { detail -> detail.copy(favorite = res.data.favorite) }
+            swrCache.markStale(InkCacheTags.LIBRARY, InkCacheTags.work(workId), InkCacheTags.BOOTSTRAP)
         }
         return res
     }
 
     suspend fun markSeen(workId: Int): ApiResult<InkOkResponseDto> {
+        optimisticMarkSeen(workId)
         val res: ApiResult<InkOkResponseDto> = http.postEmpty(
             path = "ink/works/$workId/seen",
             requireAuth = true,
         )
         if (res is ApiResult.Success) {
-            swrCache.markStale(InkCacheTags.LIBRARY, InkCacheTags.BOOTSTRAP)
+            swrCache.markStale(InkCacheTags.BOOTSTRAP)
         }
         return res
+    }
+
+    fun optimisticMarkSeen(workId: Int) {
+        swrCache.patchAndPersist<InkLibraryDto>(
+            key = InkCacheKeys.LIBRARY,
+            scope = IgngCacheScope.USER_ONLY,
+            diskCodec = InkDiskCodecs.LIBRARY,
+        ) { lib ->
+            if (lib.favorites.none { it.id == workId && it.hasUpdate }) {
+                lib
+            } else {
+                lib.copy(
+                    favorites = lib.favorites.map { fav ->
+                        if (fav.id == workId) fav.copy(hasUpdate = false) else fav
+                    },
+                )
+            }
+        }
+    }
+
+    fun optimisticRemoveFavorite(workId: Int) {
+        swrCache.patchAndPersist<InkLibraryDto>(
+            key = InkCacheKeys.LIBRARY,
+            scope = IgngCacheScope.USER_ONLY,
+            diskCodec = InkDiskCodecs.LIBRARY,
+        ) { lib ->
+            val next = lib.favorites.filterNot { it.id == workId }
+            if (next.size == lib.favorites.size) lib else lib.copy(favorites = next)
+        }
+    }
+
+    fun optimisticRemoveHistory(workId: Int) {
+        swrCache.patchAndPersist<InkLibraryDto>(
+            key = InkCacheKeys.LIBRARY,
+            scope = IgngCacheScope.USER_ONLY,
+            diskCodec = InkDiskCodecs.LIBRARY,
+        ) { lib ->
+            val next = lib.progress.filterNot { it.work.id == workId }
+            if (next.size == lib.progress.size) lib else lib.copy(progress = next)
+        }
+    }
+
+    fun optimisticClearHistory() {
+        swrCache.patchAndPersist<InkLibraryDto>(
+            key = InkCacheKeys.LIBRARY,
+            scope = IgngCacheScope.USER_ONLY,
+            diskCodec = InkDiskCodecs.LIBRARY,
+        ) { lib ->
+            if (lib.progress.isEmpty()) lib else lib.copy(progress = emptyList())
+        }
+    }
+
+    /**
+     * Immediately reflects the latest reading position inside the cached bookshelf snapshot
+     * (and persists to disk) so leaving the reader updates "继续阅读" and chapter progress on Frame 0
+     * with zero loading bar.
+     */
+    fun optimisticUpdateReadingProgress(
+        workId: Int,
+        workTitle: String,
+        workType: String,
+        coverUrl: String?,
+        authorName: String?,
+        nodeId: String,
+        nodeTitle: String?,
+        nodeIndex: Int?,
+        nodeTotal: Int?,
+        secondsDelta: Int,
+    ) {
+        swrCache.patchAndPersist<InkLibraryDto>(
+            key = InkCacheKeys.LIBRARY,
+            scope = IgngCacheScope.USER_ONLY,
+            diskCodec = InkDiskCodecs.LIBRARY,
+        ) { lib ->
+            val existingProgress = lib.progress.firstOrNull { it.work.id == workId }
+            val existingFav = lib.favorites.firstOrNull { it.id == workId }
+            val baseWorkRef = existingProgress?.work ?: existingFav?.let { fav ->
+                InkShelfWorkRefDto(
+                    id = fav.id,
+                    type = fav.type,
+                    title = fav.title,
+                    status = fav.status,
+                    visibility = fav.visibility,
+                    editionVersion = fav.editionVersion,
+                    available = fav.available,
+                    accessState = fav.accessState,
+                    statusReason = fav.statusReason,
+                    coverUrl = fav.coverUrl,
+                    author = fav.author,
+                    nodeCount = fav.nodeCount,
+                    firstNodeId = fav.firstNodeId,
+                )
+            } ?: InkShelfWorkRefDto(
+                id = workId,
+                type = workType.ifBlank { "MANUSCRIPT" },
+                title = workTitle.ifBlank { "作品 #$workId" },
+                coverUrl = coverUrl,
+                author = authorName?.takeIf { it.isNotBlank() }?.let { InkAuthorBriefDto(nickname = it) },
+                nodeCount = nodeTotal ?: 0,
+                firstNodeId = nodeId,
+            )
+
+            val updatedProgress = InkLibraryProgressDto(
+                work = baseWorkRef,
+                nodeId = nodeId,
+                readNodeId = nodeId,
+                nodeTitle = nodeTitle ?: existingProgress?.nodeTitle,
+                nodeIndex = nodeIndex ?: existingProgress?.nodeIndex,
+                nodeTotal = nodeTotal ?: existingProgress?.nodeTotal,
+                seconds = (existingProgress?.seconds ?: 0) + secondsDelta.coerceAtLeast(0),
+                completedNodeCount = existingProgress?.completedNodeCount ?: 0,
+                isFinished = existingProgress?.isFinished ?: false,
+                lastReadAt = existingProgress?.lastReadAt,
+                updatedAt = existingProgress?.updatedAt,
+            )
+
+            val nextProgress = listOf(updatedProgress) + lib.progress.filterNot { it.work.id == workId }
+            val nextFavorites = lib.favorites.map { fav ->
+                if (fav.id == workId) {
+                    fav.copy(readNodeId = nodeId, hasProgress = true, hasUpdate = false)
+                } else {
+                    fav
+                }
+            }
+            lib.copy(progress = nextProgress, favorites = nextFavorites)
+        }
+        swrCache.markStale(InkCacheTags.STATS)
     }
 }
 
@@ -205,37 +465,78 @@ class InkWorkRepository(
             key = InkCacheKeys.nodeDetail(workId, nodeId),
             scope = IgngCacheScope.SESSION_AWARE,
             data = payload,
-            tags = setOf(InkCacheTags.NODES),
+            tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
             diskCodec = InkDiskCodecs.chapterNode(workId, nodeId),
         )
+    }
+
+    suspend fun getWorkDetailConditional(
+        workId: Int,
+        atNode: String? = null,
+        ifNoneMatch: String? = null,
+    ): ApiResult<ConditionalJsonResponse<InkWorkDetailDto>> =
+        http.getConditional(
+            path = "ink/works/$workId",
+            query = if (!atNode.isNullOrBlank()) mapOf("at_node" to atNode) else emptyMap(),
+            ifNoneMatch = ifNoneMatch,
+            requireAuth = false,
+        )
+
+    suspend fun getWorkDetailCached(
+        workId: Int,
+        atNode: String? = null,
+        forceRefresh: Boolean = false,
+    ): ApiResult<InkWorkDetailDto> {
+        val fetched = swrCache.fetchConditional(
+            key = InkCacheKeys.workDetail(workId, atNode),
+            scope = IgngCacheScope.SESSION_AWARE,
+            policy = if (atNode.isNullOrBlank()) InkCachePolicies.WorkDetail else InkCachePolicies.Supplemental,
+            tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
+            force = forceRefresh,
+            diskCodec = InkDiskCodecs.workDetail(workId, atNode),
+        ) { etag ->
+            getWorkDetailConditional(workId, atNode = atNode, ifNoneMatch = etag).toConditionalFetchResult()
+        }
+        return fetched.toApiResult("作品加载失败")
     }
 
     suspend fun getNode(workId: Int, nodeId: String, forceRefresh: Boolean = false): ApiResult<InkNodeDetailDto> {
         val key = InkCacheKeys.nodeDetail(workId, nodeId)
-        val fetched = swrCache.fetch(
+        val fetched = swrCache.fetchConditional(
             key = key,
             scope = IgngCacheScope.SESSION_AWARE,
             policy = InkCachePolicies.Node,
-            tags = setOf(InkCacheTags.NODES),
+            tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
             force = forceRefresh,
             diskCodec = InkDiskCodecs.chapterNode(workId, nodeId),
-        ) {
-            when (val res = http.get<InkNodeDetailDto>("ink/works/$workId/nodes/$nodeId", requireAuth = false)) {
-                is ApiResult.Success -> Result.success(res.data)
-                is ApiResult.Failure -> Result.failure(res.error)
-            }
+        ) { etag ->
+            http.getConditional<InkNodeDetailDto>(
+                path = "ink/works/$workId/nodes/$nodeId",
+                ifNoneMatch = etag,
+                requireAuth = false,
+            ).toConditionalFetchResult()
         }
-        return fetched.fold(
-            onSuccess = { ApiResult.Success(it) },
-            onFailure = { err ->
-                if (err is net.igng.core.network.ApiException) ApiResult.Failure(err)
-                else ApiResult.Failure(net.igng.core.network.ApiException(0, "network.error", err.message ?: "章节加载失败"))
-            },
-        )
+        return fetched.toApiResult("章节加载失败")
     }
 
+    /**
+     * Batch-prefetches adjacent chapters while skipping any chapter already fresh in memory or disk
+     * cache, eliminating redundant network requests during continuous reading.
+     */
     suspend fun prefetchNodes(workId: Int, nodeIds: List<String>) {
-        val targets = nodeIds.filter { it.isNotBlank() }.distinct().take(12)
+        if (!swrCache.isPrefetchAllowed()) return
+        val candidates = nodeIds.filter { it.isNotBlank() }.distinct().take(12)
+        if (candidates.isEmpty()) return
+        val tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId))
+        val targets = candidates.filterNot { nid ->
+            swrCache.isCachedAndFresh(
+                key = InkCacheKeys.nodeDetail(workId, nid),
+                scope = IgngCacheScope.SESSION_AWARE,
+                policy = InkCachePolicies.Node,
+                tags = tags,
+                diskCodec = InkDiskCodecs.chapterNode(workId, nid),
+            )
+        }
         if (targets.isEmpty()) return
         val res: ApiResult<InkNodesBatchDto> = http.get(
             path = "ink/works/$workId/nodes",
@@ -264,7 +565,7 @@ class InkWorkRepository(
                     key = InkCacheKeys.nodeDetail(workId, nid),
                     scope = IgngCacheScope.SESSION_AWARE,
                     data = enriched,
-                    tags = setOf(InkCacheTags.NODES),
+                    tags = tags,
                     diskCodec = InkDiskCodecs.chapterNode(workId, nid),
                 )
             }
@@ -307,7 +608,7 @@ class InkWorkRepository(
             body = request,
             requireAuth = true,
         )
-        if (res is ApiResult.Success) swrCache.markStale(InkCacheTags.COMMENTS, InkCacheTags.NODES)
+        if (res is ApiResult.Success) swrCache.markStale(InkCacheTags.COMMENTS, InkCacheTags.NODES, InkCacheTags.work(workId))
         return res
     }
 
@@ -327,7 +628,7 @@ class InkWorkRepository(
             body = request,
             requireAuth = true,
         )
-        if (res is ApiResult.Success) swrCache.markStale(InkCacheTags.COMMENTS, InkCacheTags.WORKS)
+        if (res is ApiResult.Success) swrCache.markStale(InkCacheTags.COMMENTS, InkCacheTags.WORKS, InkCacheTags.work(workId))
         return res
     }
 
@@ -344,8 +645,35 @@ class InkWorkRepository(
             requireAuth = false,
         )
 
+    suspend fun listEssaysConditional(
+        workId: Int,
+        scope: String? = null,
+        nodeId: String? = null,
+        ifNoneMatch: String? = null,
+    ): ApiResult<ConditionalJsonResponse<InkEssaysResponseDto>> =
+        http.getConditional(
+            path = "ink/works/$workId/essays",
+            query = buildMap {
+                if (!scope.isNullOrBlank()) put("scope", scope)
+                if (!nodeId.isNullOrBlank()) put("node_id", nodeId)
+            },
+            ifNoneMatch = ifNoneMatch,
+            requireAuth = false,
+        )
+
     suspend fun getEssay(workId: Int, essayId: Int): ApiResult<InkEssayDetailDto> =
         http.get("ink/works/$workId/essays/$essayId", requireAuth = false)
+
+    suspend fun getEssayConditional(
+        workId: Int,
+        essayId: Int,
+        ifNoneMatch: String? = null,
+    ): ApiResult<ConditionalJsonResponse<InkEssayDetailDto>> =
+        http.getConditional(
+            path = "ink/works/$workId/essays/$essayId",
+            ifNoneMatch = ifNoneMatch,
+            requireAuth = false,
+        )
 
     suspend fun getMaterialRepoTree(workId: Int, refresh: Boolean = false): ApiResult<InkMaterialRepoTreeDto> =
         http.get(
@@ -357,6 +685,20 @@ class InkWorkRepository(
             requireAuth = false,
         )
 
+    suspend fun getMaterialRepoTreeCached(workId: Int, forceRefresh: Boolean = false): ApiResult<InkMaterialRepoTreeDto> {
+        val fetched = swrCache.fetch(
+            key = InkCacheKeys.materialRepoTree(workId),
+            scope = IgngCacheScope.SESSION_AWARE,
+            policy = InkCachePolicies.MaterialTree,
+            tags = setOf(InkCacheTags.MATERIAL_REPO, InkCacheTags.work(workId)),
+            force = forceRefresh,
+            diskCodec = InkDiskCodecs.materialRepoTree(workId),
+        ) {
+            getMaterialRepoTree(workId, refresh = forceRefresh).toKotlinResult()
+        }
+        return fetched.toApiResult("素材仓库读取失败")
+    }
+
     suspend fun getMaterialRepoFile(workId: Int, path: String): ApiResult<InkMaterialRepoFileDto> =
         http.get(
             path = "ink/works/$workId/material-repo",
@@ -364,12 +706,43 @@ class InkWorkRepository(
             requireAuth = false,
         )
 
+    suspend fun getMaterialRepoFileCached(
+        workId: Int,
+        path: String,
+        forceRefresh: Boolean = false,
+    ): ApiResult<InkMaterialRepoFileDto> {
+        val fetched = swrCache.fetch(
+            key = InkCacheKeys.materialRepoFile(workId, path),
+            scope = IgngCacheScope.SESSION_AWARE,
+            policy = InkCachePolicies.MaterialFile,
+            tags = setOf(InkCacheTags.MATERIAL_REPO, InkCacheTags.work(workId)),
+            force = forceRefresh,
+            diskCodec = InkDiskCodecs.materialRepoFile(workId, path),
+        ) {
+            getMaterialRepoFile(workId, path).toKotlinResult()
+        }
+        return fetched.toApiResult("文件读取失败")
+    }
+
     suspend fun getMyModeration(): ApiResult<InkMyModerationDto> =
         http.get("ink/me/moderation", requireAuth = true)
+
+    suspend fun getMyModerationConditional(
+        ifNoneMatch: String? = null,
+    ): ApiResult<ConditionalJsonResponse<InkMyModerationDto>> =
+        http.getConditional("ink/me/moderation", ifNoneMatch = ifNoneMatch, requireAuth = true)
 
     suspend fun submitAppeal(request: InkCreateAppealRequest): ApiResult<InkOkResponseDto> {
         val res: ApiResult<InkOkResponseDto> = http.post("ink/appeals", body = request, requireAuth = true)
         if (res is ApiResult.Success) swrCache.markStale(InkCacheTags.APPEALS)
         return res
     }
+
+    private fun <T> Result<T>.toApiResult(fallbackMessage: String): ApiResult<T> = fold(
+        onSuccess = { ApiResult.Success(it) },
+        onFailure = { err ->
+            if (err is ApiException) ApiResult.Failure(err)
+            else ApiResult.Failure(ApiException(0, "network.error", err.message ?: fallbackMessage))
+        },
+    )
 }

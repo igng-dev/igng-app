@@ -228,6 +228,23 @@ class IgngHttpClient(
         suppressAuthNotify = suppressAuthNotify,
     )
 
+    suspend inline fun <reified T> getConditional(
+        path: String,
+        query: Map<String, String?> = emptyMap(),
+        ifNoneMatch: String? = null,
+        requireAuth: Boolean = false,
+        tokenOverride: String? = null,
+        suppressAuthNotify: Boolean = false,
+    ): ApiResult<ConditionalJsonResponse<T>> = executeConditionalJson(
+        path = path,
+        query = query,
+        ifNoneMatch = ifNoneMatch,
+        deserializer = json.serializersModule.serializer(),
+        requireAuth = requireAuth,
+        tokenOverride = tokenOverride,
+        suppressAuthNotify = suppressAuthNotify,
+    )
+
     suspend inline fun <reified Req, reified Res> post(
         path: String,
         body: Req,
@@ -408,9 +425,92 @@ class IgngHttpClient(
                         },
                     )
                 }
+                is CallOutcome.NotModified -> {
+                    return@withContext ApiResult.Failure(
+                        createApiException(
+                            statusCode = 304,
+                            errorCode = "client.unexpected_not_modified",
+                            serverMessage = "收到未预期的 304 响应",
+                        ),
+                    )
+                }
                 is CallOutcome.Failure -> {
                     lastError = outcome.exception
                     if (method == "GET" && outcome.exception.isNetworkOrServer && attempt < maxAttempts && tokenRefresher?.isCurrent(session) != false) {
+                        delay(350L * attempt)
+                        continue
+                    }
+                    return@withContext ApiResult.Failure(outcome.exception)
+                }
+            }
+        }
+        ApiResult.Failure(lastError ?: createApiException(0, "network.offline", "网络请求失败"))
+    }
+
+    suspend fun <T> executeConditionalJson(
+        path: String,
+        query: Map<String, String?> = emptyMap(),
+        ifNoneMatch: String? = null,
+        deserializer: DeserializationStrategy<T>,
+        requireAuth: Boolean = false,
+        tokenOverride: String? = null,
+        suppressAuthNotify: Boolean = false,
+    ): ApiResult<ConditionalJsonResponse<T>> = withContext(Dispatchers.IO) {
+        val url = buildUrl(path, query)
+        val session = if (tokenOverride.isNullOrBlank()) tokenRefresher?.snapshot() else null
+        val maxAttempts = 2
+        var attempt = 0
+        var lastError: ApiException? = null
+
+        while (attempt < maxAttempts) {
+            attempt++
+            val tokenBefore = tokenOverride?.takeIf { it.isNotBlank() } ?: tokenProvider()
+            if (requireAuth && tokenBefore.isNullOrBlank()) {
+                return@withContext ApiResult.Failure(
+                    createApiException(401, "auth.token_missing", "请先登录 IGNG 账户"),
+                )
+            }
+            val outcome = executeWithSessionHandling(
+                allowAnonymousFallback = !requireAuth && tokenOverride.isNullOrBlank(),
+                suppressAuthNotify = suppressAuthNotify || !tokenOverride.isNullOrBlank(),
+                allowRefresh = tokenOverride.isNullOrBlank(),
+                session = session,
+            ) { refreshedToken, skipAuth ->
+                val effectiveIfNoneMatch = if (skipAuth && !tokenBefore.isNullOrBlank()) null else ifNoneMatch
+                buildJsonRequest(
+                    method = "GET",
+                    url = url,
+                    body = null,
+                    ifMatch = null,
+                    idempotencyKey = null,
+                    tokenOverride = refreshedToken ?: tokenOverride,
+                    skipAuth = skipAuth,
+                    ifNoneMatch = effectiveIfNoneMatch,
+                )
+            }
+            when (outcome) {
+                is CallOutcome.NotModified -> {
+                    return@withContext ApiResult.Success(ConditionalJsonResponse.NotModified(outcome.etag))
+                }
+                is CallOutcome.Success -> {
+                    return@withContext runCatching {
+                        json.decodeFromString(deserializer, outcome.body)
+                    }.fold(
+                        onSuccess = { ApiResult.Success(ConditionalJsonResponse.Modified(it, outcome.etag)) },
+                        onFailure = { parseErr ->
+                            ApiResult.Failure(
+                                createApiException(
+                                    statusCode = 200,
+                                    errorCode = "client.parse_error",
+                                    serverMessage = "响应解析失败：${parseErr.message.orEmpty()}",
+                                ),
+                            )
+                        },
+                    )
+                }
+                is CallOutcome.Failure -> {
+                    lastError = outcome.exception
+                    if (outcome.exception.isNetworkOrServer && attempt < maxAttempts && tokenRefresher?.isCurrent(session) != false) {
                         delay(350L * attempt)
                         continue
                     }
@@ -445,7 +545,7 @@ class IgngHttpClient(
                 buildJsonRequest(method, url, bodyJson, null, effectiveIdem, overrideToken, skipAuth)
             }
         ) {
-            is CallOutcome.Success -> ApiResult.Success(Unit)
+            is CallOutcome.Success, is CallOutcome.NotModified -> ApiResult.Success(Unit)
             is CallOutcome.Failure -> ApiResult.Failure(outcome.exception)
         }
     }
@@ -482,6 +582,9 @@ class IgngHttpClient(
                         createApiException(200, "client.parse_error", "响应解析失败：${parseErr.message.orEmpty()}"),
                     )
                 },
+            )
+            is CallOutcome.NotModified -> ApiResult.Failure(
+                createApiException(304, "client.unexpected_not_modified", "收到未预期的 304 响应"),
             )
             is CallOutcome.Failure -> ApiResult.Failure(outcome.exception)
         }
@@ -588,6 +691,7 @@ class IgngHttpClient(
         }
         when (outcome) {
             is CallOutcome.Success -> outcome.body
+            is CallOutcome.NotModified -> ""
             is CallOutcome.Failure -> throw outcome.exception
         }
     }
@@ -703,6 +807,7 @@ class IgngHttpClient(
             }
             when (outcome) {
                 is CallOutcome.Success -> return@withContext outcome.body
+                is CallOutcome.NotModified -> return@withContext ""
                 is CallOutcome.Failure -> {
                     lastError = outcome.exception
                     if (method == "GET" && outcome.exception.isNetworkOrServer && attempt < maxAttempts && tokenRefresher?.isCurrent(session) != false) {
@@ -731,8 +836,8 @@ class IgngHttpClient(
             .newBuilder().tag(RequestSession::class.java, session).build()
         val initialSkipAuth = allowAnonymousFallback && hasInvalidatedSession()
         val first = executeCall(request(null, initialSkipAuth))
-        if (first is CallOutcome.Success) return first
-        val err = first as CallOutcome.Failure
+        if (first !is CallOutcome.Failure) return first
+        val err = first
         val refresher = tokenRefresher
         if (refresher != null && !refresher.isCurrent(session)) return err
 
@@ -748,8 +853,8 @@ class IgngHttpClient(
             when (val outcome = refresher!!.refreshIfNeeded(err.sentBearerToken!!, session!!)) {
                 is TokenRefreshResult.Refreshed -> {
                     val retry = executeCall(request(outcome.accessToken, false))
-                    if (retry is CallOutcome.Success) return retry
-                    val retryErr = retry as CallOutcome.Failure
+                    if (retry !is CallOutcome.Failure) return retry
+                    val retryErr = retry
                     if (retryErr.exception.isSessionAuthFailure && !suppressAuthNotify && refresher.isCurrent(session)) {
                         sessionExpiredNotifier?.notify(retryErr.url, retryErr.exception.message)
                     }
@@ -799,10 +904,12 @@ class IgngHttpClient(
         idempotencyKey: String?,
         tokenOverride: String?,
         skipAuth: Boolean = false,
+        ifNoneMatch: String? = null,
     ): Request = Request.Builder()
         .url(url)
         .apply {
             if (!ifMatch.isNullOrBlank()) header("If-Match", ifMatch)
+            if (!ifNoneMatch.isNullOrBlank()) header("If-None-Match", ifNoneMatch)
             if (!idempotencyKey.isNullOrBlank()) header("Idempotency-Key", idempotencyKey)
             if (skipAuth) {
                 header(SKIP_AUTH_HEADER, "1")
@@ -853,7 +960,8 @@ class IgngHttpClient(
         }
 
     private sealed interface CallOutcome {
-        data class Success(val body: String) : CallOutcome
+        data class Success(val body: String, val etag: String? = null) : CallOutcome
+        data class NotModified(val etag: String? = null) : CallOutcome
         data class Failure(
             val url: String,
             val sentBearerToken: String?,
@@ -863,11 +971,16 @@ class IgngHttpClient(
 
     private fun executeCall(request: Request): CallOutcome = try {
         okHttpClient.newCall(request).execute().use { response ->
-            val text = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                buildFailure(response, text)
+            val etag = response.header("ETag")?.trim()?.takeIf { it.isNotEmpty() }
+            if (response.code == 304) {
+                CallOutcome.NotModified(etag)
             } else {
-                CallOutcome.Success(text)
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    buildFailure(response, text)
+                } else {
+                    CallOutcome.Success(text, etag)
+                }
             }
         }
     } catch (e: IOException) {
