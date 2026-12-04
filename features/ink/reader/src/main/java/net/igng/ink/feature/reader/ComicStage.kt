@@ -5,8 +5,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +42,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -46,7 +51,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -66,6 +73,7 @@ import net.igng.ink.core.model.InkComicPageDto
 import net.igng.ink.core.model.InkComicReadMode
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkNodeDetailDto
+import kotlin.math.abs
 
 /**
  * Native Ink Comic (GALLERY) Reader Stage supporting:
@@ -80,10 +88,12 @@ internal fun ComicStage(
     nodeDetail: InkNodeDetailDto,
     episodeIndex: Int,
     totalEpisodes: Int,
+    chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
     prefs: InkAppPreferences,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
+    onCloseChrome: () -> Unit,
     onPrevEpisode: () -> Unit,
     onNextEpisode: () -> Unit,
     onOpenEpisodeComments: () -> Unit,
@@ -113,12 +123,14 @@ internal fun ComicStage(
             episodeTitle = episodeTitle,
             episodeIndex = episodeIndex,
             totalEpisodes = totalEpisodes,
+            chromeVisible = chromeVisible,
             safeInsets = safeInsets,
             pages = pages,
             pageUrls = pageUrls,
             unitByNodeId = unitByNodeId,
             pageTurnEvents = pageTurnEvents,
             onToggleChrome = onToggleChrome,
+            onCloseChrome = onCloseChrome,
             onPrevEpisode = onPrevEpisode,
             onNextEpisode = onNextEpisode,
             onOpenEpisodeComments = onOpenEpisodeComments,
@@ -135,6 +147,7 @@ internal fun ComicStage(
             episodeTitle = episodeTitle,
             episodeIndex = episodeIndex,
             totalEpisodes = totalEpisodes,
+            chromeVisible = chromeVisible,
             safeInsets = safeInsets,
             pages = pages,
             pageUrls = pageUrls,
@@ -142,6 +155,7 @@ internal fun ComicStage(
             unitByNodeId = unitByNodeId,
             pageTurnEvents = pageTurnEvents,
             onToggleChrome = onToggleChrome,
+            onCloseChrome = onCloseChrome,
             onPrevEpisode = onPrevEpisode,
             onNextEpisode = onNextEpisode,
             onOpenEpisodeComments = onOpenEpisodeComments,
@@ -162,12 +176,14 @@ private fun ComicStripScrollStage(
     episodeTitle: String,
     episodeIndex: Int,
     totalEpisodes: Int,
+    chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
     pages: List<InkComicPageDto>,
     pageUrls: List<String>,
     unitByNodeId: Map<String, String>,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
+    onCloseChrome: () -> Unit,
     onPrevEpisode: () -> Unit,
     onNextEpisode: () -> Unit,
     onOpenEpisodeComments: () -> Unit,
@@ -227,15 +243,19 @@ private fun ComicStripScrollStage(
         modifier = modifier
             .fillMaxSize()
             .background(bgColor)
-            .pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val nextZoom = (stripZoom * zoom).coerceIn(1f, 2.8f)
-                    stripZoom = nextZoom
-                    stripPanX = if (nextZoom <= 1.02f) 0f else {
-                        val limit = (size.width * (nextZoom - 1f)) / 2f
-                        (stripPanX + pan.x).coerceIn(-limit, limit)
-                    }
-                }
+            .pointerInput(nodeDetail.node.id) {
+                detectComicPinchOrZoomedPan(
+                    currentZoom = { stripZoom },
+                    singleFingerPanHorizontalOnly = true,
+                    onTransform = { pan, zoom ->
+                        val nextZoom = (stripZoom * zoom).coerceIn(1f, 2.8f)
+                        stripZoom = nextZoom
+                        stripPanX = if (nextZoom <= 1.02f) 0f else {
+                            val limit = (size.width * (nextZoom - 1f)) / 2f
+                            (stripPanX + pan.x).coerceIn(-limit, limit)
+                        }
+                    },
+                )
             },
     ) {
         LazyColumn(
@@ -261,7 +281,7 @@ private fun ComicStripScrollStage(
                     modifier = Modifier
                         .fillMaxWidth()
                         .combinedClickable(
-                            onClick = onToggleChrome,
+                            onClick = { if (chromeVisible) onCloseChrome() else onToggleChrome() },
                             onDoubleClick = {
                                 stripZoom = if (stripZoom > 1.2f) 1f else 2f
                                 if (stripZoom == 1f) stripPanX = 0f
@@ -334,6 +354,7 @@ private fun ComicSinglePageStage(
     episodeTitle: String,
     episodeIndex: Int,
     totalEpisodes: Int,
+    chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
     pages: List<InkComicPageDto>,
     pageUrls: List<String>,
@@ -341,6 +362,7 @@ private fun ComicSinglePageStage(
     unitByNodeId: Map<String, String>,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
+    onCloseChrome: () -> Unit,
     onPrevEpisode: () -> Unit,
     onNextEpisode: () -> Unit,
     onOpenEpisodeComments: () -> Unit,
@@ -356,6 +378,9 @@ private fun ComicSinglePageStage(
     val navBottom = safeInsets.bottom
     val bgColor = Color(0xFF0E1013)
     val accent = IgngTheme.colors.accent
+    val latestChromeVisible by rememberUpdatedState(chromeVisible)
+    val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
+    val latestOnCloseChrome by rememberUpdatedState(onCloseChrome)
 
     LaunchedEffect(nodeDetail.node.id) {
         pagerState.scrollToPage(0)
@@ -422,6 +447,10 @@ private fun ComicSinglePageStage(
                                 },
                                 onLongPress = { onLongPressPage(page, url) },
                                 onTap = { pos ->
+                                    if (latestChromeVisible) {
+                                        latestOnCloseChrome()
+                                        return@detectTapGestures
+                                    }
                                     val rx = pos.x / size.width.coerceAtLeast(1)
                                     val delta = when {
                                         rx in 0.30f..0.70f -> 0
@@ -429,7 +458,7 @@ private fun ComicSinglePageStage(
                                         else -> if (rtl) -1 else +1
                                     }
                                     if (delta == 0) {
-                                        onToggleChrome()
+                                        latestOnToggleChrome()
                                     } else {
                                         val target = slideIdx + delta
                                         when {
@@ -442,11 +471,24 @@ private fun ComicSinglePageStage(
                             )
                         }
                         .pointerInput(page.id) {
-                            detectTransformGestures { _, panChange, zoomChange, _ ->
-                                val next = (zoom * zoomChange).coerceIn(1f, 3.2f)
-                                zoom = next
-                                pan = if (next <= 1.02f) Offset.Zero else pan + panChange
-                            }
+                            detectComicPinchOrZoomedPan(
+                                currentZoom = { zoom },
+                                singleFingerPanHorizontalOnly = false,
+                                onTransform = { panChange, zoomChange ->
+                                    val next = (zoom * zoomChange).coerceIn(1f, 3.2f)
+                                    zoom = next
+                                    if (next <= 1.02f) {
+                                        pan = Offset.Zero
+                                    } else {
+                                        val maxX = (size.width * (next - 1f)) / 2f
+                                        val maxY = (size.height * (next - 1f)) / 2f
+                                        pan = Offset(
+                                            x = (pan.x + panChange.x).coerceIn(-maxX, maxX),
+                                            y = (pan.y + panChange.y).coerceIn(-maxY, maxY),
+                                        )
+                                    }
+                                },
+                            )
                         },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -631,5 +673,63 @@ private fun resolveComicPageAspectRatio(
         (w.toFloat() / h.toFloat()).coerceIn(0.25f, 3.0f)
     } else {
         0.70f
+    }
+}
+
+/**
+ * Pinch-to-zoom & zoomed-pan gesture detector that leaves single-finger swipes/scrolls completely
+ * unconsumed while at 1x scale so parent HorizontalPager and LazyColumn stay responsive.
+ */
+private suspend fun PointerInputScope.detectComicPinchOrZoomedPan(
+    currentZoom: () -> Float,
+    singleFingerPanHorizontalOnly: Boolean,
+    onTransform: (panChange: Offset, zoomChange: Float) -> Unit,
+) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false)
+        var zoomAccum = 1f
+        var panAccum = Offset.Zero
+        var pastTouchSlop = false
+        val touchSlop = viewConfiguration.touchSlop
+
+        do {
+            val event = awaitPointerEvent()
+            if (event.changes.any { it.isConsumed }) break
+
+            val pressedCount = event.changes.count { it.pressed }
+            val zoomedIn = currentZoom() > 1.02f
+            val canTransform = pressedCount >= 2 || zoomedIn
+            if (!canTransform) continue
+
+            val zoomChange = event.calculateZoom()
+            val panChange = event.calculatePan()
+
+            if (!pastTouchSlop) {
+                zoomAccum *= zoomChange
+                panAccum += panChange
+                val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                val zoomMotion = abs(1f - zoomAccum) * centroidSize
+                val panMotion = panAccum.getDistance()
+                val panMatchesAxis = if (pressedCount == 1 && singleFingerPanHorizontalOnly) {
+                    abs(panAccum.x) > touchSlop && abs(panAccum.x) > abs(panAccum.y) * 1.15f
+                } else {
+                    panMotion > touchSlop
+                }
+                if ((pressedCount >= 2 && zoomMotion > touchSlop) || (zoomedIn && panMatchesAxis)) {
+                    pastTouchSlop = true
+                }
+            }
+
+            if (pastTouchSlop) {
+                if (zoomChange != 1f || panChange != Offset.Zero) {
+                    onTransform(panChange, zoomChange)
+                }
+                event.changes.forEach { change ->
+                    if (change.positionChanged()) {
+                        change.consume()
+                    }
+                }
+            }
+        } while (event.changes.any { it.pressed })
     }
 }

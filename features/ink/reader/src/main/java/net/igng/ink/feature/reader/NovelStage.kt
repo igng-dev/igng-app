@@ -3,13 +3,14 @@ package net.igng.ink.feature.reader
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
-import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -39,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,12 +52,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -68,6 +73,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
 import coil3.request.ImageRequest
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
@@ -121,6 +127,8 @@ internal fun NovelStage(
     nextNodeDetail: InkNodeDetailDto?,
     chapterIndex: Int,
     totalChapters: Int,
+    hasPrevChapter: Boolean,
+    hasNextChapter: Boolean,
     initialStartFromEnd: Boolean,
     chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
@@ -198,6 +206,8 @@ internal fun NovelStage(
             chapterTitle = chapterTitle,
             chapterIndex = chapterIndex,
             totalChapters = totalChapters,
+            hasPrevChapter = hasPrevChapter,
+            hasNextChapter = hasNextChapter,
             initialStartFromEnd = initialStartFromEnd,
             chromeVisible = chromeVisible,
             safeInsets = safeInsets,
@@ -315,8 +325,14 @@ private fun NovelScrollStage(
             }
     }
 
-    val resolvedSelection = remember(selectionRange, registry.revision) {
-        registry.resolveSelection(selectionRange)
+    registry.trackRevision = selectionRange != null
+    val resolvedSelection = if (selectionRange == null) {
+        null
+    } else {
+        val rev = registry.revision
+        remember(selectionRange, rev) {
+            registry.resolveSelection(selectionRange)
+        }
     }
 
     BoxWithConstraints(
@@ -532,6 +548,8 @@ private fun NovelPagedStage(
     chapterTitle: String,
     chapterIndex: Int,
     totalChapters: Int,
+    hasPrevChapter: Boolean,
+    hasNextChapter: Boolean,
     initialStartFromEnd: Boolean,
     chromeVisible: Boolean,
     safeInsets: ReaderSafeInsets,
@@ -741,22 +759,53 @@ private fun NovelPagedStage(
             }
         }
 
-        // Selection state for the current active page
+        // Selection state for the current active chapter/page (keyed on chapter id so pointerInput never mutates stale state)
         val registry = remember(nodeDetail.node.id, safePage) { NovelSelectableRegistry() }
-        var selectionRange by remember(nodeDetail.node.id, safePage) { mutableStateOf<TextSelectionRange?>(null) }
+        var stageCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+        registry.stageCoordinates = stageCoordinates
+        var selectionRange by remember(nodeDetail.node.id) { mutableStateOf<TextSelectionRange?>(null) }
+        LaunchedEffect(nodeDetail.node.id, safePage) {
+            selectionRange = null
+        }
         var stageSize by remember { mutableStateOf(IntSize.Zero) }
 
-        // Drag / flip transition state
-        val dragOffset = remember { Animatable(0f) }
+        // Drag / flip transition state (offset is read strictly in graphicsLayer/drawWithContent
+        // so dragging never recomposes NovelPageCanvas per frame)
+        val dragOffsetPx = remember(nodeDetail.node.id) { mutableFloatStateOf(0f) }
         val fullWidthPx = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
-        var flipTargetSpec by remember { mutableStateOf<PageCanvasSpec?>(null) }
-        var isFlipAnimating by remember { mutableStateOf(false) }
+        var activeFlipJob by remember(nodeDetail.node.id) { mutableStateOf<Job?>(null) }
+        var pendingCommitAction by remember(nodeDetail.node.id) { mutableStateOf<(() -> Unit)?>(null) }
+        var flipTargetSpec by remember(nodeDetail.node.id) { mutableStateOf<PageCanvasSpec?>(null) }
+        var dragDirection by remember(nodeDetail.node.id) { mutableIntStateOf(0) } // +1 next (offset < 0), -1 prev (offset > 0), 0 idle
+        var isBoundaryDrag by remember(nodeDetail.node.id) { mutableStateOf(false) }
+        var isCrossChapterAnimating by remember(nodeDetail.node.id) { mutableStateOf(false) }
 
-        fun resolveAdjacentSpec(delta: Int): PageCanvasSpec? = when {
-            delta > 0 && safePage + 1 < pages.size -> PageCanvasSpec(
+        DisposableEffect(nodeDetail.node.id) {
+            onDispose {
+                activeFlipJob?.cancel()
+                activeFlipJob = null
+                pendingCommitAction = null
+                flipTargetSpec = null
+                dragDirection = 0
+                isBoundaryDrag = false
+                isCrossChapterAnimating = false
+                dragOffsetPx.floatValue = 0f
+            }
+        }
+
+        fun resolveCurrentPageIndex(): Int = currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+
+        fun hasTargetInDirection(delta: Int, fromPage: Int = resolveCurrentPageIndex()): Boolean = when {
+            delta > 0 -> fromPage + 1 < pages.size || hasNextChapter
+            delta < 0 -> fromPage - 1 >= 0 || hasPrevChapter
+            else -> false
+        }
+
+        fun resolveAdjacentSpec(delta: Int, fromPage: Int = resolveCurrentPageIndex()): PageCanvasSpec? = when {
+            delta > 0 && fromPage + 1 < pages.size -> PageCanvasSpec(
                 nodeDetail = nodeDetail,
-                slice = pages[safePage + 1],
-                pageIndex = safePage + 1,
+                slice = pages[fromPage + 1],
+                pageIndex = fromPage + 1,
                 pageCount = pages.size,
                 chapterIndex = chapterIndex,
                 chapterTitle = chapterTitle,
@@ -771,10 +820,10 @@ private fun NovelPagedStage(
                 chapterTitle = InkFormatters.displayNodeTitle(nextNodeDetail.node),
                 isCrossChapter = true,
             )
-            delta < 0 && safePage - 1 >= 0 -> PageCanvasSpec(
+            delta < 0 && fromPage - 1 >= 0 -> PageCanvasSpec(
                 nodeDetail = nodeDetail,
-                slice = pages[safePage - 1],
-                pageIndex = safePage - 1,
+                slice = pages[fromPage - 1],
+                pageIndex = fromPage - 1,
                 pageCount = pages.size,
                 chapterIndex = chapterIndex,
                 chapterTitle = chapterTitle,
@@ -792,24 +841,89 @@ private fun NovelPagedStage(
             else -> null
         }
 
+        fun settlePendingFlipIfAny() {
+            activeFlipJob?.cancel()
+            activeFlipJob = null
+            val pending = pendingCommitAction
+            pendingCommitAction = null
+            pending?.invoke()
+            flipTargetSpec = null
+            dragDirection = 0
+            isBoundaryDrag = false
+            isCrossChapterAnimating = false
+            dragOffsetPx.floatValue = 0f
+        }
+
+        fun launchFlipAnimation(
+            startOffsetX: Float,
+            targetOffsetX: Float,
+            durationMs: Int,
+            targetSpec: PageCanvasSpec?,
+            direction: Int,
+            boundary: Boolean = false,
+            crossChapter: Boolean = false,
+            onCommit: (() -> Unit)? = null,
+        ) {
+            activeFlipJob?.cancel()
+            activeFlipJob = null
+            dragOffsetPx.floatValue = startOffsetX
+            flipTargetSpec = targetSpec
+            dragDirection = direction
+            isBoundaryDrag = boundary
+            isCrossChapterAnimating = crossChapter
+            pendingCommitAction = onCommit
+
+            val job = scope.launch {
+                val selfJob = coroutineContext[Job]
+                try {
+                    if (durationMs > 0 && abs(targetOffsetX - startOffsetX) > 0.5f) {
+                        animate(
+                            initialValue = startOffsetX,
+                            targetValue = targetOffsetX,
+                            animationSpec = tween(durationMillis = durationMs),
+                        ) { value, _ ->
+                            dragOffsetPx.floatValue = value
+                        }
+                    } else {
+                        dragOffsetPx.floatValue = targetOffsetX
+                    }
+                    val action = pendingCommitAction
+                    pendingCommitAction = null
+                    action?.invoke()
+                } finally {
+                    if (activeFlipJob === selfJob) {
+                        activeFlipJob = null
+                        pendingCommitAction = null
+                        flipTargetSpec = null
+                        dragDirection = 0
+                        isBoundaryDrag = false
+                        isCrossChapterAnimating = false
+                        dragOffsetPx.floatValue = 0f
+                    }
+                }
+            }
+            activeFlipJob = job
+        }
+
         fun animateTurn(delta: Int) {
-            if (isFlipAnimating) return
+            if (isCrossChapterAnimating) return
+            settlePendingFlipIfAny()
             selectionRange = null
-            val target = safePage + delta
-            val adjacent = resolveAdjacentSpec(delta)
+            val curPage = resolveCurrentPageIndex()
+            val target = curPage + delta
+            val adjacent = resolveAdjacentSpec(delta, fromPage = curPage)
 
             if (target < 0) {
                 if (adjacent != null && prefs.novelFlipMode != InkNovelFlipMode.INSTANT) {
-                    scope.launch {
-                        isFlipAnimating = true
-                        flipTargetSpec = adjacent
-                        dragOffset.snapTo(0f)
-                        dragOffset.animateTo(fullWidthPx, animationSpec = tween(durationMillis = 220))
-                        onPrevChapter(true)
-                        flipTargetSpec = null
-                        dragOffset.snapTo(0f)
-                        isFlipAnimating = false
-                    }
+                    launchFlipAnimation(
+                        startOffsetX = 0f,
+                        targetOffsetX = fullWidthPx,
+                        durationMs = 210,
+                        targetSpec = adjacent,
+                        direction = -1,
+                        crossChapter = true,
+                        onCommit = { onPrevChapter(true) },
+                    )
                 } else {
                     onPrevChapter(true)
                 }
@@ -817,16 +931,15 @@ private fun NovelPagedStage(
             }
             if (target >= pages.size) {
                 if (adjacent != null && prefs.novelFlipMode != InkNovelFlipMode.INSTANT) {
-                    scope.launch {
-                        isFlipAnimating = true
-                        flipTargetSpec = adjacent
-                        dragOffset.snapTo(0f)
-                        dragOffset.animateTo(-fullWidthPx, animationSpec = tween(durationMillis = 220))
-                        onNextChapter()
-                        flipTargetSpec = null
-                        dragOffset.snapTo(0f)
-                        isFlipAnimating = false
-                    }
+                    launchFlipAnimation(
+                        startOffsetX = 0f,
+                        targetOffsetX = -fullWidthPx,
+                        durationMs = 210,
+                        targetSpec = adjacent,
+                        direction = +1,
+                        crossChapter = true,
+                        onCommit = { onNextChapter() },
+                    )
                 } else {
                     onNextChapter()
                 }
@@ -836,84 +949,169 @@ private fun NovelPagedStage(
                 currentPage = target
                 return
             }
-            scope.launch {
-                isFlipAnimating = true
-                flipTargetSpec = adjacent
-                dragOffset.snapTo(0f)
-                val targetX = if (delta > 0) -fullWidthPx else fullWidthPx
-                dragOffset.animateTo(targetX, animationSpec = tween(durationMillis = 220))
-                currentPage = target
-                flipTargetSpec = null
-                dragOffset.snapTo(0f)
-                isFlipAnimating = false
-            }
+            launchFlipAnimation(
+                startOffsetX = 0f,
+                targetOffsetX = if (delta > 0) -fullWidthPx else fullWidthPx,
+                durationMs = 210,
+                targetSpec = adjacent,
+                direction = if (delta > 0) +1 else -1,
+                onCommit = { currentPage = target },
+            )
         }
 
-        fun finishHorizontalDrag(totalDragX: Float, velocityXPxPerSec: Float) {
-            val threshold = fullWidthPx * 0.18f
-            val flickNext = velocityXPxPerSec < -650f && totalDragX < -18f
-            val flickPrev = velocityXPxPerSec > 650f && totalDragX > 18f
-            val commitNext = totalDragX < -threshold || flickNext
-            val commitPrev = totalDragX > threshold || flickPrev
+        fun updateManualDrag(rawDragX: Float) {
+            if (prefs.novelFlipMode == InkNovelFlipMode.INSTANT) return
+            val curPage = resolveCurrentPageIndex()
+            val dir = when {
+                rawDragX < -0.5f -> +1
+                rawDragX > 0.5f -> -1
+                else -> 0
+            }
+            val adjacent = if (dir != 0) resolveAdjacentSpec(dir, fromPage = curPage) else null
+            val hasVisualAdjacent = adjacent != null
+            val visualOffset = computeVisualDragOffsetPx(
+                rawDragXPx = rawDragX,
+                fullWidthPx = fullWidthPx,
+                density = density.density,
+                hasTargetInDirection = hasVisualAdjacent,
+            )
+            dragDirection = dir
+            isBoundaryDrag = dir != 0 && !hasVisualAdjacent
+            dragOffsetPx.floatValue = visualOffset
+        }
+
+        fun onDragStart(rawDragX: Float) {
+            if (isCrossChapterAnimating) return
+            settlePendingFlipIfAny()
+            selectionRange = null
+            updateManualDrag(rawDragX)
+        }
+
+        fun onDragDelta(rawDragX: Float) {
+            if (isCrossChapterAnimating) return
+            updateManualDrag(rawDragX)
+        }
+
+        fun onDragCancel() {
+            val currentOx = dragOffsetPx.floatValue
+            if (abs(currentOx) <= 0.5f) {
+                dragDirection = 0
+                isBoundaryDrag = false
+                flipTargetSpec = null
+                dragOffsetPx.floatValue = 0f
+                return
+            }
+            val dir = dragDirection
+            launchFlipAnimation(
+                startOffsetX = currentOx,
+                targetOffsetX = 0f,
+                durationMs = 140,
+                targetSpec = if (dir != 0 && !isBoundaryDrag) resolveAdjacentSpec(dir) else null,
+                direction = dir,
+                boundary = isBoundaryDrag,
+                onCommit = null,
+            )
+        }
+
+        fun finishHorizontalDrag(rawDragX: Float, velocityXPxPerSec: Float) {
+            if (isCrossChapterAnimating) return
+            val curPage = resolveCurrentPageIndex()
+            val hasPrevTarget = hasTargetInDirection(-1, fromPage = curPage)
+            val hasNextTarget = hasTargetInDirection(+1, fromPage = curPage)
+            val decision = resolveNovelDragCommit(
+                rawDragXPx = rawDragX,
+                velocityXPxPerSec = velocityXPxPerSec,
+                fullWidthPx = fullWidthPx,
+                density = density.density,
+                hasPrevTarget = hasPrevTarget,
+                hasNextTarget = hasNextTarget,
+            )
 
             if (prefs.novelFlipMode == InkNovelFlipMode.INSTANT) {
-                when {
-                    commitNext -> animateTurn(+1)
-                    commitPrev -> animateTurn(-1)
+                dragOffsetPx.floatValue = 0f
+                dragDirection = 0
+                isBoundaryDrag = false
+                when (decision) {
+                    NovelDragCommitResult.NEXT -> animateTurn(+1)
+                    NovelDragCommitResult.PREV -> animateTurn(-1)
+                    NovelDragCommitResult.NONE -> Unit
                 }
                 return
             }
 
-            scope.launch {
-                when {
-                    commitNext -> {
-                        val adjacent = resolveAdjacentSpec(+1)
-                        if (safePage + 1 < pages.size) {
-                            isFlipAnimating = true
-                            flipTargetSpec = adjacent
-                            dragOffset.animateTo(-fullWidthPx, tween(180))
-                            currentPage = safePage + 1
-                            flipTargetSpec = null
-                            dragOffset.snapTo(0f)
-                            isFlipAnimating = false
-                        } else if (adjacent != null) {
-                            isFlipAnimating = true
-                            flipTargetSpec = adjacent
-                            dragOffset.animateTo(-fullWidthPx, tween(180))
+            val startOx = dragOffsetPx.floatValue
+            when (decision) {
+                NovelDragCommitResult.NEXT -> {
+                    val adjacent = resolveAdjacentSpec(+1, fromPage = curPage)
+                    when {
+                        curPage + 1 < pages.size -> launchFlipAnimation(
+                            startOffsetX = startOx,
+                            targetOffsetX = -fullWidthPx,
+                            durationMs = 175,
+                            targetSpec = adjacent,
+                            direction = +1,
+                            onCommit = { currentPage = curPage + 1 },
+                        )
+                        adjacent != null -> launchFlipAnimation(
+                            startOffsetX = startOx,
+                            targetOffsetX = -fullWidthPx,
+                            durationMs = 185,
+                            targetSpec = adjacent,
+                            direction = +1,
+                            crossChapter = true,
+                            onCommit = { onNextChapter() },
+                        )
+                        else -> {
                             onNextChapter()
-                            flipTargetSpec = null
-                            dragOffset.snapTo(0f)
-                            isFlipAnimating = false
-                        } else {
-                            dragOffset.animateTo(0f, tween(150))
-                            onNextChapter()
+                            launchFlipAnimation(
+                                startOffsetX = startOx,
+                                targetOffsetX = 0f,
+                                durationMs = 150,
+                                targetSpec = null,
+                                direction = +1,
+                                boundary = true,
+                                onCommit = null,
+                            )
                         }
                     }
-                    commitPrev -> {
-                        val adjacent = resolveAdjacentSpec(-1)
-                        if (safePage - 1 >= 0) {
-                            isFlipAnimating = true
-                            flipTargetSpec = adjacent
-                            dragOffset.animateTo(fullWidthPx, tween(180))
-                            currentPage = safePage - 1
-                            flipTargetSpec = null
-                            dragOffset.snapTo(0f)
-                            isFlipAnimating = false
-                        } else if (adjacent != null) {
-                            isFlipAnimating = true
-                            flipTargetSpec = adjacent
-                            dragOffset.animateTo(fullWidthPx, tween(180))
-                            onPrevChapter(true)
-                            flipTargetSpec = null
-                            dragOffset.snapTo(0f)
-                            isFlipAnimating = false
-                        } else {
-                            dragOffset.animateTo(0f, tween(150))
-                            onPrevChapter(true)
-                        }
-                    }
-                    else -> dragOffset.animateTo(0f, tween(150))
                 }
+
+                NovelDragCommitResult.PREV -> {
+                    val adjacent = resolveAdjacentSpec(-1, fromPage = curPage)
+                    when {
+                        curPage - 1 >= 0 -> launchFlipAnimation(
+                            startOffsetX = startOx,
+                            targetOffsetX = fullWidthPx,
+                            durationMs = 175,
+                            targetSpec = adjacent,
+                            direction = -1,
+                            onCommit = { currentPage = curPage - 1 },
+                        )
+                        adjacent != null -> launchFlipAnimation(
+                            startOffsetX = startOx,
+                            targetOffsetX = fullWidthPx,
+                            durationMs = 185,
+                            targetSpec = adjacent,
+                            direction = -1,
+                            crossChapter = true,
+                            onCommit = { onPrevChapter(true) },
+                        )
+                        else -> {
+                            onPrevChapter(true)
+                            launchFlipAnimation(
+                                startOffsetX = startOx,
+                                targetOffsetX = 0f,
+                                durationMs = 150,
+                                targetSpec = null,
+                                direction = -1,
+                                boundary = true,
+                                onCommit = null,
+                            )
+                        }
+                    }
+                }
+
+                NovelDragCommitResult.NONE -> onDragCancel()
             }
         }
 
@@ -939,27 +1137,35 @@ private fun NovelPagedStage(
             onVisibleProgress(pageBlocks.firstOrNull()?.id, progress.coerceIn(0.0, 1.0), unitIds)
         }
 
-        val currentOffset = dragOffset.value
         val activeSecondarySpec = when {
             flipTargetSpec != null -> flipTargetSpec
-            currentOffset < -2f -> resolveAdjacentSpec(+1)
-            currentOffset > 2f -> resolveAdjacentSpec(-1)
+            dragDirection > 0 -> resolveAdjacentSpec(+1)
+            dragDirection < 0 -> resolveAdjacentSpec(-1)
             else -> null
         }
 
+        val latestRegistry by rememberUpdatedState(registry)
         val latestSelection by rememberUpdatedState(selectionRange)
         val latestChromeVisible by rememberUpdatedState(chromeVisible)
-        val latestFlipAnimating by rememberUpdatedState(isFlipAnimating)
-        val latestFlipMode by rememberUpdatedState(prefs.novelFlipMode)
+        val latestCrossChapterAnimating by rememberUpdatedState(isCrossChapterAnimating)
         val latestLeftHandTapMode by rememberUpdatedState(prefs.leftHandTapMode)
-        val latestFullWidthPx by rememberUpdatedState(fullWidthPx)
+        val latestHaptic by rememberUpdatedState(haptic)
         val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
         val latestOnCloseChrome by rememberUpdatedState(onCloseChrome)
         val latestAnimateTurn by rememberUpdatedState(::animateTurn)
+        val latestOnDragStart by rememberUpdatedState(::onDragStart)
+        val latestOnDragDelta by rememberUpdatedState(::onDragDelta)
+        val latestOnDragCancel by rememberUpdatedState(::onDragCancel)
         val latestFinishDrag by rememberUpdatedState(::finishHorizontalDrag)
 
-        val resolvedSelection = remember(selectionRange, registry.revision) {
-            registry.resolveSelection(selectionRange)
+        registry.trackRevision = selectionRange != null
+        val resolvedSelection = if (selectionRange == null) {
+            null
+        } else {
+            val rev = registry.revision
+            remember(selectionRange, rev) {
+                registry.resolveSelection(selectionRange)
+            }
         }
 
         val currentSpec = PageCanvasSpec(
@@ -971,17 +1177,45 @@ private fun NovelPagedStage(
             chapterTitle = chapterTitle,
         )
 
+        // Protect the lower-middle thumb swipe strips on left/right edges from Android System Back
+        // (respecting Android's 200dp-per-edge exclusion quota while leaving upper edges free for Back)
+        val edgeExclusionModifier = if (!chromeVisible && selectionRange == null) {
+            val edgeW = with(density) { 32.dp.toPx() }
+            val maxStripH = with(density) { 180.dp.toPx() }
+            Modifier
+                .systemGestureExclusion { coords ->
+                    val w = coords.size.width.toFloat()
+                    val h = coords.size.height.toFloat()
+                    val stripH = minOf(maxStripH, h * 0.42f)
+                    val top = (h * 0.48f).coerceIn(0f, (h - stripH).coerceAtLeast(0f))
+                    Rect(left = (w - edgeW).coerceAtLeast(0f), top = top, right = w, bottom = top + stripH)
+                }
+                .systemGestureExclusion { coords ->
+                    val h = coords.size.height.toFloat()
+                    val stripH = minOf(maxStripH, h * 0.42f)
+                    val top = (h * 0.48f).coerceIn(0f, (h - stripH).coerceAtLeast(0f))
+                    Rect(left = 0f, top = top, right = edgeW, bottom = top + stripH)
+                }
+        } else {
+            Modifier
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .onGloballyPositioned { registry.stageCoordinates = it }
+                .onGloballyPositioned {
+                    stageCoordinates = it
+                    registry.stageCoordinates = it
+                }
                 .onSizeChanged { stageSize = it },
         ) {
             // Layer 1: Unified Gesture Stage (taps, horizontal page-turn drag, long-press text selection)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(registry) {
+                    .then(edgeExclusionModifier)
+                    .pointerInput(nodeDetail.node.id) {
+                        val velocityTracker = VelocityTracker()
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = true)
                             val pointerId = down.id
@@ -989,56 +1223,67 @@ private fun NovelPagedStage(
                             val touchSlop = viewConfiguration.touchSlop
                             val longPressMs = viewConfiguration.longPressTimeoutMillis
 
+                            velocityTracker.resetTracking()
+                            velocityTracker.addPosition(down.uptimeMillis, down.position)
+
                             var dragLocked = false
                             var totalDragX = 0f
-                            var lastX = startPos.x
-                            var lastTime = down.uptimeMillis
-                            var velocityX = 0f
                             var pointerUp: PointerInputChange? = null
+                            var gestureCancelled = false
+                            var longPressFired = false
+                            var movedBeyondSlop = false
 
-                            val endedBeforeTimeout = this.withTimeoutOrNull(longPressMs) {
+                            fun tryLockHorizontalDrag(change: PointerInputChange): Boolean {
+                                if (latestSelection != null || latestChromeVisible || latestCrossChapterAnimating) {
+                                    return false
+                                }
+                                val dx = change.position.x - startPos.x
+                                val dy = change.position.y - startPos.y
+                                if (!shouldLockHorizontalDrag(dx, dy, touchSlop)) return false
+                                dragLocked = true
+                                totalDragX = dx
+                                change.consume()
+                                latestOnDragStart(totalDragX)
+                                return true
+                            }
+
+                            // Phase 1: Distinguish quick tap, immediate horizontal drag, or steady long-press
+                            val phase1Ended = this.withTimeoutOrNull(longPressMs) {
                                 while (true) {
                                     val event = awaitPointerEvent()
-                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                                    if (change.isConsumed) return@withTimeoutOrNull false
+                                    val change = event.changes.firstOrNull { it.id == pointerId }
+                                    if (change == null || change.isConsumed) {
+                                        gestureCancelled = true
+                                        return@withTimeoutOrNull true
+                                    }
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
                                     if (!change.pressed) {
                                         pointerUp = change
-                                        return@withTimeoutOrNull false
+                                        return@withTimeoutOrNull true
                                     }
                                     val dx = change.position.x - startPos.x
                                     val dy = change.position.y - startPos.y
                                     if (hypot(dx, dy) > touchSlop) {
-                                        if (abs(dx) > abs(dy) * 1.1f &&
-                                            latestSelection == null &&
-                                            !latestChromeVisible &&
-                                            !latestFlipAnimating
-                                        ) {
-                                            dragLocked = true
-                                            totalDragX = dx
-                                            lastX = change.position.x
-                                            lastTime = change.uptimeMillis
-                                            change.consume()
-                                            if (latestFlipMode != InkNovelFlipMode.INSTANT) {
-                                                scope.launch {
-                                                    dragOffset.snapTo(totalDragX.coerceIn(-latestFullWidthPx, latestFullWidthPx))
-                                                }
-                                            }
-                                        }
-                                        return@withTimeoutOrNull false
+                                        movedBeyondSlop = true
+                                        tryLockHorizontalDrag(change)
+                                        return@withTimeoutOrNull true
                                     }
                                 }
-                                false
+                                true
                             }
 
-                            if (endedBeforeTimeout == null) {
-                                // Long press fired while finger remained steady -> start free-range selection
-                                if (!latestChromeVisible && !latestFlipAnimating) {
-                                    val hitRange = registry.findInitialSelectionAt(
+                            if (gestureCancelled) return@awaitEachGesture
+
+                            // Phase 2A: Long-press fired while finger stayed steady -> start free-range selection
+                            if (phase1Ended == null) {
+                                longPressFired = true
+                                if (!latestChromeVisible && !latestCrossChapterAnimating) {
+                                    val hitRange = latestRegistry.findInitialSelectionAt(
                                         stageOffset = startPos,
                                         verticalTolerancePx = with(density) { 20.dp.toPx() },
                                     )
                                     if (hitRange != null) {
-                                        haptic(IgngHapticKind.Confirm)
+                                        latestHaptic(IgngHapticKind.Confirm)
                                         selectionRange = hitRange
                                         val anchor = hitRange.anchor
                                         while (true) {
@@ -1049,48 +1294,76 @@ private fun NovelPagedStage(
                                                 break
                                             }
                                             change.consume()
-                                            val sweepFocus = registry.resolveClosestPoint(change.position, isEndHandle = true)
+                                            val sweepFocus = latestRegistry.resolveClosestPoint(change.position, isEndHandle = true)
                                             if (sweepFocus != null) {
                                                 val candidate = TextSelectionRange(anchor = anchor, focus = sweepFocus)
                                                 if (!candidate.isEmpty && candidate != selectionRange) {
-                                                    haptic(IgngHapticKind.Tick)
+                                                    latestHaptic(IgngHapticKind.Tick)
                                                     selectionRange = candidate
                                                 }
                                             }
                                         }
+                                        return@awaitEachGesture
                                     }
                                 }
-                                return@awaitEachGesture
+                                // Blank margin / footer rest without prose hit: stay alive into Phase 2B
+                                // so resting a thumb before swiping still turns pages naturally.
                             }
 
-                            if (dragLocked) {
+                            // Phase 2B: Finger moved beyond slop (e.g. curved thumb arc) or rested on margin;
+                            // keep observing until horizontal lock or lift instead of discarding the gesture.
+                            if (!dragLocked && pointerUp == null) {
                                 while (true) {
                                     val event = awaitPointerEvent()
-                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    val change = event.changes.firstOrNull { it.id == pointerId }
+                                    if (change == null || change.isConsumed) {
+                                        gestureCancelled = true
+                                        break
+                                    }
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                    if (!change.pressed) {
+                                        pointerUp = change
+                                        break
+                                    }
+                                    if (tryLockHorizontalDrag(change)) {
+                                        break
+                                    }
+                                }
+                            }
+
+                            if (gestureCancelled) return@awaitEachGesture
+
+                            // Phase 3: Active horizontal drag tracking (records lift frame & smooth VelocityTracker)
+                            if (dragLocked) {
+                                var dragCancelled = false
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == pointerId }
+                                    if (change == null || change.isConsumed) {
+                                        dragCancelled = true
+                                        break
+                                    }
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                    totalDragX = change.position.x - startPos.x
                                     if (!change.pressed) {
                                         change.consume()
                                         break
                                     }
-                                    val nowX = change.position.x
-                                    val nowT = change.uptimeMillis
-                                    val dt = (nowT - lastTime).coerceAtLeast(1L)
-                                    velocityX = (nowX - lastX) / dt.toFloat() * 1000f
-                                    lastX = nowX
-                                    lastTime = nowT
-                                    totalDragX = nowX - startPos.x
                                     change.consume()
-                                    if (latestFlipMode != InkNovelFlipMode.INSTANT) {
-                                        scope.launch {
-                                            dragOffset.snapTo(totalDragX.coerceIn(-latestFullWidthPx, latestFullWidthPx))
-                                        }
-                                    }
+                                    latestOnDragDelta(totalDragX)
                                 }
-                                latestFinishDrag(totalDragX, velocityX)
+                                if (dragCancelled) {
+                                    latestOnDragCancel()
+                                } else {
+                                    val velocityX = velocityTracker.calculateVelocity().x
+                                    latestFinishDrag(totalDragX, velocityX)
+                                }
                                 return@awaitEachGesture
                             }
 
+                            // Phase 4: Clean single tap
                             val up = pointerUp ?: return@awaitEachGesture
-                            if (up.isConsumed) return@awaitEachGesture
+                            if (up.isConsumed || movedBeyondSlop || longPressFired) return@awaitEachGesture
 
                             if (latestSelection != null) {
                                 selectionRange = null
@@ -1113,11 +1386,12 @@ private fun NovelPagedStage(
             ) {
                 // Underlying page during SLIDE or forward COVER/SIMULATION turn
                 if (activeSecondarySpec != null &&
-                    (currentOffset < 0f || prefs.novelFlipMode == InkNovelFlipMode.SLIDE)
+                    (dragDirection > 0 || prefs.novelFlipMode == InkNovelFlipMode.SLIDE)
                 ) {
                     val underModifier = when (prefs.novelFlipMode) {
                         InkNovelFlipMode.SLIDE -> Modifier.graphicsLayer {
-                            translationX = if (currentOffset < 0f) fullWidthPx + currentOffset else -fullWidthPx + currentOffset
+                            val ox = dragOffsetPx.floatValue
+                            translationX = if (ox < 0f) fullWidthPx + ox else -fullWidthPx + ox
                         }
                         else -> Modifier
                     }
@@ -1145,53 +1419,62 @@ private fun NovelPagedStage(
                     )
                 }
 
-                // Current active reading page
+                // Current active reading page (all offset reads deferred to layer/draw phase)
                 val topModifier = when (prefs.novelFlipMode) {
-                    InkNovelFlipMode.SLIDE -> Modifier.graphicsLayer { translationX = currentOffset }
-                    InkNovelFlipMode.COVER -> {
-                        if (currentOffset < 0f) {
-                            Modifier
-                                .graphicsLayer { translationX = currentOffset }
-                                .drawWithContent {
-                                    drawContent()
-                                    drawRect(
-                                        brush = Brush.horizontalGradient(
-                                            listOf(Color.Black.copy(alpha = 0.16f), Color.Transparent),
-                                            startX = size.width - 28f,
-                                            endX = size.width,
-                                        ),
-                                    )
-                                }
-                        } else {
-                            Modifier
-                        }
+                    InkNovelFlipMode.SLIDE -> Modifier.graphicsLayer {
+                        translationX = dragOffsetPx.floatValue
                     }
-                    InkNovelFlipMode.SIMULATION -> {
-                        if (currentOffset < 0f) {
-                            val frac = (abs(currentOffset) / fullWidthPx).coerceIn(0f, 1f)
-                            Modifier
-                                .graphicsLayer {
-                                    translationX = currentOffset
-                                    rotationY = -frac * 14f
-                                    cameraDistance = 16f * density.density
-                                }
-                                .drawWithContent {
-                                    drawContent()
-                                    drawRect(
-                                        brush = Brush.horizontalGradient(
-                                            listOf(
-                                                Color.Transparent,
-                                                Color.Black.copy(alpha = 0.22f * frac),
-                                            ),
-                                            startX = size.width - 64f,
-                                            endX = size.width,
-                                        ),
-                                    )
-                                }
-                        } else {
-                            Modifier
+                    InkNovelFlipMode.COVER -> Modifier
+                        .graphicsLayer {
+                            val ox = dragOffsetPx.floatValue
+                            translationX = if (ox < 0f || isBoundaryDrag) ox else 0f
                         }
-                    }
+                        .drawWithContent {
+                            drawContent()
+                            val ox = dragOffsetPx.floatValue
+                            if (ox < -1f && !isBoundaryDrag) {
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        listOf(Color.Black.copy(alpha = 0.16f), Color.Transparent),
+                                        startX = size.width - 28f,
+                                        endX = size.width,
+                                    ),
+                                )
+                            }
+                        }
+                    InkNovelFlipMode.SIMULATION -> Modifier
+                        .graphicsLayer {
+                            val ox = dragOffsetPx.floatValue
+                            if (ox < 0f && !isBoundaryDrag) {
+                                val frac = (abs(ox) / fullWidthPx).coerceIn(0f, 1f)
+                                translationX = ox
+                                rotationY = -frac * 14f
+                                cameraDistance = 16f * density.density
+                            } else if (isBoundaryDrag) {
+                                translationX = ox
+                                rotationY = 0f
+                            } else {
+                                translationX = 0f
+                                rotationY = 0f
+                            }
+                        }
+                        .drawWithContent {
+                            drawContent()
+                            val ox = dragOffsetPx.floatValue
+                            if (ox < -1f && !isBoundaryDrag) {
+                                val frac = (abs(ox) / fullWidthPx).coerceIn(0f, 1f)
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        listOf(
+                                            Color.Transparent,
+                                            Color.Black.copy(alpha = 0.22f * frac),
+                                        ),
+                                        startX = size.width - 64f,
+                                        endX = size.width,
+                                    ),
+                                )
+                            }
+                        }
                     else -> Modifier
                 }
 
@@ -1219,20 +1502,25 @@ private fun NovelPagedStage(
                 )
 
                 // Incoming previous page sliding in over current page when dragging right (COVER / SIMULATION)
-                if (activeSecondarySpec != null && currentOffset > 2f &&
+                if (activeSecondarySpec != null && dragDirection < 0 &&
                     (prefs.novelFlipMode == InkNovelFlipMode.COVER || prefs.novelFlipMode == InkNovelFlipMode.SIMULATION)
                 ) {
                     val prevOverlayMod = Modifier
-                        .graphicsLayer { translationX = -fullWidthPx + currentOffset }
+                        .graphicsLayer {
+                            val ox = dragOffsetPx.floatValue
+                            translationX = if (ox > 0f) -fullWidthPx + ox else -fullWidthPx
+                        }
                         .drawWithContent {
                             drawContent()
-                            drawRect(
-                                brush = Brush.horizontalGradient(
-                                    listOf(Color.Black.copy(alpha = 0.16f), Color.Transparent),
-                                    startX = size.width - 28f,
-                                    endX = size.width,
-                                ),
-                            )
+                            if (dragOffsetPx.floatValue > 1f) {
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        listOf(Color.Black.copy(alpha = 0.16f), Color.Transparent),
+                                        startX = size.width - 28f,
+                                        endX = size.width,
+                                    ),
+                                )
+                            }
                         }
                     NovelPageCanvas(
                         spec = activeSecondarySpec,

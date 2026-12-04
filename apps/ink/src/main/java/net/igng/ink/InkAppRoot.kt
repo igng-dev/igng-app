@@ -108,7 +108,10 @@ fun InkAppRoot(
         var showDefaultReaderPrefs by remember { mutableStateOf(false) }
 
         fun showToast(msg: String) {
-            scope.launch { snackbarHostState.showSnackbar(msg) }
+            scope.launch {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                snackbarHostState.showSnackbar(msg)
+            }
         }
 
         fun launchSso(forceSwitchAccount: Boolean = false) {
@@ -216,6 +219,7 @@ fun InkAppRoot(
         // Auth event messages
         LaunchedEffect(Unit) {
             container.authEvents.collect { msg ->
+                snackbarHostState.currentSnackbarData?.dismiss()
                 snackbarHostState.showSnackbar(msg)
             }
         }

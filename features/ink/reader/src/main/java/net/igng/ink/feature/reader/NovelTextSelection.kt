@@ -306,6 +306,8 @@ internal fun findMatchingSupplemental(
  */
 internal class NovelSelectableRegistry {
     var stageCoordinates: LayoutCoordinates? = null
+    /** Only bump Compose state [revision] while a selection range is active to avoid per-frame drag/scroll recompositions. */
+    var trackRevision: Boolean = false
     private val entries = LinkedHashMap<String, SelectableChunkEntry>()
     private val layouts = HashMap<String, TextLayoutResult>()
     private val coords = HashMap<String, LayoutCoordinates>()
@@ -322,7 +324,7 @@ internal class NovelSelectableRegistry {
         val removed = entries.keys.retainAll(activeKeys)
         layouts.keys.retainAll(activeKeys)
         coords.keys.retainAll(activeKeys)
-        if (removed) revision++
+        if (removed && trackRevision) revision++
     }
 
     fun registerLayout(
@@ -347,7 +349,7 @@ internal class NovelSelectableRegistry {
                 layoutResult = layoutResult,
                 coordinates = c,
             )
-            revision++
+            if (trackRevision) revision++
         }
     }
 
@@ -373,7 +375,7 @@ internal class NovelSelectableRegistry {
             layoutResult = layout,
             coordinates = coordinates,
         )
-        revision++
+        if (trackRevision) revision++
     }
 
     fun remove(key: String) {

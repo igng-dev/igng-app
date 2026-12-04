@@ -1,6 +1,8 @@
 package net.igng.ink.feature.reader
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -8,6 +10,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -73,6 +76,96 @@ import net.igng.ink.core.model.InkReaderThemeMode
 import kotlin.math.roundToInt
 
 /**
+ * Compact, non-blocking top floating notice pill for immersive reading feedback
+ * (boundary hints such as "已是第一章", copy confirmations, lightweight errors).
+ *
+ * Intentionally avoids Material3 `Surface` / clickable modifiers so every touch event
+ * passes straight through to the reading stage underneath.
+ */
+@Composable
+internal fun ReaderTopBanner(
+    message: ReaderBannerMessage?,
+    safeInsets: ReaderSafeInsets,
+    chromeVisible: Boolean,
+    isNight: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val targetTopPadding = safeInsets.top + if (chromeVisible) 62.dp else 10.dp
+    val topPadding by animateDpAsState(
+        targetValue = targetTopPadding,
+        animationSpec = tween(durationMillis = 160),
+        label = "readerTopBannerOffset",
+    )
+
+    // Latch last non-null payload so exit animation fades smoothly without text blanking out
+    var lastMessage by remember { mutableStateOf<ReaderBannerMessage?>(null) }
+    if (message != null) {
+        lastMessage = message
+    }
+    val displayed = message ?: lastMessage
+    val effectiveTone = displayed?.tone ?: ReaderBannerTone.NEUTRAL
+
+    val bgColor = when {
+        effectiveTone == ReaderBannerTone.ERROR -> if (isNight) Color(0xEB3B1D22) else Color(0xF2FEF2F2)
+        isNight -> Color(0xE6222730)
+        else -> Color(0xEB22252B)
+    }
+    val borderColor = when {
+        effectiveTone == ReaderBannerTone.ERROR -> if (isNight) Color(0x66F87171) else Color(0x55DC2626)
+        isNight -> Color(0x38FFFFFF)
+        else -> Color(0x28FFFFFF)
+    }
+    val textColor = when {
+        effectiveTone == ReaderBannerTone.ERROR -> if (isNight) Color(0xFFFCA5A5) else Color(0xFFB91C1C)
+        else -> Color(0xFFF4F6F9)
+    }
+    val dotColor = when (effectiveTone) {
+        ReaderBannerTone.ERROR -> if (isNight) Color(0xFFF87171) else Color(0xFFDC2626)
+        ReaderBannerTone.BOUNDARY -> IgngTheme.colors.accent
+        ReaderBannerTone.NEUTRAL -> Color(0xFF9CA3AF)
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = topPadding, start = 20.dp, end = 20.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        AnimatedVisibility(
+            visible = message != null,
+            enter = slideInVertically(animationSpec = tween(160)) { -it / 2 } + fadeIn(animationSpec = tween(150)),
+            exit = slideOutVertically(animationSpec = tween(140)) { -it / 2 } + fadeOut(animationSpec = tween(140)),
+        ) {
+            if (displayed != null) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(bgColor)
+                        .border(0.7.dp, borderColor, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    Text(
+                        text = displayed.text,
+                        style = IgngTheme.type.meta.copy(fontWeight = FontWeight.Medium),
+                        color = textColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
  * Top immersive reader chrome (Fanqie/Qidian style).
  */
 @Composable
@@ -107,6 +200,11 @@ internal fun ReaderTopChrome(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(barBg)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                )
                 .padding(top = safeInsets.top),
         ) {
             Row(
@@ -263,6 +361,11 @@ internal fun ReaderBottomChrome(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(barBg)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    )
                     .padding(bottom = navBottom),
             ) {
                 IgngHairlineDivider()
