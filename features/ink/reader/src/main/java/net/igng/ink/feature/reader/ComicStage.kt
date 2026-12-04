@@ -13,16 +13,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -78,12 +74,13 @@ import net.igng.ink.core.model.InkNodeDetailDto
  * - Quiet floating image comment pills (only shown when count > 0) + long-press image quick menu
  */
 @Composable
-fun ComicStage(
+internal fun ComicStage(
     container: InkAppContainer,
     workId: Int,
     nodeDetail: InkNodeDetailDto,
     episodeIndex: Int,
     totalEpisodes: Int,
+    safeInsets: ReaderSafeInsets,
     prefs: InkAppPreferences,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
@@ -97,10 +94,10 @@ fun ComicStage(
 ) {
     val pages = nodeDetail.pages
     val episodeTitle = remember(nodeDetail.node) { InkFormatters.displayNodeTitle(nodeDetail.node) }
-    val pageUrls = remember(pages, workId) {
+    val pageUrls = remember(pages, workId, nodeDetail.mediaDelivery, nodeDetail.mediaUrls) {
         pages.map { page ->
-            page.url?.let { container.endpoints.resolveMediaUrl(it) }
-                ?: container.endpoints.workMediaUrl(workId, page.mediaId)
+            page.url?.let { container.endpoints.resolveMediaUrl(it, workId) }
+                ?: nodeDetail.resolveMediaUrl(workId, page.mediaId, container.endpoints)
                 ?: ""
         }
     }
@@ -115,6 +112,7 @@ fun ComicStage(
             episodeTitle = episodeTitle,
             episodeIndex = episodeIndex,
             totalEpisodes = totalEpisodes,
+            safeInsets = safeInsets,
             pages = pages,
             pageUrls = pageUrls,
             unitByNodeId = unitByNodeId,
@@ -135,6 +133,7 @@ fun ComicStage(
             episodeTitle = episodeTitle,
             episodeIndex = episodeIndex,
             totalEpisodes = totalEpisodes,
+            safeInsets = safeInsets,
             pages = pages,
             pageUrls = pageUrls,
             rtl = prefs.comicReadMode == InkComicReadMode.PAGE_RTL,
@@ -160,6 +159,7 @@ private fun ComicStripScrollStage(
     episodeTitle: String,
     episodeIndex: Int,
     totalEpisodes: Int,
+    safeInsets: ReaderSafeInsets,
     pages: List<InkComicPageDto>,
     pageUrls: List<String>,
     unitByNodeId: Map<String, String>,
@@ -175,7 +175,7 @@ private fun ComicStripScrollStage(
 ) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val navBottom = safeInsets.bottom
     val bgColor = Color(0xFF0E1013)
     val accent = IgngTheme.colors.accent
 
@@ -325,6 +325,7 @@ private fun ComicSinglePageStage(
     episodeTitle: String,
     episodeIndex: Int,
     totalEpisodes: Int,
+    safeInsets: ReaderSafeInsets,
     pages: List<InkComicPageDto>,
     pageUrls: List<String>,
     rtl: Boolean,
@@ -343,7 +344,7 @@ private fun ComicSinglePageStage(
     val scope = rememberCoroutineScope()
     val totalSlides = pages.size + 1 // +1 for episode end card
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { totalSlides.coerceAtLeast(1) })
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val navBottom = safeInsets.bottom
     val bgColor = Color(0xFF0E1013)
     val accent = IgngTheme.colors.accent
 

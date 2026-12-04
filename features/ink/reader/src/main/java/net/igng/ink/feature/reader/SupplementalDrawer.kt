@@ -31,7 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -72,22 +72,28 @@ private enum class SupplementalTab(val label: String) {
  * to earlier chapters re-masks later story disclosures accurately.
  */
 @Composable
-fun SupplementalDrawerSheet(
+internal fun SupplementalDrawerSheet(
     container: InkAppContainer,
     workId: Int,
     currentNodeId: String?,
     currentNodeTitle: String?,
+    initialFocus: MatchedSupplementalTarget? = null,
     onOpenCharacterDiscussion: (InkCharacterDto) -> Unit,
     onOpenImageLightbox: (urls: List<String>, index: Int, titles: List<String>) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val colors = IgngTheme.colors
-    var tab by remember { mutableStateOf(SupplementalTab.ALL) }
+    val initialTab = when (initialFocus?.kind) {
+        "CHARACTER" -> SupplementalTab.CHARACTERS
+        "LORE" -> SupplementalTab.LORE
+        else -> SupplementalTab.ALL
+    }
+    var tab by remember(initialFocus) { mutableStateOf(initialTab) }
+    var reloadNonce by remember { mutableIntStateOf(0) }
     var loading by remember(workId, currentNodeId) { mutableStateOf(true) }
     var error by remember(workId, currentNodeId) { mutableStateOf<String?>(null) }
     var projectedWork by remember(workId, currentNodeId) { mutableStateOf<InkWorkDetailDto?>(null) }
 
-    LaunchedEffect(workId, currentNodeId) {
+    LaunchedEffect(workId, currentNodeId, reloadNonce) {
         loading = true
         error = null
         when (val res = container.workRepository.getWorkDetail(workId, atNode = currentNodeId)) {
@@ -97,8 +103,26 @@ fun SupplementalDrawerSheet(
         loading = false
     }
 
-    val characters = projectedWork?.metadata?.characters.orEmpty()
-    val lore = projectedWork?.metadata?.lore.orEmpty()
+    val characters = remember(projectedWork, initialFocus) {
+        val raw = projectedWork?.metadata?.characters.orEmpty()
+        if (initialFocus?.kind == "CHARACTER") {
+            val matched = raw.filter { it.id == initialFocus.id }
+            val rest = raw.filterNot { it.id == initialFocus.id }
+            matched + rest
+        } else {
+            raw
+        }
+    }
+    val lore = remember(projectedWork, initialFocus) {
+        val raw = projectedWork?.metadata?.lore.orEmpty()
+        if (initialFocus?.kind == "LORE") {
+            val matched = raw.filter { it.id == initialFocus.id }
+            val rest = raw.filterNot { it.id == initialFocus.id }
+            matched + rest
+        } else {
+            raw
+        }
+    }
 
     IgngDetailSheet(
         onDismiss = onDismiss,
@@ -131,10 +155,7 @@ fun SupplementalDrawerSheet(
             }
             error != null -> IgngErrorTile(
                 message = error!!,
-                onRetry = {
-                    // Trigger reload by resetting state
-                    projectedWork = null
-                },
+                onRetry = { reloadNonce++ },
             )
             characters.isEmpty() && lore.isEmpty() -> Box(Modifier.padding(vertical = 16.dp)) {
                 IgngEmptyTile(

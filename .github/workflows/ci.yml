@@ -318,6 +318,7 @@ jobs:
           sh ./gradlew \
             :features:ink:model:testDebugUnitTest \
             :features:ink:data:testDebugUnitTest \
+            :features:ink:reader:testDebugUnitTest \
             :apps:ink:testDebugUnitTest \
             --no-daemon
 

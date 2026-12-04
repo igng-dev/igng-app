@@ -191,6 +191,25 @@ class InkWorkRepository(
             requireAuth = false,
         )
 
+    fun peekNode(workId: Int, nodeId: String): InkNodeDetailDto? {
+        if (nodeId.isBlank()) return null
+        return swrCache.peek<InkNodeDetailDto>(
+            key = InkCacheKeys.nodeDetail(workId, nodeId),
+            scope = IgngCacheScope.SESSION_AWARE,
+        )?.data
+    }
+
+    fun updateCachedNode(workId: Int, nodeId: String, payload: InkNodeDetailDto) {
+        if (nodeId.isBlank()) return
+        swrCache.put(
+            key = InkCacheKeys.nodeDetail(workId, nodeId),
+            scope = IgngCacheScope.SESSION_AWARE,
+            data = payload,
+            tags = setOf(InkCacheTags.NODES),
+            diskCodec = InkDiskCodecs.chapterNode(workId, nodeId),
+        )
+    }
+
     suspend fun getNode(workId: Int, nodeId: String, forceRefresh: Boolean = false): ApiResult<InkNodeDetailDto> {
         val key = InkCacheKeys.nodeDetail(workId, nodeId)
         val fetched = swrCache.fetch(
@@ -224,11 +243,27 @@ class InkWorkRepository(
             requireAuth = false,
         )
         if (res is ApiResult.Success) {
+            val batchMeta = res.data.mediaMeta
+            val batchDelivery = res.data.mediaDelivery
+            val batchUrls = res.data.mediaUrls
             res.data.nodes.forEach { (nid, payload) ->
+                val enriched = if (
+                    (payload.mediaMeta.isEmpty() && batchMeta.isNotEmpty()) ||
+                    (payload.mediaDelivery.isEmpty() && batchDelivery.isNotEmpty()) ||
+                    (payload.mediaUrls.isEmpty() && batchUrls.isNotEmpty())
+                ) {
+                    payload.copy(
+                        mediaMeta = if (payload.mediaMeta.isEmpty()) batchMeta else payload.mediaMeta,
+                        mediaDelivery = if (payload.mediaDelivery.isEmpty()) batchDelivery else payload.mediaDelivery,
+                        mediaUrls = if (payload.mediaUrls.isEmpty()) batchUrls else payload.mediaUrls,
+                    )
+                } else {
+                    payload
+                }
                 swrCache.put(
                     key = InkCacheKeys.nodeDetail(workId, nid),
                     scope = IgngCacheScope.SESSION_AWARE,
-                    data = payload,
+                    data = enriched,
                     tags = setOf(InkCacheTags.NODES),
                     diskCodec = InkDiskCodecs.chapterNode(workId, nid),
                 )

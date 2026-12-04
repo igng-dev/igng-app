@@ -5,35 +5,30 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ChevronLeft
@@ -41,39 +36,38 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import coil3.ImageLoader
+import coil3.request.ImageRequest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
@@ -81,62 +75,72 @@ import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngContentImage
 import net.igng.core.designsystem.IgngHairlineDivider
+import net.igng.core.designsystem.IgngHapticKind
 import net.igng.core.designsystem.IgngTheme
+import net.igng.core.designsystem.copyTextToClipboard
+import net.igng.core.designsystem.rememberIgngHaptics
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNovelFlipMode
-import net.igng.ink.core.model.InkReaderFontId
 import net.igng.ink.core.model.InkReaderThemeId
 import net.igng.ink.core.model.InkSiteEndpoints
+import net.igng.ink.core.model.InkWorkDetailDto
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import kotlin.math.abs
+import kotlin.math.hypot
 
-private data class NovelPageSlice(
-    val showChapterHeader: Boolean,
-    val showChapterFooter: Boolean,
-    val items: List<NovelPageItem>,
+private data class PageCanvasSpec(
+    val nodeDetail: InkNodeDetailDto,
+    val slice: NovelPageSlice,
+    val pageIndex: Int,
+    val pageCount: Int,
+    val chapterIndex: Int,
+    val chapterTitle: String,
+    val isCrossChapter: Boolean = false,
 )
-
-private sealed interface NovelPageItem {
-    data class TextChunk(
-        val block: InkBodyBlockDto,
-        val text: AnnotatedString,
-        val isLastSliceOfBlock: Boolean,
-    ) : NovelPageItem
-
-    data class ImageBlock(val block: InkBodyBlockDto) : NovelPageItem
-    data object DividerBlock : NovelPageItem
-}
 
 /**
  * Native Ink Novel Stage supporting:
- * - Ink Body Format v2 (heading h2/h3, quote, paragraph, inline marks + 5-color theme whitelist, divider, image)
- * - Continuous Scroll Mode (`SCROLL`)
- * - Paginated Flip Modes (`COVER`, `SIMULATION`, `SLIDE`, `INSTANT`) with 9-zone tap & horizontal drag
- * - Quiet paragraph comments (only shown on paragraphs with comments > 0; long-press any paragraph to comment/copy/report)
+ * - Layout-invariant safe insets (0px body shift when toggling reader chrome or system bars)
+ * - Site-aligned layout freeze (exact frozen image boxes, `ContentScale.Fit`, Scheme B floating
+ *   image discussion entry, inline paragraph comment badges, isolated running footer clock)
+ * - Clean 3-zone tap (left 30% prev, center 40% chrome, right 30% next) + full-stage horizontal
+ *   drag page turn without paragraph highlight borders
+ * - Native free-range text selection (long-press + sweep or teardrop drag handles) with rich
+ *   floating actions (copy, paragraph comments, select paragraph, share, lookup, supplemental jump, report)
  */
 @Composable
-fun NovelStage(
+internal fun NovelStage(
     workId: Int,
+    work: InkWorkDetailDto?,
     nodeDetail: InkNodeDetailDto,
+    prevNodeDetail: InkNodeDetailDto?,
+    nextNodeDetail: InkNodeDetailDto?,
     chapterIndex: Int,
     totalChapters: Int,
     initialStartFromEnd: Boolean,
+    chromeVisible: Boolean,
+    safeInsets: ReaderSafeInsets,
+    frozenImageRegistry: ReaderFrozenImageRegistry,
     prefs: InkAppPreferences,
     readerTheme: InkReaderThemeId,
     endpoints: InkSiteEndpoints,
+    imageLoader: ImageLoader,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
+    onCloseChrome: () -> Unit,
     onPrevChapter: (startFromEnd: Boolean) -> Unit,
     onNextChapter: () -> Unit,
     onOpenChapterComments: () -> Unit,
-    onOpenBlockComments: (InkBodyBlockDto) -> Unit,
-    onLongPressBlock: (InkBodyBlockDto) -> Unit,
+    onOpenBlockComments: (block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
+    onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
+    onReportBlock: (InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
     onVisibleProgress: (blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val bgColor = Color(readerTheme.bgHex)
@@ -153,10 +157,14 @@ fun NovelStage(
     if (prefs.novelFlipMode == InkNovelFlipMode.SCROLL) {
         NovelScrollStage(
             workId = workId,
+            work = work,
             nodeDetail = nodeDetail,
             chapterTitle = chapterTitle,
             chapterIndex = chapterIndex,
             totalChapters = totalChapters,
+            chromeVisible = chromeVisible,
+            safeInsets = safeInsets,
+            frozenImageRegistry = frozenImageRegistry,
             prefs = prefs,
             readerTheme = readerTheme,
             bgColor = bgColor,
@@ -168,23 +176,32 @@ fun NovelStage(
             unitByBlockId = unitByBlockId,
             pageTurnEvents = pageTurnEvents,
             onToggleChrome = onToggleChrome,
+            onCloseChrome = onCloseChrome,
             onPrevChapter = { onPrevChapter(false) },
             onNextChapter = onNextChapter,
             onOpenChapterComments = onOpenChapterComments,
             onOpenBlockComments = onOpenBlockComments,
-            onLongPressBlock = onLongPressBlock,
+            onOpenSupplementalMatch = onOpenSupplementalMatch,
+            onReportBlock = onReportBlock,
             onOpenImageLightbox = onOpenImageLightbox,
             onVisibleProgress = onVisibleProgress,
+            onShowMessage = onShowMessage,
             modifier = modifier,
         )
     } else {
         NovelPagedStage(
             workId = workId,
+            work = work,
             nodeDetail = nodeDetail,
+            prevNodeDetail = prevNodeDetail,
+            nextNodeDetail = nextNodeDetail,
             chapterTitle = chapterTitle,
             chapterIndex = chapterIndex,
             totalChapters = totalChapters,
             initialStartFromEnd = initialStartFromEnd,
+            chromeVisible = chromeVisible,
+            safeInsets = safeInsets,
+            frozenImageRegistry = frozenImageRegistry,
             prefs = prefs,
             readerTheme = readerTheme,
             bgColor = bgColor,
@@ -193,16 +210,20 @@ fun NovelStage(
             mutedColor = mutedColor,
             accentColor = accentColor,
             endpoints = endpoints,
+            imageLoader = imageLoader,
             unitByBlockId = unitByBlockId,
             pageTurnEvents = pageTurnEvents,
             onToggleChrome = onToggleChrome,
+            onCloseChrome = onCloseChrome,
             onPrevChapter = onPrevChapter,
             onNextChapter = onNextChapter,
             onOpenChapterComments = onOpenChapterComments,
             onOpenBlockComments = onOpenBlockComments,
-            onLongPressBlock = onLongPressBlock,
+            onOpenSupplementalMatch = onOpenSupplementalMatch,
+            onReportBlock = onReportBlock,
             onOpenImageLightbox = onOpenImageLightbox,
             onVisibleProgress = onVisibleProgress,
+            onShowMessage = onShowMessage,
             modifier = modifier,
         )
     }
@@ -211,10 +232,14 @@ fun NovelStage(
 @Composable
 private fun NovelScrollStage(
     workId: Int,
+    work: InkWorkDetailDto?,
     nodeDetail: InkNodeDetailDto,
     chapterTitle: String,
     chapterIndex: Int,
     totalChapters: Int,
+    chromeVisible: Boolean,
+    safeInsets: ReaderSafeInsets,
+    frozenImageRegistry: ReaderFrozenImageRegistry,
     prefs: InkAppPreferences,
     readerTheme: InkReaderThemeId,
     bgColor: Color,
@@ -226,27 +251,50 @@ private fun NovelScrollStage(
     unitByBlockId: Map<String, String>,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
+    onCloseChrome: () -> Unit,
     onPrevChapter: () -> Unit,
     onNextChapter: () -> Unit,
     onOpenChapterComments: () -> Unit,
-    onOpenBlockComments: (InkBodyBlockDto) -> Unit,
-    onLongPressBlock: (InkBodyBlockDto) -> Unit,
+    onOpenBlockComments: (block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
+    onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
+    onReportBlock: (InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
     onVisibleProgress: (blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val haptic = rememberIgngHaptics()
     val blocks = nodeDetail.node.blocks
     val listState = rememberLazyListState()
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val registry = remember(nodeDetail.node.id) { NovelSelectableRegistry() }
 
-    // Reset scroll when switching chapters
+    var selectionRange by remember(nodeDetail.node.id) { mutableStateOf<TextSelectionRange?>(null) }
+    var stageSize by remember { mutableStateOf(IntSize.Zero) }
+
+    val latestSelection by rememberUpdatedState(selectionRange)
+    val latestChromeVisible by rememberUpdatedState(chromeVisible)
+    val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
+    val latestOnCloseChrome by rememberUpdatedState(onCloseChrome)
+
+    // Reset scroll & selection on chapter switch
     LaunchedEffect(nodeDetail.node.id) {
+        selectionRange = null
         listState.scrollToItem(0)
+    }
+
+    // Dismiss active text selection cleanly when user begins scrolling
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress && selectionRange != null) {
+            selectionRange = null
+        }
     }
 
     // Volume key scroll support
     LaunchedEffect(pageTurnEvents, nodeDetail.node.id) {
         pageTurnEvents.collect { dir ->
+            selectionRange = null
             val targetIdx = (listState.firstVisibleItemIndex + if (dir > 0) 3 else -3)
                 .coerceIn(0, (blocks.size + 1).coerceAtLeast(0))
             listState.animateScrollToItem(targetIdx)
@@ -267,23 +315,105 @@ private fun NovelScrollStage(
             }
     }
 
-    Box(
+    val resolvedSelection = remember(selectionRange, registry.revision) {
+        registry.resolveSelection(selectionRange)
+    }
+
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(bgColor),
+            .background(bgColor)
+            .onGloballyPositioned { registry.stageCoordinates = it }
+            .onSizeChanged { stageSize = it },
     ) {
+        val contentWidthPx = with(density) {
+            (maxWidth - safeInsets.start - safeInsets.end - (prefs.horizontalMarginDp * 2).dp)
+                .toPx()
+                .toInt()
+                .coerceAtLeast(120)
+        }
+        val contentHeightPx = with(density) {
+            (maxHeight - safeInsets.top - safeInsets.bottom)
+                .toPx()
+                .toInt()
+                .coerceAtLeast(240)
+        }
+
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(Unit) {
-                    detectTapGestures(onTap = { onToggleChrome() })
+                .pointerInput(registry) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = true)
+                        val pointerId = down.id
+                        val startPos = down.position
+                        val touchSlop = viewConfiguration.touchSlop
+                        val longPressMs = viewConfiguration.longPressTimeoutMillis
+                        var pointerUp: PointerInputChange? = null
+
+                        val endedBeforeTimeout = this.withTimeoutOrNull(longPressMs) {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                if (change.isConsumed) return@withTimeoutOrNull false
+                                if (!change.pressed) {
+                                    pointerUp = change
+                                    return@withTimeoutOrNull false
+                                }
+                                if (hypot(change.position.x - startPos.x, change.position.y - startPos.y) > touchSlop) {
+                                    return@withTimeoutOrNull false
+                                }
+                            }
+                            false
+                        }
+
+                        if (endedBeforeTimeout == null) {
+                            if (!latestChromeVisible) {
+                                val hit = registry.findInitialSelectionAt(
+                                    stageOffset = startPos,
+                                    verticalTolerancePx = with(density) { 20.dp.toPx() },
+                                )
+                                if (hit != null) {
+                                    haptic(IgngHapticKind.Confirm)
+                                    selectionRange = hit
+                                    val anchor = hit.anchor
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                        if (!change.pressed) {
+                                            change.consume()
+                                            break
+                                        }
+                                        change.consume()
+                                        val focus = registry.resolveClosestPoint(change.position, isEndHandle = true)
+                                        if (focus != null) {
+                                            val candidate = TextSelectionRange(anchor, focus)
+                                            if (!candidate.isEmpty && candidate != selectionRange) {
+                                                haptic(IgngHapticKind.Tick)
+                                                selectionRange = candidate
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            return@awaitEachGesture
+                        }
+
+                        val up = pointerUp ?: return@awaitEachGesture
+                        if (up.isConsumed) return@awaitEachGesture
+                        when {
+                            latestSelection != null -> selectionRange = null
+                            latestChromeVisible -> latestOnCloseChrome()
+                            else -> latestOnToggleChrome()
+                        }
+                    }
                 },
             contentPadding = PaddingValues(
-                start = prefs.horizontalMarginDp.dp,
-                end = prefs.horizontalMarginDp.dp,
-                top = 18.dp,
-                bottom = 48.dp + navBottom,
+                start = safeInsets.start + prefs.horizontalMarginDp.dp,
+                end = safeInsets.end + prefs.horizontalMarginDp.dp,
+                top = safeInsets.top + 18.dp,
+                bottom = 48.dp + safeInsets.bottom,
             ),
             verticalArrangement = Arrangement.spacedBy(prefs.paragraphGapDp.dp),
         ) {
@@ -291,19 +421,12 @@ private fun NovelScrollStage(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(top = 18.dp, bottom = 12.dp),
+                        .padding(top = 6.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = chapterTitle,
-                        style = TextStyle(
-                            fontFamily = resolveReaderFontFamily(prefs.fontId),
-                            fontSize = (prefs.fontSizeSp + 5f).sp,
-                            lineHeight = (prefs.fontSizeSp * 1.45f + 6f).sp,
-                            fontWeight = FontWeight.Bold,
-                            color = inkColor,
-                        ),
+                        style = chapterHeadingStyle(prefs, inkColor),
                     )
                     Text(
                         text = "第 ${chapterIndex + 1} / ${totalChapters.coerceAtLeast(1)} 章",
@@ -316,12 +439,22 @@ private fun NovelScrollStage(
             itemsIndexed(
                 items = blocks,
                 key = { idx, block -> "${nodeDetail.node.id}_${block.id.ifBlank { idx.toString() }}" },
-            ) { _, block ->
-                val count = nodeDetail.commentCounts.blocks[block.id] ?: 0
-                NovelBodyBlockView(
+            ) { idx, block ->
+                val count = if (prefs.showParagraphComments) {
+                    nodeDetail.commentCounts.blocks[block.id] ?: 0
+                } else {
+                    0
+                }
+                val chunkKey = "scroll_${nodeDetail.node.id}_${block.id.ifBlank { idx.toString() }}"
+                NovelScrollBlockView(
+                    chunkKey = chunkKey,
+                    orderIndex = idx,
                     workId = workId,
                     block = block,
                     nodeDetail = nodeDetail,
+                    contentWidthPx = contentWidthPx,
+                    contentHeightPx = contentHeightPx,
+                    frozenImageRegistry = frozenImageRegistry,
                     prefs = prefs,
                     readerTheme = readerTheme,
                     inkColor = inkColor,
@@ -329,10 +462,11 @@ private fun NovelScrollStage(
                     accentColor = accentColor,
                     surfaceColor = surfaceColor,
                     endpoints = endpoints,
-                    commentCount = if (prefs.showParagraphComments) count else 0,
-                    onTapBody = onToggleChrome,
-                    onOpenBlockComments = { onOpenBlockComments(block) },
-                    onLongPressBlock = { onLongPressBlock(block) },
+                    commentCount = count,
+                    registry = registry,
+                    onOpenBlockComments = {
+                        onOpenBlockComments(block, block.plainText().take(120), false)
+                    },
                     onOpenImageLightbox = onOpenImageLightbox,
                 )
             }
@@ -352,17 +486,56 @@ private fun NovelScrollStage(
                 )
             }
         }
+
+        if (resolvedSelection != null) {
+            val primaryCount = nodeDetail.commentCounts.blocks[resolvedSelection.primaryBlock.id] ?: 0
+            NovelSelectionOverlay(
+                selection = resolvedSelection,
+                registry = registry,
+                stageSize = stageSize,
+                safeInsets = safeInsets,
+                readerTheme = readerTheme,
+                work = work,
+                chapterTitle = chapterTitle,
+                primaryBlockCommentCount = primaryCount,
+                onUpdateRange = { selectionRange = it },
+                onDismiss = { selectionRange = null },
+                onCopy = { text ->
+                    copyTextToClipboard(context, "Ink 摘录", text)
+                    onShowMessage("已复制 ${text.length} 字")
+                },
+                onCopyExcerptWithSource = { formatted ->
+                    copyTextToClipboard(context, "Ink 摘录", formatted)
+                    onShowMessage("已复制带出处摘录")
+                },
+                onShare = { formatted -> launchTextShare(context, formatted) },
+                onOpenBlockComments = onOpenBlockComments,
+                onSelectWholeParagraph = {
+                    selectionRange?.let { selectionRange = registry.selectWholeParagraphRange(it) }
+                },
+                onOpenSupplementalMatch = onOpenSupplementalMatch,
+                onLookupText = { q -> launchTextLookup(context, q, readerTheme.isDark) },
+                onWebSearch = { q -> launchWebSearch(context, q, readerTheme.isDark) },
+                onReportBlock = onReportBlock,
+            )
+        }
     }
 }
 
 @Composable
 private fun NovelPagedStage(
     workId: Int,
+    work: InkWorkDetailDto?,
     nodeDetail: InkNodeDetailDto,
+    prevNodeDetail: InkNodeDetailDto?,
+    nextNodeDetail: InkNodeDetailDto?,
     chapterTitle: String,
     chapterIndex: Int,
     totalChapters: Int,
     initialStartFromEnd: Boolean,
+    chromeVisible: Boolean,
+    safeInsets: ReaderSafeInsets,
+    frozenImageRegistry: ReaderFrozenImageRegistry,
     prefs: InkAppPreferences,
     readerTheme: InkReaderThemeId,
     bgColor: Color,
@@ -371,93 +544,292 @@ private fun NovelPagedStage(
     mutedColor: Color,
     accentColor: Color,
     endpoints: InkSiteEndpoints,
+    imageLoader: ImageLoader,
     unitByBlockId: Map<String, String>,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
+    onCloseChrome: () -> Unit,
     onPrevChapter: (startFromEnd: Boolean) -> Unit,
     onNextChapter: () -> Unit,
     onOpenChapterComments: () -> Unit,
-    onOpenBlockComments: (InkBodyBlockDto) -> Unit,
-    onLongPressBlock: (InkBodyBlockDto) -> Unit,
+    onOpenBlockComments: (block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
+    onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
+    onReportBlock: (InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
     onVisibleProgress: (blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
-    val clockText = rememberClockText()
-    val batteryLevel = rememberBatteryPercent()
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val haptic = rememberIgngHaptics()
+    val captionTextStyle = IgngTheme.type.meta
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(bgColor),
     ) {
-        val pageWidthPx = with(density) { (maxWidth - (prefs.horizontalMarginDp * 2).dp).toPx().toInt().coerceAtLeast(120) }
-        val statusBarReserve = 36.dp
-        val footerReserve = 30.dp + navBottom
-        val availableHeightPx = with(density) {
-            (maxHeight - statusBarReserve - footerReserve - 42.dp).toPx().toInt().coerceAtLeast(240)
+        val metrics = remember(
+            maxWidth,
+            maxHeight,
+            safeInsets,
+            prefs.horizontalMarginDp,
+            prefs.paragraphGapDp,
+            density,
+        ) {
+            computeReaderPageMetrics(
+                stageWidthDp = maxWidth,
+                stageHeightDp = maxHeight,
+                safeInsets = safeInsets,
+                prefs = prefs,
+                density = density,
+            )
         }
-        val paraGapPx = with(density) { prefs.paragraphGapDp.dp.toPx().toInt() }
-        val headerHeightPx = with(density) { (prefs.fontSizeSp * 3.8f).dp.toPx().toInt() }
-        val imageHeightPx = with(density) { 210.dp.toPx().toInt() }
-        val dividerHeightPx = with(density) { 26.dp.toPx().toInt() }
-        val footerCardHeightPx = with(density) { 150.dp.toPx().toInt() }
+
+        val frozenDims = remember(nodeDetail.node.id, frozenImageRegistry.isChapterFrozen(nodeDetail.node.id)) {
+            frozenImageRegistry.freezeChapter(nodeDetail)
+        }
 
         val pages = remember(
             nodeDetail.node.id,
             nodeDetail.node.blocks,
-            pageWidthPx,
-            availableHeightPx,
+            nodeDetail.commentCounts.blocks,
+            metrics,
             prefs.fontSizeSp,
             prefs.fontId,
             prefs.lineHeightMultiplier,
             prefs.paragraphGapDp,
             prefs.firstLineIndent,
             prefs.uniformTextColor,
+            prefs.showParagraphComments,
             readerTheme,
+            frozenDims,
+            captionTextStyle,
         ) {
-            paginateBlocks(
-                blocks = nodeDetail.node.blocks,
+            paginateNovelBlocks(
+                nodeDetail = nodeDetail,
+                chapterTitle = chapterTitle,
                 prefs = prefs,
                 readerTheme = readerTheme,
                 inkColor = inkColor,
                 mutedColor = mutedColor,
                 accentColor = accentColor,
+                metrics = metrics,
                 textMeasurer = textMeasurer,
-                maxWidthPx = pageWidthPx,
-                maxHeightPx = availableHeightPx,
-                paraGapPx = paraGapPx,
-                headerHeightPx = headerHeightPx,
-                imageHeightPx = imageHeightPx,
-                dividerHeightPx = dividerHeightPx,
-                footerCardHeightPx = footerCardHeightPx,
+                captionTextStyle = captionTextStyle,
+                frozenImageDims = frozenDims,
             )
         }
 
-        var currentPage by remember(nodeDetail.node.id, pages.size, initialStartFromEnd) {
+        // Preserve exact reading sentence anchor across layout preference changes / comment count updates
+        var pageAnchor by remember(nodeDetail.node.id) { mutableStateOf<ReadingPageAnchor?>(null) }
+        var currentPage by remember(nodeDetail.node.id, initialStartFromEnd) {
             mutableIntStateOf(if (initialStartFromEnd) (pages.size - 1).coerceAtLeast(0) else 0)
         }
+        LaunchedEffect(pages, nodeDetail.node.id) {
+            val resolved = resolvePageIndexForAnchor(pages, pageAnchor, currentPage)
+            if (resolved != currentPage) {
+                currentPage = resolved
+            }
+        }
         val safePage = currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+        LaunchedEffect(nodeDetail.node.id, safePage, pages) {
+            extractPageAnchor(pages.getOrNull(safePage))?.let { pageAnchor = it }
+        }
+
+        // Lazily paginate adjacent chapters only when at chapter boundary for seamless cross-chapter drag preview
+        val prevFrozenDims = remember(prevNodeDetail?.node?.id) {
+            prevNodeDetail?.let { frozenImageRegistry.freezeChapter(it) }.orEmpty()
+        }
+        val prevPages = remember(
+            prevNodeDetail?.node?.id,
+            safePage == 0,
+            metrics,
+            prefs.fontSizeSp,
+            prefs.fontId,
+            prefs.lineHeightMultiplier,
+            prefs.paragraphGapDp,
+            prefs.firstLineIndent,
+            prefs.uniformTextColor,
+            prefs.showParagraphComments,
+            readerTheme,
+            prevFrozenDims,
+        ) {
+            if (safePage == 0 && prevNodeDetail != null) {
+                paginateNovelBlocks(
+                    nodeDetail = prevNodeDetail,
+                    chapterTitle = InkFormatters.displayNodeTitle(prevNodeDetail.node),
+                    prefs = prefs,
+                    readerTheme = readerTheme,
+                    inkColor = inkColor,
+                    mutedColor = mutedColor,
+                    accentColor = accentColor,
+                    metrics = metrics,
+                    textMeasurer = textMeasurer,
+                    captionTextStyle = captionTextStyle,
+                    frozenImageDims = prevFrozenDims,
+                )
+            } else {
+                emptyList()
+            }
+        }
+
+        val nextFrozenDims = remember(nextNodeDetail?.node?.id) {
+            nextNodeDetail?.let { frozenImageRegistry.freezeChapter(it) }.orEmpty()
+        }
+        val nextPages = remember(
+            nextNodeDetail?.node?.id,
+            safePage >= pages.lastIndex,
+            metrics,
+            prefs.fontSizeSp,
+            prefs.fontId,
+            prefs.lineHeightMultiplier,
+            prefs.paragraphGapDp,
+            prefs.firstLineIndent,
+            prefs.uniformTextColor,
+            prefs.showParagraphComments,
+            readerTheme,
+            nextFrozenDims,
+        ) {
+            if (safePage >= pages.lastIndex && nextNodeDetail != null) {
+                paginateNovelBlocks(
+                    nodeDetail = nextNodeDetail,
+                    chapterTitle = InkFormatters.displayNodeTitle(nextNodeDetail.node),
+                    prefs = prefs,
+                    readerTheme = readerTheme,
+                    inkColor = inkColor,
+                    mutedColor = mutedColor,
+                    accentColor = accentColor,
+                    metrics = metrics,
+                    textMeasurer = textMeasurer,
+                    captionTextStyle = captionTextStyle,
+                    frozenImageDims = nextFrozenDims,
+                )
+            } else {
+                emptyList()
+            }
+        }
+
+        // Background Coil prefetch for upcoming pages & next chapter illustrations
+        LaunchedEffect(nodeDetail.node.id, safePage, nextNodeDetail?.node?.id) {
+            val urlsToWarm = buildList {
+                for (pIdx in safePage..(safePage + 2).coerceAtMost(pages.lastIndex)) {
+                    pages[pIdx].items.forEach { item ->
+                        if (item is NovelPageItem.ImageBlock) {
+                            val mid = item.block.mediaId?.takeIf { it.isNotBlank() } ?: return@forEach
+                            nodeDetail.resolveMediaUrl(workId, mid, endpoints)?.let { add(it) }
+                        }
+                    }
+                }
+                nextNodeDetail?.node?.blocks?.asSequence()
+                    ?.filter { it.type == "image" }
+                    ?.take(2)
+                    ?.forEach { block ->
+                        val mid = block.mediaId?.takeIf { it.isNotBlank() } ?: return@forEach
+                        nextNodeDetail.resolveMediaUrl(workId, mid, endpoints)?.let { add(it) }
+                    }
+            }.distinct()
+            urlsToWarm.forEach { url ->
+                imageLoader.enqueue(
+                    ImageRequest.Builder(context)
+                        .data(url)
+                        .build(),
+                )
+            }
+        }
+
+        // Selection state for the current active page
+        val registry = remember(nodeDetail.node.id, safePage) { NovelSelectableRegistry() }
+        var selectionRange by remember(nodeDetail.node.id, safePage) { mutableStateOf<TextSelectionRange?>(null) }
+        var stageSize by remember { mutableStateOf(IntSize.Zero) }
 
         // Drag / flip transition state
         val dragOffset = remember { Animatable(0f) }
         val fullWidthPx = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
-        var flipTargetPage by remember { mutableIntStateOf(-1) }
+        var flipTargetSpec by remember { mutableStateOf<PageCanvasSpec?>(null) }
         var isFlipAnimating by remember { mutableStateOf(false) }
+
+        fun resolveAdjacentSpec(delta: Int): PageCanvasSpec? = when {
+            delta > 0 && safePage + 1 < pages.size -> PageCanvasSpec(
+                nodeDetail = nodeDetail,
+                slice = pages[safePage + 1],
+                pageIndex = safePage + 1,
+                pageCount = pages.size,
+                chapterIndex = chapterIndex,
+                chapterTitle = chapterTitle,
+                isCrossChapter = false,
+            )
+            delta > 0 && nextNodeDetail != null && nextPages.isNotEmpty() -> PageCanvasSpec(
+                nodeDetail = nextNodeDetail,
+                slice = nextPages.first(),
+                pageIndex = 0,
+                pageCount = nextPages.size,
+                chapterIndex = (chapterIndex + 1).coerceAtMost((totalChapters - 1).coerceAtLeast(0)),
+                chapterTitle = InkFormatters.displayNodeTitle(nextNodeDetail.node),
+                isCrossChapter = true,
+            )
+            delta < 0 && safePage - 1 >= 0 -> PageCanvasSpec(
+                nodeDetail = nodeDetail,
+                slice = pages[safePage - 1],
+                pageIndex = safePage - 1,
+                pageCount = pages.size,
+                chapterIndex = chapterIndex,
+                chapterTitle = chapterTitle,
+                isCrossChapter = false,
+            )
+            delta < 0 && prevNodeDetail != null && prevPages.isNotEmpty() -> PageCanvasSpec(
+                nodeDetail = prevNodeDetail,
+                slice = prevPages.last(),
+                pageIndex = prevPages.lastIndex,
+                pageCount = prevPages.size,
+                chapterIndex = (chapterIndex - 1).coerceAtLeast(0),
+                chapterTitle = InkFormatters.displayNodeTitle(prevNodeDetail.node),
+                isCrossChapter = true,
+            )
+            else -> null
+        }
 
         fun animateTurn(delta: Int) {
             if (isFlipAnimating) return
+            selectionRange = null
             val target = safePage + delta
+            val adjacent = resolveAdjacentSpec(delta)
+
             if (target < 0) {
-                onPrevChapter(true)
+                if (adjacent != null && prefs.novelFlipMode != InkNovelFlipMode.INSTANT) {
+                    scope.launch {
+                        isFlipAnimating = true
+                        flipTargetSpec = adjacent
+                        dragOffset.snapTo(0f)
+                        dragOffset.animateTo(fullWidthPx, animationSpec = tween(durationMillis = 220))
+                        onPrevChapter(true)
+                        flipTargetSpec = null
+                        dragOffset.snapTo(0f)
+                        isFlipAnimating = false
+                    }
+                } else {
+                    onPrevChapter(true)
+                }
                 return
             }
             if (target >= pages.size) {
-                onNextChapter()
+                if (adjacent != null && prefs.novelFlipMode != InkNovelFlipMode.INSTANT) {
+                    scope.launch {
+                        isFlipAnimating = true
+                        flipTargetSpec = adjacent
+                        dragOffset.snapTo(0f)
+                        dragOffset.animateTo(-fullWidthPx, animationSpec = tween(durationMillis = 220))
+                        onNextChapter()
+                        flipTargetSpec = null
+                        dragOffset.snapTo(0f)
+                        isFlipAnimating = false
+                    }
+                } else {
+                    onNextChapter()
+                }
                 return
             }
             if (prefs.novelFlipMode == InkNovelFlipMode.INSTANT) {
@@ -466,17 +838,86 @@ private fun NovelPagedStage(
             }
             scope.launch {
                 isFlipAnimating = true
-                flipTargetPage = target
+                flipTargetSpec = adjacent
                 dragOffset.snapTo(0f)
                 val targetX = if (delta > 0) -fullWidthPx else fullWidthPx
                 dragOffset.animateTo(targetX, animationSpec = tween(durationMillis = 220))
                 currentPage = target
-                flipTargetPage = -1
+                flipTargetSpec = null
                 dragOffset.snapTo(0f)
                 isFlipAnimating = false
             }
         }
 
+        fun finishHorizontalDrag(totalDragX: Float, velocityXPxPerSec: Float) {
+            val threshold = fullWidthPx * 0.18f
+            val flickNext = velocityXPxPerSec < -650f && totalDragX < -18f
+            val flickPrev = velocityXPxPerSec > 650f && totalDragX > 18f
+            val commitNext = totalDragX < -threshold || flickNext
+            val commitPrev = totalDragX > threshold || flickPrev
+
+            if (prefs.novelFlipMode == InkNovelFlipMode.INSTANT) {
+                when {
+                    commitNext -> animateTurn(+1)
+                    commitPrev -> animateTurn(-1)
+                }
+                return
+            }
+
+            scope.launch {
+                when {
+                    commitNext -> {
+                        val adjacent = resolveAdjacentSpec(+1)
+                        if (safePage + 1 < pages.size) {
+                            isFlipAnimating = true
+                            flipTargetSpec = adjacent
+                            dragOffset.animateTo(-fullWidthPx, tween(180))
+                            currentPage = safePage + 1
+                            flipTargetSpec = null
+                            dragOffset.snapTo(0f)
+                            isFlipAnimating = false
+                        } else if (adjacent != null) {
+                            isFlipAnimating = true
+                            flipTargetSpec = adjacent
+                            dragOffset.animateTo(-fullWidthPx, tween(180))
+                            onNextChapter()
+                            flipTargetSpec = null
+                            dragOffset.snapTo(0f)
+                            isFlipAnimating = false
+                        } else {
+                            dragOffset.animateTo(0f, tween(150))
+                            onNextChapter()
+                        }
+                    }
+                    commitPrev -> {
+                        val adjacent = resolveAdjacentSpec(-1)
+                        if (safePage - 1 >= 0) {
+                            isFlipAnimating = true
+                            flipTargetSpec = adjacent
+                            dragOffset.animateTo(fullWidthPx, tween(180))
+                            currentPage = safePage - 1
+                            flipTargetSpec = null
+                            dragOffset.snapTo(0f)
+                            isFlipAnimating = false
+                        } else if (adjacent != null) {
+                            isFlipAnimating = true
+                            flipTargetSpec = adjacent
+                            dragOffset.animateTo(fullWidthPx, tween(180))
+                            onPrevChapter(true)
+                            flipTargetSpec = null
+                            dragOffset.snapTo(0f)
+                            isFlipAnimating = false
+                        } else {
+                            dragOffset.animateTo(0f, tween(150))
+                            onPrevChapter(true)
+                        }
+                    }
+                    else -> dragOffset.animateTo(0f, tween(150))
+                }
+            }
+        }
+
+        // Hardware volume-key turns
         LaunchedEffect(pageTurnEvents, nodeDetail.node.id, pages.size) {
             pageTurnEvents.collect { dir ->
                 animateTurn(if (dir >= 0) 1 else -1)
@@ -499,114 +940,192 @@ private fun NovelPagedStage(
         }
 
         val currentOffset = dragOffset.value
-        val activeSecondaryPage = when {
-            flipTargetPage in pages.indices -> flipTargetPage
-            currentOffset < -2f && safePage + 1 < pages.size -> safePage + 1
-            currentOffset > 2f && safePage - 1 >= 0 -> safePage - 1
-            else -> -1
+        val activeSecondarySpec = when {
+            flipTargetSpec != null -> flipTargetSpec
+            currentOffset < -2f -> resolveAdjacentSpec(+1)
+            currentOffset > 2f -> resolveAdjacentSpec(-1)
+            else -> null
         }
+
+        val latestSelection by rememberUpdatedState(selectionRange)
+        val latestChromeVisible by rememberUpdatedState(chromeVisible)
+        val latestFlipAnimating by rememberUpdatedState(isFlipAnimating)
+        val latestFlipMode by rememberUpdatedState(prefs.novelFlipMode)
+        val latestLeftHandTapMode by rememberUpdatedState(prefs.leftHandTapMode)
+        val latestFullWidthPx by rememberUpdatedState(fullWidthPx)
+        val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
+        val latestOnCloseChrome by rememberUpdatedState(onCloseChrome)
+        val latestAnimateTurn by rememberUpdatedState(::animateTurn)
+        val latestFinishDrag by rememberUpdatedState(::finishHorizontalDrag)
+
+        val resolvedSelection = remember(selectionRange, registry.revision) {
+            registry.resolveSelection(selectionRange)
+        }
+
+        val currentSpec = PageCanvasSpec(
+            nodeDetail = nodeDetail,
+            slice = pages[safePage],
+            pageIndex = safePage,
+            pageCount = pages.size,
+            chapterIndex = chapterIndex,
+            chapterTitle = chapterTitle,
+        )
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(safePage, pages.size, prefs.novelFlipMode, prefs.leftHandTapMode) {
-                    detectHorizontalDragGestures(
-                        onDragEnd = {
-                            val ox = dragOffset.value
-                            val threshold = fullWidthPx * 0.18f
-                            scope.launch {
-                                when {
-                                    ox < -threshold -> {
-                                        if (safePage + 1 < pages.size) {
-                                            isFlipAnimating = true
-                                            flipTargetPage = safePage + 1
-                                            dragOffset.animateTo(-fullWidthPx, tween(180))
-                                            currentPage = safePage + 1
-                                            flipTargetPage = -1
-                                            dragOffset.snapTo(0f)
-                                            isFlipAnimating = false
-                                        } else {
-                                            dragOffset.animateTo(0f, tween(150))
-                                            onNextChapter()
-                                        }
-                                    }
-                                    ox > threshold -> {
-                                        if (safePage - 1 >= 0) {
-                                            isFlipAnimating = true
-                                            flipTargetPage = safePage - 1
-                                            dragOffset.animateTo(fullWidthPx, tween(180))
-                                            currentPage = safePage - 1
-                                            flipTargetPage = -1
-                                            dragOffset.snapTo(0f)
-                                            isFlipAnimating = false
-                                        } else {
-                                            dragOffset.animateTo(0f, tween(150))
-                                            onPrevChapter(true)
-                                        }
-                                    }
-                                    else -> dragOffset.animateTo(0f, tween(150))
-                                }
-                            }
-                        },
-                        onDragCancel = {
-                            scope.launch { dragOffset.animateTo(0f, tween(150)) }
-                        },
-                        onHorizontalDrag = { _, dragAmount ->
-                            if (!isFlipAnimating) {
-                                scope.launch {
-                                    val next = (dragOffset.value + dragAmount).coerceIn(-fullWidthPx, fullWidthPx)
-                                    dragOffset.snapTo(next)
-                                }
-                            }
-                        },
-                    )
-                }
-                .pointerInput(safePage, pages.size, prefs.leftHandTapMode) {
-                    detectTapGestures(
-                        onTap = { pos ->
-                            val rx = pos.x / size.width.coerceAtLeast(1)
-                            val ry = pos.y / size.height.coerceAtLeast(1)
-                            val inCenter = rx in 0.30f..0.70f && ry in 0.22f..0.78f
-                            when {
-                                inCenter -> onToggleChrome()
-                                prefs.leftHandTapMode && rx < 0.35f && ry > 0.55f -> animateTurn(+1)
-                                rx < 0.33f -> animateTurn(-1)
-                                else -> animateTurn(+1)
-                            }
-                        },
-                    )
-                },
+                .onGloballyPositioned { registry.stageCoordinates = it }
+                .onSizeChanged { stageSize = it },
         ) {
-            // Render underlying page during COVER / SIMULATION / SLIDE transition
-            if (activeSecondaryPage in pages.indices) {
-                val underModifier = when (prefs.novelFlipMode) {
-                    InkNovelFlipMode.SLIDE -> Modifier.graphicsLayer {
-                        translationX = if (currentOffset < 0f) fullWidthPx + currentOffset else -fullWidthPx + currentOffset
-                    }
-                    InkNovelFlipMode.COVER, InkNovelFlipMode.SIMULATION -> {
-                        if (currentOffset < 0f) {
-                            Modifier // Revealed beneath sliding top sheet
-                        } else {
-                            // Pulling previous page in from left
-                            Modifier.graphicsLayer {
-                                translationX = -fullWidthPx + currentOffset
+            // Layer 1: Unified Gesture Stage (taps, horizontal page-turn drag, long-press text selection)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(registry) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = true)
+                            val pointerId = down.id
+                            val startPos = down.position
+                            val touchSlop = viewConfiguration.touchSlop
+                            val longPressMs = viewConfiguration.longPressTimeoutMillis
+
+                            var dragLocked = false
+                            var totalDragX = 0f
+                            var lastX = startPos.x
+                            var lastTime = down.uptimeMillis
+                            var velocityX = 0f
+                            var pointerUp: PointerInputChange? = null
+
+                            val endedBeforeTimeout = this.withTimeoutOrNull(longPressMs) {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    if (change.isConsumed) return@withTimeoutOrNull false
+                                    if (!change.pressed) {
+                                        pointerUp = change
+                                        return@withTimeoutOrNull false
+                                    }
+                                    val dx = change.position.x - startPos.x
+                                    val dy = change.position.y - startPos.y
+                                    if (hypot(dx, dy) > touchSlop) {
+                                        if (abs(dx) > abs(dy) * 1.1f &&
+                                            latestSelection == null &&
+                                            !latestChromeVisible &&
+                                            !latestFlipAnimating
+                                        ) {
+                                            dragLocked = true
+                                            totalDragX = dx
+                                            lastX = change.position.x
+                                            lastTime = change.uptimeMillis
+                                            change.consume()
+                                            if (latestFlipMode != InkNovelFlipMode.INSTANT) {
+                                                scope.launch {
+                                                    dragOffset.snapTo(totalDragX.coerceIn(-latestFullWidthPx, latestFullWidthPx))
+                                                }
+                                            }
+                                        }
+                                        return@withTimeoutOrNull false
+                                    }
+                                }
+                                false
+                            }
+
+                            if (endedBeforeTimeout == null) {
+                                // Long press fired while finger remained steady -> start free-range selection
+                                if (!latestChromeVisible && !latestFlipAnimating) {
+                                    val hitRange = registry.findInitialSelectionAt(
+                                        stageOffset = startPos,
+                                        verticalTolerancePx = with(density) { 20.dp.toPx() },
+                                    )
+                                    if (hitRange != null) {
+                                        haptic(IgngHapticKind.Confirm)
+                                        selectionRange = hitRange
+                                        val anchor = hitRange.anchor
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                            if (!change.pressed) {
+                                                change.consume()
+                                                break
+                                            }
+                                            change.consume()
+                                            val sweepFocus = registry.resolveClosestPoint(change.position, isEndHandle = true)
+                                            if (sweepFocus != null) {
+                                                val candidate = TextSelectionRange(anchor = anchor, focus = sweepFocus)
+                                                if (!candidate.isEmpty && candidate != selectionRange) {
+                                                    haptic(IgngHapticKind.Tick)
+                                                    selectionRange = candidate
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                return@awaitEachGesture
+                            }
+
+                            if (dragLocked) {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    if (!change.pressed) {
+                                        change.consume()
+                                        break
+                                    }
+                                    val nowX = change.position.x
+                                    val nowT = change.uptimeMillis
+                                    val dt = (nowT - lastTime).coerceAtLeast(1L)
+                                    velocityX = (nowX - lastX) / dt.toFloat() * 1000f
+                                    lastX = nowX
+                                    lastTime = nowT
+                                    totalDragX = nowX - startPos.x
+                                    change.consume()
+                                    if (latestFlipMode != InkNovelFlipMode.INSTANT) {
+                                        scope.launch {
+                                            dragOffset.snapTo(totalDragX.coerceIn(-latestFullWidthPx, latestFullWidthPx))
+                                        }
+                                    }
+                                }
+                                latestFinishDrag(totalDragX, velocityX)
+                                return@awaitEachGesture
+                            }
+
+                            val up = pointerUp ?: return@awaitEachGesture
+                            if (up.isConsumed) return@awaitEachGesture
+
+                            if (latestSelection != null) {
+                                selectionRange = null
+                                return@awaitEachGesture
+                            }
+                            if (latestChromeVisible) {
+                                latestOnCloseChrome()
+                                return@awaitEachGesture
+                            }
+                            val rx = up.position.x / size.width.coerceAtLeast(1)
+                            val ry = up.position.y / size.height.coerceAtLeast(1)
+                            when {
+                                latestLeftHandTapMode && rx < 0.33f && ry > 0.55f -> latestAnimateTurn(+1)
+                                rx < 0.30f -> latestAnimateTurn(-1)
+                                rx > 0.70f -> latestAnimateTurn(+1)
+                                else -> latestOnToggleChrome()
                             }
                         }
+                    },
+            ) {
+                // Underlying page during SLIDE or forward COVER/SIMULATION turn
+                if (activeSecondarySpec != null &&
+                    (currentOffset < 0f || prefs.novelFlipMode == InkNovelFlipMode.SLIDE)
+                ) {
+                    val underModifier = when (prefs.novelFlipMode) {
+                        InkNovelFlipMode.SLIDE -> Modifier.graphicsLayer {
+                            translationX = if (currentOffset < 0f) fullWidthPx + currentOffset else -fullWidthPx + currentOffset
+                        }
+                        else -> Modifier
                     }
-                    else -> Modifier
-                }
-                if (currentOffset < 0f || prefs.novelFlipMode == InkNovelFlipMode.SLIDE) {
                     NovelPageCanvas(
-                        slice = pages[activeSecondaryPage],
-                        pageIndex = activeSecondaryPage,
-                        pageCount = pages.size,
-                        workId = workId,
-                        nodeDetail = nodeDetail,
-                        chapterTitle = chapterTitle,
-                        chapterIndex = chapterIndex,
+                        spec = activeSecondarySpec,
                         totalChapters = totalChapters,
-                        clockText = clockText,
-                        batteryLevel = batteryLevel,
+                        workId = workId,
+                        metrics = metrics,
                         prefs = prefs,
                         readerTheme = readerTheme,
                         bgColor = bgColor,
@@ -615,110 +1134,72 @@ private fun NovelPagedStage(
                         mutedColor = mutedColor,
                         accentColor = accentColor,
                         endpoints = endpoints,
+                        registry = null,
+                        isPeek = true,
                         onOpenChapterComments = onOpenChapterComments,
                         onOpenBlockComments = onOpenBlockComments,
-                        onLongPressBlock = onLongPressBlock,
                         onOpenImageLightbox = onOpenImageLightbox,
                         onPrevChapter = { onPrevChapter(false) },
                         onNextChapter = onNextChapter,
                         modifier = underModifier,
                     )
                 }
-            }
 
-            // Current active page
-            val topModifier = when (prefs.novelFlipMode) {
-                InkNovelFlipMode.SLIDE -> Modifier.graphicsLayer { translationX = currentOffset }
-                InkNovelFlipMode.COVER -> {
-                    if (currentOffset < 0f) {
-                        Modifier
-                            .graphicsLayer { translationX = currentOffset }
-                            .drawWithContent {
-                                drawContent()
-                                drawRect(
-                                    brush = Brush.horizontalGradient(
-                                        listOf(Color.Black.copy(alpha = 0.16f), Color.Transparent),
-                                        startX = size.width - 28f,
-                                        endX = size.width,
-                                    ),
-                                )
-                            }
-                    } else {
-                        Modifier
-                    }
-                }
-                InkNovelFlipMode.SIMULATION -> {
-                    if (currentOffset < 0f) {
-                        val frac = (abs(currentOffset) / fullWidthPx).coerceIn(0f, 1f)
-                        Modifier
-                            .graphicsLayer {
-                                translationX = currentOffset
-                                rotationY = -frac * 14f
-                                cameraDistance = 16f * density.density
-                            }
-                            .drawWithContent {
-                                drawContent()
-                                drawRect(
-                                    brush = Brush.horizontalGradient(
-                                        listOf(
-                                            Color.Transparent,
-                                            Color.Black.copy(alpha = 0.22f * frac),
+                // Current active reading page
+                val topModifier = when (prefs.novelFlipMode) {
+                    InkNovelFlipMode.SLIDE -> Modifier.graphicsLayer { translationX = currentOffset }
+                    InkNovelFlipMode.COVER -> {
+                        if (currentOffset < 0f) {
+                            Modifier
+                                .graphicsLayer { translationX = currentOffset }
+                                .drawWithContent {
+                                    drawContent()
+                                    drawRect(
+                                        brush = Brush.horizontalGradient(
+                                            listOf(Color.Black.copy(alpha = 0.16f), Color.Transparent),
+                                            startX = size.width - 28f,
+                                            endX = size.width,
                                         ),
-                                        startX = size.width - 64f,
-                                        endX = size.width,
-                                    ),
-                                )
-                            }
-                    } else {
-                        Modifier
+                                    )
+                                }
+                        } else {
+                            Modifier
+                        }
                     }
+                    InkNovelFlipMode.SIMULATION -> {
+                        if (currentOffset < 0f) {
+                            val frac = (abs(currentOffset) / fullWidthPx).coerceIn(0f, 1f)
+                            Modifier
+                                .graphicsLayer {
+                                    translationX = currentOffset
+                                    rotationY = -frac * 14f
+                                    cameraDistance = 16f * density.density
+                                }
+                                .drawWithContent {
+                                    drawContent()
+                                    drawRect(
+                                        brush = Brush.horizontalGradient(
+                                            listOf(
+                                                Color.Transparent,
+                                                Color.Black.copy(alpha = 0.22f * frac),
+                                            ),
+                                            startX = size.width - 64f,
+                                            endX = size.width,
+                                        ),
+                                    )
+                                }
+                        } else {
+                            Modifier
+                        }
+                    }
+                    else -> Modifier
                 }
-                else -> Modifier
-            }
 
-            NovelPageCanvas(
-                slice = pages[safePage],
-                pageIndex = safePage,
-                pageCount = pages.size,
-                workId = workId,
-                nodeDetail = nodeDetail,
-                chapterTitle = chapterTitle,
-                chapterIndex = chapterIndex,
-                totalChapters = totalChapters,
-                clockText = clockText,
-                batteryLevel = batteryLevel,
-                prefs = prefs,
-                readerTheme = readerTheme,
-                bgColor = bgColor,
-                surfaceColor = surfaceColor,
-                inkColor = inkColor,
-                mutedColor = mutedColor,
-                accentColor = accentColor,
-                endpoints = endpoints,
-                onOpenChapterComments = onOpenChapterComments,
-                onOpenBlockComments = onOpenBlockComments,
-                onLongPressBlock = onLongPressBlock,
-                onOpenImageLightbox = onOpenImageLightbox,
-                onPrevChapter = { onPrevChapter(false) },
-                onNextChapter = onNextChapter,
-                modifier = topModifier,
-            )
-
-            // When dragging right (pulling previous page in over current page in COVER / SIMULATION)
-            if (activeSecondaryPage in pages.indices && currentOffset > 2f &&
-                (prefs.novelFlipMode == InkNovelFlipMode.COVER || prefs.novelFlipMode == InkNovelFlipMode.SIMULATION)
-            ) {
                 NovelPageCanvas(
-                    slice = pages[activeSecondaryPage],
-                    pageIndex = activeSecondaryPage,
-                    pageCount = pages.size,
-                    workId = workId,
-                    nodeDetail = nodeDetail,
-                    chapterTitle = chapterTitle,
-                    chapterIndex = chapterIndex,
+                    spec = currentSpec,
                     totalChapters = totalChapters,
-                    clockText = clockText,
-                    batteryLevel = batteryLevel,
+                    workId = workId,
+                    metrics = metrics,
                     prefs = prefs,
                     readerTheme = readerTheme,
                     bgColor = bgColor,
@@ -727,32 +1208,100 @@ private fun NovelPagedStage(
                     mutedColor = mutedColor,
                     accentColor = accentColor,
                     endpoints = endpoints,
+                    registry = registry,
+                    isPeek = false,
                     onOpenChapterComments = onOpenChapterComments,
                     onOpenBlockComments = onOpenBlockComments,
-                    onLongPressBlock = onLongPressBlock,
                     onOpenImageLightbox = onOpenImageLightbox,
                     onPrevChapter = { onPrevChapter(false) },
                     onNextChapter = onNextChapter,
-                    modifier = Modifier.graphicsLayer { translationX = -fullWidthPx + currentOffset },
+                    modifier = topModifier,
+                )
+
+                // Incoming previous page sliding in over current page when dragging right (COVER / SIMULATION)
+                if (activeSecondarySpec != null && currentOffset > 2f &&
+                    (prefs.novelFlipMode == InkNovelFlipMode.COVER || prefs.novelFlipMode == InkNovelFlipMode.SIMULATION)
+                ) {
+                    val prevOverlayMod = Modifier
+                        .graphicsLayer { translationX = -fullWidthPx + currentOffset }
+                        .drawWithContent {
+                            drawContent()
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    listOf(Color.Black.copy(alpha = 0.16f), Color.Transparent),
+                                    startX = size.width - 28f,
+                                    endX = size.width,
+                                ),
+                            )
+                        }
+                    NovelPageCanvas(
+                        spec = activeSecondarySpec,
+                        totalChapters = totalChapters,
+                        workId = workId,
+                        metrics = metrics,
+                        prefs = prefs,
+                        readerTheme = readerTheme,
+                        bgColor = bgColor,
+                        surfaceColor = surfaceColor,
+                        inkColor = inkColor,
+                        mutedColor = mutedColor,
+                        accentColor = accentColor,
+                        endpoints = endpoints,
+                        registry = null,
+                        isPeek = true,
+                        onOpenChapterComments = onOpenChapterComments,
+                        onOpenBlockComments = onOpenBlockComments,
+                        onOpenImageLightbox = onOpenImageLightbox,
+                        onPrevChapter = { onPrevChapter(false) },
+                        onNextChapter = onNextChapter,
+                        modifier = prevOverlayMod,
+                    )
+                }
+            }
+
+            // Layer 2: Selection highlights, teardrop drag handles & floating action bar
+            if (resolvedSelection != null) {
+                val primaryCount = nodeDetail.commentCounts.blocks[resolvedSelection.primaryBlock.id] ?: 0
+                NovelSelectionOverlay(
+                    selection = resolvedSelection,
+                    registry = registry,
+                    stageSize = stageSize,
+                    safeInsets = safeInsets,
+                    readerTheme = readerTheme,
+                    work = work,
+                    chapterTitle = chapterTitle,
+                    primaryBlockCommentCount = primaryCount,
+                    onUpdateRange = { selectionRange = it },
+                    onDismiss = { selectionRange = null },
+                    onCopy = { text ->
+                        copyTextToClipboard(context, "Ink 摘录", text)
+                        onShowMessage("已复制 ${text.length} 字")
+                    },
+                    onCopyExcerptWithSource = { formatted ->
+                        copyTextToClipboard(context, "Ink 摘录", formatted)
+                        onShowMessage("已复制带出处摘录")
+                    },
+                    onShare = { formatted -> launchTextShare(context, formatted) },
+                    onOpenBlockComments = onOpenBlockComments,
+                    onSelectWholeParagraph = {
+                        selectionRange?.let { selectionRange = registry.selectWholeParagraphRange(it) }
+                    },
+                    onOpenSupplementalMatch = onOpenSupplementalMatch,
+                    onLookupText = { q -> launchTextLookup(context, q, readerTheme.isDark) },
+                    onWebSearch = { q -> launchWebSearch(context, q, readerTheme.isDark) },
+                    onReportBlock = onReportBlock,
                 )
             }
         }
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun NovelPageCanvas(
-    slice: NovelPageSlice,
-    pageIndex: Int,
-    pageCount: Int,
-    workId: Int,
-    nodeDetail: InkNodeDetailDto,
-    chapterTitle: String,
-    chapterIndex: Int,
+    spec: PageCanvasSpec,
     totalChapters: Int,
-    clockText: String,
-    batteryLevel: Int?,
+    workId: Int,
+    metrics: ReaderPageMetrics,
     prefs: InkAppPreferences,
     readerTheme: InkReaderThemeId,
     bgColor: Color,
@@ -761,70 +1310,100 @@ private fun NovelPageCanvas(
     mutedColor: Color,
     accentColor: Color,
     endpoints: InkSiteEndpoints,
+    registry: NovelSelectableRegistry?,
+    isPeek: Boolean,
     onOpenChapterComments: () -> Unit,
-    onOpenBlockComments: (InkBodyBlockDto) -> Unit,
-    onLongPressBlock: (InkBodyBlockDto) -> Unit,
+    onOpenBlockComments: (block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
     onPrevChapter: () -> Unit,
     onNextChapter: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val fontFamily = resolveReaderFontFamily(prefs.fontId)
+    val slice = spec.slice
+    val nodeDetail = spec.nodeDetail
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(bgColor)
-            .statusBarsPadding()
             .padding(
-                start = prefs.horizontalMarginDp.dp,
-                end = prefs.horizontalMarginDp.dp,
-                top = 8.dp,
-                bottom = 8.dp + navBottom,
+                start = metrics.startPaddingDp,
+                end = metrics.endPaddingDp,
+                top = metrics.topOuterPaddingDp,
+                bottom = metrics.bottomOuterPaddingDp,
             ),
     ) {
-        // Minimal top status line
-        Text(
-            text = chapterTitle,
-            style = IgngTheme.type.meta,
-            color = mutedColor.copy(alpha = 0.78f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(bottom = 10.dp),
-        )
+        // Fixed-height minimal top running header (blank on page 0 so chapter title isn't duplicated,
+        // matching web `NovelStage.js` while keeping identical geometry on every page)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(metrics.runningHeaderHeightDp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (!slice.showChapterHeader) {
+                Text(
+                    text = spec.chapterTitle,
+                    style = IgngTheme.type.meta,
+                    color = mutedColor.copy(alpha = 0.78f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Spacer(Modifier.height(metrics.runningHeaderGapDp))
 
-        // Page content
+        // Page content driven by the exact same ReaderPageMetrics as paginateNovelBlocks
         Column(
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
             verticalArrangement = Arrangement.spacedBy(prefs.paragraphGapDp.dp),
         ) {
             if (slice.showChapterHeader) {
                 Text(
-                    text = chapterTitle,
-                    style = TextStyle(
-                        fontFamily = fontFamily,
-                        fontSize = (prefs.fontSizeSp + 5f).sp,
-                        lineHeight = (prefs.fontSizeSp * 1.45f + 6f).sp,
-                        fontWeight = FontWeight.Bold,
-                        color = inkColor,
-                    ),
+                    text = spec.chapterTitle,
+                    style = chapterHeadingStyle(prefs, inkColor),
                     modifier = Modifier.padding(top = 6.dp, bottom = 6.dp),
                 )
             }
 
-            slice.items.forEach { item ->
+            slice.items.forEachIndexed { itemIdx, item ->
                 when (item) {
                     is NovelPageItem.TextChunk -> {
                         val block = item.block
                         val style = textStyleForBlock(block, prefs, inkColor, mutedColor)
-                        val count = if (prefs.showParagraphComments && item.isLastSliceOfBlock) {
-                            nodeDetail.commentCounts.blocks[block.id] ?: 0
-                        } else {
-                            0
-                        }
                         val isQuote = block.style == "quote"
-                        Column(
+                        val chunkKey = "p_${nodeDetail.node.id}_${spec.pageIndex}_$itemIdx"
+                        val inlineContent = remember(item.inlineBadgeCount, block.id, isPeek, accentColor, surfaceColor) {
+                            if (item.inlineBadgeCount > 0) {
+                                mapOf(
+                                    INLINE_COMMENT_BADGE_ID to InlineTextContent(
+                                        placeholder = inlineCommentBadgePlaceholder(item.inlineBadgeCount),
+                                    ) {
+                                        InlineParagraphCommentBadge(
+                                            count = item.inlineBadgeCount,
+                                            accentColor = accentColor,
+                                            surfaceColor = surfaceColor,
+                                            interactive = !isPeek,
+                                            onClick = {
+                                                onOpenBlockComments(block, block.plainText().take(120), false)
+                                            },
+                                        )
+                                    },
+                                )
+                            } else {
+                                emptyMap()
+                            }
+                        }
+
+                        if (registry != null && !isPeek) {
+                            DisposableEffect(registry, chunkKey) {
+                                onDispose { registry.remove(chunkKey) }
+                            }
+                        }
+
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .then(
@@ -836,25 +1415,45 @@ private fun NovelPageCanvas(
                                     } else {
                                         Modifier
                                     },
-                                )
-                                .combinedClickable(
-                                    onClick = {},
-                                    onLongClick = { onLongPressBlock(block) },
                                 ),
                         ) {
                             Text(
                                 text = item.text,
                                 style = style,
+                                inlineContent = inlineContent,
+                                onTextLayout = { result ->
+                                    if (registry != null && !isPeek) {
+                                        registry.registerLayout(
+                                            key = chunkKey,
+                                            orderIndex = itemIdx,
+                                            block = block,
+                                            text = item.text.text,
+                                            indentPrefixLen = item.indentPrefixLen,
+                                            selectableEnd = item.selectableEndInChunk,
+                                            layoutResult = result,
+                                        )
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (registry != null && !isPeek) {
+                                            Modifier.onGloballyPositioned { coords ->
+                                                registry.registerCoordinates(
+                                                    key = chunkKey,
+                                                    orderIndex = itemIdx,
+                                                    block = block,
+                                                    text = item.text.text,
+                                                    indentPrefixLen = item.indentPrefixLen,
+                                                    selectableEnd = item.selectableEndInChunk,
+                                                    coordinates = coords,
+                                                )
+                                            }
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
                             )
-                            if (count > 0) {
-                                Spacer(Modifier.height(4.dp))
-                                ParagraphCommentPill(
-                                    count = count,
-                                    accentColor = accentColor,
-                                    surfaceColor = surfaceColor,
-                                    onClick = { onOpenBlockComments(block) },
-                                )
-                            }
                         }
                     }
 
@@ -863,9 +1462,22 @@ private fun NovelPageCanvas(
                             workId = workId,
                             block = item.block,
                             nodeDetail = nodeDetail,
+                            boxPx = item.boxPx,
+                            commentCount = item.commentCount,
+                            showCommentControls = prefs.showParagraphComments,
                             mutedColor = mutedColor,
+                            accentColor = accentColor,
+                            surfaceColor = surfaceColor,
                             endpoints = endpoints,
+                            isPeek = isPeek,
                             onOpenImageLightbox = onOpenImageLightbox,
+                            onOpenImageComments = {
+                                onOpenBlockComments(
+                                    item.block,
+                                    item.block.caption?.takeIf { it.isNotBlank() } ?: item.block.alt ?: "正文插图",
+                                    false,
+                                )
+                            },
                         )
                     }
 
@@ -873,7 +1485,7 @@ private fun NovelPageCanvas(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 6.dp),
+                                .height(24.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Box(
@@ -888,7 +1500,6 @@ private fun NovelPageCanvas(
             }
 
             if (slice.showChapterFooter) {
-                Spacer(Modifier.height(4.dp))
                 ChapterEndFooter(
                     chapterCommentCount = nodeDetail.commentCounts.chapter,
                     hasPrev = nodeDetail.previous != null,
@@ -897,6 +1508,7 @@ private fun NovelPageCanvas(
                     mutedColor = mutedColor,
                     surfaceColor = surfaceColor,
                     accentColor = accentColor,
+                    interactive = !isPeek,
                     onOpenChapterComments = onOpenChapterComments,
                     onPrevChapter = onPrevChapter,
                     onNextChapter = onNextChapter,
@@ -904,37 +1516,65 @@ private fun NovelPageCanvas(
             }
         }
 
-        // Minimal bottom status line (clock + battery + chapter/page progress)
-        Row(
+        Spacer(Modifier.height(metrics.runningFooterGapDp))
+
+        // Isolated running footer so periodic clock/battery ticks never recompose the prose layer
+        NovelRunningFooter(
+            pageIndex = spec.pageIndex,
+            pageCount = spec.pageCount,
+            chapterIndex = spec.chapterIndex,
+            totalChapters = totalChapters,
+            mutedColor = mutedColor,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = buildString {
-                    append(clockText)
-                    if (batteryLevel != null) append("  $batteryLevel%")
-                },
-                style = IgngTheme.type.meta,
-                color = mutedColor.copy(alpha = 0.78f),
-            )
-            Text(
-                text = "第 ${pageIndex + 1}/$pageCount 页 · ${chapterIndex + 1}/${totalChapters.coerceAtLeast(1)}章",
-                style = IgngTheme.type.meta,
-                color = mutedColor.copy(alpha = 0.78f),
-            )
-        }
+                .height(metrics.runningFooterHeightDp),
+        )
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun NovelBodyBlockView(
+private fun NovelRunningFooter(
+    pageIndex: Int,
+    pageCount: Int,
+    chapterIndex: Int,
+    totalChapters: Int,
+    mutedColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val clockText = rememberClockText()
+    val batteryLevel = rememberBatteryPercent()
+
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = buildString {
+                append(clockText)
+                if (batteryLevel != null) append("  $batteryLevel%")
+            },
+            style = IgngTheme.type.meta,
+            color = mutedColor.copy(alpha = 0.78f),
+        )
+        Text(
+            text = "第 ${pageIndex + 1}/$pageCount 页 · ${chapterIndex + 1}/${totalChapters.coerceAtLeast(1)}章",
+            style = IgngTheme.type.meta,
+            color = mutedColor.copy(alpha = 0.78f),
+        )
+    }
+}
+
+@Composable
+private fun NovelScrollBlockView(
+    chunkKey: String,
+    orderIndex: Int,
     workId: Int,
     block: InkBodyBlockDto,
     nodeDetail: InkNodeDetailDto,
+    contentWidthPx: Int,
+    contentHeightPx: Int,
+    frozenImageRegistry: ReaderFrozenImageRegistry,
     prefs: InkAppPreferences,
     readerTheme: InkReaderThemeId,
     inkColor: Color,
@@ -943,17 +1583,17 @@ private fun NovelBodyBlockView(
     surfaceColor: Color,
     endpoints: InkSiteEndpoints,
     commentCount: Int,
-    onTapBody: () -> Unit,
+    registry: NovelSelectableRegistry,
     onOpenBlockComments: () -> Unit,
-    onLongPressBlock: () -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
 ) {
+    val density = LocalDensity.current
     when (block.type) {
         "divider" -> {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 8.dp),
+                    .height(24.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Box(
@@ -966,24 +1606,83 @@ private fun NovelBodyBlockView(
         }
 
         "image" -> {
+            val mid = block.mediaId?.trim().orEmpty()
+            val dims = remember(nodeDetail.node.id, mid) {
+                frozenImageRegistry.freezeChapter(nodeDetail)
+                frozenImageRegistry.resolveDimensions(nodeDetail, mid)
+            }
+            val boxPx = remember(contentWidthPx, contentHeightPx, density.density, dims) {
+                computeNovelImageBoxPx(
+                    contentWidthPx = contentWidthPx,
+                    contentHeightPx = contentHeightPx,
+                    density = density.density,
+                    naturalWidth = dims?.first,
+                    naturalHeight = dims?.second,
+                )
+            }
             NovelImageBlockView(
                 workId = workId,
                 block = block,
                 nodeDetail = nodeDetail,
+                boxPx = boxPx,
+                commentCount = commentCount,
+                showCommentControls = prefs.showParagraphComments,
                 mutedColor = mutedColor,
+                accentColor = accentColor,
+                surfaceColor = surfaceColor,
                 endpoints = endpoints,
+                isPeek = false,
                 onOpenImageLightbox = onOpenImageLightbox,
+                onOpenImageComments = onOpenBlockComments,
             )
         }
 
         else -> {
-            val annotated = remember(block, prefs.firstLineIndent, prefs.uniformTextColor, readerTheme) {
-                buildBlockAnnotatedString(block, prefs, readerTheme, inkColor, mutedColor, accentColor)
+            val built = remember(
+                block,
+                prefs.firstLineIndent,
+                prefs.uniformTextColor,
+                prefs.showParagraphComments,
+                commentCount,
+                readerTheme,
+            ) {
+                buildBlockAnnotated(
+                    block = block,
+                    prefs = prefs,
+                    readerTheme = readerTheme,
+                    inkColor = inkColor,
+                    mutedColor = mutedColor,
+                    accentColor = accentColor,
+                    inlineCommentCount = commentCount,
+                )
             }
             val style = textStyleForBlock(block, prefs, inkColor, mutedColor)
             val isQuote = block.style == "quote"
+            val inlineContent = remember(built.inlineBadgeCount, block.id, accentColor, surfaceColor) {
+                if (built.inlineBadgeCount > 0) {
+                    mapOf(
+                        INLINE_COMMENT_BADGE_ID to InlineTextContent(
+                            placeholder = inlineCommentBadgePlaceholder(built.inlineBadgeCount),
+                        ) {
+                            InlineParagraphCommentBadge(
+                                count = built.inlineBadgeCount,
+                                accentColor = accentColor,
+                                surfaceColor = surfaceColor,
+                                interactive = true,
+                                onClick = onOpenBlockComments,
+                            )
+                        },
+                    )
+                } else {
+                    emptyMap()
+                }
+            }
 
-            Column(
+            DisposableEffect(registry, chunkKey) {
+                onDispose { registry.remove(chunkKey) }
+            }
+
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .then(
@@ -991,29 +1690,41 @@ private fun NovelBodyBlockView(
                             Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(surfaceColor.copy(alpha = 0.65f))
-                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
                         } else {
                             Modifier
                         },
-                    )
-                    .combinedClickable(
-                        onClick = onTapBody,
-                        onLongClick = onLongPressBlock,
                     ),
             ) {
                 Text(
-                    text = annotated,
+                    text = built.annotated,
                     style = style,
+                    inlineContent = inlineContent,
+                    onTextLayout = { result ->
+                        registry.registerLayout(
+                            key = chunkKey,
+                            orderIndex = orderIndex,
+                            block = block,
+                            text = built.annotated.text,
+                            indentPrefixLen = built.indentPrefixLen,
+                            selectableEnd = built.selectableEnd,
+                            layoutResult = result,
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { coords ->
+                            registry.registerCoordinates(
+                                key = chunkKey,
+                                orderIndex = orderIndex,
+                                block = block,
+                                text = built.annotated.text,
+                                indentPrefixLen = built.indentPrefixLen,
+                                selectableEnd = built.selectableEnd,
+                                coordinates = coords,
+                            )
+                        },
                 )
-                if (commentCount > 0) {
-                    Spacer(Modifier.height(5.dp))
-                    ParagraphCommentPill(
-                        count = commentCount,
-                        accentColor = accentColor,
-                        surfaceColor = surfaceColor,
-                        onClick = onOpenBlockComments,
-                    )
-                }
             }
         }
     }
@@ -1024,13 +1735,61 @@ private fun NovelImageBlockView(
     workId: Int,
     block: InkBodyBlockDto,
     nodeDetail: InkNodeDetailDto,
+    boxPx: NovelImageBoxPx,
+    commentCount: Int,
+    showCommentControls: Boolean,
     mutedColor: Color,
+    accentColor: Color,
+    surfaceColor: Color,
     endpoints: InkSiteEndpoints,
+    isPeek: Boolean,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
+    onOpenImageComments: () -> Unit,
 ) {
+    val density = LocalDensity.current
     val mediaId = block.mediaId?.takeIf { it.isNotBlank() } ?: return
-    val url = remember(workId, mediaId) { endpoints.workMediaUrl(workId, mediaId) } ?: return
-    val ratio = nodeDetail.mediaMeta[mediaId]?.aspectRatio ?: 1.5f
+    val url = remember(workId, mediaId, nodeDetail.mediaDelivery, nodeDetail.mediaUrls) {
+        nodeDetail.resolveMediaUrl(workId, mediaId, endpoints)
+    } ?: return
+
+    val boxWidthDp = with(density) { boxPx.widthPx.toDp() }
+    val boxHeightDp = with(density) { boxPx.heightPx.toDp() }
+    val captionText = block.caption?.trim().orEmpty()
+    val hasCaptionRow = captionText.isNotEmpty() || (showCommentControls && commentCount > 0)
+    // Scheme B (aligned with site `BodyBlock.js`): 0-comment uncaptioned image shows a zero-flow
+    // bottom-right floating discussion pill inside the image frame.
+    val showFloatingDiscussPill = !isPeek && showCommentControls && commentCount == 0 && captionText.isEmpty()
+
+    val discussOverlay: (@Composable BoxScope.() -> Unit)? = if (showFloatingDiscussPill) {
+        {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(surfaceColor.copy(alpha = 0.88f))
+                    .border(0.6.dp, mutedColor.copy(alpha = 0.30f), RoundedCornerShape(999.dp))
+                    .clickable(onClick = onOpenImageComments)
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.ChatBubbleOutline,
+                    contentDescription = "插图讨论",
+                    tint = mutedColor,
+                    modifier = Modifier.size(12.dp),
+                )
+                Text(
+                    text = "插图讨论",
+                    style = IgngTheme.type.badge,
+                    color = mutedColor,
+                )
+            }
+        }
+    } else {
+        null
+    }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1040,50 +1799,86 @@ private fun NovelImageBlockView(
         IgngContentImage(
             model = url,
             contentDescription = block.alt ?: block.caption ?: "章节插图",
-            aspectRatioHint = ratio,
-            onClick = { onOpenImageLightbox(url, block.caption) },
+            fixedHeight = boxHeightDp,
+            contentScale = ContentScale.Fit,
+            interactive = !isPeek,
+            onClick = if (isPeek) null else {
+                { onOpenImageLightbox(url, block.caption) }
+            },
+            overlay = discussOverlay,
             modifier = Modifier
-                .fillMaxWidth()
+                .width(boxWidthDp)
                 .clip(RoundedCornerShape(8.dp)),
         )
-        val captionText = block.caption
-        if (!captionText.isNullOrBlank()) {
-            Text(
-                text = captionText.trim(),
-                style = IgngTheme.type.meta,
-                color = mutedColor,
-            )
+
+        if (hasCaptionRow) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (captionText.isNotEmpty()) {
+                    Text(
+                        text = captionText,
+                        style = IgngTheme.type.meta,
+                        color = mutedColor,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+                if (showCommentControls && commentCount > 0) {
+                    if (captionText.isNotEmpty()) Spacer(Modifier.width(6.dp))
+                    InlineParagraphCommentBadge(
+                        count = commentCount,
+                        accentColor = accentColor,
+                        surfaceColor = surfaceColor,
+                        interactive = !isPeek,
+                        fillPlaceholder = false,
+                        onClick = onOpenImageComments,
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun ParagraphCommentPill(
+private fun InlineParagraphCommentBadge(
     count: Int,
     accentColor: Color,
     surfaceColor: Color,
+    interactive: Boolean,
+    fillPlaceholder: Boolean = true,
     onClick: () -> Unit,
 ) {
-    Row(
+    val pillShape = RoundedCornerShape(999.dp)
+    Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(surfaceColor)
-            .border(0.6.dp, accentColor.copy(alpha = 0.32f), RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+            .then(
+                if (fillPlaceholder) {
+                    Modifier.fillMaxSize()
+                } else {
+                    Modifier
+                },
+            )
+            .clip(pillShape)
+            .background(surfaceColor.copy(alpha = 0.92f))
+            .border(0.7.dp, accentColor.copy(alpha = 0.42f), pillShape)
+            .then(if (interactive) Modifier.clickable(onClick = onClick) else Modifier)
+            .then(
+                if (fillPlaceholder) {
+                    Modifier
+                } else {
+                    Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+                },
+            ),
+        contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = Icons.Outlined.ChatBubbleOutline,
-            contentDescription = "查看段评",
-            tint = accentColor,
-            modifier = Modifier.size(12.dp),
-        )
         Text(
-            text = "$count",
-            style = IgngTheme.type.badge,
+            text = if (count > 999) "999+" else "$count",
+            style = IgngTheme.type.badge.copy(fontWeight = FontWeight.Medium),
             color = accentColor,
+            maxLines = 1,
         )
     }
 }
@@ -1097,6 +1892,7 @@ private fun ChapterEndFooter(
     mutedColor: Color,
     surfaceColor: Color,
     accentColor: Color,
+    interactive: Boolean = true,
     onOpenChapterComments: () -> Unit,
     onPrevChapter: () -> Unit,
     onNextChapter: () -> Unit,
@@ -1104,7 +1900,7 @@ private fun ChapterEndFooter(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 18.dp, bottom = 12.dp)
+            .padding(top = 8.dp, bottom = 8.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(surfaceColor.copy(alpha = 0.72f))
             .padding(14.dp),
@@ -1114,7 +1910,7 @@ private fun ChapterEndFooter(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .clickable(onClick = onOpenChapterComments)
+                .then(if (interactive) Modifier.clickable(onClick = onOpenChapterComments) else Modifier)
                 .padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1151,7 +1947,7 @@ private fun ChapterEndFooter(
                 text = "上一章",
                 icon = Icons.Rounded.ChevronLeft,
                 style = IgngButtonStyle.Secondary,
-                enabled = hasPrev,
+                enabled = interactive && hasPrev,
                 compact = true,
                 onClick = onPrevChapter,
                 modifier = Modifier.weight(1f),
@@ -1160,224 +1956,12 @@ private fun ChapterEndFooter(
                 text = if (hasNext) "下一章" else "已到最新章",
                 icon = Icons.Rounded.ChevronRight,
                 style = if (hasNext) IgngButtonStyle.Primary else IgngButtonStyle.Secondary,
-                enabled = hasNext,
+                enabled = interactive && hasNext,
                 compact = true,
                 onClick = onNextChapter,
                 modifier = Modifier.weight(1f),
             )
         }
-    }
-}
-
-private fun resolveReaderFontFamily(fontId: InkReaderFontId): FontFamily = when (fontId) {
-    InkReaderFontId.SERIF -> FontFamily.Serif
-    InkReaderFontId.SANS -> FontFamily.SansSerif
-    InkReaderFontId.KAI -> FontFamily.Cursive
-    InkReaderFontId.MONO -> FontFamily.Monospace
-}
-
-private fun textStyleForBlock(
-    block: InkBodyBlockDto,
-    prefs: InkAppPreferences,
-    inkColor: Color,
-    mutedColor: Color,
-): TextStyle {
-    val family = resolveReaderFontFamily(prefs.fontId)
-    return when {
-        block.style == "heading" && block.level == 2 -> TextStyle(
-            fontFamily = family,
-            fontSize = (prefs.fontSizeSp + 4f).sp,
-            lineHeight = ((prefs.fontSizeSp + 4f) * 1.45f).sp,
-            fontWeight = FontWeight.Bold,
-            color = inkColor,
-        )
-        block.style == "heading" -> TextStyle(
-            fontFamily = family,
-            fontSize = (prefs.fontSizeSp + 2f).sp,
-            lineHeight = ((prefs.fontSizeSp + 2f) * 1.5f).sp,
-            fontWeight = FontWeight.SemiBold,
-            color = inkColor,
-        )
-        block.style == "quote" -> TextStyle(
-            fontFamily = family,
-            fontSize = (prefs.fontSizeSp - 1f).coerceAtLeast(13f).sp,
-            lineHeight = ((prefs.fontSizeSp - 1f).coerceAtLeast(13f) * prefs.lineHeightMultiplier).sp,
-            color = mutedColor,
-        )
-        else -> TextStyle(
-            fontFamily = family,
-            fontSize = prefs.fontSizeSp.sp,
-            lineHeight = (prefs.fontSizeSp * prefs.lineHeightMultiplier).sp,
-            color = inkColor,
-        )
-    }
-}
-
-private fun buildBlockAnnotatedString(
-    block: InkBodyBlockDto,
-    prefs: InkAppPreferences,
-    readerTheme: InkReaderThemeId,
-    inkColor: Color,
-    mutedColor: Color,
-    accentColor: Color,
-): AnnotatedString = buildAnnotatedString {
-    val shouldIndent = prefs.firstLineIndent && block.style == null && block.type == "text"
-    if (shouldIndent) {
-        append("\u3000\u3000")
-    }
-    block.runs.forEach { run ->
-        val marks = run.marks
-        if (marks == null) {
-            append(run.text)
-        } else {
-            val decorations = buildList {
-                if (marks.underline) add(TextDecoration.Underline)
-                if (marks.strike) add(TextDecoration.LineThrough)
-            }
-            val color = if (prefs.uniformTextColor) {
-                Color.Unspecified
-            } else {
-                mapWhitelistColor(marks.color, readerTheme.isDark, accentColor, mutedColor)
-            }
-            val fontFamily = when (marks.font?.lowercase()) {
-                "serif" -> FontFamily.Serif
-                "sans" -> FontFamily.SansSerif
-                "mono" -> FontFamily.Monospace
-                "kai" -> FontFamily.Cursive
-                else -> null
-            }
-            val spanStyle = SpanStyle(
-                fontWeight = if (marks.bold) FontWeight.Bold else null,
-                fontStyle = if (marks.italic) FontStyle.Italic else null,
-                textDecoration = if (decorations.isEmpty()) null else TextDecoration.combine(decorations),
-                color = color,
-                fontFamily = fontFamily,
-            )
-            pushStyle(spanStyle)
-            append(run.text)
-            pop()
-        }
-    }
-}
-
-/**
- * Maps Ink Body Format v2's 5-color semantic whitelist to readable theme-aware ink tones.
- */
-private fun mapWhitelistColor(
-    raw: String?,
-    isDark: Boolean,
-    accentColor: Color,
-    mutedColor: Color,
-): Color = when (raw?.lowercase()?.trim()) {
-    "accent" -> accentColor
-    "red", "crimson", "danger" -> if (isDark) Color(0xFFE57373) else Color(0xFFB73A3A)
-    "blue", "indigo" -> if (isDark) Color(0xFF79A8F2) else Color(0xFF28589C)
-    "green", "emerald" -> if (isDark) Color(0xFF7BC492) else Color(0xFF246B3E)
-    "muted", "gray", "grey" -> mutedColor
-    else -> Color.Unspecified
-}
-
-private fun paginateBlocks(
-    blocks: List<InkBodyBlockDto>,
-    prefs: InkAppPreferences,
-    readerTheme: InkReaderThemeId,
-    inkColor: Color,
-    mutedColor: Color,
-    accentColor: Color,
-    textMeasurer: androidx.compose.ui.text.TextMeasurer,
-    maxWidthPx: Int,
-    maxHeightPx: Int,
-    paraGapPx: Int,
-    headerHeightPx: Int,
-    imageHeightPx: Int,
-    dividerHeightPx: Int,
-    footerCardHeightPx: Int,
-): List<NovelPageSlice> {
-    val pages = mutableListOf<NovelPageSlice>()
-    var curItems = mutableListOf<NovelPageItem>()
-    var curHeight = headerHeightPx
-    var isFirstPage = true
-
-    fun commitPage(withFooter: Boolean = false) {
-        pages.add(
-            NovelPageSlice(
-                showChapterHeader = isFirstPage,
-                showChapterFooter = withFooter,
-                items = curItems.toList(),
-            ),
-        )
-        curItems = mutableListOf()
-        curHeight = 0
-        isFirstPage = false
-    }
-
-    for (block in blocks) {
-        when (block.type) {
-            "divider" -> {
-                if (curItems.isNotEmpty() && curHeight + dividerHeightPx > maxHeightPx) {
-                    commitPage()
-                }
-                curItems.add(NovelPageItem.DividerBlock)
-                curHeight += dividerHeightPx + paraGapPx
-            }
-
-            "image" -> {
-                if (curItems.isNotEmpty() && curHeight + imageHeightPx > maxHeightPx) {
-                    commitPage()
-                }
-                curItems.add(NovelPageItem.ImageBlock(block))
-                curHeight += imageHeightPx + paraGapPx
-            }
-
-            else -> {
-                val annotated = buildBlockAnnotatedString(block, prefs, readerTheme, inkColor, mutedColor, accentColor)
-                if (annotated.isEmpty()) continue
-                val style = textStyleForBlock(block, prefs, inkColor, mutedColor)
-                val layout = textMeasurer.measure(
-                    text = annotated,
-                    style = style,
-                    constraints = Constraints(maxWidth = maxWidthPx),
-                )
-                val lineCount = layout.lineCount.coerceAtLeast(1)
-                var lineCursor = 0
-                while (lineCursor < lineCount) {
-                    val remaining = maxHeightPx - curHeight
-                    val singleLineH = (layout.getLineBottom(lineCursor) - layout.getLineTop(lineCursor)).toInt().coerceAtLeast(24)
-                    if (remaining < singleLineH && curItems.isNotEmpty()) {
-                        commitPage()
-                        continue
-                    }
-                    val startTop = layout.getLineTop(lineCursor)
-                    var endLine = lineCursor
-                    while (endLine + 1 < lineCount) {
-                        val candidateBottom = layout.getLineBottom(endLine + 1) - startTop
-                        if (candidateBottom > (maxHeightPx - curHeight).coerceAtLeast(singleLineH)) break
-                        endLine++
-                    }
-                    val startChar = layout.getLineStart(lineCursor)
-                    val endChar = layout.getLineEnd(endLine, visibleEnd = false).coerceIn(startChar, annotated.length)
-                    val chunk = annotated.subSequence(startChar, endChar)
-                    val isLastSlice = endLine >= lineCount - 1
-                    curItems.add(NovelPageItem.TextChunk(block = block, text = chunk, isLastSliceOfBlock = isLastSlice))
-                    val usedH = (layout.getLineBottom(endLine) - startTop).toInt().coerceAtLeast(singleLineH)
-                    curHeight += usedH + paraGapPx
-                    lineCursor = endLine + 1
-                    if (!isLastSlice) {
-                        commitPage()
-                    }
-                }
-            }
-        }
-    }
-
-    if (curHeight + footerCardHeightPx <= maxHeightPx || (curItems.isEmpty() && pages.isEmpty())) {
-        commitPage(withFooter = true)
-    } else {
-        if (curItems.isNotEmpty()) commitPage(withFooter = false)
-        commitPage(withFooter = true)
-    }
-    return pages.ifEmpty {
-        listOf(NovelPageSlice(showChapterHeader = true, showChapterFooter = true, items = emptyList()))
     }
 }
 
