@@ -14,8 +14,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import net.igng.core.network.ApiException
 import net.igng.core.network.ApiResult
+import net.igng.core.network.ConditionalJsonResponse
 import net.igng.core.network.IgngJson
 
 /**
@@ -37,6 +44,25 @@ fun <T> ApiResult<T>.toKotlinResult(): Result<T> = when (this) {
     is ApiResult.Success -> Result.success(data)
     is ApiResult.Failure -> Result.failure(error)
 }
+
+/**
+ * Outcome of a conditional HTTP GET (`If-None-Match` -> `200 Modified` or `304 Not Modified`).
+ */
+sealed interface IgngConditionalFetchResult<out T> {
+    data class Modified<T>(val data: T, val etag: String? = null) : IgngConditionalFetchResult<T>
+    data class NotModified(val etag: String? = null) : IgngConditionalFetchResult<Nothing>
+}
+
+fun <T> ApiResult<ConditionalJsonResponse<T>>.toConditionalFetchResult(): Result<IgngConditionalFetchResult<T>> =
+    when (this) {
+        is ApiResult.Success -> when (val resp = data) {
+            is ConditionalJsonResponse.Modified ->
+                Result.success(IgngConditionalFetchResult.Modified(resp.data, resp.etag))
+            is ConditionalJsonResponse.NotModified ->
+                Result.success(IgngConditionalFetchResult.NotModified(resp.etag))
+        }
+        is ApiResult.Failure -> Result.failure(error)
+    }
 
 /**
  * Session isolation tier for entries stored in [IgngSwrCache].
@@ -88,6 +114,7 @@ data class IgngCacheEntry<T>(
     val tags: Set<String> = emptySet(),
     val isFromDisk: Boolean = false,
     val dirty: Boolean = false,
+    val etag: String? = null,
 ) {
     fun isFresh(nowMs: Long, policy: IgngFreshnessPolicy): Boolean {
         if (dirty) return false
@@ -98,9 +125,16 @@ data class IgngCacheEntry<T>(
 
 /**
  * Optional JSON serializer bridge for persisting SWR entries via [IgngLocalJsonCache].
+ *
+ * - [allowUserOnlyDisk]: opt-in flag permitting [IgngCacheScope.USER_ONLY] snapshots to persist
+ *   inside strict per-user buckets (`s_u<id>_...`) and never under `guest`.
+ * - [useContentDisk]: routes larger content snapshots (details, chapters, etc.) into the bounded
+ *   LRU [IgngSwrCache.contentDiskCache] instead of the persistent core [IgngSwrCache.diskCache].
  */
 interface IgngSwrDiskCodec<T> {
     val diskKey: String
+    val allowUserOnlyDisk: Boolean get() = false
+    val useContentDisk: Boolean get() = false
     fun encode(value: T): String
     fun decode(raw: String): T?
 }
@@ -109,8 +143,12 @@ fun <T> jsonDiskCodec(
     diskKey: String,
     serializer: KSerializer<T>,
     json: Json = IgngJson.instance,
+    allowUserOnlyDisk: Boolean = false,
+    useContentDisk: Boolean = false,
 ): IgngSwrDiskCodec<T> = object : IgngSwrDiskCodec<T> {
     override val diskKey: String = diskKey
+    override val allowUserOnlyDisk: Boolean = allowUserOnlyDisk
+    override val useContentDisk: Boolean = useContentDisk
     override fun encode(value: T): String = json.encodeToString(serializer, value)
     override fun decode(raw: String): T? = runCatching { json.decodeFromString(serializer, raw) }.getOrNull()
 }
@@ -121,14 +159,18 @@ fun <T> jsonDiskCodec(
  * Key guarantees:
  * - **Frame-0 synchronous [peek]**: zero-flash rendering during tab switching and predictive back.
  * - **Reactive per-key [StateFlow]**: mutations or refreshes in one screen propagate immediately to others.
+ * - **Conditional GET (`If-None-Match` / `304`)**: persists strong ETags alongside disk snapshots so
+ *   expired entries revalidate with empty-body 304 responses without churning Compose references.
  * - **Single-flight deduplication**: concurrent callers for the same `(key, session)` share one in-flight call.
  * - **Application-scoped completion**: network fetches finish in [cacheScope] even if a route leaves composition.
- * - **Soft invalidation ([markStale])**: forces silent background refresh on next visit without blanking UI.
+ * - **Soft invalidation ([markStale])**: forces silent background refresh on next visit (including cold disk
+ *   entries loaded later) without blanking UI.
  * - **Session isolation**: switching or logging out evicts all [IgngCacheScope.SESSION_AWARE] and
  *   [IgngCacheScope.USER_ONLY] entries and guards against stale-session responses writing back.
  */
 class IgngSwrCache(
     private val diskCache: IgngLocalJsonCache? = null,
+    private val contentDiskCache: IgngLocalJsonCache? = null,
     private val maxEntries: Int = 200,
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val cacheScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
@@ -138,9 +180,16 @@ class IgngSwrCache(
         val flow: MutableStateFlow<IgngCacheEntry<Any>?> = MutableStateFlow(null),
     )
 
+    private data class DecodedDiskSnapshot(
+        val payload: String,
+        val fetchedAtMs: Long,
+        val etag: String?,
+    )
+
     private val lock = Any()
     private val slots = LinkedHashMap<String, CacheSlot>(64, 0.75f, true)
     private val inFlight = ConcurrentHashMap<String, Deferred<Result<Any>>>()
+    private val tagInvalidatedAtMs = ConcurrentHashMap<String, Long>()
 
     private val _sessionStamp = MutableStateFlow(DEFAULT_SESSION_STAMP)
     val sessionStamp: StateFlow<String> = _sessionStamp.asStateFlow()
@@ -149,7 +198,7 @@ class IgngSwrCache(
     private var rateLimitBackoffUntilMs: Long = 0L
 
     /**
-     * Updates the active session stamp (e.g., `"u:1024:e:2:ACTIVE"` or `"guest:e:0"`).
+     * Updates the active session stamp (e.g., `"u1024:e:2:ACTIVE"` or `"guest:e:0"`).
      * When the stamp changes, all non-[IgngCacheScope.PUBLIC] memory entries are evicted immediately.
      */
     fun updateSessionStamp(newStamp: String) {
@@ -222,6 +271,7 @@ class IgngSwrCache(
         fetchedAtMs: Long = clockMs(),
         isFromDisk: Boolean = false,
         diskCodec: IgngSwrDiskCodec<T>? = null,
+        etag: String? = null,
     ) {
         val stamp = _sessionStamp.value
         val entry = IgngCacheEntry<Any>(
@@ -232,6 +282,7 @@ class IgngSwrCache(
             tags = tags,
             isFromDisk = isFromDisk,
             dirty = false,
+            etag = etag,
         )
         synchronized(lock) {
             val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
@@ -239,17 +290,42 @@ class IgngSwrCache(
             slot.flow.value = entry
             evictOverflowLocked()
         }
-        if (diskCodec != null && diskCache != null && !isFromDisk && scope != IgngCacheScope.USER_ONLY) {
+        val targetDisk = diskCodec?.let { resolveDiskCache(it) }
+        if (diskCodec != null && targetDisk != null && !isFromDisk && canUseDisk(scope, diskCodec, stamp)) {
             val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stamp)
             cacheScope.launch {
-                runCatching { diskCache.write(diskKey, diskCodec.encode(data)) }
+                runCatching {
+                    val encoded = encodeDiskEnvelope(diskCodec.encode(data), fetchedAtMs, etag)
+                    targetDisk.write(diskKey, encoded)
+                }
             }
         }
     }
 
     /**
-     * Hydrates [key] from [diskCache] into memory if no valid in-memory entry exists yet.
-     * Preserves the real file modification timestamp so [IgngFreshnessPolicy] stays accurate across restarts.
+     * Fast synchronous disk hydration intended for small core startup snapshots (e.g. bookshelf +
+     * bootstrap) so Frame 0 renders real data with zero blank/loading flash.
+     */
+    @Suppress("UNCHECKED_CAST")
+    fun <T : Any> hydrateFromDiskSync(
+        key: String,
+        scope: IgngCacheScope = IgngCacheScope.SESSION_AWARE,
+        tags: Set<String> = emptySet(),
+        diskCodec: IgngSwrDiskCodec<T>,
+    ): IgngCacheEntry<T>? {
+        peek<T>(key, scope)?.let { return it }
+        val stampAtStart = _sessionStamp.value
+        if (!canUseDisk(scope, diskCodec, stampAtStart)) return null
+        val targetDisk = resolveDiskCache(diskCodec) ?: return null
+        val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtStart)
+        val rawPair = targetDisk.readWithTimestampBlocking(diskKey) ?: return null
+        return finishHydration(key, scope, tags, diskCodec, stampAtStart, rawPair.first, rawPair.second)
+    }
+
+    /**
+     * Hydrates [key] from disk into memory if no valid in-memory entry exists yet.
+     * Preserves real fetch timestamp and ETag so [IgngFreshnessPolicy] and conditional GET stay
+     * accurate across process restarts.
      */
     suspend fun <T : Any> hydrateFromDisk(
         key: String,
@@ -259,37 +335,35 @@ class IgngSwrCache(
         legacyRawProvider: (suspend () -> String?)? = null,
     ): IgngCacheEntry<T>? {
         peek<T>(key, scope)?.let { return it }
-        if (scope == IgngCacheScope.USER_ONLY) return null
-
         val stampAtStart = _sessionStamp.value
+        if (!canUseDisk(scope, diskCodec, stampAtStart)) return null
+
+        val targetDisk = resolveDiskCache(diskCodec)
         val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtStart)
-        val rawPair = diskCache?.readWithTimestamp(diskKey)
+        val rawPair = targetDisk?.readWithTimestamp(diskKey)
             ?: legacyRawProvider?.invoke()?.let { it to 0L }
             ?: return null
 
-        val decoded = diskCodec.decode(rawPair.first) ?: return null
+        return finishHydration(key, scope, tags, diskCodec, stampAtStart, rawPair.first, rawPair.second)
+    }
+
+    /**
+     * Returns `true` if [key] already has a fresh snapshot in memory or (when [diskCodec] is
+     * provided) on disk. Useful for deduplicating background prefetches.
+     */
+    suspend fun <T : Any> isCachedAndFresh(
+        key: String,
+        scope: IgngCacheScope = IgngCacheScope.SESSION_AWARE,
+        policy: IgngFreshnessPolicy,
+        tags: Set<String> = emptySet(),
+        diskCodec: IgngSwrDiskCodec<T>? = null,
+    ): Boolean {
         val now = clockMs()
-        val mtime = rawPair.second.takeIf { it in 1L..now } ?: 0L
-        val entry = IgngCacheEntry<Any>(
-            data = decoded,
-            fetchedAtMs = mtime,
-            scope = scope,
-            sessionStamp = if (scope == IgngCacheScope.PUBLIC) PUBLIC_SESSION_STAMP else stampAtStart,
-            tags = tags,
-            isFromDisk = true,
-            dirty = false,
-        )
-        synchronized(lock) {
-            if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) return null
-            val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
-            if (slot.flow.value == null || !isEntryValidForSession(slot.flow.value!!, scope, stampAtStart)) {
-                slot.scope = scope
-                slot.flow.value = entry
-                evictOverflowLocked()
-            }
-        }
-        @Suppress("UNCHECKED_CAST")
-        return entry as IgngCacheEntry<T>
+        val mem = peek<T>(key, scope)
+        if (mem != null) return mem.isFresh(now, policy)
+        if (diskCodec == null) return false
+        val hydrated = hydrateFromDisk(key, scope, tags, diskCodec) ?: return false
+        return hydrated.isFresh(clockMs(), policy)
     }
 
     /**
@@ -297,7 +371,6 @@ class IgngSwrCache(
      *
      * Never wipes existing cached data on failure.
      */
-    @Suppress("UNCHECKED_CAST")
     suspend fun <T : Any> fetch(
         key: String,
         scope: IgngCacheScope = IgngCacheScope.SESSION_AWARE,
@@ -307,21 +380,51 @@ class IgngSwrCache(
         diskCodec: IgngSwrDiskCodec<T>? = null,
         legacyRawProvider: (suspend () -> String?)? = null,
         fetcher: suspend () -> Result<T>,
+    ): Result<T> = fetchConditional(
+        key = key,
+        scope = scope,
+        policy = policy,
+        tags = tags,
+        force = force,
+        diskCodec = diskCodec,
+        legacyRawProvider = legacyRawProvider,
+        fetcher = { _ -> fetcher().map { IgngConditionalFetchResult.Modified(it, etag = null) } },
+    )
+
+    /**
+     * Conditional SWR fetch supporting HTTP `If-None-Match` -> `304 Not Modified`.
+     *
+     * - Within [policy.freshTtlMs] (and not dirty): returns cached data with zero network calls.
+     * - Beyond TTL (or dirty / forced): sends the stored ETag (when existing cached data is present).
+     *   - On `304 Not Modified`: renews timestamp & ETag in memory and disk without replacing the
+     *     in-memory `data` instance (zero UI churn).
+     *   - On `200 Modified`: preserves the previous `data` reference when structurally equal (`==`),
+     *     or publishes and persists the updated payload & ETag.
+     */
+    @Suppress("UNCHECKED_CAST")
+    suspend fun <T : Any> fetchConditional(
+        key: String,
+        scope: IgngCacheScope = IgngCacheScope.SESSION_AWARE,
+        policy: IgngFreshnessPolicy = IgngFreshnessPolicy.Standard,
+        tags: Set<String> = emptySet(),
+        force: Boolean = false,
+        diskCodec: IgngSwrDiskCodec<T>? = null,
+        legacyRawProvider: (suspend () -> String?)? = null,
+        fetcher: suspend (ifNoneMatch: String?) -> Result<IgngConditionalFetchResult<T>>,
     ): Result<T> {
         val stampAtStart = _sessionStamp.value
-        if (!force) {
-            val current = peek<T>(key, scope)
-                ?: if (diskCodec != null) {
-                    hydrateFromDisk(key, scope, tags, diskCodec, legacyRawProvider)
-                } else {
-                    null
-                }
-            if (current != null && current.isFresh(clockMs(), policy)) {
-                if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
-                    return Result.failure(sessionChanged())
-                }
-                return Result.success(current.data)
+        val existingBefore = peek<T>(key, scope)
+            ?: if (diskCodec != null) {
+                hydrateFromDisk(key, scope, tags, diskCodec, legacyRawProvider)
+            } else {
+                null
             }
+
+        if (!force && existingBefore != null && existingBefore.isFresh(clockMs(), policy)) {
+            if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
+                return Result.failure(sessionChanged())
+            }
+            return Result.success(existingBefore.data)
         }
 
         val flightKey = if (scope == IgngCacheScope.PUBLIC) {
@@ -340,46 +443,133 @@ class IgngSwrCache(
                 if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
                     return@async Result.failure<Any>(sessionChanged())
                 }
-                val res = try {
-                    fetcher()
+                val baseEntry = peek<T>(key, scope) ?: existingBefore
+                val etagToSend = baseEntry?.etag?.takeIf { it.isNotBlank() }
+
+                var condRes = try {
+                    fetcher(etagToSend)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
                     Result.failure(t)
                 }
 
-                res.onSuccess { value ->
-                    val entry = IgngCacheEntry<Any>(
-                        data = value,
-                        fetchedAtMs = clockMs(),
-                        scope = scope,
-                        sessionStamp = if (scope == IgngCacheScope.PUBLIC) PUBLIC_SESSION_STAMP else stampAtStart,
-                        tags = tags,
-                        isFromDisk = false,
-                        dirty = false,
-                    )
-                    synchronized(lock) {
-                        if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
-                            return@async Result.failure<Any>(sessionChanged())
-                        }
-                        val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
-                        slot.scope = scope
-                        slot.flow.value = entry
-                        evictOverflowLocked()
-                    }
-                    if (diskCodec != null && diskCache != null && scope != IgngCacheScope.USER_ONLY) {
-                        val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtStart)
-                        runCatching { diskCache.write(diskKey, diskCodec.encode(value)) }
-                    }
-                }.onFailure { err ->
-                    if ((err as? ApiException)?.isRateLimited == true) {
-                        recordRateLimited()
+                // Defensive recovery: if 304 arrived when local base data disappeared, retry unconditionally once
+                if (condRes.getOrNull() is IgngConditionalFetchResult.NotModified && baseEntry == null) {
+                    condRes = try {
+                        fetcher(null)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Result.failure(t)
                     }
                 }
+
+                val finalRes: Result<Any> = condRes.fold(
+                    onSuccess = { outcome ->
+                        when (outcome) {
+                            is IgngConditionalFetchResult.NotModified -> {
+                                val preserved = baseEntry
+                                    ?: return@fold Result.failure(
+                                        ApiException(304, "client.cache_miss_on_304", "缓存已失效，请重试"),
+                                    )
+                                val now = clockMs()
+                                val effectiveEtag = outcome.etag?.takeIf { it.isNotBlank() } ?: preserved.etag
+                                val renewed = preserved.copy(
+                                    fetchedAtMs = now,
+                                    etag = effectiveEtag,
+                                    isFromDisk = false,
+                                    dirty = false,
+                                    tags = if (tags.isNotEmpty()) tags else preserved.tags,
+                                ) as IgngCacheEntry<Any>
+                                synchronized(lock) {
+                                    if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
+                                        return@fold Result.failure(sessionChanged())
+                                    }
+                                    val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
+                                    slot.scope = scope
+                                    slot.flow.value = renewed
+                                    evictOverflowLocked()
+                                }
+                                if (diskCodec != null && canUseDisk(scope, diskCodec, stampAtStart)) {
+                                    val targetDisk = resolveDiskCache(diskCodec)
+                                    val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtStart)
+                                    if (targetDisk != null) {
+                                        val sameEtag = effectiveEtag == preserved.etag
+                                        val touched = if (sameEtag) targetDisk.touch(diskKey, now) else false
+                                        if (!touched) {
+                                            runCatching {
+                                                val encoded = encodeDiskEnvelope(
+                                                    diskCodec.encode(preserved.data),
+                                                    now,
+                                                    effectiveEtag,
+                                                )
+                                                targetDisk.write(diskKey, encoded)
+                                            }
+                                        }
+                                    }
+                                }
+                                Result.success(preserved.data as Any)
+                            }
+                            is IgngConditionalFetchResult.Modified -> {
+                                val now = clockMs()
+                                val incomingValue = outcome.data
+                                val newEtag = outcome.etag?.takeIf { it.isNotBlank() }
+                                var publishedValue: T = incomingValue
+                                synchronized(lock) {
+                                    if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
+                                        return@fold Result.failure(sessionChanged())
+                                    }
+                                    val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
+                                    val current = slot.flow.value
+                                    if (current != null &&
+                                        isEntryValidForSession(current, scope, stampAtStart) &&
+                                        current.data == incomingValue
+                                    ) {
+                                        publishedValue = current.data as T
+                                    }
+                                    slot.scope = scope
+                                    slot.flow.value = IgngCacheEntry<Any>(
+                                        data = publishedValue,
+                                        fetchedAtMs = now,
+                                        scope = scope,
+                                        sessionStamp = if (scope == IgngCacheScope.PUBLIC) PUBLIC_SESSION_STAMP else stampAtStart,
+                                        tags = tags,
+                                        isFromDisk = false,
+                                        dirty = false,
+                                        etag = newEtag,
+                                    )
+                                    evictOverflowLocked()
+                                }
+                                if (diskCodec != null && canUseDisk(scope, diskCodec, stampAtStart)) {
+                                    val targetDisk = resolveDiskCache(diskCodec)
+                                    val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtStart)
+                                    if (targetDisk != null) {
+                                        runCatching {
+                                            val encoded = encodeDiskEnvelope(
+                                                diskCodec.encode(publishedValue),
+                                                now,
+                                                newEtag,
+                                            )
+                                            targetDisk.write(diskKey, encoded)
+                                        }
+                                    }
+                                }
+                                Result.success(publishedValue as Any)
+                            }
+                        }
+                    },
+                    onFailure = { err ->
+                        if ((err as? ApiException)?.isRateLimited == true) {
+                            recordRateLimited()
+                        }
+                        Result.failure(err)
+                    },
+                )
                 if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
                     return@async Result.failure<Any>(sessionChanged())
                 }
-                res as Result<Any>
+                finalRes
             } finally {
                 inFlight.remove(flightKey)
             }
@@ -397,11 +587,14 @@ class IgngSwrCache(
 
     /**
      * Softly marks all cached entries carrying any of [tags] as dirty WITHOUT deleting their data.
-     * Active/returning screens render the previous snapshot on Frame 0 and silently revalidate on ON_RESUME.
+     * Also records invalidation timestamps so cold entries hydrated later from disk automatically
+     * render on Frame 0 while scheduling background revalidation.
      */
     fun markStale(vararg tags: String) {
         if (tags.isEmpty()) return
+        val now = clockMs()
         val tagSet = tags.toSet()
+        tagSet.forEach { tag -> tagInvalidatedAtMs[tag] = now }
         synchronized(lock) {
             slots.values.forEach { slot ->
                 val cur = slot.flow.value ?: return@forEach
@@ -427,6 +620,7 @@ class IgngSwrCache(
 
     /**
      * Optimistically transforms a cached value in place for instant cross-screen UI propagation.
+     * Clears the entry's ETag so subsequent server revalidation never mismatches local mutations.
      */
     @Suppress("UNCHECKED_CAST")
     fun <T : Any> patch(key: String, transform: (T) -> T) {
@@ -435,7 +629,46 @@ class IgngSwrCache(
             val cur = slot.flow.value ?: return
             val updated = runCatching { transform(cur.data as T) }.getOrNull() ?: return
             if (updated !== cur.data && updated != cur.data) {
-                slot.flow.value = cur.copy(data = updated)
+                slot.flow.value = cur.copy(data = updated, etag = null)
+            }
+        }
+    }
+
+    /**
+     * Optimistically transforms a cached value in memory and persists the patched snapshot to disk
+     * so cold restarts immediately reflect local mutations (reading progress, favorite, mark-seen).
+     */
+    @Suppress("UNCHECKED_CAST")
+    fun <T : Any> patchAndPersist(
+        key: String,
+        scope: IgngCacheScope = IgngCacheScope.SESSION_AWARE,
+        diskCodec: IgngSwrDiskCodec<T>? = null,
+        transform: (T) -> T,
+    ) {
+        var persistedValue: T? = null
+        var persistedAtMs = 0L
+        var stampAtPatch = ""
+        synchronized(lock) {
+            val slot = slots[key] ?: return
+            val cur = slot.flow.value ?: return
+            if (!isEntryValidForSession(cur, scope, _sessionStamp.value)) return
+            val updated = runCatching { transform(cur.data as T) }.getOrNull() ?: return
+            if (updated !== cur.data && updated != cur.data) {
+                slot.flow.value = cur.copy(data = updated, etag = null)
+                persistedValue = updated
+                persistedAtMs = cur.fetchedAtMs.takeIf { it > 0L } ?: clockMs()
+                stampAtPatch = _sessionStamp.value
+            }
+        }
+        val toSave = persistedValue ?: return
+        if (diskCodec != null && canUseDisk(scope, diskCodec, stampAtPatch)) {
+            val targetDisk = resolveDiskCache(diskCodec) ?: return
+            val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtPatch)
+            cacheScope.launch {
+                runCatching {
+                    val encoded = encodeDiskEnvelope(diskCodec.encode(toSave), persistedAtMs, etag = null)
+                    targetDisk.write(diskKey, encoded)
+                }
             }
         }
     }
@@ -451,7 +684,7 @@ class IgngSwrCache(
                 if (tag in cur.tags && clazz.isInstance(cur.data)) {
                     val updated = runCatching { transform(cur.data as T) }.getOrNull() ?: return@forEach
                     if (updated !== cur.data && updated != cur.data) {
-                        slot.flow.value = cur.copy(data = updated)
+                        slot.flow.value = cur.copy(data = updated, etag = null)
                     }
                 }
             }
@@ -504,14 +737,111 @@ class IgngSwrCache(
                 }
             }
         }
+        tagInvalidatedAtMs.clear()
         diskCache?.clearAll()
+        contentDiskCache?.clearAll()
     }
 
     suspend fun clearSessionDiskCache() {
         diskCache?.deleteByPrefix("s_")
+        contentDiskCache?.deleteByPrefix("s_")
     }
 
-    suspend fun diskSizeBytes(): Long = diskCache?.sizeBytes() ?: 0L
+    suspend fun clearUserDiskCache(userId: Long) {
+        val prefix = "s_u${userId}_"
+        diskCache?.deleteByPrefix(prefix)
+        contentDiskCache?.deleteByPrefix(prefix)
+    }
+
+    suspend fun clearContentDiskCache() {
+        contentDiskCache?.clearAll()
+    }
+
+    suspend fun diskSizeBytes(): Long =
+        (diskCache?.sizeBytes() ?: 0L) + (contentDiskCache?.sizeBytes() ?: 0L)
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T : Any> finishHydration(
+        key: String,
+        scope: IgngCacheScope,
+        tags: Set<String>,
+        diskCodec: IgngSwrDiskCodec<T>,
+        stampAtStart: String,
+        rawText: String,
+        fileMtimeMs: Long,
+    ): IgngCacheEntry<T>? {
+        val now = clockMs()
+        val snapshot = decodeDiskEnvelope(rawText, fileMtimeMs, now)
+        val decoded = diskCodec.decode(snapshot.payload) ?: return null
+        val invalidatedByTag = tags.any { tag ->
+            val invalidatedAt = tagInvalidatedAtMs[tag] ?: 0L
+            invalidatedAt > 0L && (snapshot.fetchedAtMs <= 0L || invalidatedAt >= snapshot.fetchedAtMs)
+        }
+        val entry = IgngCacheEntry<Any>(
+            data = decoded,
+            fetchedAtMs = snapshot.fetchedAtMs,
+            scope = scope,
+            sessionStamp = if (scope == IgngCacheScope.PUBLIC) PUBLIC_SESSION_STAMP else stampAtStart,
+            tags = tags,
+            isFromDisk = true,
+            dirty = invalidatedByTag,
+            etag = snapshot.etag,
+        )
+        synchronized(lock) {
+            if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) return null
+            val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
+            val existing = slot.flow.value
+            if (existing == null || !isEntryValidForSession(existing, scope, stampAtStart)) {
+                slot.scope = scope
+                slot.flow.value = entry
+                evictOverflowLocked()
+            } else {
+                return existing as IgngCacheEntry<T>
+            }
+        }
+        return entry as IgngCacheEntry<T>
+    }
+
+    private fun resolveDiskCache(codec: IgngSwrDiskCodec<*>): IgngLocalJsonCache? =
+        if (codec.useContentDisk) (contentDiskCache ?: diskCache) else diskCache
+
+    private fun canUseDisk(scope: IgngCacheScope, codec: IgngSwrDiskCodec<*>, stamp: String): Boolean {
+        if (resolveDiskCache(codec) == null) return false
+        if (scope != IgngCacheScope.USER_ONLY) return true
+        if (!codec.allowUserOnlyDisk) return false
+        val bucket = stamp.substringBefore(":e:")
+        return bucket.startsWith("u") && bucket.length > 1
+    }
+
+    private fun encodeDiskEnvelope(payload: String, fetchedAtMs: Long, etag: String?): String {
+        val header = buildJsonObject {
+            put("fetched_at_ms", fetchedAtMs)
+            if (!etag.isNullOrBlank()) put("etag", etag)
+        }.toString()
+        return "$DISK_ENVELOPE_PREFIX$header\n$payload"
+    }
+
+    private fun decodeDiskEnvelope(raw: String, fileMtimeMs: Long, nowMs: Long): DecodedDiskSnapshot {
+        if (raw.startsWith(DISK_ENVELOPE_PREFIX)) {
+            val nl = raw.indexOf('\n')
+            if (nl > DISK_ENVELOPE_PREFIX.length) {
+                val headerText = raw.substring(DISK_ENVELOPE_PREFIX.length, nl)
+                val payload = raw.substring(nl + 1)
+                val parsed = runCatching { IgngJson.instance.parseToJsonElement(headerText).jsonObject }.getOrNull()
+                if (parsed != null) {
+                    val headerTs = parsed["fetched_at_ms"]?.jsonPrimitive?.longOrNull ?: 0L
+                    val etag = parsed["etag"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    val bestTs = maxOf(headerTs, fileMtimeMs).takeIf { it in 1L..nowMs }
+                        ?: headerTs.takeIf { it in 1L..nowMs }
+                        ?: fileMtimeMs.takeIf { it in 1L..nowMs }
+                        ?: 0L
+                    return DecodedDiskSnapshot(payload = payload, fetchedAtMs = bestTs, etag = etag)
+                }
+            }
+        }
+        val mtime = fileMtimeMs.takeIf { it in 1L..nowMs } ?: 0L
+        return DecodedDiskSnapshot(payload = raw, fetchedAtMs = mtime, etag = null)
+    }
 
     private fun isEntryValidForSession(
         entry: IgngCacheEntry<*>,
@@ -547,6 +877,7 @@ class IgngSwrCache(
     companion object {
         private const val DEFAULT_SESSION_STAMP = "guest:e:0"
         private const val PUBLIC_SESSION_STAMP = "public"
+        private const val DISK_ENVELOPE_PREFIX = "__IGNG_SWR_V2__ "
 
         fun buildSessionStamp(
             userId: Long?,

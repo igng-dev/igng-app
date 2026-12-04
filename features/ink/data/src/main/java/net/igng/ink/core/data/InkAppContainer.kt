@@ -3,6 +3,13 @@ package net.igng.ink.core.data
 import android.content.Context
 import android.net.Uri
 import coil3.ImageLoader
+import coil3.request.ImageRequest
+import coil3.size.Dimension
+import coil3.size.Precision
+import coil3.size.Size as CoilSize
+import java.io.File
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -21,10 +28,11 @@ import net.igng.core.auth.IgngSessionManager
 import net.igng.core.auth.SecureSessionStore
 import net.igng.core.data.IgngAccountRepository
 import net.igng.core.data.IgngCacheScope
+import net.igng.core.data.IgngConditionalFetchResult
 import net.igng.core.data.IgngImageLoaderFactory
 import net.igng.core.data.IgngLocalJsonCache
 import net.igng.core.data.IgngSwrCache
-import net.igng.core.data.toKotlinResult
+import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.model.AppUpdateConfig
 import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.model.SavedAccount
@@ -36,8 +44,20 @@ import net.igng.core.network.IgngHttpClient
 import net.igng.core.network.SessionExpiredNotifier
 import net.igng.core.updater.AppUpdateManager
 import net.igng.ink.core.model.InkBootstrapDto
+import net.igng.ink.core.model.InkLibraryDto
 import net.igng.ink.core.model.InkLocalProgressMergeEntry
+import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkSiteEndpoints
+import net.igng.ink.core.model.InkWorkSummaryDto
+
+data class InkCacheBreakdown(
+    val dataBytes: Long,
+    val coverBytes: Long,
+    val contentImageBytes: Long,
+    val updateBytes: Long,
+) {
+    val totalBytes: Long get() = dataBytes + coverBytes + contentImageBytes + updateBytes
+}
 
 class InkAppContainer(
     context: Context,
@@ -83,14 +103,51 @@ class InkAppContainer(
         errorMessageMapper = InkErrorMapper::map,
     )
 
+    /**
+     * Dedicated 48 MB persistent cover cache stored in `filesDir` so heavy manga page reading never
+     * LRU-evicts bookshelf & library covers, and OS cache trimming preserves cover thumbnails.
+     */
+    val coverImageLoader: ImageLoader = IgngImageLoaderFactory.create(
+        context = appContext,
+        mediaOkHttpClient = httpClient.mediaOkHttpClient,
+        diskCacheDirName = COVER_CACHE_DIR,
+        useFilesDir = true,
+        maxDiskCacheBytes = COVER_CACHE_MAX_BYTES,
+        memoryCachePercent = 0.08,
+    )
+
+    /**
+     * 256 MB content/comic image loader registered as Coil's singleton for chapter illustrations,
+     * manga panels, avatars, and character portraits.
+     */
     val imageLoader: ImageLoader = IgngImageLoaderFactory.create(
         context = appContext,
         mediaOkHttpClient = httpClient.mediaOkHttpClient,
+        diskCacheDirName = IgngImageLoaderFactory.DEFAULT_DISK_CACHE_DIR_NAME,
+        useFilesDir = false,
+        maxDiskCacheBytes = CONTENT_IMAGE_CACHE_MAX_BYTES,
+        memoryCachePercent = 0.22,
     )
 
     val settingsRepository = InkSettingsRepository(appContext)
-    val swrDiskCache = IgngLocalJsonCache(appContext, "igngink_swr_v1_cache", useCacheDir = true)
-    val swrCache = IgngSwrCache(diskCache = swrDiskCache, cacheScope = appScope)
+    val persistentDiskCache = IgngLocalJsonCache(
+        context = appContext,
+        folderName = PERSISTENT_JSON_CACHE_DIR,
+        useCacheDir = false,
+    )
+    val contentDiskCache = IgngLocalJsonCache(
+        context = appContext,
+        folderName = CONTENT_JSON_CACHE_DIR,
+        useCacheDir = true,
+        maxBytes = CONTENT_JSON_CACHE_MAX_BYTES,
+        maxFiles = CONTENT_JSON_CACHE_MAX_FILES,
+    )
+    val swrCache = IgngSwrCache(
+        diskCache = persistentDiskCache,
+        contentDiskCache = contentDiskCache,
+        maxEntries = 260,
+        cacheScope = appScope,
+    )
     val accountRepository = IgngAccountRepository(httpClient)
     val appUpdateManager = AppUpdateManager(
         context = appContext,
@@ -120,6 +177,9 @@ class InkAppContainer(
     }.stateIn(appScope, SharingStarted.Eagerly, null)
 
     private var mergedForUserId: Long? = null
+    private val knownWorkVersions = ConcurrentHashMap<Int, Pair<Int, Int>>() // workId -> (editionVersion, nodeCount)
+    private val knownWorkCoverUrls = ConcurrentHashMap<Int, String>()
+    private val restrictedCoverUrls: MutableSet<String> = Collections.synchronizedSet(HashSet())
 
     private fun publishBootstrap(stamp: String, data: InkBootstrapDto) {
         cachedBootstrap.update { current ->
@@ -186,27 +246,56 @@ class InkAppContainer(
         }
     }
 
+    /**
+     * Synchronously hydrates small core snapshots (bootstrap + bookshelf) before Frame 0 renders,
+     * then hydrates secondary tabs and pre-warms visible shelf covers on IO.
+     */
     fun warmCoreDiskCaches() {
+        syncSessionStampNow()
+        val stamp = currentSessionStamp()
+        val bootEntry = swrCache.hydrateFromDiskSync(
+            key = InkCacheKeys.BOOTSTRAP,
+            scope = IgngCacheScope.SESSION_AWARE,
+            tags = setOf(InkCacheTags.BOOTSTRAP),
+            diskCodec = InkDiskCodecs.BOOTSTRAP,
+        )
+        if (bootEntry?.sessionStamp == stamp) {
+            publishBootstrap(stamp, bootEntry.data)
+        }
+        val shelfEntry = swrCache.hydrateFromDiskSync(
+            key = InkCacheKeys.LIBRARY,
+            scope = IgngCacheScope.USER_ONLY,
+            tags = setOf(InkCacheTags.LIBRARY),
+            diskCodec = InkDiskCodecs.LIBRARY,
+        )
         appScope.launch {
-            syncSessionStampNow()
-            hydrateCachedBootstrap()
-            swrCache.hydrateFromDisk(
-                key = InkCacheKeys.LIBRARY,
-                scope = IgngCacheScope.USER_ONLY,
-                tags = setOf(InkCacheTags.LIBRARY),
-                diskCodec = InkDiskCodecs.LIBRARY,
-            )
+            shelfEntry?.data?.let { lib ->
+                reconcileLibrarySnapshot(lib)
+                prefetchShelfCovers(lib)
+            }
             swrCache.hydrateFromDisk(
                 key = InkCacheKeys.works("MANUSCRIPT", "updated", null, null, false),
                 scope = IgngCacheScope.SESSION_AWARE,
                 tags = setOf(InkCacheTags.EXPLORE),
                 diskCodec = InkDiskCodecs.DEFAULT_NOVELS,
-            )
+            )?.data?.works?.let { reconcileWorksSnapshot(it) }
             swrCache.hydrateFromDisk(
                 key = InkCacheKeys.works("GALLERY", "updated", null, null, false),
                 scope = IgngCacheScope.SESSION_AWARE,
                 tags = setOf(InkCacheTags.EXPLORE),
                 diskCodec = InkDiskCodecs.DEFAULT_COMICS,
+            )?.data?.works?.let { reconcileWorksSnapshot(it) }
+            swrCache.hydrateFromDisk(
+                key = InkCacheKeys.recommend("MANUSCRIPT"),
+                scope = IgngCacheScope.SESSION_AWARE,
+                tags = setOf(InkCacheTags.RECOMMEND),
+                diskCodec = InkDiskCodecs.RECOMMEND_NOVELS,
+            )
+            swrCache.hydrateFromDisk(
+                key = InkCacheKeys.recommend("GALLERY"),
+                scope = IgngCacheScope.SESSION_AWARE,
+                tags = setOf(InkCacheTags.RECOMMEND),
+                diskCodec = InkDiskCodecs.RECOMMEND_COMICS,
             )
             swrCache.hydrateFromDisk(
                 key = InkCacheKeys.TAGS,
@@ -214,7 +303,174 @@ class InkAppContainer(
                 tags = setOf(InkCacheTags.TAGS),
                 diskCodec = InkDiskCodecs.TAGS,
             )
+            swrCache.hydrateFromDisk(
+                key = InkCacheKeys.libraryStats(30),
+                scope = IgngCacheScope.USER_ONLY,
+                tags = setOf(InkCacheTags.STATS),
+                diskCodec = InkDiskCodecs.LIBRARY_STATS_30,
+            )
+            swrCache.hydrateFromDisk(
+                key = InkCacheKeys.FOLLOWING_AUTHORS,
+                scope = IgngCacheScope.USER_ONLY,
+                tags = setOf(InkCacheTags.AUTHORS),
+                diskCodec = InkDiskCodecs.FOLLOWING_AUTHORS,
+            )
+            // Clean up legacy pre-split SWR cache directory if present
+            runCatching { File(appContext.cacheDir, LEGACY_SWR_CACHE_DIR).deleteRecursively() }
             appUpdateManager.cleanupObsoleteApks()
+        }
+    }
+
+    /**
+     * Reconciles per-work `edition_version` & `node_count` from bookshelf refreshes:
+     * - When a book has a newer `edition_version` (or chapter count), softly invalidates that book's
+     *   cached detail & chapter nodes (`InkCacheTags.work(id)`) so the next open silently refreshes.
+     * - Tracks non-public covers for logout cleanup and evicts cached covers if a work becomes unavailable.
+     */
+    fun reconcileLibrarySnapshot(library: InkLibraryDto) {
+        library.favorites.forEach { fav ->
+            reconcileWorkMetadata(
+                workId = fav.id,
+                editionVersion = fav.editionVersion,
+                nodeCount = fav.nodeCount,
+                visibility = fav.visibility,
+                available = fav.available,
+                coverUrl = fav.coverUrl,
+            )
+        }
+        library.progress.forEach { prog ->
+            reconcileWorkMetadata(
+                workId = prog.work.id,
+                editionVersion = prog.work.editionVersion,
+                nodeCount = prog.work.nodeCount,
+                visibility = prog.work.visibility,
+                available = prog.work.available,
+                coverUrl = prog.work.coverUrl,
+            )
+        }
+    }
+
+    fun reconcileWorksSnapshot(works: List<InkWorkSummaryDto>) {
+        works.forEach { w ->
+            reconcileWorkMetadata(
+                workId = w.id,
+                editionVersion = w.editionVersion,
+                nodeCount = w.nodeCount,
+                visibility = w.visibility,
+                available = true,
+                coverUrl = w.coverUrl,
+            )
+        }
+    }
+
+    private fun reconcileWorkMetadata(
+        workId: Int,
+        editionVersion: Int,
+        nodeCount: Int,
+        visibility: String,
+        available: Boolean,
+        coverUrl: String?,
+    ) {
+        if (workId <= 0) return
+        val resolvedCover = endpoints.resolveMediaUrl(coverUrl)
+        if (!available) {
+            val prevCover = knownWorkCoverUrls.remove(workId)
+            val toEvict = listOfNotNull(resolvedCover, prevCover).distinct()
+            if (toEvict.isNotEmpty()) {
+                appScope.launch {
+                    toEvict.forEach { IgngImageLoaderFactory.evictUrl(coverImageLoader, it) }
+                }
+            }
+            swrCache.markStale(InkCacheTags.work(workId))
+            return
+        }
+        if (!resolvedCover.isNullOrBlank()) {
+            knownWorkCoverUrls[workId] = resolvedCover
+            if (visibility != "PUBLIC") {
+                restrictedCoverUrls.add(resolvedCover)
+            }
+        }
+        if (editionVersion > 0 || nodeCount > 0) {
+            val prev = knownWorkVersions[workId]
+            val current = editionVersion to nodeCount
+            if (prev != null && (
+                    (editionVersion > 0 && prev.first > 0 && editionVersion != prev.first) ||
+                        (nodeCount > 0 && prev.second > 0 && nodeCount != prev.second)
+                    )
+            ) {
+                swrCache.markStale(InkCacheTags.work(workId))
+            }
+            knownWorkVersions[workId] = current
+        }
+    }
+
+    /**
+     * Pre-warms up to 18 visible bookshelf covers into `coverImageLoader` memory/disk cache at
+     * thumbnail decode width so shelf & continue-reading render instantly on Frame 0.
+     */
+    fun prefetchShelfCovers(library: InkLibraryDto) {
+        val urls = buildList {
+            library.progress.firstOrNull { it.work.available }?.work?.coverUrl?.let { add(it) }
+            library.favorites.asSequence()
+                .filter { it.available && !it.coverUrl.isNullOrBlank() }
+                .mapNotNull { it.coverUrl }
+                .forEach { add(it) }
+        }
+            .mapNotNull { endpoints.resolveMediaUrl(it) }
+            .distinct()
+            .take(18)
+
+        urls.forEach { url ->
+            val req = ImageRequest.Builder(appContext)
+                .data(url)
+                .size(CoilSize(Dimension.Pixels(COVER_PREFETCH_WIDTH_PX), Dimension.Undefined))
+                .precision(Precision.INEXACT)
+                .build()
+            coverImageLoader.enqueue(req)
+        }
+    }
+
+    /**
+     * Pre-warms the first 4 page images of the next comic episode once its chapter JSON is cached.
+     */
+    fun prefetchComicEpisodeImages(workId: Int, nextNodeId: String) {
+        if (nextNodeId.isBlank() || !swrCache.isPrefetchAllowed()) return
+        appScope.launch {
+            val node = swrCache.peek<InkNodeDetailDto>(InkCacheKeys.nodeDetail(workId, nextNodeId))
+                ?: swrCache.hydrateFromDisk(
+                    key = InkCacheKeys.nodeDetail(workId, nextNodeId),
+                    scope = IgngCacheScope.SESSION_AWARE,
+                    tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
+                    diskCodec = InkDiskCodecs.chapterNode(workId, nextNodeId),
+                )
+                ?: return@launch
+            node.data.pages.take(4).forEach { page ->
+                val url = page.url?.let { endpoints.resolveMediaUrl(it) }
+                    ?: endpoints.workMediaUrl(workId, page.mediaId)
+                    ?: return@forEach
+                imageLoader.enqueue(ImageRequest.Builder(appContext).data(url).build())
+            }
+        }
+    }
+
+    /**
+     * Performs a silent conditional revalidation of the bookshelf (used on foreground resume).
+     */
+    suspend fun revalidateShelfSilentlyIfStale() {
+        val authed = activeAccount.value != null && sessionAuthStatus.value == SessionAuthStatus.ACTIVE
+        if (!authed) return
+        swrCache.fetchConditional(
+            key = InkCacheKeys.LIBRARY,
+            scope = IgngCacheScope.USER_ONLY,
+            policy = InkCachePolicies.Shelf,
+            tags = setOf(InkCacheTags.LIBRARY),
+            force = false,
+            diskCodec = InkDiskCodecs.LIBRARY,
+        ) { etag ->
+            libraryRepository.getLibraryConditional(ifNoneMatch = etag).toConditionalFetchResult()
+        }.onSuccess { lib ->
+            reconcileLibrarySnapshot(lib)
+            prefetchShelfCovers(lib)
         }
     }
 
@@ -222,43 +478,83 @@ class InkAppContainer(
         if (!swrCache.isPrefetchAllowed()) return
         coroutineScope {
             val novelsDeferred = async(Dispatchers.IO) {
-                swrCache.fetch(
+                swrCache.fetchConditional(
                     key = InkCacheKeys.works("MANUSCRIPT", "updated", null, null, false),
                     scope = IgngCacheScope.SESSION_AWARE,
-                    policy = InkCachePolicies.Standard,
+                    policy = InkCachePolicies.Explore,
                     tags = setOf(InkCacheTags.EXPLORE),
                     force = false,
                     diskCodec = InkDiskCodecs.DEFAULT_NOVELS,
-                ) {
-                    discoverRepository.listWorks(type = "MANUSCRIPT", sortBy = "updated").toKotlinResult()
-                }
+                ) { etag ->
+                    discoverRepository.listWorksConditional(
+                        type = "MANUSCRIPT",
+                        sortBy = "updated",
+                        ifNoneMatch = etag,
+                    ).toConditionalFetchResult()
+                }.onSuccess { reconcileWorksSnapshot(it.works) }
             }
             val comicsDeferred = async(Dispatchers.IO) {
-                swrCache.fetch(
+                swrCache.fetchConditional(
                     key = InkCacheKeys.works("GALLERY", "updated", null, null, false),
                     scope = IgngCacheScope.SESSION_AWARE,
-                    policy = InkCachePolicies.Standard,
+                    policy = InkCachePolicies.Explore,
                     tags = setOf(InkCacheTags.EXPLORE),
                     force = false,
                     diskCodec = InkDiskCodecs.DEFAULT_COMICS,
-                ) {
-                    discoverRepository.listWorks(type = "GALLERY", sortBy = "updated").toKotlinResult()
+                ) { etag ->
+                    discoverRepository.listWorksConditional(
+                        type = "GALLERY",
+                        sortBy = "updated",
+                        ifNoneMatch = etag,
+                    ).toConditionalFetchResult()
+                }.onSuccess { reconcileWorksSnapshot(it.works) }
+            }
+            val recNovelsDeferred = async(Dispatchers.IO) {
+                swrCache.fetchConditional(
+                    key = InkCacheKeys.recommend("MANUSCRIPT"),
+                    scope = IgngCacheScope.SESSION_AWARE,
+                    policy = InkCachePolicies.Recommend,
+                    tags = setOf(InkCacheTags.RECOMMEND),
+                    force = false,
+                    diskCodec = InkDiskCodecs.RECOMMEND_NOVELS,
+                ) { etag ->
+                    discoverRepository.listRecommendedConditional(
+                        type = "MANUSCRIPT",
+                        ifNoneMatch = etag,
+                    ).toConditionalFetchResult()
+                }
+            }
+            val recComicsDeferred = async(Dispatchers.IO) {
+                swrCache.fetchConditional(
+                    key = InkCacheKeys.recommend("GALLERY"),
+                    scope = IgngCacheScope.SESSION_AWARE,
+                    policy = InkCachePolicies.Recommend,
+                    tags = setOf(InkCacheTags.RECOMMEND),
+                    force = false,
+                    diskCodec = InkDiskCodecs.RECOMMEND_COMICS,
+                ) { etag ->
+                    discoverRepository.listRecommendedConditional(
+                        type = "GALLERY",
+                        ifNoneMatch = etag,
+                    ).toConditionalFetchResult()
                 }
             }
             val tagsDeferred = async(Dispatchers.IO) {
-                swrCache.fetch(
+                swrCache.fetchConditional(
                     key = InkCacheKeys.TAGS,
                     scope = IgngCacheScope.PUBLIC,
-                    policy = InkCachePolicies.Static,
+                    policy = InkCachePolicies.Tags,
                     tags = setOf(InkCacheTags.TAGS),
                     force = false,
                     diskCodec = InkDiskCodecs.TAGS,
-                ) {
-                    discoverRepository.listTags().toKotlinResult()
+                ) { etag ->
+                    discoverRepository.listTagsConditional(ifNoneMatch = etag).toConditionalFetchResult()
                 }
             }
             novelsDeferred.await()
             comicsDeferred.await()
+            recNovelsDeferred.await()
+            recComicsDeferred.await()
             tagsDeferred.await()
         }
     }
@@ -292,21 +588,21 @@ class InkAppContainer(
         sessionManager.signInWithFamilyAccount(context = context, hint = hint, isDark = isDark)
     }
 
-    suspend fun refreshBootstrap(force: Boolean = true): ApiResult<InkBootstrapDto> {
+    suspend fun refreshBootstrap(force: Boolean = false): ApiResult<InkBootstrapDto> {
         val userId = activeAccount.value?.userId
         val epoch = sessionEpoch.value
         val stamp = currentSessionStamp()
         swrCache.updateSessionStamp(stamp)
-        val result = swrCache.fetch(
+        val result = swrCache.fetchConditional(
             key = InkCacheKeys.BOOTSTRAP,
             scope = IgngCacheScope.SESSION_AWARE,
             policy = InkCachePolicies.Bootstrap,
             tags = setOf(InkCacheTags.BOOTSTRAP),
             force = force,
             diskCodec = InkDiskCodecs.BOOTSTRAP,
-        ) {
-            if (currentSessionStamp() != stamp) return@fetch Result.failure(sessionChangedError())
-            val response = discoverRepository.fetchBootstrap().toKotlinResult()
+        ) { etag ->
+            if (currentSessionStamp() != stamp) return@fetchConditional Result.failure(sessionChangedError())
+            val response = discoverRepository.fetchBootstrapConditional(ifNoneMatch = etag).toConditionalFetchResult()
             if (currentSessionStamp() == stamp) response else Result.failure(sessionChangedError())
         }
         return result.fold(
@@ -333,15 +629,23 @@ class InkAppContainer(
     suspend fun refreshBootstrapIfStale(): ApiResult<InkBootstrapDto> = refreshBootstrap(force = false)
 
     suspend fun switchAccount(userId: Long) {
+        evictRestrictedCovers()
         sessionManager.switchAccount(userId) ?: return
         syncSessionStampNow()
+        warmCoreDiskCaches()
         refreshBootstrap(force = true)
     }
 
     suspend fun logoutActive(expectedUserId: Long? = null): Boolean {
+        val targetUserId = expectedUserId ?: activeAccount.value?.userId
+        evictRestrictedCovers()
         val revoked = sessionManager.logoutActive(expectedUserId)
         syncSessionStampNow()
-        swrCache.clearSessionDiskCache()
+        if (targetUserId != null) {
+            swrCache.clearUserDiskCache(targetUserId)
+        } else {
+            swrCache.clearSessionDiskCache()
+        }
         swrCache.markStale(InkCacheTags.LIBRARY, InkCacheTags.STATS, InkCacheTags.AUTHORS, InkCacheTags.APPEALS, InkCacheTags.DEVICES)
         refreshBootstrap(force = true)
         return revoked
@@ -350,22 +654,73 @@ class InkAppContainer(
     fun removeAccount(userId: Long) {
         sessionManager.removeAccount(userId)
         syncSessionStampNow()
+        appScope.launch {
+            evictRestrictedCovers()
+            swrCache.clearUserDiskCache(userId)
+        }
+    }
+
+    private suspend fun evictRestrictedCovers() {
+        val toEvict = synchronized(restrictedCoverUrls) {
+            val copy = restrictedCoverUrls.toList()
+            restrictedCoverUrls.clear()
+            copy
+        }
+        toEvict.forEach { url ->
+            IgngImageLoaderFactory.evictUrl(coverImageLoader, url)
+            IgngImageLoaderFactory.evictUrl(imageLoader, url)
+        }
     }
 
     fun clearAuthError() = sessionManager.clearAuthError()
 
-    suspend fun cacheSizeBytes(): Long =
-        settingsRepository.cacheSizeBytes() +
-            swrCache.diskSizeBytes() +
-            IgngImageLoaderFactory.diskCacheSizeBytes(appContext) +
-            appUpdateManager.cacheSizeBytes()
+    suspend fun cacheBreakdown(): InkCacheBreakdown = InkCacheBreakdown(
+        dataBytes = settingsRepository.cacheSizeBytes() + swrCache.diskSizeBytes(),
+        coverBytes = IgngImageLoaderFactory.diskCacheSizeBytes(
+            context = appContext,
+            diskCacheDirName = COVER_CACHE_DIR,
+            useFilesDir = true,
+        ),
+        contentImageBytes = IgngImageLoaderFactory.diskCacheSizeBytes(
+            context = appContext,
+            diskCacheDirName = IgngImageLoaderFactory.DEFAULT_DISK_CACHE_DIR_NAME,
+            useFilesDir = false,
+        ),
+        updateBytes = appUpdateManager.cacheSizeBytes(),
+    )
+
+    suspend fun cacheSizeBytes(): Long = cacheBreakdown().totalBytes
 
     suspend fun clearAllCaches() {
         settingsRepository.clearLocalCache()
         swrCache.clearAll()
-        IgngImageLoaderFactory.clearCaches(appContext, imageLoader)
+        IgngImageLoaderFactory.clearCaches(
+            context = appContext,
+            imageLoader = coverImageLoader,
+            diskCacheDirName = COVER_CACHE_DIR,
+            useFilesDir = true,
+        )
+        IgngImageLoaderFactory.clearCaches(
+            context = appContext,
+            imageLoader = imageLoader,
+            diskCacheDirName = IgngImageLoaderFactory.DEFAULT_DISK_CACHE_DIR_NAME,
+            useFilesDir = false,
+        )
         appUpdateManager.clearCachedApks()
     }
 
     private fun sessionChangedError() = ApiException(409, "client.session_changed", "账号状态已切换")
+
+    companion object {
+        const val PERSISTENT_JSON_CACHE_DIR = "igngink_persistent_cache"
+        const val CONTENT_JSON_CACHE_DIR = "igngink_content_cache"
+        const val COVER_CACHE_DIR = "igng_ink_cover_cache"
+        private const val LEGACY_SWR_CACHE_DIR = "igngink_swr_v1_cache"
+
+        const val CONTENT_JSON_CACHE_MAX_BYTES = 32L * 1024L * 1024L
+        const val CONTENT_JSON_CACHE_MAX_FILES = 300
+        const val COVER_CACHE_MAX_BYTES = 48L * 1024L * 1024L
+        const val CONTENT_IMAGE_CACHE_MAX_BYTES = 256L * 1024L * 1024L
+        const val COVER_PREFETCH_WIDTH_PX = 360
+    }
 }

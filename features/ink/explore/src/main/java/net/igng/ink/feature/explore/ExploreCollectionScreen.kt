@@ -50,8 +50,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import net.igng.core.data.IgngCacheScope
-import net.igng.core.data.rememberSwrResource
-import net.igng.core.data.toKotlinResult
+import net.igng.core.data.rememberConditionalSwrResource
+import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.designsystem.IgngAmbientCanvas
 import net.igng.core.designsystem.IgngBadge
 import net.igng.core.designsystem.IgngBadgeTone
@@ -121,49 +121,54 @@ fun ExploreCollectionScreen(
     }
     var loadingMore by remember { mutableStateOf(false) }
 
-    val defaultCodec = if (selectedTag.isEmpty() && !includeAiFull && sortBy == "updated") {
-        if (isGallery) InkDiskCodecs.DEFAULT_COMICS else InkDiskCodecs.DEFAULT_NOVELS
+    val defaultCodec = if (selectedTag.isEmpty() && !includeAiFull) {
+        when (sortBy) {
+            "updated" -> if (isGallery) InkDiskCodecs.DEFAULT_COMICS else InkDiskCodecs.DEFAULT_NOVELS
+            "new" -> if (isGallery) InkDiskCodecs.DEFAULT_COMICS_NEW else InkDiskCodecs.DEFAULT_NOVELS_NEW
+            else -> null
+        }
     } else null
 
-    val (worksState, worksHandle) = rememberSwrResource<InkWorksListDto>(
+    val (worksState, worksHandle) = rememberConditionalSwrResource<InkWorksListDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.works(workType, sortBy, selectedTag.ifBlank { null }, null, includeAiFull),
         scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.Standard,
+        policy = InkCachePolicies.Explore,
         tags = setOf(InkCacheTags.EXPLORE),
         diskCodec = defaultCodec,
         slotKey = "ink_explore_${workType}_${sortBy}_${selectedTag}_$includeAiFull",
-    ) {
-        container.discoverRepository.listWorks(
+    ) { etag ->
+        container.discoverRepository.listWorksConditional(
             type = workType,
             tag = selectedTag.ifBlank { null },
             sortBy = sortBy,
             includeAiFull = includeAiFull,
-        ).toKotlinResult()
+            ifNoneMatch = etag,
+        ).toConditionalFetchResult()
     }
 
-    val (recState, _) = rememberSwrResource<InkRecommendResponseDto>(
+    val (recState, _) = rememberConditionalSwrResource<InkRecommendResponseDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.recommend(workType),
         scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.Standard,
+        policy = InkCachePolicies.Recommend,
         tags = setOf(InkCacheTags.RECOMMEND),
         diskCodec = if (isGallery) InkDiskCodecs.RECOMMEND_COMICS else InkDiskCodecs.RECOMMEND_NOVELS,
         slotKey = "ink_rec_$workType",
-    ) {
-        container.discoverRepository.listRecommended(type = workType).toKotlinResult()
+    ) { etag ->
+        container.discoverRepository.listRecommendedConditional(type = workType, ifNoneMatch = etag).toConditionalFetchResult()
     }
 
-    val (tagsState, _) = rememberSwrResource<InkTagsResponseDto>(
+    val (tagsState, _) = rememberConditionalSwrResource<InkTagsResponseDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.TAGS,
         scope = IgngCacheScope.PUBLIC,
-        policy = InkCachePolicies.Static,
+        policy = InkCachePolicies.Tags,
         tags = setOf(InkCacheTags.TAGS),
         diskCodec = InkDiskCodecs.TAGS,
         slotKey = "ink_explore_tags",
-    ) {
-        container.discoverRepository.listTags().toKotlinResult()
+    ) { etag ->
+        container.discoverRepository.listTagsConditional(ifNoneMatch = etag).toConditionalFetchResult()
     }
 
     val baseWorks = worksState.data?.works.orEmpty()
@@ -184,6 +189,7 @@ fun ExploreCollectionScreen(
     }
 
     LaunchedEffect(worksState.data) {
+        worksState.data?.works?.let { container.reconcileWorksSnapshot(it) }
         if (!hasLoadedMore) {
             extraWorks = emptyList()
             nextCursorOverride = null
@@ -253,7 +259,7 @@ fun ExploreCollectionScreen(
 
             IgngPullToRefreshBox(
                 isRefreshing = worksState.isUserRefreshing,
-                isRevalidating = worksState.isRevalidating,
+                isRevalidating = false,
                 onRefresh = {
                     hasLoadedMore = false
                     extraWorks = emptyList()

@@ -43,7 +43,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -61,9 +60,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.igng.core.data.IgngCacheScope
+import net.igng.core.data.rememberConditionalSwrResource
 import net.igng.core.data.rememberIgngDevicesResource
-import net.igng.core.data.rememberSwrResource
-import net.igng.core.data.toKotlinResult
+import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.designsystem.IgngAboutAppCard
 import net.igng.core.designsystem.IgngAccountVaultCard
 import net.igng.core.designsystem.IgngAmbientCanvas
@@ -107,9 +106,11 @@ import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.model.SessionAuthStatus
 import net.igng.core.network.ApiResult
 import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.data.InkCacheBreakdown
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
 import net.igng.ink.core.data.InkCacheTags
+import net.igng.ink.core.data.InkDiskCodecs
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkCreateAppealRequest
 import net.igng.ink.core.model.InkFollowingAuthorsDto
@@ -145,16 +146,17 @@ fun InkProfileCenterScreen(
 
     val authed = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
 
-    val (statsState, statsHandle) = rememberSwrResource<InkLibraryStatsDto>(
+    val (statsState, statsHandle) = rememberConditionalSwrResource<InkLibraryStatsDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.libraryStats(30),
         scope = IgngCacheScope.USER_ONLY,
-        policy = InkCachePolicies.Standard,
+        policy = InkCachePolicies.Stats,
         tags = setOf(InkCacheTags.STATS),
+        diskCodec = InkDiskCodecs.LIBRARY_STATS_30,
         enabled = authed,
         slotKey = "ink_profile_stats_preview",
-    ) {
-        container.libraryRepository.getReadingStats(days = 30).toKotlinResult()
+    ) { etag ->
+        container.libraryRepository.getReadingStatsConditional(days = 30, ifNoneMatch = etag).toConditionalFetchResult()
     }
 
     val summary = statsState.data?.summary
@@ -174,7 +176,7 @@ fun InkProfileCenterScreen(
 
             IgngPullToRefreshBox(
                 isRefreshing = statsState.isUserRefreshing,
-                isRevalidating = statsState.isRevalidating,
+                isRevalidating = false,
                 onRefresh = {
                     if (authed) statsHandle.refresh()
                     container.syncFamilyAccountsAndAutoSignIn(forceRetry = true)
@@ -443,16 +445,17 @@ fun FollowedAuthorsScreen(
     val sessionAuthStatus by container.sessionAuthStatus.collectAsState()
     val authed = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
 
-    val (state, handle) = rememberSwrResource<InkFollowingAuthorsDto>(
+    val (state, handle) = rememberConditionalSwrResource<InkFollowingAuthorsDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.FOLLOWING_AUTHORS,
         scope = IgngCacheScope.USER_ONLY,
-        policy = InkCachePolicies.Standard,
+        policy = InkCachePolicies.Author,
         tags = setOf(InkCacheTags.AUTHORS),
+        diskCodec = InkDiskCodecs.FOLLOWING_AUTHORS,
         enabled = authed,
         slotKey = "ink_followed_authors",
-    ) {
-        container.discoverRepository.listFollowingAuthors().toKotlinResult()
+    ) { etag ->
+        container.discoverRepository.listFollowingAuthorsConditional(ifNoneMatch = etag).toConditionalFetchResult()
     }
 
     val authors = state.data?.authors.orEmpty()
@@ -482,7 +485,7 @@ fun FollowedAuthorsScreen(
             } else {
                 IgngPullToRefreshBox(
                     isRefreshing = state.isUserRefreshing,
-                    isRevalidating = state.isRevalidating,
+                    isRevalidating = false,
                     onRefresh = { handle.refresh() },
                     modifier = Modifier.weight(1f),
                 ) {
@@ -623,16 +626,17 @@ fun MyAppealsScreen(
     var appealReason by remember { mutableStateOf("") }
     var submitting by remember { mutableStateOf(false) }
 
-    val (state, handle) = rememberSwrResource<InkMyModerationDto>(
+    val (state, handle) = rememberConditionalSwrResource<InkMyModerationDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.MODERATION,
         scope = IgngCacheScope.USER_ONLY,
-        policy = InkCachePolicies.Standard,
+        policy = InkCachePolicies.Moderation,
         tags = setOf(InkCacheTags.APPEALS),
+        diskCodec = InkDiskCodecs.MODERATION,
         enabled = authed,
         slotKey = "ink_my_moderation",
-    ) {
-        container.workRepository.getMyModeration().toKotlinResult()
+    ) { etag ->
+        container.workRepository.getMyModerationConditional(ifNoneMatch = etag).toConditionalFetchResult()
     }
 
     val itemsList = remember(state.data, tab) {
@@ -677,7 +681,7 @@ fun MyAppealsScreen(
 
                 IgngPullToRefreshBox(
                     isRefreshing = state.isUserRefreshing,
-                    isRevalidating = state.isRevalidating,
+                    isRevalidating = false,
                     onRefresh = { handle.refresh() },
                     modifier = Modifier.weight(1f),
                 ) {
@@ -888,7 +892,7 @@ fun InkSettingsScreen(
     val bootstrap by container.bootstrap.collectAsState()
     val updateSnapshot by container.appUpdateManager.snapshot.collectAsState()
 
-    var cacheBytes by remember { mutableLongStateOf(0L) }
+    var cacheBreakdown by remember { mutableStateOf(InkCacheBreakdown(0L, 0L, 0L, 0L)) }
     var clearingCache by remember { mutableStateOf(false) }
     var showUpdateSheet by remember { mutableStateOf(false) }
 
@@ -901,7 +905,7 @@ fun InkSettingsScreen(
         cache = container.swrCache,
         accountRepository = container.accountRepository,
         cacheKey = InkCacheKeys.DEVICES,
-        policy = InkCachePolicies.Standard,
+        policy = InkCachePolicies.Devices,
         tags = setOf(InkCacheTags.DEVICES),
         enabled = authed,
         slotKey = "ink_devices_slot",
@@ -909,7 +913,7 @@ fun InkSettingsScreen(
     )
 
     LaunchedEffect(Unit) {
-        cacheBytes = container.cacheSizeBytes()
+        cacheBreakdown = container.cacheBreakdown()
         container.syncFamilyAccountsAndAutoSignIn()
     }
 
@@ -1068,15 +1072,20 @@ fun InkSettingsScreen(
 
                 // 5. Local Cache, Self-Update & About
                 item(key = "cache") {
+                    val subtitle = if (cacheBreakdown.totalBytes > 0L) {
+                        "封面 ${InkFormatters.formatFileSize(cacheBreakdown.coverBytes)} · 图漫 ${InkFormatters.formatFileSize(cacheBreakdown.contentImageBytes)} · 章节数据 ${InkFormatters.formatFileSize(cacheBreakdown.dataBytes)}"
+                    } else {
+                        "书架封面、正文插图、预读章节与更新缓存"
+                    }
                     IgngCacheCard(
-                        cacheBytes = cacheBytes,
-                        subtitlePrefix = "预读章节、封面插图与更新缓存",
+                        cacheBytes = cacheBreakdown.totalBytes,
+                        subtitlePrefix = subtitle,
                         clearing = clearingCache,
                         onClearCache = {
                             scope.launch {
                                 clearingCache = true
                                 container.clearAllCaches()
-                                cacheBytes = container.cacheSizeBytes()
+                                cacheBreakdown = container.cacheBreakdown()
                                 clearingCache = false
                                 onShowMessage("本地缓存已清理")
                             }
@@ -1149,7 +1158,7 @@ fun InkLoginDevicesScreen(
         cache = container.swrCache,
         accountRepository = container.accountRepository,
         cacheKey = InkCacheKeys.DEVICES,
-        policy = InkCachePolicies.Standard,
+        policy = InkCachePolicies.Devices,
         tags = setOf(InkCacheTags.DEVICES),
         enabled = authed,
         slotKey = "ink_login_devices",

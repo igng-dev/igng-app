@@ -57,6 +57,7 @@ import net.igng.core.designsystem.rememberIgngDockBottomPadding
 import net.igng.core.designsystem.rememberIgngPredictiveBackState
 import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.model.SessionAuthStatus
+import net.igng.ink.common.LocalInkCoverImageLoader
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.feature.explore.ExploreCollectionScreen
@@ -161,16 +162,22 @@ fun InkAppRoot(
             onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
         }
 
-        // Hydrate & refresh bootstrap on session transitions
+        // Hydrate & refresh bootstrap on session transitions (respects 15m TTL on cold start;
+        // only forces immediate network refresh when switching between accounts/sessions).
+        var lastBootstrappedSession by remember { mutableStateOf<Pair<Long?, Int>?>(null) }
         LaunchedEffect(activeAccount?.userId, sessionEpoch) {
+            val currentKey = activeAccount?.userId to sessionEpoch
+            val isTransition = lastBootstrappedSession != null && lastBootstrappedSession != currentKey
+            lastBootstrappedSession = currentKey
             container.syncSessionStampNow()
             container.hydrateCachedBootstrap()
-            container.refreshBootstrap(force = true)
+            container.refreshBootstrap(force = isTransition)
         }
 
-        // Foreground resume silent refresh
-        LaunchedAppForegroundResumeEffect(minBackgroundMs = 30_000L) {
+        // Foreground resume silent refresh (after >= 2 min in background)
+        LaunchedAppForegroundResumeEffect(minBackgroundMs = 120_000L) {
             container.refreshBootstrapIfStale()
+            container.revalidateShelfSilentlyIfStale()
         }
 
         // Cold-start idle prefetch for Novels, Comics & Tags tabs
@@ -265,6 +272,7 @@ fun InkAppRoot(
             LocalIgngDockBottomPadding provides dockBottomPadding,
             LocalIgngPredictiveBackState provides predictiveBackState,
             LocalIgngPullRefreshStyle provides IgngPullRefreshStyle.TopBar,
+            LocalInkCoverImageLoader provides container.coverImageLoader,
         ) {
             IgngAmbientCanvas(modifier = Modifier.fillMaxSize()) {
                 IgngPredictiveNavHost(

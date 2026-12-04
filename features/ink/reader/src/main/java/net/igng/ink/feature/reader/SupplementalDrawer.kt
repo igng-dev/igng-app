@@ -29,9 +29,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -42,6 +40,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import net.igng.core.data.IgngCacheScope
+import net.igng.core.data.rememberConditionalSwrResource
+import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.designsystem.IgngBadge
 import net.igng.core.designsystem.IgngBadgeTone
 import net.igng.core.designsystem.IgngDetailSheet
@@ -53,8 +54,11 @@ import net.igng.core.designsystem.IgngSegmentedTabs
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngThumbnailImage
 import net.igng.core.designsystem.IgngTile
-import net.igng.core.network.ApiResult
 import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.data.InkCacheKeys
+import net.igng.ink.core.data.InkCachePolicies
+import net.igng.ink.core.data.InkCacheTags
+import net.igng.ink.core.data.InkDiskCodecs
 import net.igng.ink.core.model.InkCharacterDto
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkLoreEntryDto
@@ -88,21 +92,24 @@ internal fun SupplementalDrawerSheet(
         else -> SupplementalTab.ALL
     }
     var tab by remember(initialFocus) { mutableStateOf(initialTab) }
-    var reloadNonce by remember { mutableIntStateOf(0) }
-    var loading by remember(workId, currentNodeId) { mutableStateOf(true) }
-    var error by remember(workId, currentNodeId) { mutableStateOf<String?>(null) }
-    var projectedWork by remember(workId, currentNodeId) { mutableStateOf<InkWorkDetailDto?>(null) }
 
-    LaunchedEffect(workId, currentNodeId, reloadNonce) {
-        loading = true
-        error = null
-        when (val res = container.workRepository.getWorkDetail(workId, atNode = currentNodeId)) {
-            is ApiResult.Success -> projectedWork = res.data
-            is ApiResult.Failure -> error = res.error.message
-        }
-        loading = false
+    val (projectedState, projectedHandle) = rememberConditionalSwrResource<InkWorkDetailDto>(
+        cache = container.swrCache,
+        cacheKey = InkCacheKeys.workDetail(workId, currentNodeId),
+        scope = IgngCacheScope.SESSION_AWARE,
+        policy = InkCachePolicies.Supplemental,
+        tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
+        diskCodec = InkDiskCodecs.workDetail(workId, currentNodeId),
+        slotKey = "ink_supplemental_$workId",
+    ) { etag ->
+        container.workRepository.getWorkDetailConditional(
+            workId = workId,
+            atNode = currentNodeId,
+            ifNoneMatch = etag,
+        ).toConditionalFetchResult()
     }
 
+    val projectedWork = projectedState.data
     val characters = remember(projectedWork, initialFocus) {
         val raw = projectedWork?.metadata?.characters.orEmpty()
         if (initialFocus?.kind == "CHARACTER") {
@@ -150,12 +157,12 @@ internal fun SupplementalDrawerSheet(
         }
 
         when {
-            loading -> Box(Modifier.fillMaxWidth().height(180.dp)) {
+            projectedState.isInitialLoading && projectedWork == null -> Box(Modifier.fillMaxWidth().height(180.dp)) {
                 IgngLoadingCenter(loading = true)
             }
-            error != null -> IgngErrorTile(
-                message = error!!,
-                onRetry = { reloadNonce++ },
+            projectedState.error != null && projectedWork == null -> IgngErrorTile(
+                message = projectedState.error!!,
+                onRetry = { projectedHandle.refresh() },
             )
             characters.isEmpty() && lore.isEmpty() -> Box(Modifier.padding(vertical = 16.dp)) {
                 IgngEmptyTile(

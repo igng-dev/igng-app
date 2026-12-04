@@ -73,6 +73,7 @@ import net.igng.ink.common.InkDiscussionSheet
 import net.igng.ink.common.InkReportSheet
 import net.igng.ink.common.InkTocSheet
 import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkCharacterDto
 import net.igng.ink.core.model.InkComicPageDto
@@ -151,16 +152,25 @@ fun InkReaderScreen(
     val safeInsets = rememberStableReaderInsets()
     val frozenImageRegistry = remember(workId) { ReaderFrozenImageRegistry() }
 
-    var work by remember(workId) { mutableStateOf<InkWorkDetailDto?>(null) }
+    var work by remember(workId) {
+        mutableStateOf<InkWorkDetailDto?>(
+            container.swrCache.peek<InkWorkDetailDto>(InkCacheKeys.workDetail(workId))?.data,
+        )
+    }
     var workError by remember(workId) { mutableStateOf<String?>(null) }
     var activeNodeId by remember(workId, initialNodeId) { mutableStateOf(initialNodeId) }
     var startFromEnd by remember { mutableStateOf(false) }
     var undoJumpNodeId by remember(workId) { mutableStateOf<String?>(null) }
 
-    var nodeDetail by remember(workId) { mutableStateOf<InkNodeDetailDto?>(null) }
+    var nodeDetail by remember(workId) {
+        val seed = initialNodeId?.takeIf { it.isNotBlank() }?.let { nid ->
+            container.workRepository.peekNode(workId, nid)
+        }
+        mutableStateOf<InkNodeDetailDto?>(seed)
+    }
     var prevNodeDetail by remember(workId) { mutableStateOf<InkNodeDetailDto?>(null) }
     var nextNodeDetail by remember(workId) { mutableStateOf<InkNodeDetailDto?>(null) }
-    var nodeLoading by remember(workId) { mutableStateOf(true) }
+    var nodeLoading by remember(workId) { mutableStateOf(nodeDetail == null) }
     var nodeError by remember(workId) { mutableStateOf<String?>(null) }
     var forceReloadNonce by remember { mutableIntStateOf(0) }
 
@@ -286,10 +296,10 @@ fun InkReaderScreen(
         }
     }
 
-    // 1. Load work metadata & open reading session + mark shelf update seen
+    // 1. Load work metadata via SWR (0ms instant reuse from Shelf/Detail + conditional ETag check)
     LaunchedEffect(workId, authed) {
         workError = null
-        when (val res = container.workRepository.getWorkDetail(workId)) {
+        when (val res = container.workRepository.getWorkDetailCached(workId)) {
             is ApiResult.Success -> {
                 work = res.data
                 if (activeNodeId.isNullOrBlank()) {
@@ -300,7 +310,7 @@ fun InkReaderScreen(
                     activeNodeId = firstId
                 }
             }
-            is ApiResult.Failure -> workError = res.error.message
+            is ApiResult.Failure -> if (work == null) workError = res.error.message
         }
         if (authed) {
             tracker.openSession(authenticated = true)
@@ -322,16 +332,35 @@ fun InkReaderScreen(
         nextNodeDetail = nextCached
     }
 
-    // 2. Load active chapter (with missing-dimension pre-reveal probe & layout freeze) + prefetch adjacent chapters
+    // 2. Load active chapter (zero-flash instant swap on cache hit + missing-dimension probe & layout freeze) + deduplicated prefetch
     LaunchedEffect(workId, activeNodeId, forceReloadNonce) {
         val nid = activeNodeId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-        val alreadyRendered = nodeDetail?.node?.id == nid && forceReloadNonce == 0
-        if (!alreadyRendered) {
-            nodeLoading = true
+        val isForced = forceReloadNonce > 0
+        val peeked = if (!isForced) container.workRepository.peekNode(workId, nid) else null
+        val peekedHasUnprobedImages = peeked != null && !isGallery && peeked.node.blocks.any { block ->
+            if (block.type != "image") {
+                false
+            } else {
+                val mid = block.mediaId?.trim().orEmpty()
+                mid.isNotEmpty() && frozenImageRegistry.resolveDimensions(peeked, mid) == null
+            }
         }
-        nodeError = null
+        if (peeked != null && peeked.redirectNodeId.isNullOrBlank() && !peekedHasUnprobedImages) {
+            if (!isGallery) {
+                frozenImageRegistry.freezeChapter(peeked)
+            }
+            nodeDetail = peeked
+            refreshAdjacentNodePreviews(peeked)
+            nodeLoading = false
+            nodeError = null
+        } else if (nodeDetail?.node?.id != nid) {
+            nodeLoading = true
+            nodeError = null
+        } else {
+            nodeError = null
+        }
         val isInitialEntry = nodeDetail == null
-        when (val res = container.workRepository.getNode(workId, nid, forceRefresh = forceReloadNonce > 0)) {
+        when (val res = container.workRepository.getNode(workId, nid, forceRefresh = isForced)) {
             is ApiResult.Success -> {
                 val payload = res.data
                 if (!payload.redirectNodeId.isNullOrBlank() && payload.redirectNodeId != nid) {
@@ -357,8 +386,9 @@ fun InkReaderScreen(
                     targetId = payload.node.id,
                     label = InkFormatters.displayNodeTitle(payload.node),
                 )
-                // Background prefetch adjacent chapters into SWR + disk cache
+                // Deduplicated background prefetch for adjacent chapters (+1, +2, -1)
                 val idx = readableNodes.indexOfFirst { it.id == payload.node.id }
+                val nextEpisodeId = payload.next ?: readableNodes.getOrNull(idx + 1)?.id
                 val prefetchIds = buildList {
                     payload.next?.let { add(it) }
                     payload.previous?.let { add(it) }
@@ -374,12 +404,16 @@ fun InkReaderScreen(
                         if (nodeDetail?.node?.id == payload.node.id) {
                             refreshAdjacentNodePreviews(payload)
                         }
+                        if ((isGallery || payload.pages.isNotEmpty()) && !nextEpisodeId.isNullOrBlank()) {
+                            container.prefetchComicEpisodeImages(workId, nextEpisodeId)
+                        }
                     }
                 }
             }
             is ApiResult.Failure -> {
-                nodeError = res.error.message
-                if (nodeDetail != null) {
+                if (nodeDetail == null || nodeDetail?.node?.id != nid) {
+                    nodeError = res.error.message
+                } else {
                     onShowMessage(res.error.message)
                 }
             }

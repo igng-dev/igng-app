@@ -31,12 +31,16 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
+import coil3.ImageLoader
+import coil3.SingletonImageLoader
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -401,7 +405,8 @@ fun IgngContentImage(
                                         IgngImageAspectRatioCache.put(urlKey, ratio)
                                     }
                                     fromMemoryCache = state.result.dataSource == DataSource.MEMORY_CACHE ||
-                                        state.result.dataSource == DataSource.MEMORY
+                                        state.result.dataSource == DataSource.MEMORY ||
+                                        state.result.dataSource == DataSource.DISK
                                     loadState = IgngImageLoadState.Success
                                 }
                                 is AsyncImagePainter.State.Error -> {
@@ -471,8 +476,15 @@ fun IgngThumbnailImage(
     shape: Shape = RoundedCornerShape(IgngRadius.control),
     contentScale: ContentScale = ContentScale.Crop,
     allowRetryOnError: Boolean = true,
+    imageLoader: ImageLoader? = null,
+    decodeWidthPx: Int? = null,
+    instantOnDiskCache: Boolean = true,
+    delayPlaceholderMs: Long = 150L,
 ) {
     val context = LocalContext.current
+    val effectiveLoader = remember(context, imageLoader) {
+        imageLoader ?: SingletonImageLoader.get(context)
+    }
     val colors = IgngTheme.colors
     val intensity = IgngTheme.motionIntensity
     val reduced = IgngTheme.motionReduced
@@ -480,16 +492,33 @@ fun IgngThumbnailImage(
     val palette = remember(colors) { resolveIgngImagePlaceholderPalette(colors) }
 
     var loadState by remember(model) { mutableStateOf(IgngImageLoadState.Loading) }
-    var fromMemoryCache by remember(model) { mutableStateOf(false) }
+    var instantDisplay by remember(model) { mutableStateOf(false) }
     var retryNonce by remember(model) { mutableIntStateOf(0) }
+    var showPlaceholder by remember(model, retryNonce, delayPlaceholderMs) {
+        mutableStateOf(delayPlaceholderMs <= 0L)
+    }
 
     val isLoading = loadState == IgngImageLoadState.Loading
     val isSuccess = loadState == IgngImageLoadState.Success
     val isError = loadState == IgngImageLoadState.Error
 
+    LaunchedEffect(model, retryNonce, isLoading, delayPlaceholderMs) {
+        if (!isLoading) {
+            showPlaceholder = false
+        } else if (delayPlaceholderMs <= 0L) {
+            showPlaceholder = true
+        } else {
+            showPlaceholder = false
+            delay(delayPlaceholderMs)
+            if (loadState == IgngImageLoadState.Loading) {
+                showPlaceholder = true
+            }
+        }
+    }
+
     val imageAlpha by animateFloatAsState(
         targetValue = if (isSuccess) 1f else 0f,
-        animationSpec = if (fromMemoryCache || reduced || !isSuccess) {
+        animationSpec = if (instantDisplay || reduced || !isSuccess) {
             snap()
         } else {
             IgngMotion.microTween(intensity)
@@ -497,10 +526,14 @@ fun IgngThumbnailImage(
         label = "igngThumbImageAlpha",
     )
 
-    val request = remember(model, retryNonce) {
+    val request = remember(model, decodeWidthPx, retryNonce) {
         ImageRequest.Builder(context)
             .data(model)
             .apply {
+                if (decodeWidthPx != null && decodeWidthPx > 0) {
+                    size(CoilSize(Dimension.Pixels(decodeWidthPx), Dimension.Undefined))
+                    precision(Precision.INEXACT)
+                }
                 if (retryNonce > 0) {
                     memoryCachePolicy(CachePolicy.WRITE_ONLY)
                     diskCachePolicy(CachePolicy.WRITE_ONLY)
@@ -534,7 +567,7 @@ fun IgngThumbnailImage(
             },
         contentAlignment = Alignment.Center,
     ) {
-        if (isLoading || (isSuccess && imageAlpha < 0.99f)) {
+        if ((isLoading && showPlaceholder) || (isSuccess && !instantDisplay && imageAlpha < 0.99f)) {
             IgngQuietImagePlaceholderPlate(
                 palette = palette,
                 loading = isLoading,
@@ -548,6 +581,7 @@ fun IgngThumbnailImage(
                 AsyncImage(
                     model = request,
                     contentDescription = null,
+                    imageLoader = effectiveLoader,
                     contentScale = contentScale,
                     onState = { state ->
                         when (state) {
@@ -559,12 +593,13 @@ fun IgngThumbnailImage(
                                 }
                             }
                             is AsyncImagePainter.State.Success -> {
-                                fromMemoryCache = state.result.dataSource == DataSource.MEMORY_CACHE ||
-                                    state.result.dataSource == DataSource.MEMORY
+                                instantDisplay = state.result.dataSource == DataSource.MEMORY_CACHE ||
+                                    state.result.dataSource == DataSource.MEMORY ||
+                                    (instantOnDiskCache && state.result.dataSource == DataSource.DISK)
                                 loadState = IgngImageLoadState.Success
                             }
                             is AsyncImagePainter.State.Error -> {
-                                fromMemoryCache = false
+                                instantDisplay = false
                                 loadState = IgngImageLoadState.Error
                             }
                         }

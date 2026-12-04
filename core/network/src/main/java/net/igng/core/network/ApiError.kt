@@ -89,6 +89,11 @@ sealed interface ApiResult<out T> {
     data class Failure(val error: ApiException) : ApiResult<Nothing>
 }
 
+sealed interface ConditionalJsonResponse<out T> {
+    data class Modified<T>(val data: T, val etag: String? = null) : ConditionalJsonResponse<T>
+    data class NotModified(val etag: String? = null) : ConditionalJsonResponse<Nothing>
+}
+
 inline fun <T> ApiResult<T>.onSuccess(block: (T) -> Unit): ApiResult<T> {
     if (this is ApiResult.Success) block(data)
     return this

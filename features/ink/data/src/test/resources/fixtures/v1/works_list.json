@@ -5,6 +5,7 @@
       "type": "MANUSCRIPT",
       "visibility": "PUBLIC",
       "is_owner": false,
+      "edition_version": 5,
       "metadata": {
         "title": "星海残卷",
         "description": "在航道彻底崩塌之后的百年间，一名档案整理员发现了尚未熄灭的灯塔坐标。",
@@ -48,6 +49,7 @@
       "type": "GALLERY",
       "visibility": "PUBLIC",
       "is_owner": false,
+      "edition_version": 3,
       "metadata": {
         "title": "雨季纸船",
         "description": "梅雨季节里的四格与短篇条漫日常。",

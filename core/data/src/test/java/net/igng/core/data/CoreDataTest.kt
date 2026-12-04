@@ -216,4 +216,164 @@ class CoreDataTest {
         )
         assertEquals("林墨", hint.displayName)
     }
+
+    @Test
+    fun localJsonCacheEnforcesLruFileAndByteLimits() = runTest {
+        val dir = Files.createTempDirectory("igng-lru-cache-test").toFile()
+        try {
+            val cache = IgngLocalJsonCache(dir = dir, maxBytes = 60L, maxFiles = 2)
+            cache.write("a", "12345678901234567890")
+            cache.touch("a", 1_000L)
+            cache.write("b", "12345678901234567890")
+            cache.touch("b", 2_000L)
+            cache.write("c", "12345678901234567890")
+            assertNull(cache.read("a"))
+            assertNotNull(cache.read("b"))
+            assertNotNull(cache.read("c"))
+            assertTrue(cache.sizeBytes() <= 60L)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun swrCacheSupportsOptInUserOnlyDiskConditional304AndContentDiskBucket() = runTest {
+        val coreDir = Files.createTempDirectory("igng-swr-core-test").toFile()
+        val contentDir = Files.createTempDirectory("igng-swr-content-test").toFile()
+        try {
+            val now = AtomicLong(1_000_000L)
+            val coreDisk = IgngLocalJsonCache(coreDir)
+            val contentDisk = IgngLocalJsonCache(contentDir, maxBytes = 1024L * 1024L, maxFiles = 32)
+            val userCodec = jsonDiskCodec("shelf", String.serializer(), allowUserOnlyDisk = true)
+            val forbiddenUserCodec = jsonDiskCodec("devices", String.serializer(), allowUserOnlyDisk = false)
+            val contentCodec = jsonDiskCodec("chapter_1", String.serializer(), useContentDisk = true)
+
+            val cache = IgngSwrCache(
+                diskCache = coreDisk,
+                contentDiskCache = contentDisk,
+                clockMs = { now.get() },
+                cacheScope = backgroundScope,
+            )
+
+            // Guest session must NEVER persist USER_ONLY even when allowUserOnlyDisk = true
+            cache.updateSessionStamp(IgngSwrCache.buildSessionStamp(null, 1, "SIGNED_OUT"))
+            cache.fetchConditional(
+                key = "user:shelf",
+                scope = IgngCacheScope.USER_ONLY,
+                policy = IgngFreshnessPolicy(300_000L),
+                diskCodec = userCodec,
+            ) {
+                Result.success(IgngConditionalFetchResult.Modified("guest-nope", "\"e0\""))
+            }
+            assertEquals(0L, coreDisk.sizeBytes())
+
+            // Authenticated user 101 persists opt-in USER_ONLY with ETag, while non-opt-in stays memory-only
+            cache.updateSessionStamp(IgngSwrCache.buildSessionStamp(101L, 2, "ACTIVE"))
+            val receivedEtags = mutableListOf<String?>()
+            val firstRes = cache.fetchConditional(
+                key = "user:shelf",
+                scope = IgngCacheScope.USER_ONLY,
+                policy = IgngFreshnessPolicy(300_000L),
+                tags = setOf("shelf"),
+                diskCodec = userCodec,
+            ) { etag ->
+                receivedEtags += etag
+                Result.success(IgngConditionalFetchResult.Modified("shelf-u101-v1", "\"etag-1\""))
+            }
+            assertEquals("shelf-u101-v1", firstRes.getOrNull())
+            assertEquals(listOf<String?>(null), receivedEtags)
+            assertTrue(coreDisk.sizeBytes() > 0L)
+
+            cache.fetch(
+                key = "user:devices",
+                scope = IgngCacheScope.USER_ONLY,
+                policy = IgngFreshnessPolicy(30_000L),
+                diskCodec = forbiddenUserCodec,
+            ) {
+                Result.success("secret-device-list")
+            }
+
+            // Content codec routes into bounded contentDiskCache
+            cache.fetchConditional(
+                key = "chapter:1",
+                scope = IgngCacheScope.SESSION_AWARE,
+                policy = IgngFreshnessPolicy(86_400_000L),
+                tags = setOf("work_1"),
+                diskCodec = contentCodec,
+            ) {
+                Result.success(IgngConditionalFetchResult.Modified("chapter-body-1", "\"chap-etag-1\""))
+            }
+            assertTrue(contentDisk.sizeBytes() > 0L)
+
+            // Cold restart under user 101 hydrates USER_ONLY shelf synchronously with ETag intact
+            val coldCache = IgngSwrCache(
+                diskCache = coreDisk,
+                contentDiskCache = contentDisk,
+                clockMs = { now.get() },
+                cacheScope = backgroundScope,
+            )
+            coldCache.updateSessionStamp(IgngSwrCache.buildSessionStamp(101L, 3, "ACTIVE"))
+            val hydratedShelf = coldCache.hydrateFromDiskSync(
+                key = "user:shelf",
+                scope = IgngCacheScope.USER_ONLY,
+                tags = setOf("shelf"),
+                diskCodec = userCodec,
+            )
+            assertNotNull(hydratedShelf)
+            assertEquals("shelf-u101-v1", hydratedShelf!!.data)
+            assertEquals("\"etag-1\"", hydratedShelf.etag)
+            assertNull(
+                coldCache.hydrateFromDiskSync(
+                    key = "user:devices",
+                    scope = IgngCacheScope.USER_ONLY,
+                    diskCodec = forbiddenUserCodec,
+                ),
+            )
+
+            // Advance past 5m TTL -> conditional fetch sends stored ETag and renews on 304 without replacing data
+            now.addAndGet(360_000L)
+            var sentEtagOnRevalidate: String? = null
+            val revalidated = coldCache.fetchConditional(
+                key = "user:shelf",
+                scope = IgngCacheScope.USER_ONLY,
+                policy = IgngFreshnessPolicy(300_000L),
+                tags = setOf("shelf"),
+                diskCodec = userCodec,
+            ) { etag ->
+                sentEtagOnRevalidate = etag
+                Result.success(IgngConditionalFetchResult.NotModified("\"etag-1\""))
+            }
+            assertEquals("\"etag-1\"", sentEtagOnRevalidate)
+            assertEquals("shelf-u101-v1", revalidated.getOrNull())
+            assertTrue(coldCache.peek<String>("user:shelf", IgngCacheScope.USER_ONLY)!!.isFresh(now.get(), IgngFreshnessPolicy(300_000L)))
+
+            // Tag invalidation marks cold disk entries dirty upon subsequent hydration
+            coldCache.markStale("work_1")
+            val hydratedChap = coldCache.hydrateFromDisk(
+                key = "chapter:1",
+                scope = IgngCacheScope.SESSION_AWARE,
+                tags = setOf("work_1"),
+                diskCodec = contentCodec,
+            )
+            assertNotNull(hydratedChap)
+            assertEquals("chapter-body-1", hydratedChap!!.data)
+            assertTrue(hydratedChap.dirty)
+
+            // User 202 cannot read user 101's disk bucket, and clearUserDiskCache wipes user 101 cleanly
+            coldCache.updateSessionStamp(IgngSwrCache.buildSessionStamp(202L, 4, "ACTIVE"))
+            assertNull(
+                coldCache.hydrateFromDiskSync(
+                    key = "user:shelf",
+                    scope = IgngCacheScope.USER_ONLY,
+                    diskCodec = userCodec,
+                ),
+            )
+            coldCache.clearUserDiskCache(101L)
+            assertEquals(0L, coreDisk.sizeBytes())
+            assertEquals(0L, contentDisk.sizeBytes())
+        } finally {
+            coreDir.deleteRecursively()
+            contentDir.deleteRecursively()
+        }
+    }
 }

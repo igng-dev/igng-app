@@ -75,8 +75,9 @@ fun <T : Any> rememberScreenHolder(
 }
 
 /**
- * Stateful controller backing [rememberSwrResource], retained across composition restarts inside
- * [SwrScreenHostViewModel] so even active screens retain Frame-0 data during predictive back.
+ * Stateful controller backing [rememberSwrResource] and [rememberConditionalSwrResource],
+ * retained across composition restarts inside [SwrScreenHostViewModel] so active screens retain
+ * Frame-0 data during predictive back.
  */
 @Stable
 class SwrResourceHandle<T : Any>(
@@ -96,6 +97,7 @@ class SwrResourceHandle<T : Any>(
     var activeLegacyRawProvider: (suspend () -> String?)? by mutableStateOf(null)
         private set
     var activeFetcher: (suspend () -> Result<T>)? = null
+    var activeConditionalFetcher: (suspend (String?) -> Result<IgngConditionalFetchResult<T>>)? = null
 
     private var lastKnownSessionStamp: String = cache.sessionStamp.value
     private var retainedData: T? = null
@@ -113,7 +115,8 @@ class SwrResourceHandle<T : Any>(
         tags: Set<String>,
         diskCodec: IgngSwrDiskCodec<T>?,
         legacyRawProvider: (suspend () -> String?)?,
-        fetcher: suspend () -> Result<T>,
+        fetcher: (suspend () -> Result<T>)? = null,
+        conditionalFetcher: (suspend (String?) -> Result<IgngConditionalFetchResult<T>>)? = null,
         enabled: Boolean,
         sessionStamp: String,
     ) {
@@ -126,6 +129,7 @@ class SwrResourceHandle<T : Any>(
         activeDiskCodec = diskCodec
         activeLegacyRawProvider = legacyRawProvider
         activeFetcher = fetcher
+        activeConditionalFetcher = conditionalFetcher
         lastKnownSessionStamp = sessionStamp
 
         if (!enabled) {
@@ -146,7 +150,8 @@ class SwrResourceHandle<T : Any>(
             retainedData = peeked?.data
             retainedUpdatedAtMs = peeked?.fetchedAtMs
             errorMessage = null
-            initialLoading = peeked == null
+            // Defer initialLoading until disk check misses when a diskCodec is present, avoiding a 1-frame flash.
+            initialLoading = peeked == null && diskCodec == null
             revalidating = false
             userRefreshing = false
         }
@@ -175,48 +180,52 @@ class SwrResourceHandle<T : Any>(
     /** Called immediately on cold entry (`data == null`) so fetch runs in parallel with enter animation. */
     fun loadInitialIfNeeded() {
         val key = activeKey.ifBlank { return }
-        val fetcher = activeFetcher ?: return
+        if (activeConditionalFetcher == null && activeFetcher == null) return
         val existing = cache.peek<T>(key, activeScope)?.data ?: retainedData
         if (existing != null) {
             initialLoading = false
             return
         }
-        launchFetch(key = key, force = false, userInitiated = false, fetcher = fetcher)
+        launchFetch(key = key, force = false, userInitiated = false)
     }
 
     /** Called strictly on `ON_RESUME` (never during predictive-back peeking). */
     fun revalidateIfStale() {
         val key = activeKey.ifBlank { return }
-        val fetcher = activeFetcher ?: return
-        launchFetch(key = key, force = false, userInitiated = false, fetcher = fetcher)
+        if (activeConditionalFetcher == null && activeFetcher == null) return
+        launchFetch(key = key, force = false, userInitiated = false)
     }
 
     /** Explicit pull-to-refresh or manual retry: bypasses TTL while preserving current content. */
     fun refresh() {
         val key = activeKey.ifBlank { return }
-        val fetcher = activeFetcher ?: return
-        launchFetch(key = key, force = true, userInitiated = true, fetcher = fetcher)
+        if (activeConditionalFetcher == null && activeFetcher == null) return
+        launchFetch(key = key, force = true, userInitiated = true)
     }
 
     /** Silent forced refresh (used by foreground polling or post-mutation local refresh). */
     fun silentRefresh() {
         val key = activeKey.ifBlank { return }
-        val fetcher = activeFetcher ?: return
-        launchFetch(key = key, force = true, userInitiated = false, fetcher = fetcher)
+        if (activeConditionalFetcher == null && activeFetcher == null) return
+        launchFetch(key = key, force = true, userInitiated = false)
     }
 
     /** Optimistically mutates both the local retained snapshot and the shared [IgngSwrCache] entry. */
     fun mutateLocal(transform: (T) -> T) {
         val key = activeKey.ifBlank { return }
         retainedData?.let { cur -> retainedData = transform(cur) }
-        cache.patch(key, transform)
+        val codec = activeDiskCodec
+        if (codec != null) {
+            cache.patchAndPersist(key, activeScope, codec, transform)
+        } else {
+            cache.patch(key, transform)
+        }
     }
 
     private fun launchFetch(
         key: String,
         force: Boolean,
         userInitiated: Boolean,
-        fetcher: suspend () -> Result<T>,
     ) {
         if (userInitiated) {
             activeJob?.cancel()
@@ -229,6 +238,9 @@ class SwrResourceHandle<T : Any>(
         val tags = activeTags
         val diskCodec = activeDiskCodec
         val legacyRawProvider = activeLegacyRawProvider
+        val conditionalFetcher = activeConditionalFetcher
+        val plainFetcher = activeFetcher
+        if (conditionalFetcher == null && plainFetcher == null) return
 
         activeJob = holderScope.launch {
             val cachedBefore = cache.peek<T>(key, scope)
@@ -262,21 +274,34 @@ class SwrResourceHandle<T : Any>(
                 errorMessage = null
             }
 
-            val result = cache.fetch(
-                key = key,
-                scope = scope,
-                policy = policy,
-                tags = tags,
-                force = force,
-                diskCodec = diskCodec,
-                legacyRawProvider = legacyRawProvider,
-                fetcher = fetcher,
-            )
+            val result = if (conditionalFetcher != null) {
+                cache.fetchConditional(
+                    key = key,
+                    scope = scope,
+                    policy = policy,
+                    tags = tags,
+                    force = force,
+                    diskCodec = diskCodec,
+                    legacyRawProvider = legacyRawProvider,
+                    fetcher = conditionalFetcher,
+                )
+            } else {
+                cache.fetch(
+                    key = key,
+                    scope = scope,
+                    policy = policy,
+                    tags = tags,
+                    force = force,
+                    diskCodec = diskCodec,
+                    legacyRawProvider = legacyRawProvider,
+                    fetcher = plainFetcher!!,
+                )
+            }
 
             if (activeKey == key) {
                 result.onSuccess { value ->
                     retainedData = value
-                    retainedUpdatedAtMs = System.currentTimeMillis()
+                    retainedUpdatedAtMs = cache.peek<T>(key, scope)?.fetchedAtMs ?: System.currentTimeMillis()
                     errorMessage = null
                 }.onFailure { err ->
                     if (retainedData == null) {
@@ -308,6 +333,66 @@ fun <T : Any> rememberSwrResource(
     pollIntervalMs: Long = 0L,
     slotKey: String = "swr_default",
     fetcher: suspend () -> Result<T>,
+): Pair<SwrUiState<T>, SwrResourceHandle<T>> = rememberSwrResourceInternal(
+    cache = cache,
+    cacheKey = cacheKey,
+    scope = scope,
+    policy = policy,
+    tags = tags,
+    diskCodec = diskCodec,
+    legacyRawProvider = legacyRawProvider,
+    enabled = enabled,
+    pollIntervalMs = pollIntervalMs,
+    slotKey = slotKey,
+    fetcher = fetcher,
+    conditionalFetcher = null,
+)
+
+/**
+ * Composable SWR bridge supporting HTTP conditional GET (`If-None-Match` -> `304 Not Modified`).
+ */
+@Composable
+fun <T : Any> rememberConditionalSwrResource(
+    cache: IgngSwrCache,
+    cacheKey: String,
+    scope: IgngCacheScope = IgngCacheScope.SESSION_AWARE,
+    policy: IgngFreshnessPolicy = IgngFreshnessPolicy.Standard,
+    tags: Set<String> = emptySet(),
+    diskCodec: IgngSwrDiskCodec<T>? = null,
+    legacyRawProvider: (suspend () -> String?)? = null,
+    enabled: Boolean = true,
+    pollIntervalMs: Long = 0L,
+    slotKey: String = "swr_default",
+    fetcher: suspend (ifNoneMatch: String?) -> Result<IgngConditionalFetchResult<T>>,
+): Pair<SwrUiState<T>, SwrResourceHandle<T>> = rememberSwrResourceInternal(
+    cache = cache,
+    cacheKey = cacheKey,
+    scope = scope,
+    policy = policy,
+    tags = tags,
+    diskCodec = diskCodec,
+    legacyRawProvider = legacyRawProvider,
+    enabled = enabled,
+    pollIntervalMs = pollIntervalMs,
+    slotKey = slotKey,
+    fetcher = null,
+    conditionalFetcher = fetcher,
+)
+
+@Composable
+private fun <T : Any> rememberSwrResourceInternal(
+    cache: IgngSwrCache,
+    cacheKey: String,
+    scope: IgngCacheScope,
+    policy: IgngFreshnessPolicy,
+    tags: Set<String>,
+    diskCodec: IgngSwrDiskCodec<T>?,
+    legacyRawProvider: (suspend () -> String?)?,
+    enabled: Boolean,
+    pollIntervalMs: Long,
+    slotKey: String,
+    fetcher: (suspend () -> Result<T>)?,
+    conditionalFetcher: (suspend (String?) -> Result<IgngConditionalFetchResult<T>>)?,
 ): Pair<SwrUiState<T>, SwrResourceHandle<T>> {
     val sessionStamp by cache.sessionStamp.collectAsState()
     val handle = rememberScreenHolder(key = slotKey) { vmScope ->
@@ -322,6 +407,7 @@ fun <T : Any> rememberSwrResource(
         diskCodec = diskCodec,
         legacyRawProvider = legacyRawProvider,
         fetcher = fetcher,
+        conditionalFetcher = conditionalFetcher,
         enabled = enabled,
         sessionStamp = sessionStamp,
     )

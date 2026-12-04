@@ -48,6 +48,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,8 +63,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import net.igng.core.data.IgngCacheScope
-import net.igng.core.data.rememberSwrResource
-import net.igng.core.data.toKotlinResult
+import net.igng.core.data.rememberConditionalSwrResource
+import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.designsystem.IgngAmbientCanvas
 import net.igng.core.designsystem.IgngBadge
 import net.igng.core.designsystem.IgngBadgeTone
@@ -129,17 +130,24 @@ fun ShelfHomeScreen(
 
     val isAuthenticated = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
 
-    val (libraryState, libraryHandle) = rememberSwrResource<InkLibraryDto>(
+    val (libraryState, libraryHandle) = rememberConditionalSwrResource<InkLibraryDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.LIBRARY,
         scope = IgngCacheScope.USER_ONLY,
-        policy = InkCachePolicies.Realtime,
+        policy = InkCachePolicies.Shelf,
         tags = setOf(InkCacheTags.LIBRARY),
         diskCodec = InkDiskCodecs.LIBRARY,
         enabled = isAuthenticated,
         slotKey = "ink_shelf_library",
-    ) {
-        container.libraryRepository.getLibrary().toKotlinResult()
+    ) { etag ->
+        container.libraryRepository.getLibraryConditional(ifNoneMatch = etag).toConditionalFetchResult()
+    }
+
+    LaunchedEffect(libraryState.data) {
+        libraryState.data?.let { lib ->
+            container.reconcileLibrarySnapshot(lib)
+            container.prefetchShelfCovers(lib)
+        }
     }
 
     var filter by remember { mutableStateOf(ShelfFilter.ALL) }
@@ -269,7 +277,7 @@ fun ShelfHomeScreen(
             Box(modifier = Modifier.weight(1f)) {
                 IgngPullToRefreshBox(
                     isRefreshing = libraryState.isUserRefreshing,
-                    isRevalidating = libraryState.isRevalidating,
+                    isRevalidating = false,
                     onRefresh = {
                         container.syncFamilyAccountsAndAutoSignIn(forceRetry = true)
                         if (isAuthenticated) libraryHandle.refresh()
@@ -584,13 +592,14 @@ fun ShelfHomeScreen(
                             onClick = {
                                 scope.launch {
                                     batchBusy = true
-                                    selectedIds.forEach { wid ->
+                                    val idsToRemove = selectedIds
+                                    idsToRemove.forEach { wid ->
                                         container.libraryRepository.setFavorite(wid, false)
                                     }
                                     selectedIds = emptySet()
                                     manageMode = false
                                     batchBusy = false
-                                    libraryHandle.refresh()
+                                    libraryHandle.silentRefresh()
                                 }
                             },
                         )
@@ -641,7 +650,6 @@ fun ShelfHomeScreen(
                                 actionSheetBook = null
                                 scope.launch {
                                     container.libraryRepository.markSeen(book.id)
-                                    libraryHandle.refresh()
                                 }
                             },
                         )
@@ -665,7 +673,7 @@ fun ShelfHomeScreen(
                         actionSheetBook = null
                         scope.launch {
                             container.libraryRepository.setFavorite(book.id, false)
-                            libraryHandle.refresh()
+                            libraryHandle.silentRefresh()
                         }
                     },
                 )

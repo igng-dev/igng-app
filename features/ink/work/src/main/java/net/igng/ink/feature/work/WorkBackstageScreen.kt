@@ -31,7 +31,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,7 +45,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import net.igng.core.data.IgngCacheScope
+import net.igng.core.data.rememberConditionalSwrResource
 import net.igng.core.data.rememberSwrResource
+import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.data.toKotlinResult
 import net.igng.core.designsystem.IgngAmbientCanvas
 import net.igng.core.designsystem.IgngBadge
@@ -71,6 +72,7 @@ import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
 import net.igng.ink.core.data.InkCacheTags
+import net.igng.ink.core.data.InkDiskCodecs
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkMaterialRepoEntryDto
 import net.igng.ink.core.model.InkMaterialRepoFileDto
@@ -94,23 +96,36 @@ fun WorkBackstageScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val (workState, workHandle) = rememberSwrResource<InkWorkDetailDto>(
+    val (workState, workHandle) = rememberConditionalSwrResource<InkWorkDetailDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.workDetail(workId),
         scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.Detail,
-        tags = setOf(InkCacheTags.WORKS),
+        policy = InkCachePolicies.WorkDetail,
+        tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
+        diskCodec = InkDiskCodecs.workDetail(workId),
         slotKey = "ink_backstage_work_$workId",
-    ) {
-        container.workRepository.getWorkDetail(workId).toKotlinResult()
+    ) { etag ->
+        container.workRepository.getWorkDetailConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
     }
 
     val work = workState.data
     val hasMaterialRepo = !work?.metadata?.materialRepo.isNullOrBlank()
 
-    var repoTree by remember(workId) { mutableStateOf<InkMaterialRepoTreeDto?>(null) }
-    var repoLoading by remember(workId) { mutableStateOf(false) }
-    var repoError by remember(workId) { mutableStateOf<String?>(null) }
+    val (repoState, _) = rememberSwrResource<InkMaterialRepoTreeDto>(
+        cache = container.swrCache,
+        cacheKey = InkCacheKeys.materialRepoTree(workId),
+        scope = IgngCacheScope.SESSION_AWARE,
+        policy = InkCachePolicies.MaterialTree,
+        tags = setOf(InkCacheTags.MATERIAL_REPO, InkCacheTags.work(workId)),
+        diskCodec = InkDiskCodecs.materialRepoTree(workId),
+        enabled = hasMaterialRepo,
+        slotKey = "ink_backstage_repo_$workId",
+    ) {
+        container.workRepository.getMaterialRepoTree(workId, refresh = false).toKotlinResult()
+    }
+
+    var repoRefreshing by remember(workId) { mutableStateOf(false) }
+    var repoManualError by remember(workId) { mutableStateOf<String?>(null) }
     var currentDir by remember(workId) { mutableStateOf("") }
 
     var previewFile by remember { mutableStateOf<InkMaterialRepoFileDto?>(null) }
@@ -118,21 +133,19 @@ fun WorkBackstageScreen(
     var previewError by remember { mutableStateOf<String?>(null) }
     var lightboxImage by remember { mutableStateOf<Pair<String, String>?>(null) }
 
+    val repoTree = repoState.data
+    val repoLoading = repoState.isInitialLoading || repoRefreshing
+    val repoError = repoManualError ?: repoState.error
+
     fun loadRepoTree(refresh: Boolean = false) {
         scope.launch {
-            repoLoading = true
-            repoError = null
-            when (val res = container.workRepository.getMaterialRepoTree(workId, refresh = refresh)) {
-                is ApiResult.Success -> repoTree = res.data
-                is ApiResult.Failure -> repoError = res.error.message
+            repoRefreshing = true
+            repoManualError = null
+            when (val res = container.workRepository.getMaterialRepoTreeCached(workId, forceRefresh = refresh)) {
+                is ApiResult.Success -> Unit
+                is ApiResult.Failure -> repoManualError = res.error.message
             }
-            repoLoading = false
-        }
-    }
-
-    LaunchedEffect(workId, hasMaterialRepo) {
-        if (hasMaterialRepo && repoTree == null) {
-            loadRepoTree(refresh = false)
+            repoRefreshing = false
         }
     }
 
@@ -360,7 +373,7 @@ fun WorkBackstageScreen(
                                                             scope.launch {
                                                                 previewLoadingPath = entry.path
                                                                 previewError = null
-                                                                when (val res = container.workRepository.getMaterialRepoFile(workId, entry.path)) {
+                                                                when (val res = container.workRepository.getMaterialRepoFileCached(workId, entry.path)) {
                                                                     is ApiResult.Success -> previewFile = res.data
                                                                     is ApiResult.Failure -> previewError = res.error.message
                                                                 }

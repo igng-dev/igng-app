@@ -461,4 +461,54 @@ class SingleFlightTokenRefresherTest {
         assertEquals("server.dependency_unavailable", privateError?.errorCode)
         assertTrue(seenAuthHeaders.all { it == "Bearer valid-tok" })
     }
+
+    @Test
+    fun getConditionalSendsIfNoneMatchAndHandles304NotModified() = runTest {
+        val seenIfNoneMatch = mutableListOf<String?>()
+        val refresher = SingleFlightTokenRefresher(
+            currentTokenProvider = { "valid-tok" },
+            refreshBlock = { TokenRefreshResult.Invalidated },
+        )
+        val client = testClient(
+            tokenProvider = { "valid-tok" },
+            refresher = refresher,
+            notifier = SessionExpiredNotifier(),
+            mockHandler = Interceptor { chain ->
+                val req = chain.request()
+                val inm = req.header("If-None-Match")
+                seenIfNoneMatch += inm
+                if (inm == "\"res-v1\"") {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(304)
+                        .message("Not Modified")
+                        .header("ETag", "\"res-v1\"")
+                        .body("".toResponseBody(null))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("ETag", "\"res-v1\"")
+                        .body("""{"code":"ok","message":"fresh"}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+            },
+        )
+
+        val first = client.getConditional<ApiErrorBodyDto>("example/resource")
+        assertTrue(first is ApiResult.Success)
+        val modified = (first as ApiResult.Success).data as ConditionalJsonResponse.Modified
+        assertEquals("fresh", modified.data.message)
+        assertEquals("\"res-v1\"", modified.etag)
+
+        val second = client.getConditional<ApiErrorBodyDto>("example/resource", ifNoneMatch = modified.etag)
+        assertTrue(second is ApiResult.Success)
+        val notMod = (second as ApiResult.Success).data as ConditionalJsonResponse.NotModified
+        assertEquals("\"res-v1\"", notMod.etag)
+        assertEquals(listOf<String?>(null, "\"res-v1\""), seenIfNoneMatch)
+    }
 }

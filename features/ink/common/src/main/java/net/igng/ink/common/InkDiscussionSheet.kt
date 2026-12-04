@@ -49,6 +49,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import net.igng.core.data.IgngCacheScope
+import net.igng.core.data.toKotlinResult
 import net.igng.core.designsystem.IgngAvatar
 import net.igng.core.designsystem.IgngBadge
 import net.igng.core.designsystem.IgngBadgeTone
@@ -63,7 +65,11 @@ import net.igng.core.designsystem.IgngTextField
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.network.ApiResult
 import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.data.InkCacheKeys
+import net.igng.ink.core.data.InkCachePolicies
+import net.igng.ink.core.data.InkCacheTags
 import net.igng.ink.core.model.InkCommentItemDto
+import net.igng.ink.core.model.InkCommentsResponseDto
 import net.igng.ink.core.model.InkCreateCommentRequest
 import net.igng.ink.core.model.InkCreateReportRequest
 import net.igng.ink.core.model.InkFormatters
@@ -143,21 +149,35 @@ fun InkDiscussionContent(
     val bootstrap by container.bootstrap.collectAsState()
     val showSpoilers by container.settingsRepository.showSpoilersFlow(workId).collectAsState(initial = false)
 
-    var comments by remember { mutableStateOf<List<InkCommentItemDto>>(emptyList()) }
-    var hiddenSpoilerCount by remember { mutableIntStateOf(0) }
-    var nextCursor by remember { mutableStateOf<String?>(null) }
-    var serverIsOwner by remember { mutableStateOf(isWorkOwner) }
-    var ownRating by remember { mutableStateOf<InkOwnRatingDto?>(null) }
-    var loading by remember { mutableStateOf(true) }
+    val commentsCacheKey = remember(workId, targetType, nodeId, blockId, characterId, showSpoilers) {
+        InkCacheKeys.comments(
+            workId = workId,
+            targetType = targetType,
+            nodeId = nodeId,
+            blockId = blockId,
+            characterId = characterId,
+            includeSpoilers = showSpoilers,
+        )
+    }
+    val initialCached = remember(commentsCacheKey) {
+        container.swrCache.peek<InkCommentsResponseDto>(commentsCacheKey)?.data
+    }
+
+    var comments by remember(commentsCacheKey) { mutableStateOf(initialCached?.comments.orEmpty()) }
+    var hiddenSpoilerCount by remember(commentsCacheKey) { mutableIntStateOf(initialCached?.hiddenSpoilerCount ?: 0) }
+    var nextCursor by remember(commentsCacheKey) { mutableStateOf(initialCached?.nextCursor) }
+    var serverIsOwner by remember(commentsCacheKey) { mutableStateOf((initialCached?.isWorkOwner == true) || isWorkOwner) }
+    var ownRating by remember(commentsCacheKey) { mutableStateOf(initialCached?.mine) }
+    var loading by remember(commentsCacheKey) { mutableStateOf(initialCached == null) }
     var loadingMore by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember(commentsCacheKey) { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
 
     // Composer state
     var replyTarget by remember { mutableStateOf<InkCommentItemDto?>(null) }
     var inputText by remember { mutableStateOf("") }
     var inputSpoiler by remember { mutableStateOf(false) }
-    var ratingScore by remember { mutableIntStateOf(5) }
+    var ratingScore by remember { mutableIntStateOf(initialCached?.mine?.score?.coerceIn(1, 5) ?: 5) }
     var posting by remember { mutableStateOf(false) }
 
     // Report dialog state
@@ -168,42 +188,77 @@ fun InkDiscussionContent(
     val effectiveOwner = isWorkOwner || serverIsOwner
     val isReaderWorkReview = targetType == "WORK" && !effectiveOwner && replyTarget == null
 
-    fun loadComments(cursor: String? = null, spoilerFlag: Boolean = showSpoilers) {
+    fun applyResponse(data: InkCommentsResponseDto, append: Boolean) {
+        comments = if (append) comments + data.comments else data.comments
+        hiddenSpoilerCount = data.hiddenSpoilerCount
+        nextCursor = data.nextCursor
+        if (targetType == "WORK") {
+            serverIsOwner = data.isWorkOwner || isWorkOwner
+            val mineRating = data.mine
+            ownRating = mineRating
+            if (!append && inputText.isEmpty() && mineRating != null) {
+                mineRating.score?.let { ratingScore = it.coerceIn(1, 5) }
+            }
+        }
+        error = null
+    }
+
+    fun loadComments(cursor: String? = null, spoilerFlag: Boolean = showSpoilers, forceRefresh: Boolean = false) {
+        val key = InkCacheKeys.comments(
+            workId = workId,
+            targetType = targetType,
+            nodeId = nodeId,
+            blockId = blockId,
+            characterId = characterId,
+            includeSpoilers = spoilerFlag,
+        )
         scope.launch {
             if (cursor == null) {
-                loading = true
-                error = null
-            } else {
-                loadingMore = true
-            }
-            when (
-                val res = container.workRepository.listComments(
-                    workId = workId,
-                    targetType = targetType,
-                    nodeId = nodeId,
-                    blockId = blockId,
-                    characterId = characterId,
-                    includeSpoilers = spoilerFlag,
-                    cursor = cursor,
-                )
-            ) {
-                is ApiResult.Success -> {
-                    val data = res.data
-                    comments = if (cursor == null) data.comments else comments + data.comments
-                    hiddenSpoilerCount = data.hiddenSpoilerCount
-                    nextCursor = data.nextCursor
-                    if (targetType == "WORK") {
-                        serverIsOwner = data.isWorkOwner || isWorkOwner
-                        val mineRating = data.mine
-                        ownRating = mineRating
-                        if (cursor == null && inputText.isEmpty() && mineRating != null) {
-                            mineRating.score?.let { ratingScore = it.coerceIn(1, 5) }
-                        }
-                    }
+                val peeked = if (!forceRefresh) container.swrCache.peek<InkCommentsResponseDto>(key)?.data else null
+                if (peeked != null) {
+                    applyResponse(peeked, append = false)
+                    loading = false
+                } else if (comments.isEmpty()) {
+                    loading = true
                     error = null
                 }
-                is ApiResult.Failure -> {
-                    error = res.error.message
+                val fetched = container.swrCache.fetch(
+                    key = key,
+                    scope = IgngCacheScope.SESSION_AWARE,
+                    policy = InkCachePolicies.Comments,
+                    tags = setOf(InkCacheTags.COMMENTS, InkCacheTags.work(workId)),
+                    force = forceRefresh,
+                ) {
+                    container.workRepository.listComments(
+                        workId = workId,
+                        targetType = targetType,
+                        nodeId = nodeId,
+                        blockId = blockId,
+                        characterId = characterId,
+                        includeSpoilers = spoilerFlag,
+                        cursor = null,
+                    ).toKotlinResult()
+                }
+                fetched.onSuccess { data ->
+                    applyResponse(data, append = false)
+                }.onFailure { err ->
+                    if (comments.isEmpty()) error = err.message ?: "加载讨论失败"
+                }
+            } else {
+                loadingMore = true
+                when (
+                    val res = container.workRepository.listComments(
+                        workId = workId,
+                        targetType = targetType,
+                        nodeId = nodeId,
+                        blockId = blockId,
+                        characterId = characterId,
+                        includeSpoilers = spoilerFlag,
+                        cursor = cursor,
+                    )
+                ) {
+                    is ApiResult.Success -> applyResponse(res.data, append = true)
+                    is ApiResult.Failure -> error = res.error.message
                 }
             }
             loading = false
@@ -212,7 +267,7 @@ fun InkDiscussionContent(
     }
 
     LaunchedEffect(workId, targetType, nodeId, blockId, characterId, showSpoilers) {
-        loadComments(cursor = null, spoilerFlag = showSpoilers)
+        loadComments(cursor = null, spoilerFlag = showSpoilers, forceRefresh = false)
     }
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -432,7 +487,7 @@ fun InkDiscussionContent(
                                                 inputSpoiler = false
                                                 notice = "评分书评已提交，审核通过后公开显示"
                                                 onCommentPosted()
-                                                loadComments(null, showSpoilers)
+                                                loadComments(null, showSpoilers, forceRefresh = true)
                                             }
                                             is ApiResult.Failure -> error = res.error.message
                                         }
@@ -458,7 +513,7 @@ fun InkDiscussionContent(
                                                 replyTarget = null
                                                 notice = "评论已发布"
                                                 onCommentPosted()
-                                                loadComments(null, showSpoilers)
+                                                loadComments(null, showSpoilers, forceRefresh = true)
                                             }
                                             is ApiResult.Failure -> error = res.error.message
                                         }
@@ -478,7 +533,7 @@ fun InkDiscussionContent(
             !error.isNullOrBlank() && comments.isEmpty() -> IgngErrorTile(
                 title = "加载讨论失败",
                 message = error!!,
-                onRetry = { loadComments(null, showSpoilers) },
+                onRetry = { loadComments(null, showSpoilers, forceRefresh = true) },
             )
             comments.isEmpty() -> IgngEmptyTile(
                 title = "暂无公开讨论",
@@ -508,7 +563,7 @@ fun InkDiscussionContent(
                                     scope.launch {
                                         val nextLiked = !target.liked
                                         if (container.workRepository.toggleCommentLike(workId, target.id, nextLiked) is ApiResult.Success) {
-                                            loadComments(null, showSpoilers)
+                                            loadComments(null, showSpoilers, forceRefresh = true)
                                         }
                                     }
                                 }
@@ -520,7 +575,7 @@ fun InkDiscussionContent(
                                 scope.launch {
                                     if (container.workRepository.markCommentSpoiler(workId, target.id) is ApiResult.Success) {
                                         notice = "已标记为剧透评论"
-                                        loadComments(null, showSpoilers)
+                                        loadComments(null, showSpoilers, forceRefresh = true)
                                     }
                                 }
                             },

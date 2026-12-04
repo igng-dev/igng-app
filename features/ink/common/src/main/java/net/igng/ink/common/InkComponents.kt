@@ -32,6 +32,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import coil3.ImageLoader
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,6 +61,12 @@ import net.igng.ink.core.model.InkSiteEndpoints
 import net.igng.ink.core.model.InkWorkSummaryDto
 
 /**
+ * Dedicated persistent Coil [ImageLoader] for Ink book/comic covers (48 MB `filesDir` bucket),
+ * provided by `InkAppRoot` so manga page LRU churn never evicts bookshelf cover thumbnails.
+ */
+val LocalInkCoverImageLoader = staticCompositionLocalOf<ImageLoader?> { null }
+
+/**
  * Strict Ink cover frame enforcing 2:3 ratio for novels (MANUSCRIPT) and 3:4 for comics (GALLERY).
  */
 @Composable
@@ -74,6 +82,7 @@ fun InkCoverArt(
     lockedBadge: String? = null,
 ) {
     val colors = IgngTheme.colors
+    val coverLoader = LocalInkCoverImageLoader.current
     val ratio = if (isGallery) 3f / 4f else 2f / 3f
     val shape = RoundedCornerShape(cornerRadius)
     val resolvedUrl = remember(coverUrl, endpoints) { endpoints.resolveMediaUrl(coverUrl) }
@@ -91,6 +100,10 @@ fun InkCoverArt(
                 contentDescription = "${title}封面",
                 shape = shape,
                 contentScale = ContentScale.Crop,
+                imageLoader = coverLoader,
+                decodeWidthPx = 360,
+                instantOnDiskCache = true,
+                delayPlaceholderMs = 150L,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {

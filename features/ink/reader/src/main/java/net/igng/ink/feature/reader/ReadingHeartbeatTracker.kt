@@ -135,6 +135,20 @@ class ReadingHeartbeatTracker(
                     secondsDelta = elapsedSec.toInt(),
                 )
             }
+            if (authenticated) {
+                container.libraryRepository.optimisticUpdateReadingProgress(
+                    workId = workId,
+                    workTitle = localMeta.workTitle,
+                    workType = localMeta.workType,
+                    coverUrl = localMeta.coverUrl,
+                    authorName = localMeta.authorName,
+                    nodeId = nodeIdSnapshot,
+                    nodeTitle = localMeta.nodeTitle,
+                    nodeIndex = localMeta.nodeIndex,
+                    nodeTotal = localMeta.nodeTotal,
+                    secondsDelta = elapsedSec.toInt(),
+                )
+            }
         }
 
         // Flush telemetry batch (works for both authed & guest)
