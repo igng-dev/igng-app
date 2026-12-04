@@ -132,6 +132,7 @@ fun InkReaderScreen(
     onOpenWorkDetail: (Int) -> Unit,
     onOpenEssays: (Int) -> Unit,
     onRequireLogin: () -> Unit,
+    @Suppress("UNUSED_PARAMETER")
     onShowMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -160,7 +161,22 @@ fun InkReaderScreen(
     var workError by remember(workId) { mutableStateOf<String?>(null) }
     var activeNodeId by remember(workId, initialNodeId) { mutableStateOf(initialNodeId) }
     var startFromEnd by remember { mutableStateOf(false) }
+    var startFromEndNodeId by remember(workId) { mutableStateOf<String?>(null) }
     var undoJumpNodeId by remember(workId) { mutableStateOf<String?>(null) }
+    val bannerController = remember(workId) { ReaderBannerController() }
+    var activeBanner by remember(workId) { mutableStateOf<ReaderBannerMessage?>(null) }
+
+    fun showReaderBanner(msg: String, tone: ReaderBannerTone = ReaderBannerTone.NEUTRAL) {
+        bannerController.createMessage(msg, tone)?.let { activeBanner = it }
+    }
+
+    LaunchedEffect(activeBanner?.id) {
+        val current = activeBanner ?: return@LaunchedEffect
+        delay(current.durationMs)
+        if (activeBanner?.id == current.id) {
+            activeBanner = null
+        }
+    }
 
     var nodeDetail by remember(workId) {
         val seed = initialNodeId?.takeIf { it.isNotBlank() }?.let { nid ->
@@ -414,7 +430,7 @@ fun InkReaderScreen(
                 if (nodeDetail == null || nodeDetail?.node?.id != nid) {
                     nodeError = res.error.message
                 } else {
-                    onShowMessage(res.error.message)
+                    showReaderBanner(res.error.message, ReaderBannerTone.ERROR)
                 }
             }
         }
@@ -471,7 +487,7 @@ fun InkReaderScreen(
 
     LaunchedEffect(sessionReplaced) {
         if (sessionReplaced) {
-            onShowMessage("已在其他设备继续阅读，本设备将重新同步进度")
+            showReaderBanner("已在其他设备继续阅读，本设备将重新同步进度", ReaderBannerTone.NEUTRAL)
             tracker.openSession(authenticated = authed)
         }
     }
@@ -480,7 +496,7 @@ fun InkReaderScreen(
         if (targetNodeId.isBlank() || targetNodeId == activeNodeId) return
         val review = work?.reviews?.get(targetNodeId)
         if (review?.level == "BANNED") {
-            onShowMessage("该章节当前禁止查看")
+            showReaderBanner("该章节当前禁止查看", ReaderBannerTone.ERROR)
             return
         }
         if (recordUndo && !activeNodeId.isNullOrBlank()) {
@@ -495,6 +511,7 @@ fun InkReaderScreen(
         )
         val cached = container.workRepository.peekNode(workId, targetNodeId)
         startFromEnd = fromEnd
+        startFromEndNodeId = if (fromEnd) targetNodeId else null
         activeNodeId = targetNodeId
         if (cached != null && cached.redirectNodeId.isNullOrBlank()) {
             if (!isGallery) {
@@ -585,17 +602,19 @@ fun InkReaderScreen(
                         nodeDetail = currentDetail,
                         episodeIndex = currentIndex,
                         totalEpisodes = readableNodes.size,
+                        chromeVisible = chromeVisible,
                         safeInsets = safeInsets,
                         prefs = prefs,
                         pageTurnEvents = pageTurnFlow,
                         onToggleChrome = { chromeVisible = !chromeVisible },
+                        onCloseChrome = { chromeVisible = false },
                         onPrevEpisode = {
                             val prevId = currentDetail.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
-                            if (prevId != null) navigateToNode(prevId) else onShowMessage("已是第一话")
+                            if (prevId != null) navigateToNode(prevId) else showReaderBanner("已是第一话", ReaderBannerTone.BOUNDARY)
                         },
                         onNextEpisode = {
                             val nextId = currentDetail.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
-                            if (nextId != null) navigateToNode(nextId) else onShowMessage("已读到最新一话")
+                            if (nextId != null) navigateToNode(nextId) else showReaderBanner("已读到最新一话", ReaderBannerTone.BOUNDARY)
                         },
                         onOpenEpisodeComments = {
                             discussionTarget = DiscussionTarget(
@@ -623,6 +642,8 @@ fun InkReaderScreen(
                         },
                     )
                 } else {
+                    val hasPrevChapter = currentDetail.previous != null || readableNodes.getOrNull(currentIndex - 1) != null
+                    val hasNextChapter = currentDetail.next != null || readableNodes.getOrNull(currentIndex + 1) != null
                     NovelStage(
                         workId = workId,
                         work = work,
@@ -631,7 +652,9 @@ fun InkReaderScreen(
                         nextNodeDetail = nextNodeDetail,
                         chapterIndex = currentIndex,
                         totalChapters = readableNodes.size,
-                        initialStartFromEnd = startFromEnd,
+                        hasPrevChapter = hasPrevChapter,
+                        hasNextChapter = hasNextChapter,
+                        initialStartFromEnd = startFromEnd && startFromEndNodeId == currentDetail.node.id,
                         chromeVisible = chromeVisible,
                         safeInsets = safeInsets,
                         frozenImageRegistry = frozenImageRegistry,
@@ -644,11 +667,11 @@ fun InkReaderScreen(
                         onCloseChrome = { chromeVisible = false },
                         onPrevChapter = { fromEnd ->
                             val prevId = currentDetail.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
-                            if (prevId != null) navigateToNode(prevId, fromEnd = fromEnd) else onShowMessage("已是第一章")
+                            if (prevId != null) navigateToNode(prevId, fromEnd = fromEnd) else showReaderBanner("已是第一章", ReaderBannerTone.BOUNDARY)
                         },
                         onNextChapter = {
                             val nextId = currentDetail.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
-                            if (nextId != null) navigateToNode(nextId, fromEnd = false) else onShowMessage("已读到最新一章")
+                            if (nextId != null) navigateToNode(nextId, fromEnd = false) else showReaderBanner("已读到最新一章", ReaderBannerTone.BOUNDARY)
                         },
                         onOpenChapterComments = {
                             discussionTarget = DiscussionTarget(
@@ -689,7 +712,7 @@ fun InkReaderScreen(
                             tracker.updatePosition(currentDetail.node.id, blockId, offset)
                             unitIds.forEach { tracker.recordVisibleUnit(it) }
                         },
-                        onShowMessage = onShowMessage,
+                        onShowMessage = { msg -> showReaderBanner(msg, ReaderBannerTone.NEUTRAL) },
                     )
                 }
             }
@@ -715,11 +738,11 @@ fun InkReaderScreen(
                     when (val res = container.libraryRepository.setFavorite(workId, target)) {
                         is ApiResult.Success -> {
                             favoriteOverride = res.data.favorite
-                            onShowMessage(if (res.data.favorite) "已加入书架" else "已移出书架")
+                            showReaderBanner(if (res.data.favorite) "已加入书架" else "已移出书架", ReaderBannerTone.NEUTRAL)
                         }
                         is ApiResult.Failure -> {
                             favoriteOverride = null
-                            onShowMessage(res.error.message)
+                            showReaderBanner(res.error.message, ReaderBannerTone.ERROR)
                         }
                     }
                 }
@@ -763,11 +786,19 @@ fun InkReaderScreen(
             },
             onPrevChapter = {
                 val prevId = nodeDetail?.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
-                if (prevId != null) navigateToNode(prevId) else onShowMessage("已是首章")
+                if (prevId != null) {
+                    navigateToNode(prevId)
+                } else {
+                    showReaderBanner(if (isGallery) "已是第一话" else "已是第一章", ReaderBannerTone.BOUNDARY)
+                }
             },
             onNextChapter = {
                 val nextId = nodeDetail?.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
-                if (nextId != null) navigateToNode(nextId) else onShowMessage("已是最新章")
+                if (nextId != null) {
+                    navigateToNode(nextId)
+                } else {
+                    showReaderBanner(if (isGallery) "已读到最新一话" else "已读到最新一章", ReaderBannerTone.BOUNDARY)
+                }
             },
             onJumpToIndex = { idx ->
                 readableNodes.getOrNull(idx)?.let { node ->
@@ -805,6 +836,15 @@ fun InkReaderScreen(
                 showSettingsSheet = true
             },
             modifier = Modifier.align(Alignment.BottomCenter),
+        )
+
+        // Compact non-blocking top banner for reader boundary & action feedback
+        ReaderTopBanner(
+            message = activeBanner,
+            safeInsets = safeInsets,
+            chromeVisible = chromeVisible,
+            isNight = readerTheme.isDark || isGallery,
+            modifier = Modifier.align(Alignment.TopCenter),
         )
     }
 
@@ -998,9 +1038,9 @@ fun InkReaderScreen(
                     ) {
                         is ApiResult.Success -> {
                             reportTarget = null
-                            onShowMessage("举报已提交")
+                            showReaderBanner("举报已提交", ReaderBannerTone.NEUTRAL)
                         }
-                        is ApiResult.Failure -> onShowMessage(res.error.message)
+                        is ApiResult.Failure -> showReaderBanner(res.error.message, ReaderBannerTone.ERROR)
                     }
                 }
             },
