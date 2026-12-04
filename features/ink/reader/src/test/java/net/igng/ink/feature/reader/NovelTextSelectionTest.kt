@@ -27,6 +27,12 @@ class NovelTextSelectionTest {
         val commaRange = findInitialWordRange(sentence, commaIdx)
         val commaGrabbed = sentence.substring(commaRange.first, commaRange.last + 1)
         assertTrue(commaGrabbed.any { Character.isLetterOrDigit(it) })
+        assertTrue("Expected short adjacent CJK grab, got: $commaGrabbed", commaGrabbed.length in 1..6)
+
+        // English/Latin words longer than 6 chars should remain intact
+        val latin = "Welcome to Constellation station"
+        val latinRange = findInitialWordRange(latin, charIndex = 15)
+        assertEquals("Constellation", latin.substring(latinRange.first, latinRange.last + 1))
     }
 
     @Test

@@ -129,6 +129,29 @@ internal data class MatchedSupplementalTarget(
     val displayName: String,
 )
 
+private fun isCjkIdeograph(ch: Char): Boolean =
+    ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF'
+
+private fun narrowUnsegmentedCjkSpan(
+    plainText: String,
+    start: Int,
+    end: Int,
+    anchorIdx: Int,
+): IntRange {
+    val safeStart = start.coerceIn(0, plainText.length)
+    val safeEnd = end.coerceIn(safeStart, plainText.length)
+    if (safeEnd <= safeStart) return 0 until 0
+    val safeAnchor = anchorIdx.coerceIn(safeStart, safeEnd - 1)
+    // Preserve dictionary-segmented CJK words (<= 6 chars) and full Latin/alphanumeric words intact.
+    if (safeEnd - safeStart <= 6 || !isCjkIdeograph(plainText[safeAnchor])) {
+        return safeStart until safeEnd
+    }
+    // Fallback for runtimes without a CJK dictionary segmenter: grab a clean 2-char span around finger.
+    val spanStart = if (safeAnchor + 1 < safeEnd) safeAnchor else (safeAnchor - 1).coerceAtLeast(safeStart)
+    val spanEnd = (spanStart + 2).coerceAtMost(safeEnd)
+    return spanStart until spanEnd
+}
+
 /**
  * Pure helper: locates an intuitive Chinese/Latin word or clause range around [charIndex]
  * inside [plainText] (already stripped of leading indent / trailing inline placeholders).
@@ -154,7 +177,7 @@ internal fun findInitialWordRange(plainText: String, charIndex: Int): IntRange {
             if (prevStart != BreakIterator.DONE && prevStart < start) {
                 val prevSlice = plainText.substring(prevStart, start)
                 if (prevSlice.any { Character.isLetterOrDigit(it) }) {
-                    return prevStart until start
+                    return narrowUnsegmentedCjkSpan(plainText, prevStart, start, start - 1)
                 }
             }
         }
@@ -163,12 +186,12 @@ internal fun findInitialWordRange(plainText: String, charIndex: Int): IntRange {
             if (nextEnd != BreakIterator.DONE && nextEnd > end) {
                 val nextSlice = plainText.substring(end, nextEnd)
                 if (nextSlice.any { Character.isLetterOrDigit(it) }) {
-                    return end until nextEnd
+                    return narrowUnsegmentedCjkSpan(plainText, end, nextEnd, end)
                 }
             }
         }
     }
-    return start until end
+    return narrowUnsegmentedCjkSpan(plainText, start, end, safeIdx)
 }
 
 /**
