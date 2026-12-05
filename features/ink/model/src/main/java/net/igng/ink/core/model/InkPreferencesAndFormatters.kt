@@ -87,12 +87,6 @@ data class InkAppPreferences(
     val comicReadMode: InkComicReadMode = InkComicReadMode.SCROLL,
     val volumeKeyTurn: Boolean = true,
     val leftHandTapMode: Boolean = false,
-    /**
-     * Protects edge-started horizontal swipes from Android's system back gesture so they can turn
-     * pages while reading. Keeping this enabled means the system back gesture cannot start inside
-     * the protected lower-middle edge bands; users who prefer edge-swipe-to-go-back can disable it.
-     */
-    val edgeSwipePaging: Boolean = true,
     val keepScreenAwake: Boolean = false,
     val hideStatusBarInReader: Boolean = false,
     val followSystemBrightness: Boolean = true,

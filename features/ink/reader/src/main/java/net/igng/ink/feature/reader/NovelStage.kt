@@ -3,6 +3,7 @@ package net.igng.ink.feature.reader
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -10,7 +11,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -51,7 +51,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -64,14 +63,16 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFontFamilyResolver
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
 import coil3.request.ImageRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -79,7 +80,9 @@ import kotlinx.coroutines.launch
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngContentImage
+import net.igng.core.designsystem.IgngErrorTile
 import net.igng.core.designsystem.IgngHapticKind
+import net.igng.core.designsystem.IgngLoadingCenter
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.copyTextToClipboard
 import net.igng.core.designsystem.rememberIgngHaptics
@@ -105,7 +108,6 @@ private data class PageCanvasSpec(
     val chapterIndex: Int,
     val chapterTitle: String,
     val hasNextChapter: Boolean,
-    val isCrossChapter: Boolean = false,
 )
 
 private sealed interface NovelScrollRow {
@@ -150,10 +152,6 @@ internal fun NovelStage(
     workId: Int,
     work: InkWorkDetailDto?,
     nodeDetail: InkNodeDetailDto,
-    prevNodeDetail: InkNodeDetailDto?,
-    nextNodeDetail: InkNodeDetailDto?,
-    canPeekPrev: Boolean,
-    canPeekNext: Boolean,
     hasPrevChapter: Boolean,
     hasNextChapter: Boolean,
     scrollChapters: List<InkNodeDetailDto>,
@@ -252,10 +250,6 @@ internal fun NovelStage(
             workId = workId,
             work = work,
             nodeDetail = nodeDetail,
-            prevNodeDetail = prevNodeDetail,
-            nextNodeDetail = nextNodeDetail,
-            canPeekPrev = canPeekPrev,
-            canPeekNext = canPeekNext,
             hasPrevChapter = hasPrevChapter,
             hasNextChapter = hasNextChapter,
             chapterTitle = chapterTitle,
@@ -421,6 +415,7 @@ private fun NovelScrollStage(
         val registry = remember(streamRootId) { NovelSelectableRegistry() }
 
         var selectionRange by remember(streamRootId) { mutableStateOf<TextSelectionRange?>(null) }
+        BackHandler(enabled = selectionRange != null) { selectionRange = null }
         var stageSize by remember { mutableStateOf(IntSize.Zero) }
         var lastReportedChapterId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
         var appliedJumpNonce by remember { mutableIntStateOf(0) }
@@ -843,10 +838,6 @@ private fun NovelPagedStage(
     workId: Int,
     work: InkWorkDetailDto?,
     nodeDetail: InkNodeDetailDto,
-    prevNodeDetail: InkNodeDetailDto?,
-    nextNodeDetail: InkNodeDetailDto?,
-    canPeekPrev: Boolean,
-    canPeekNext: Boolean,
     hasPrevChapter: Boolean,
     hasNextChapter: Boolean,
     chapterTitle: String,
@@ -890,7 +881,8 @@ private fun NovelPagedStage(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val textMeasurer = rememberTextMeasurer()
+    val fontResolver = LocalFontFamilyResolver.current
+    val layoutDirection = LocalLayoutDirection.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val haptic = rememberIgngHaptics()
@@ -922,37 +914,30 @@ private fun NovelPagedStage(
             frozenImageRegistry.freezeChapter(nodeDetail)
         }
 
-        val pages = remember(
-            nodeDetail.node.id,
-            nodeDetail.node.blocks,
-            nodeDetail.commentCounts.blocks,
-            hasNextChapter,
-            metrics,
-            prefs.fontSizeSp,
-            prefs.fontId,
-            prefs.lineHeightMultiplier,
-            prefs.paragraphGapDp,
-            prefs.firstLineIndent,
-            prefs.uniformTextColor,
-            prefs.showParagraphComments,
-            readerTheme,
-            frozenDims,
-            captionTextStyle,
-        ) {
-            paginateNovelBlocks(
-                nodeDetail = nodeDetail,
-                chapterTitle = chapterTitle,
-                prefs = prefs,
-                readerTheme = readerTheme,
-                inkColor = inkColor,
-                mutedColor = mutedColor,
-                accentColor = accentColor,
-                metrics = metrics,
-                textMeasurer = textMeasurer,
-                captionTextStyle = captionTextStyle,
-                frozenImageDims = frozenDims,
-                hasNextChapter = hasNextChapter,
-            )
+        val layout = NovelLayoutSpec(metrics, density, layoutDirection, fontResolver, prefs, readerTheme, captionTextStyle)
+        var paginationAttempt by remember(nodeDetail.node.id) { mutableIntStateOf(0) }
+        var preparedPages by remember(nodeDetail.node.id) { mutableStateOf<Result<List<NovelPageSlice>>?>(null) }
+        LaunchedEffect(nodeDetail, chapterTitle, layout, frozenDims, hasNextChapter, paginationAttempt) {
+            preparedPages = try {
+                Result.success(layout.paginate(nodeDetail, chapterTitle, frozenDims, hasNextChapter))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Result.failure(failure)
+            }
+        }
+        val pages = preparedPages?.getOrNull() ?: run {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                if (preparedPages?.isFailure == true) {
+                    IgngErrorTile(message = "本章排版失败", onRetry = {
+                        preparedPages = null
+                        paginationAttempt++
+                    })
+                } else {
+                    IgngLoadingCenter(loading = true)
+                }
+            }
+            return@BoxWithConstraints
         }
 
         // Preserve exact reading sentence anchor across child navigation, layout prefs & comment updates
@@ -1060,85 +1045,8 @@ private fun NovelPagedStage(
             )
         }
 
-        // Lazily paginate adjacent chapters only when at chapter boundary for seamless cross-chapter drag preview
-        val prevFrozenDims = remember(prevNodeDetail?.node?.id) {
-            prevNodeDetail?.let { frozenImageRegistry.freezeChapter(it) }.orEmpty()
-        }
-        val prevPages = remember(
-            prevNodeDetail?.node?.id,
-            canPeekPrev,
-            safePage == 0,
-            metrics,
-            prefs.fontSizeSp,
-            prefs.fontId,
-            prefs.lineHeightMultiplier,
-            prefs.paragraphGapDp,
-            prefs.firstLineIndent,
-            prefs.uniformTextColor,
-            prefs.showParagraphComments,
-            readerTheme,
-            prevFrozenDims,
-        ) {
-            if (safePage == 0 && canPeekPrev && prevNodeDetail != null) {
-                paginateNovelBlocks(
-                    nodeDetail = prevNodeDetail,
-                    chapterTitle = InkFormatters.displayNodeTitle(prevNodeDetail.node),
-                    prefs = prefs,
-                    readerTheme = readerTheme,
-                    inkColor = inkColor,
-                    mutedColor = mutedColor,
-                    accentColor = accentColor,
-                    metrics = metrics,
-                    textMeasurer = textMeasurer,
-                    captionTextStyle = captionTextStyle,
-                    frozenImageDims = prevFrozenDims,
-                    hasNextChapter = true,
-                )
-            } else {
-                emptyList()
-            }
-        }
-
-        val nextFrozenDims = remember(nextNodeDetail?.node?.id) {
-            nextNodeDetail?.let { frozenImageRegistry.freezeChapter(it) }.orEmpty()
-        }
-        val nextPages = remember(
-            nextNodeDetail?.node?.id,
-            canPeekNext,
-            safePage >= pages.lastIndex,
-            metrics,
-            prefs.fontSizeSp,
-            prefs.fontId,
-            prefs.lineHeightMultiplier,
-            prefs.paragraphGapDp,
-            prefs.firstLineIndent,
-            prefs.uniformTextColor,
-            prefs.showParagraphComments,
-            readerTheme,
-            nextFrozenDims,
-        ) {
-            if (safePage >= pages.lastIndex && canPeekNext && nextNodeDetail != null) {
-                paginateNovelBlocks(
-                    nodeDetail = nextNodeDetail,
-                    chapterTitle = InkFormatters.displayNodeTitle(nextNodeDetail.node),
-                    prefs = prefs,
-                    readerTheme = readerTheme,
-                    inkColor = inkColor,
-                    mutedColor = mutedColor,
-                    accentColor = accentColor,
-                    metrics = metrics,
-                    textMeasurer = textMeasurer,
-                    captionTextStyle = captionTextStyle,
-                    frozenImageDims = nextFrozenDims,
-                    hasNextChapter = nextNodeDetail.next != null,
-                )
-            } else {
-                emptyList()
-            }
-        }
-
-        // Background Coil prefetch for upcoming pages & next chapter illustrations
-        LaunchedEffect(nodeDetail.node.id, safePage, nextNodeDetail?.node?.id) {
+        // Background Coil prefetch for upcoming pages
+        LaunchedEffect(nodeDetail.node.id, safePage) {
             val urlsToWarm = buildList {
                 for (pIdx in safePage..(safePage + 2).coerceAtMost(pages.lastIndex)) {
                     pages[pIdx].items.forEach { item ->
@@ -1148,13 +1056,6 @@ private fun NovelPagedStage(
                         }
                     }
                 }
-                nextNodeDetail?.node?.blocks?.asSequence()
-                    ?.filter { it.type == "image" }
-                    ?.take(2)
-                    ?.forEach { block ->
-                        val mid = block.mediaId?.takeIf { it.isNotBlank() } ?: return@forEach
-                        nextNodeDetail.resolveMediaUrl(workId, mid, endpoints)?.let { add(it) }
-                    }
             }.distinct()
             urlsToWarm.forEach { url ->
                 imageLoader.enqueue(
@@ -1170,6 +1071,7 @@ private fun NovelPagedStage(
         var stageCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
         registry.stageCoordinates = stageCoordinates
         var selectionRange by remember(nodeDetail.node.id) { mutableStateOf<TextSelectionRange?>(null) }
+        BackHandler(enabled = selectionRange != null) { selectionRange = null }
         LaunchedEffect(nodeDetail.node.id, safePage) {
             selectionRange = null
         }
@@ -1184,11 +1086,6 @@ private fun NovelPagedStage(
         var flipTargetSpec by remember(nodeDetail.node.id) { mutableStateOf<PageCanvasSpec?>(null) }
         var dragDirection by remember(nodeDetail.node.id) { mutableIntStateOf(0) } // +1 next (offset < 0), -1 prev (offset > 0), 0 idle
         var isBoundaryDrag by remember(nodeDetail.node.id) { mutableStateOf(false) }
-        var isCrossChapterAnimating by remember(nodeDetail.node.id) { mutableStateOf(false) }
-        // A turn requested while a cross-chapter flip is still committing is queued once instead of
-        // being dropped; rapid consecutive flips used to silently lose the second intent.
-        var queuedTurnDelta by remember(nodeDetail.node.id) { mutableIntStateOf(0) }
-
         DisposableEffect(nodeDetail.node.id) {
             onDispose {
                 activeFlipJob?.cancel()
@@ -1197,8 +1094,6 @@ private fun NovelPagedStage(
                 flipTargetSpec = null
                 dragDirection = 0
                 isBoundaryDrag = false
-                isCrossChapterAnimating = false
-                queuedTurnDelta = 0
                 dragOffsetPx.floatValue = 0f
             }
         }
@@ -1220,17 +1115,6 @@ private fun NovelPagedStage(
                 chapterIndex = chapterIndex,
                 chapterTitle = chapterTitle,
                 hasNextChapter = hasNextChapter,
-                isCrossChapter = false,
-            )
-            delta > 0 && canPeekNext && nextNodeDetail != null && nextPages.isNotEmpty() -> PageCanvasSpec(
-                nodeDetail = nextNodeDetail,
-                slice = nextPages.first(),
-                pageIndex = 0,
-                pageCount = nextPages.size,
-                chapterIndex = (chapterIndex + 1).coerceAtMost((totalChapters - 1).coerceAtLeast(0)),
-                chapterTitle = InkFormatters.displayNodeTitle(nextNodeDetail.node),
-                hasNextChapter = nextNodeDetail.next != null,
-                isCrossChapter = true,
             )
             delta < 0 && fromPage - 1 >= 0 -> PageCanvasSpec(
                 nodeDetail = nodeDetail,
@@ -1240,17 +1124,6 @@ private fun NovelPagedStage(
                 chapterIndex = chapterIndex,
                 chapterTitle = chapterTitle,
                 hasNextChapter = hasNextChapter,
-                isCrossChapter = false,
-            )
-            delta < 0 && canPeekPrev && prevNodeDetail != null && prevPages.isNotEmpty() -> PageCanvasSpec(
-                nodeDetail = prevNodeDetail,
-                slice = prevPages.last(),
-                pageIndex = prevPages.lastIndex,
-                pageCount = prevPages.size,
-                chapterIndex = (chapterIndex - 1).coerceAtLeast(0),
-                chapterTitle = InkFormatters.displayNodeTitle(prevNodeDetail.node),
-                hasNextChapter = true,
-                isCrossChapter = true,
             )
             else -> null
         }
@@ -1264,7 +1137,6 @@ private fun NovelPagedStage(
             flipTargetSpec = null
             dragDirection = 0
             isBoundaryDrag = false
-            isCrossChapterAnimating = false
             dragOffsetPx.floatValue = 0f
         }
 
@@ -1275,7 +1147,6 @@ private fun NovelPagedStage(
             targetSpec: PageCanvasSpec?,
             direction: Int,
             boundary: Boolean = false,
-            crossChapter: Boolean = false,
             onCommit: (() -> Unit)? = null,
         ) {
             activeFlipJob?.cancel()
@@ -1284,7 +1155,6 @@ private fun NovelPagedStage(
             flipTargetSpec = targetSpec
             dragDirection = direction
             isBoundaryDrag = boundary
-            isCrossChapterAnimating = crossChapter
             pendingCommitAction = onCommit
 
             val job = scope.launch {
@@ -1311,7 +1181,6 @@ private fun NovelPagedStage(
                         flipTargetSpec = null
                         dragDirection = 0
                         isBoundaryDrag = false
-                        isCrossChapterAnimating = false
                         dragOffsetPx.floatValue = 0f
                     }
                 }
@@ -1320,49 +1189,19 @@ private fun NovelPagedStage(
         }
 
         fun animateTurn(delta: Int) {
-            if (isCrossChapterAnimating) {
-                // Keep the intent for after the in-flight cross-chapter commit settles.
-                queuedTurnDelta = delta
-                return
-            }
             settlePendingFlipIfAny()
             selectionRange = null
             val curPage = resolveCurrentPageIndex()
             val target = curPage + delta
-            val adjacent = resolveAdjacentSpec(delta, fromPage = curPage)
-
             if (target < 0) {
-                if (adjacent != null && prefs.novelFlipMode != InkNovelFlipMode.INSTANT) {
-                    launchFlipAnimation(
-                        startOffsetX = 0f,
-                        targetOffsetX = fullWidthPx,
-                        durationMs = 210,
-                        targetSpec = adjacent,
-                        direction = -1,
-                        crossChapter = true,
-                        onCommit = { onPrevChapter(true) },
-                    )
-                } else {
-                    onPrevChapter(true)
-                }
+                onPrevChapter(true)
                 return
             }
             if (target >= pages.size) {
-                if (adjacent != null && prefs.novelFlipMode != InkNovelFlipMode.INSTANT) {
-                    launchFlipAnimation(
-                        startOffsetX = 0f,
-                        targetOffsetX = -fullWidthPx,
-                        durationMs = 210,
-                        targetSpec = adjacent,
-                        direction = +1,
-                        crossChapter = true,
-                        onCommit = { onNextChapter() },
-                    )
-                } else {
-                    onNextChapter()
-                }
+                onNextChapter()
                 return
             }
+            val adjacent = resolveAdjacentSpec(delta, fromPage = curPage)
             if (prefs.novelFlipMode == InkNovelFlipMode.INSTANT) {
                 currentPage = target
                 return
@@ -1399,14 +1238,12 @@ private fun NovelPagedStage(
         }
 
         fun onDragStart(rawDragX: Float) {
-            if (isCrossChapterAnimating) return
             settlePendingFlipIfAny()
             selectionRange = null
             updateManualDrag(rawDragX)
         }
 
         fun onDragDelta(rawDragX: Float) {
-            if (isCrossChapterAnimating) return
             updateManualDrag(rawDragX)
         }
 
@@ -1432,7 +1269,6 @@ private fun NovelPagedStage(
         }
 
         fun finishHorizontalDrag(rawDragX: Float, velocityXPxPerSec: Float) {
-            if (isCrossChapterAnimating) return
             val curPage = resolveCurrentPageIndex()
             val hasPrevTarget = hasTargetInDirection(-1, fromPage = curPage)
             val hasNextTarget = hasTargetInDirection(+1, fromPage = curPage)
@@ -1470,15 +1306,6 @@ private fun NovelPagedStage(
                             direction = +1,
                             onCommit = { currentPage = curPage + 1 },
                         )
-                        adjacent != null -> launchFlipAnimation(
-                            startOffsetX = startOx,
-                            targetOffsetX = -fullWidthPx,
-                            durationMs = 185,
-                            targetSpec = adjacent,
-                            direction = +1,
-                            crossChapter = true,
-                            onCommit = { onNextChapter() },
-                        )
                         else -> {
                             onNextChapter()
                             launchFlipAnimation(
@@ -1505,15 +1332,6 @@ private fun NovelPagedStage(
                             direction = -1,
                             onCommit = { currentPage = curPage - 1 },
                         )
-                        adjacent != null -> launchFlipAnimation(
-                            startOffsetX = startOx,
-                            targetOffsetX = fullWidthPx,
-                            durationMs = 185,
-                            targetSpec = adjacent,
-                            direction = -1,
-                            crossChapter = true,
-                            onCommit = { onPrevChapter(true) },
-                        )
                         else -> {
                             onPrevChapter(true)
                             launchFlipAnimation(
@@ -1530,16 +1348,6 @@ private fun NovelPagedStage(
                 }
 
                 NovelDragCommitResult.NONE -> onDragCancel()
-            }
-        }
-
-        // Consume a queued turn once the cross-chapter commit settles. When the commit actually
-        // switches chapters this stage is recreated and the queued intent is discarded with it.
-        LaunchedEffect(isCrossChapterAnimating) {
-            if (!isCrossChapterAnimating && queuedTurnDelta != 0) {
-                val pending = queuedTurnDelta
-                queuedTurnDelta = 0
-                animateTurn(pending)
             }
         }
 
@@ -1575,7 +1383,6 @@ private fun NovelPagedStage(
         val latestRegistry by rememberUpdatedState(registry)
         val latestSelection by rememberUpdatedState(selectionRange)
         val latestChromeVisible by rememberUpdatedState(chromeVisible)
-        val latestCrossChapterAnimating by rememberUpdatedState(isCrossChapterAnimating)
         val latestLeftHandTapMode by rememberUpdatedState(prefs.leftHandTapMode)
         val latestHaptic by rememberUpdatedState(haptic)
         val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
@@ -1606,47 +1413,6 @@ private fun NovelPagedStage(
             hasNextChapter = hasNextChapter,
         )
 
-        // Protect the lower-middle thumb swipe strips on left/right edges from Android System Back
-        // so edge-started horizontal swipes keep turning pages. This deliberately trades away the
-        // system back gesture inside those bands (see prefs.edgeSwipePaging to opt out); the upper
-        // and lower screen edges remain available for Back.
-        //
-        // Each edge is only claimed while a page/chapter actually exists in that direction: at the
-        // very first or very last page of the work the corresponding edge stays free, so a user who
-        // is stuck at a dead boundary can still swipe back out of the reader.
-        val hasPrevEdgeTarget = hasPrevChapter || safePage > 0
-        val hasNextEdgeTarget = hasNextChapter || safePage < pages.lastIndex
-        val edgeExclusionModifier = if (
-            !chromeVisible &&
-            selectionRange == null &&
-            prefs.edgeSwipePaging &&
-            (hasPrevEdgeTarget || hasNextEdgeTarget)
-        ) {
-            val edgeW = with(density) { 32.dp.toPx() }
-            val maxStripH = with(density) { 180.dp.toPx() }
-            var modifier: Modifier = Modifier
-            if (hasNextEdgeTarget) {
-                modifier = modifier.systemGestureExclusion { coords ->
-                    val w = coords.size.width.toFloat()
-                    val h = coords.size.height.toFloat()
-                    val stripH = minOf(maxStripH, h * 0.42f)
-                    val top = (h * 0.48f).coerceIn(0f, (h - stripH).coerceAtLeast(0f))
-                    Rect(left = (w - edgeW).coerceAtLeast(0f), top = top, right = w, bottom = top + stripH)
-                }
-            }
-            if (hasPrevEdgeTarget) {
-                modifier = modifier.systemGestureExclusion { coords ->
-                    val h = coords.size.height.toFloat()
-                    val stripH = minOf(maxStripH, h * 0.42f)
-                    val top = (h * 0.48f).coerceIn(0f, (h - stripH).coerceAtLeast(0f))
-                    Rect(left = 0f, top = top, right = edgeW, bottom = top + stripH)
-                }
-            }
-            modifier
-        } else {
-            Modifier
-        }
-
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1660,7 +1426,6 @@ private fun NovelPagedStage(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .then(edgeExclusionModifier)
                     .pointerInput(nodeDetail.node.id) {
                         val velocityTracker = VelocityTracker()
                         awaitEachGesture {
@@ -1685,7 +1450,7 @@ private fun NovelPagedStage(
                             var movedBeyondSlop = false
 
                             fun tryLockHorizontalDrag(change: PointerInputChange): Boolean {
-                                if (latestSelection != null || latestChromeVisible || latestCrossChapterAnimating) {
+                                if (latestSelection != null || latestChromeVisible) {
                                     return false
                                 }
                                 val dx = change.position.x - startPos.x
@@ -1728,7 +1493,7 @@ private fun NovelPagedStage(
                             // Phase 2A: Long-press fired while finger stayed steady -> start free-range selection
                             if (phase1Ended == null) {
                                 longPressFired = true
-                                if (!latestChromeVisible && !latestCrossChapterAnimating) {
+                                if (!latestChromeVisible) {
                                     val hitRange = latestRegistry.findInitialSelectionAt(
                                         stageOffset = startPos,
                                         verticalTolerancePx = with(density) { 20.dp.toPx() },

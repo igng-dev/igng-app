@@ -271,8 +271,6 @@ fun InkReaderScreen(
     val workError = holder.workError
     val activeNodeId = holder.activeNodeId
     val nodeDetail = holder.nodeDetail
-    val prevNodeDetail = holder.prevNodeDetail
-    val nextNodeDetail = holder.nextNodeDetail
     val nodeLoading = holder.nodeLoading
     val nodeError = holder.nodeError
 
@@ -1113,25 +1111,6 @@ fun InkReaderScreen(
         if (activeLimitedKey.isNotBlank()) container.settingsRepository.isLimitedConfirmedFlow(workId, activeLimitedKey)
         else flowOf(false)
     }.collectAsState(initial = false)
-    val prevPreviewId = prevNodeDetail?.node?.id.orEmpty()
-    val nextPreviewId = nextNodeDetail?.node?.id.orEmpty()
-    val confirmedLimitedPrev by remember(workId, prevPreviewId) {
-        if (prevPreviewId.isNotBlank()) container.settingsRepository.isLimitedConfirmedFlow(workId, prevPreviewId)
-        else flowOf(false)
-    }.collectAsState(initial = false)
-    val confirmedLimitedNext by remember(workId, nextPreviewId) {
-        if (nextPreviewId.isNotBlank()) container.settingsRepository.isLimitedConfirmedFlow(workId, nextPreviewId)
-        else flowOf(false)
-    }.collectAsState(initial = false)
-
-    val canPeekPrev = remember(prevNodeDetail, work?.reviews, confirmedLimitedPrev) {
-        val lvl = prevNodeDetail?.review?.level ?: work?.reviews?.get(prevPreviewId)?.level
-        lvl != "BANNED" && (lvl != "LIMITED" || confirmedLimitedPrev)
-    }
-    val canPeekNext = remember(nextNodeDetail, work?.reviews, confirmedLimitedNext) {
-        val lvl = nextNodeDetail?.review?.level ?: work?.reviews?.get(nextPreviewId)?.level
-        lvl != "BANNED" && (lvl != "LIMITED" || confirmedLimitedNext)
-    }
 
     val stageBg = if (isGallery) Color(0xFF0E1013) else Color(readerTheme.bgHex)
     val chapterTitle = nodeDetail?.node?.let { InkFormatters.displayNodeTitle(it) }
@@ -1304,10 +1283,6 @@ fun InkReaderScreen(
                         workId = workId,
                         work = work,
                         nodeDetail = currentDetail,
-                        prevNodeDetail = prevNodeDetail,
-                        nextNodeDetail = nextNodeDetail,
-                        canPeekPrev = canPeekPrev,
-                        canPeekNext = canPeekNext,
                         hasPrevChapter = hasPrevChapter,
                         hasNextChapter = hasNextChapter,
                         scrollChapters = holder.scrollNovelChapters,
