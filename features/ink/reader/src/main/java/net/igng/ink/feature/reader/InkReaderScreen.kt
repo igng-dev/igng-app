@@ -105,7 +105,6 @@ import net.igng.ink.core.model.InkCreateReportRequest
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNovelFlipMode
-import net.igng.ink.core.model.InkNovelFlipMode
 import net.igng.ink.core.model.InkReaderThemeId
 import net.igng.ink.core.model.InkReaderThemeMode
 import net.igng.ink.core.model.InkReadingPositionDto
