@@ -364,15 +364,21 @@ jobs:
           test -x "$adb_bin"
           sudo chown "$UID" /dev/kvm
           "$ANDROID_HOME/emulator/emulator" -accel-check
-          echo no | "$sdk_bin/avdmanager" create avd --name ink-reader-ci --package "$image" --device pixel_6
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/ink-reader-avds"
           test_output="$RUNNER_TEMP/ink-reader-test"
-          mkdir -p "$test_output"
-          "$ANDROID_HOME/emulator/emulator" -avd ink-reader-ci -accel on -memory 4096 -cores 2 \
+          mkdir -p "$ANDROID_AVD_HOME" "$test_output"
+          echo no | "$sdk_bin/avdmanager" create avd --name ink_reader_ci --package "$image" --device pixel_6 \
+            --path "$ANDROID_AVD_HOME/ink_reader_ci.avd"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx ink_reader_ci
+          "$ANDROID_HOME/emulator/emulator" -avd ink_reader_ci -accel on -memory 4096 -cores 2 \
             -gpu swiftshader_indirect -no-window -no-snapshot -no-boot-anim -no-audio \
             > "$test_output/emulator.log" 2>&1 &
           emulator_pid=$!
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
-          timeout 150 "$adb_bin" wait-for-device
+          timeout 150 bash -c 'until "$1" get-state 2>/dev/null | grep -qx device; do
+            kill -0 "$2" || exit 1
+            sleep 2
+          done' _ "$adb_bin" "$emulator_pid"
           timeout 150 bash -c 'until "$1" shell getprop sys.boot_completed | tr -d "\r" | grep -qx 1; do sleep 2; done' _ "$adb_bin"
           "$adb_bin" shell settings put global device_provisioned 1
           "$adb_bin" shell settings put secure user_setup_complete 1
