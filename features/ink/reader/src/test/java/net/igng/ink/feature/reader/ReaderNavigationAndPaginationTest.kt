@@ -9,27 +9,30 @@ import org.junit.Test
 
 class ReaderNavigationAndPaginationTest {
 
-    // ---------------------------------------------------------------------
-    // Chapter navigation state machine
-    // ---------------------------------------------------------------------
-
     @Test
-    fun sameTargetWithoutLoadedPayloadForcesReloadInsteadOfNoOp() {
-        assertTrue(ReaderChapterNavigation.shouldForceReload("ch_2", "ch_1", loading = false))
-        // Already loaded or currently in flight: nothing to do.
-        assertFalse(ReaderChapterNavigation.shouldForceReload("ch_2", "ch_2", loading = false))
-        assertFalse(ReaderChapterNavigation.shouldForceReload("ch_2", "ch_1", loading = true))
-        assertFalse(ReaderChapterNavigation.shouldForceReload(null, "ch_1", loading = false))
-        assertFalse(ReaderChapterNavigation.shouldForceReload("", "ch_1", loading = false))
+    fun aNewTargetOrCancellationRejectsCompletionsFromTheOldRequest() {
+        val navigation = ReaderChapterNavigation()
+        val second = navigation.start("chapter_2")
+        val third = navigation.start("chapter_3")
+        assertFalse(navigation.canPublish(third, second.request))
+        assertTrue(navigation.canPublish(third, third.request))
+        assertFalse(navigation.canPublish(null, third.request))
     }
 
     @Test
-    fun transitionIsOnlyReportedWhileRequestedChapterDiffersFromLoadedOne() {
-        assertTrue(ReaderChapterNavigation.isTransitioning("ch_2", "ch_1"))
-        assertFalse(ReaderChapterNavigation.isTransitioning("ch_1", "ch_1"))
-        assertFalse(ReaderChapterNavigation.isTransitioning("ch_2", null))
-        assertFalse(ReaderChapterNavigation.isTransitioning(null, "ch_1"))
-        assertFalse(ReaderChapterNavigation.isTransitioning("", "ch_1"))
+    fun retryRetainsTheOriginalAnchorAndRejectsLateCompletions() {
+        val navigation = ReaderChapterNavigation()
+        val restore = PendingChapterRestore(episodeNodeId = "episode_2", comicPageId = "page_4")
+        val first = navigation.start("episode_2", fromEnd = true, restore = restore)
+        val failed = ReaderChapterTransition.Failed(first.request, "offline")
+        assertFalse(navigation.canPublish(failed, first.request))
+
+        val retry = navigation.retry(failed, forceRefresh = true)
+        assertEquals(restore, retry.request.restore)
+        assertTrue(retry.request.fromEnd)
+        assertTrue(retry.request.forceRefresh)
+        assertFalse(navigation.canPublish(retry, first.request))
+        assertTrue(navigation.canPublish(retry, retry.request))
     }
 
     // ---------------------------------------------------------------------

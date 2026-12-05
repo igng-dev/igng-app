@@ -1,5 +1,6 @@
 package net.igng.ink.feature.reader
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,6 +48,7 @@ data class OpenSessionOutcome(
 data class RemotePositionSyncEvent(
     val position: InkReadingPositionDto,
     val eventSeq: Long,
+    val navigationRevision: Long,
 )
 
 /**
@@ -164,12 +166,14 @@ class ReadingHeartbeatTracker(
 ) {
     private val stateLock = Any()
     private val networkMutex = Mutex()
+    private var latestHeartbeatTimestamp = 0L
 
     private var sessionId: String? = null
     private var sequence: Int = 0
     private var lastConfirmedServerPos: InkReadingPositionDto? = null
     private var pendingActiveSeconds: Double = 0.0
     private var currentPosition: ReaderTrackedPosition? = null
+    private var navigationRevision = 0L
     private var lastFlushedPosition: ReaderTrackedPosition? = null
     private var syncEventSeq: Long = 0L
 
@@ -248,24 +252,17 @@ class ReadingHeartbeatTracker(
         }
     }
 
-    fun updatePosition(position: ReaderTrackedPosition) {
+    fun updatePosition(position: ReaderTrackedPosition, revision: Long) {
         if (position.episodeNodeId.isBlank()) return
         synchronized(stateLock) {
             currentPosition = position
+            navigationRevision = revision
         }
     }
 
-    /**
-     * Updates chapter/episode position only if no position is recorded yet or the chapter changed,
-     * preventing background node revalidation from wiping out intra-chapter `blockId`/`offset`.
-     */
-    fun seedPositionIfChapterChanged(position: ReaderTrackedPosition) {
-        if (position.episodeNodeId.isBlank()) return
+    fun clearViewportPosition() {
         synchronized(stateLock) {
-            val existing = currentPosition
-            if (existing == null || existing.episodeNodeId != position.episodeNodeId) {
-                currentPosition = position
-            }
+            currentPosition = null
         }
     }
 
@@ -307,6 +304,7 @@ class ReadingHeartbeatTracker(
         val readingMode: String?,
         val localMeta: LocalProgressMeta?,
         val capturedAtMs: Long,
+        val navigationRevision: Long,
         val allowServerWrite: Boolean,
     )
 
@@ -342,7 +340,8 @@ class ReadingHeartbeatTracker(
             active = active,
             readingMode = readingMode,
             localMeta = localMeta,
-            capturedAtMs = System.currentTimeMillis(),
+            capturedAtMs = container.settingsRepository.nextProgressTimestamp(),
+            navigationRevision = navigationRevision,
             allowServerWrite = allowServerWrite,
         )
     }
@@ -417,7 +416,7 @@ class ReadingHeartbeatTracker(
         // 1. Persist scoped local reading progress immediately (marked pendingSync until cloud confirms)
         if (meta != null && pos != null && pos.episodeNodeId.isNotBlank()) {
             val shouldMarkDirty = snapshot.authenticated && snapshot.allowServerWrite && pos.canSendToServer
-            runCatching {
+            try {
                 container.settingsRepository.saveLocalReadProgress(
                     record = InkLocalReadRecord(
                         workId = workId,
@@ -437,30 +436,40 @@ class ReadingHeartbeatTracker(
                     secondsDelta = snapshot.elapsedSec.toInt(),
                     userId = scopedUserId,
                     nowMs = snapshot.capturedAtMs,
+                    onPositionSaved = {
+                        if (snapshot.authenticated && snapshot.allowServerWrite &&
+                            container.activeAccount.value?.userId == scopedUserId
+                        ) {
+                            container.libraryRepository.optimisticUpdateReadingProgress(
+                                workId = workId,
+                                workTitle = meta.workTitle,
+                                workType = meta.workType,
+                                coverUrl = meta.coverUrl,
+                                authorName = meta.authorName,
+                                nodeId = pos.episodeNodeId,
+                                nodeTitle = meta.nodeTitle,
+                                nodeIndex = meta.nodeIndex,
+                                nodeTotal = meta.nodeTotal,
+                                secondsDelta = snapshot.elapsedSec.toInt(),
+                                positionNodeId = pos.serverNodeId,
+                                blockId = pos.blockId,
+                                offset = pos.offset,
+                            )
+                        }
+                    },
                 )
-            }
-            if (snapshot.authenticated && snapshot.allowServerWrite) {
-                container.libraryRepository.optimisticUpdateReadingProgress(
-                    workId = workId,
-                    workTitle = meta.workTitle,
-                    workType = meta.workType,
-                    coverUrl = meta.coverUrl,
-                    authorName = meta.authorName,
-                    nodeId = pos.episodeNodeId,
-                    nodeTitle = meta.nodeTitle,
-                    nodeIndex = meta.nodeIndex,
-                    nodeTotal = meta.nodeTotal,
-                    secondsDelta = snapshot.elapsedSec.toInt(),
-                    positionNodeId = pos.serverNodeId,
-                    blockId = pos.blockId,
-                    offset = pos.offset,
-                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: java.io.IOException) {
+                // A failed device write can still be recovered by a successful server heartbeat.
             }
         }
 
-        // 2. Flush telemetry batch on appScope (works for both authed & guest)
+        // A retained flush may outlive the account which produced it.
+        if (scopedUserId != container.activeAccount.value?.userId) return
         if (snapshot.telemetryBatch.isNotEmpty()) {
             container.appScope.launch(Dispatchers.IO) {
+                if (scopedUserId != container.activeAccount.value?.userId) return@launch
                 container.workRepository.sendTelemetry(
                     workId,
                     InkTelemetryBatchRequest(
@@ -477,6 +486,12 @@ class ReadingHeartbeatTracker(
 
         // 3. Send heartbeat under networkMutex with safe 409 session-timeout vs cross-device handling
         networkMutex.withLock {
+            if (scopedUserId != container.activeAccount.value?.userId) return
+            if (snapshot.capturedAtMs <= latestHeartbeatTimestamp) {
+                requeueFailedHeartbeat(snapshot)
+                return
+            }
+            latestHeartbeatTimestamp = snapshot.capturedAtMs
             if (sessionId == null) {
                 when (val openRes = container.workRepository.openReadingSession(workId)) {
                     is ApiResult.Success -> {
@@ -546,6 +561,7 @@ class ReadingHeartbeatTracker(
                                     _remotePositionSync.value = RemotePositionSyncEvent(
                                         position = remotePos,
                                         eventSeq = nextSeq,
+                                        navigationRevision = snapshot.navigationRevision,
                                     )
                                 } else if (newSid != null) {
                                     // Local 120s idle timeout or same-position reclaim: retry heartbeat seamlessly!

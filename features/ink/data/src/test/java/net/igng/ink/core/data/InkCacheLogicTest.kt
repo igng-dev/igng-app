@@ -337,4 +337,20 @@ class InkCacheLogicTest {
         val afterFreshAck = InkLocalReadHistoryLogic.markSynced(step3, mapOf(101 to 3_000L))
         assertFalse(afterFreshAck.first().pendingSync)
     }
+    @Test
+    fun olderProgressCanAddReadingTimeWithoutMovingTheCheckpoint() {
+        val latest = InkLocalReadRecord(
+            workId = 1,
+            title = "Book",
+            nodeId = "chapter_3",
+            blockId = "paragraph_6",
+            pendingSync = true,
+        )
+        val stored = InkLocalReadHistoryLogic.mergeRecord(emptyList(), latest, secondsDelta = 5, nowMs = 2_000)
+        val older = latest.copy(nodeId = "chapter_2", blockId = null, pendingSync = false)
+        val merged = InkLocalReadHistoryLogic.mergeRecord(stored, older, secondsDelta = 3, nowMs = 1_000)
+        assertEquals(stored.single().copy(seconds = 8), merged.single())
+        assertEquals(merged, InkLocalReadHistoryLogic.mergeRecord(merged, older, nowMs = 2_000))
+    }
+
 }

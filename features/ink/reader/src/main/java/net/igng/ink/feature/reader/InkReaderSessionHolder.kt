@@ -5,7 +5,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.model.InkDirectoryNodeDto
@@ -172,23 +174,32 @@ internal class InkReaderSessionHolder(
         container.swrCache.peek<InkWorkDetailDto>(InkCacheKeys.workDetail(workId))?.data,
     )
     var workError: String? by mutableStateOf(null)
-    var activeNodeId: String? by mutableStateOf(null)
-    var startFromEnd: Boolean by mutableStateOf(false)
+    private val navigation = ReaderChapterNavigation()
+    var transition: ReaderChapterTransition? by mutableStateOf(null)
+        private set
+    val targetNodeId: String?
+        get() = transition?.request?.nodeId ?: nodeDetail?.node?.id
+
+    var nodeDetail: InkNodeDetailDto? by mutableStateOf(null, referentialEqualityPolicy())
+        private set
+    var preparedNovelPages: PreparedNovelPages? by mutableStateOf(null, referentialEqualityPolicy())
+        private set
+    var visibleEpoch: Long by mutableLongStateOf(0L)
+        private set
+
     var startFromEndNodeId: String? by mutableStateOf(null)
+        private set
     var undoJumpAnchor: ReaderJumpAnchor? by mutableStateOf(null)
     var pendingJumpAnchor: ReaderJumpAnchor? by mutableStateOf(null)
+        private set
     private var jumpNonceSeq: Int = 1
 
-    var nodeDetail: InkNodeDetailDto? by mutableStateOf(null)
     var prevNodeDetail: InkNodeDetailDto? by mutableStateOf(null)
     var nextNodeDetail: InkNodeDetailDto? by mutableStateOf(null)
-    var nodeLoading: Boolean by mutableStateOf(true)
-    var nodeError: String? by mutableStateOf(null)
-    var forceReloadNonce: Int by mutableIntStateOf(0)
-    /** Highest forceReloadNonce already consumed by the chapter loader (keeps normal loads cached). */
-    var consumedForceReloadNonce: Int = 0
+    var workLoadAttempt by mutableIntStateOf(0)
 
     var pendingRestore: PendingChapterRestore? by mutableStateOf(null)
+        private set
     var lastPositionRevision: Long by mutableLongStateOf(0L)
     var initialCloudSyncReady: Boolean by mutableStateOf(false)
     var hasUserNavigatedManually: Boolean by mutableStateOf(false)
@@ -204,6 +215,115 @@ internal class InkReaderSessionHolder(
     var lastPausedAtMs: Long = 0L
     var lastSyncedUserId: Long? = null
 
+    fun requestChapter(
+        nodeId: String?,
+        fromEnd: Boolean = false,
+        restore: PendingChapterRestore? = null,
+        jump: ReaderJumpAnchor? = null,
+        forceRefresh: Boolean = false,
+    ) {
+        if (nodeId.isNullOrBlank()) return
+        val current = transition
+        if (!forceRefresh && current is ReaderChapterTransition.Loading &&
+            current.request.nodeId == nodeId && current.request.fromEnd == fromEnd &&
+            current.request.restore == restore && current.request.jump == jump
+        ) return
+
+        if (!forceRefresh && nodeDetail?.node?.id == nodeId) {
+            transition = null
+            pendingRestore = restore
+            pendingJumpAnchor = null
+            jump?.let { requestJumpAnchor(it.copy(nodeId = nodeId)) }
+            return
+        }
+
+        transition = navigation.start(nodeId, fromEnd, restore, jump, forceRefresh)
+    }
+
+    fun retry(expected: ReaderChapterTransition, forceRefresh: Boolean = true) {
+        if (transition?.request?.token == expected.request.token) {
+            transition = navigation.retry(expected, forceRefresh)
+        }
+    }
+
+    fun cancelTransition() {
+        transition = null
+    }
+
+    fun isLoading(request: ReaderChapterRequest): Boolean = navigation.canPublish(transition, request)
+
+    fun fail(request: ReaderChapterRequest, message: String) {
+        if (isLoading(request)) transition = ReaderChapterTransition.Failed(request, message)
+    }
+
+    fun awaitConfirmation(request: ReaderChapterRequest, chapter: InkNodeDetailDto) {
+        if (isLoading(request)) transition = ReaderChapterTransition.NeedsConfirmation(request, chapter)
+    }
+
+    fun commitChapter(
+        request: ReaderChapterRequest,
+        chapter: InkNodeDetailDto,
+        restore: PendingChapterRestore?,
+        novelPages: PreparedNovelPages?,
+        comic: Boolean,
+    ): Boolean {
+        if (!isLoading(request)) return false
+        Snapshot.withMutableSnapshot {
+            val changed = nodeDetail?.node?.id != chapter.node.id
+            if (changed) clearAnchor(chapter.node.id)
+            // Installing the page model and every chapter-owned anchor is one snapshot.
+            nodeDetail = chapter
+            preparedNovelPages = novelPages
+            visibleEpoch++
+            pendingRestore = restore
+            pendingJumpAnchor = null
+            request.jump?.let { requestJumpAnchor(it.copy(nodeId = chapter.node.id)) }
+            startFromEndNodeId = chapter.node.id.takeIf { request.fromEnd }
+            if (comic) {
+                val index = scrollComicEpisodes.indexOfFirst { it.node.id == chapter.node.id }
+                scrollComicEpisodes = if (!changed && index >= 0) {
+                    scrollComicEpisodes.toMutableList().apply { set(index, chapter) }
+                } else listOf(chapter)
+                scrollNovelChapters = emptyList()
+            } else {
+                val index = scrollNovelChapters.indexOfFirst { it.node.id == chapter.node.id }
+                scrollNovelChapters = if (!changed && index >= 0) {
+                    scrollNovelChapters.toMutableList().apply { set(index, chapter) }
+                } else listOf(chapter)
+                scrollComicEpisodes = emptyList()
+            }
+            transition = null
+        }
+        return true
+    }
+
+    fun updateVisibleChapter(chapter: InkNodeDetailDto) {
+        if (nodeDetail !== chapter) {
+            nodeDetail = chapter
+            preparedNovelPages = null
+        }
+    }
+
+    var navigationRevision = 0L
+        private set
+    private var lastPositionEpoch = -1L
+    private var lastPosition: ReaderTrackedPosition? = null
+
+    fun markUserNavigation() {
+        hasUserNavigatedManually = true
+        navigationRevision++
+    }
+
+    fun recordVisiblePosition(position: ReaderTrackedPosition) {
+        if (lastPositionEpoch == visibleEpoch && lastPosition != position) {
+            navigationRevision++
+        }
+        lastPositionEpoch = visibleEpoch
+        lastPosition = position
+        tracker.updatePosition(position, navigationRevision)
+        bumpPositionRevision()
+    }
+
     fun nextRestoreToken(): Long {
         restoreTokenSeq += 1L
         return restoreTokenSeq
@@ -218,22 +338,6 @@ internal class InkReaderSessionHolder(
         if (pendingJumpAnchor?.nonce == nonce) {
             pendingJumpAnchor = null
         }
-    }
-
-    fun requestRestore(
-        episodeNodeId: String,
-        blockId: String? = null,
-        offset: Double = 0.0,
-        comicPageId: String? = null,
-    ) {
-        if (episodeNodeId.isBlank()) return
-        pendingRestore = PendingChapterRestore(
-            episodeNodeId = episodeNodeId,
-            blockId = blockId?.takeIf { it.isNotBlank() },
-            offset = offset.coerceIn(0.0, 1.0),
-            comicPageId = comicPageId?.takeIf { it.isNotBlank() },
-            token = nextRestoreToken(),
-        )
     }
 
     fun consumeRestoreIfMatches(episodeNodeId: String, token: Long) {
@@ -264,7 +368,7 @@ internal class InkReaderSessionHolder(
 
     fun currentReadableNodes(): List<InkDirectoryNodeDto> = work?.readableDirectoryNodes().orEmpty()
 
-    fun currentChapterIndex(nodeIdOverride: String? = activeNodeId): Int {
+    fun currentChapterIndex(nodeIdOverride: String? = nodeDetail?.node?.id): Int {
         val list = currentReadableNodes()
         if (list.isEmpty()) return 0
         val idx = list.indexOfFirst { it.id == nodeIdOverride }
@@ -272,7 +376,7 @@ internal class InkReaderSessionHolder(
     }
 
     fun buildLocalMeta(
-        nodeIdOverride: String? = activeNodeId,
+        nodeIdOverride: String? = nodeDetail?.node?.id,
         nodeDetailOverride: InkNodeDetailDto? = nodeDetail,
     ): ReadingHeartbeatTracker.LocalProgressMeta? {
         val w = work ?: return null

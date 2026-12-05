@@ -1,35 +1,51 @@
 package net.igng.ink.feature.reader
 
-/**
- * Pure predicates for the reader's chapter loader.
- *
- * The loader keeps two ids in flight: the *requested* chapter (`activeNodeId`) and the chapter whose
- * payload is actually on screen (`nodeDetail.node.id`). A failed request used to leave the requested
- * id ahead of the loaded content forever, and every following page turn returned early because the
- * target already matched the requested id — silently bricking page turns at the chapter boundary.
- */
-internal object ReaderChapterNavigation {
+import net.igng.ink.core.model.InkNodeDetailDto
 
-    /**
-     * True when a navigation request for [requestedNodeId] must force a fresh reload instead of being
-     * treated as a no-op: the id was already requested, its payload never arrived, and no request is
-     * currently in flight.
-     */
-    fun shouldForceReload(
-        requestedNodeId: String?,
-        loadedNodeId: String?,
-        loading: Boolean,
-    ): Boolean {
-        if (requestedNodeId.isNullOrBlank()) return false
-        if (requestedNodeId == loadedNodeId) return false
-        return !loading
-    }
+internal data class ReaderChapterRequest(
+    val token: Long,
+    val nodeId: String,
+    val fromEnd: Boolean = false,
+    val restore: PendingChapterRestore? = null,
+    val jump: ReaderJumpAnchor? = null,
+    val forceRefresh: Boolean = false,
+)
 
-    /** True while the requested chapter differs from the content currently rendered. */
-    fun isTransitioning(
-        requestedNodeId: String?,
-        loadedNodeId: String?,
-    ): Boolean = !requestedNodeId.isNullOrBlank() &&
-        loadedNodeId != null &&
-        requestedNodeId != loadedNodeId
+internal sealed interface ReaderChapterTransition {
+    val request: ReaderChapterRequest
+
+    data class Loading(override val request: ReaderChapterRequest) : ReaderChapterTransition
+
+    data class Failed(
+        override val request: ReaderChapterRequest,
+        val message: String,
+    ) : ReaderChapterTransition
+
+    data class NeedsConfirmation(
+        override val request: ReaderChapterRequest,
+        val chapter: InkNodeDetailDto,
+    ) : ReaderChapterTransition
+}
+
+/** A retained session accepts results only for the current chapter request. */
+internal class ReaderChapterNavigation {
+    private var nextToken = 0L
+
+    fun start(
+        nodeId: String,
+        fromEnd: Boolean = false,
+        restore: PendingChapterRestore? = null,
+        jump: ReaderJumpAnchor? = null,
+        forceRefresh: Boolean = false,
+    ): ReaderChapterTransition.Loading = ReaderChapterTransition.Loading(
+        ReaderChapterRequest(++nextToken, nodeId, fromEnd, restore, jump, forceRefresh),
+    )
+
+    fun retry(transition: ReaderChapterTransition, forceRefresh: Boolean): ReaderChapterTransition.Loading =
+        ReaderChapterTransition.Loading(
+            transition.request.copy(token = ++nextToken, forceRefresh = forceRefresh),
+        )
+
+    fun canPublish(transition: ReaderChapterTransition?, request: ReaderChapterRequest): Boolean =
+        transition is ReaderChapterTransition.Loading && transition.request.token == request.token
 }

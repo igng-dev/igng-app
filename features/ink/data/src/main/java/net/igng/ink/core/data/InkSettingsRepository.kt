@@ -9,6 +9,8 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.SetSerializer
@@ -19,6 +21,7 @@ import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkLocalReadRecord
 import java.io.File
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicLong
 
 private val Context.inkPrefsDataStore: DataStore<Preferences> by preferencesDataStore(name = "igng_ink_preferences")
 
@@ -37,6 +40,12 @@ object InkLocalReadHistoryLogic {
         maxEntries: Int = 60,
     ): List<InkLocalReadRecord> {
         val prev = existing.find { it.workId == record.workId }
+        if (prev != null && nowMs <= prev.updatedAtMs) {
+            val seconds = secondsDelta.coerceAtLeast(0)
+            return if (seconds == 0) existing else existing.map {
+                if (it.workId == record.workId) it.copy(seconds = it.seconds + seconds) else it
+            }
+        }
         val nextNodeId = record.nodeId?.takeIf { it.isNotBlank() } ?: prev?.nodeId
         val sameNode = prev != null && !nextNodeId.isNullOrBlank() && prev.nodeId == nextNodeId
         val nextEpisodeNodeId = record.episodeNodeId?.takeIf { it.isNotBlank() }
@@ -87,6 +96,12 @@ class InkSettingsRepository(
     private val context: Context,
 ) {
     private val json = IgngJson.instance
+    private val progressWriteLock = Mutex()
+    private val lastProgressTimestamp = AtomicLong()
+
+    fun nextProgressTimestamp(): Long = lastProgressTimestamp.updateAndGet { previous ->
+        maxOf(previous + 1, System.currentTimeMillis())
+    }
 
     private val keyPrefs = stringPreferencesKey("app_preferences_v1")
     private val keySearchHistory = stringPreferencesKey("search_history_v1")
@@ -183,21 +198,28 @@ class InkSettingsRepository(
         record: InkLocalReadRecord,
         secondsDelta: Int = 0,
         userId: Long? = null,
-        nowMs: Long = System.currentTimeMillis(),
-    ) {
+        nowMs: Long = nextProgressTimestamp(),
+        onPositionSaved: () -> Unit = {},
+    ) = progressWriteLock.withLock {
         val key = historyKey(userId)
+        var acceptedPosition = false
         context.inkPrefsDataStore.edit { store ->
             val existing = store[key]?.let { raw ->
                 runCatching { json.decodeFromString(ListSerializer(InkLocalReadRecord.serializer()), raw) }.getOrNull()
             }.orEmpty()
+            acceptedPosition = existing.firstOrNull { it.workId == record.workId }
+                ?.let { it.updatedAtMs < nowMs } ?: true
             val next = InkLocalReadHistoryLogic.mergeRecord(
                 existing = existing,
                 record = record,
                 secondsDelta = secondsDelta,
                 nowMs = nowMs,
             )
-            store[key] = json.encodeToString(ListSerializer(InkLocalReadRecord.serializer()), next)
+            if (next != existing) {
+                store[key] = json.encodeToString(ListSerializer(InkLocalReadRecord.serializer()), next)
+            }
         }
+        if (acceptedPosition) onPositionSaved()
     }
 
     suspend fun markLocalReadRecordsSynced(
