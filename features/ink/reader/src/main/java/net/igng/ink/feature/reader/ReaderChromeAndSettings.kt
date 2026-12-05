@@ -36,6 +36,7 @@ import androidx.compose.material.icons.outlined.PeopleOutline
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.TextFields
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -160,6 +161,78 @@ internal fun ReaderTopBanner(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Persistent, non-blocking top pill for chapter transitions.
+ *
+ * Shows a lightweight progress label while the next chapter is loading and an inline retry action
+ * when it failed, so a slow/failed cross-chapter turn never looks like a frozen reader.
+ */
+@Composable
+internal fun ReaderChapterStatusPill(
+    loading: Boolean,
+    errorMessage: String?,
+    safeInsets: ReaderSafeInsets,
+    chromeVisible: Boolean,
+    isNight: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val hasError = !errorMessage.isNullOrBlank()
+    if (!loading && !hasError) return
+
+    val bgColor = if (isNight) Color(0xE6222730) else Color(0xF2FFFFFF)
+    val borderColor = if (isNight) Color(0x38FFFFFF) else Color(0x1F000000)
+    val textColor = if (isNight) Color(0xFFF4F6F9) else Color(0xFF1F2329)
+    val mutedColor = if (isNight) Color(0xFF9CA3AF) else Color(0xFF6B7280)
+    val errorColor = if (isNight) Color(0xFFFCA5A5) else Color(0xFFB91C1C)
+    val accent = IgngTheme.colors.accent
+    val topPadding = safeInsets.top + if (chromeVisible) 62.dp else 8.dp
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = topPadding, start = 20.dp, end = 20.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(bgColor)
+                .border(0.7.dp, borderColor, RoundedCornerShape(999.dp))
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 1.6.dp,
+                    color = mutedColor,
+                )
+                Text("正在加载下一章…", style = IgngTheme.type.meta, color = textColor)
+            } else {
+                Text(
+                    text = errorMessage ?: "章节加载失败",
+                    style = IgngTheme.type.meta,
+                    color = errorColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(accent.copy(alpha = 0.14f))
+                        .clickable(onClick = onRetry)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text("重试", style = IgngTheme.type.badge, color = accent)
                 }
             }
         }
@@ -760,6 +833,12 @@ fun ReaderSettingsSheet(
                 subtitle = "仅在已有评论的段落末尾显示轻量计数",
                 checked = prefs.showParagraphComments,
                 onCheckedChange = { v -> onUpdate { it.copy(showParagraphComments = v) } },
+            )
+            IgngSwitchRow(
+                title = "边缘滑动优先翻页",
+                subtitle = "左右边缘的下半区滑动交给翻页，不被系统返回手势抢走；关闭后该区域恢复侧滑返回",
+                checked = prefs.edgeSwipePaging,
+                onCheckedChange = { v -> onUpdate { it.copy(edgeSwipePaging = v) } },
             )
         }
 

@@ -362,7 +362,17 @@ internal fun resolvePageIndexForAnchor(
                 is NovelPageItem.TextChunk -> {
                     if (item.block.id == anchor.blockId) {
                         if (firstMatchingBlockPage < 0) firstMatchingBlockPage = pageIdx
-                        if (anchor.charOffset in item.blockPlainStart..item.blockPlainEnd) {
+                        // Half-open per-chunk ranges: a non-final chunk's blockPlainEnd is exactly
+                        // where the next page's chunk starts, so treating it as inclusive would
+                        // resolve boundary anchors to the earlier page and make repagination /
+                        // restore visibly jump back one page on long paragraphs. Only the block's
+                        // final slice owns its inclusive end offset.
+                        val endExclusive = if (item.isLastSliceOfBlock) {
+                            item.blockPlainEnd + 1
+                        } else {
+                            item.blockPlainEnd
+                        }
+                        if (anchor.charOffset >= item.blockPlainStart && anchor.charOffset < endExclusive) {
                             return pageIdx
                         }
                     }

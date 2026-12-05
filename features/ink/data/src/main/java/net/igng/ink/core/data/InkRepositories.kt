@@ -640,11 +640,14 @@ class InkWorkRepository(
     /**
      * Batch-prefetches adjacent chapters while skipping any chapter already fresh in memory or disk
      * cache, eliminating redundant network requests during continuous reading.
+     *
+     * @return true when every requested candidate is fresh/cached or the batch request succeeded;
+     * false when the batch request failed (callers may retry once).
      */
-    suspend fun prefetchNodes(workId: Int, nodeIds: List<String>) {
-        if (!swrCache.isPrefetchAllowed()) return
+    suspend fun prefetchNodes(workId: Int, nodeIds: List<String>): Boolean {
+        if (!swrCache.isPrefetchAllowed()) return false
         val candidates = nodeIds.filter { it.isNotBlank() }.distinct().take(12)
-        if (candidates.isEmpty()) return
+        if (candidates.isEmpty()) return true
         val tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId))
         val targets = candidates.filterNot { nid ->
             swrCache.isCachedAndFresh(
@@ -655,7 +658,7 @@ class InkWorkRepository(
                 diskCodec = InkDiskCodecs.chapterNode(workId, nid),
             )
         }
-        if (targets.isEmpty()) return
+        if (targets.isEmpty()) return true
         val res: ApiResult<InkNodesBatchDto> = http.get(
             path = "ink/works/$workId/nodes",
             query = mapOf("ids" to targets.joinToString(",")),
@@ -688,6 +691,7 @@ class InkWorkRepository(
                 )
             }
         }
+        return res is ApiResult.Success
     }
 
     suspend fun openReadingSession(workId: Int): ApiResult<InkReadingOpenDto> =

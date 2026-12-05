@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -54,11 +55,13 @@ import coil3.size.Dimension
 import coil3.size.Size as CoilSize
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import net.igng.core.data.IgngCacheScope
@@ -105,15 +108,17 @@ import net.igng.ink.core.model.InkReadingPositionDto
  * when `volumeKeyTurn` is enabled without leaking Activity references into feature modules.
  */
 class InkVolumeKeyBridge {
-    private val _events = MutableSharedFlow<Int>(extraBufferCapacity = 4)
-    val events: SharedFlow<Int> = _events
+    // Channel instead of MutableSharedFlow: SharedFlow.tryEmit silently drops events while the
+    // reader's collector is being re-created (chapter switches), which made volume-key turns flaky.
+    private val _events = Channel<Int>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val events: Flow<Int> = _events.receiveAsFlow()
 
     @Volatile
     var interceptActive: Boolean = false
 
     fun dispatch(direction: Int): Boolean {
         if (!interceptActive) return false
-        _events.tryEmit(direction)
+        _events.trySend(direction)
         return true
     }
 }
@@ -141,6 +146,9 @@ private data class LongPressedComicTarget(
     val url: String,
     val episode: InkNodeDetailDto,
 )
+
+/** Delay before retrying a failed seamless-scroll chapter append (avoids request storms at the bottom). */
+private const val SCROLL_APPEND_RETRY_COOLDOWN_MS = 5_000L
 
 /**
  * Unified Full-Screen Immersive Reader for both Novels (MANUSCRIPT) and Comics (GALLERY).
@@ -270,6 +278,9 @@ fun InkReaderScreen(
 
     var chromeVisible by remember { mutableStateOf(false) }
     var loadingNextScrollChapter by remember { mutableStateOf(false) }
+    // Cooldown for seamless-scroll auto-append retries. Without it every bottom-of-scroll snapshot
+    // re-fired the request and a failure was silently swallowed, leaving the stream looking stuck.
+    var scrollAppendRetryAtMs by remember(workId) { mutableStateOf(0L) }
     var bookmarkBusy by remember(workId) { mutableStateOf(false) }
     var currentBookmarkSnapshot by remember(workId) { mutableStateOf<CurrentBookmarkSnapshot?>(null) }
     var matchedBookmarksAtPos by remember(workId) { mutableStateOf<List<InkBookmarkDto>>(emptyList()) }
@@ -318,14 +329,22 @@ fun InkReaderScreen(
 
     val liveQualification by tracker.qualification.collectAsState()
     val remoteSyncEvent by tracker.remotePositionSync.collectAsState()
-    val pageTurnFlow = remember { MutableSharedFlow<Int>(extraBufferCapacity = 4) }
+    // Page-turn intents (hardware volume keys) travel through a small channel so presses landing
+    // while the reading stage is being re-created are not silently dropped.
+    val pageTurnChannel = remember { Channel<Int>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST) }
+    val pageTurnFlow = remember(pageTurnChannel) { pageTurnChannel.receiveAsFlow() }
 
     val readableNodes = remember(work?.nodes, work?.readingSequence, work?.type) {
         work?.readableDirectoryNodes().orEmpty()
     }
-    val currentIndex = remember(readableNodes, activeNodeId) {
-        readableNodes.indexOfFirst { it.id == activeNodeId }.coerceAtLeast(0)
+    // Use the *loaded* chapter for index/title/preview state: while a chapter transition is still
+    // loading (or failed), activeNodeId already points at the target and would otherwise desync the
+    // visible title, footer index and prev/next chapter labels from the content on screen.
+    val loadedNodeId = nodeDetail?.node?.id ?: activeNodeId
+    val currentIndex = remember(readableNodes, loadedNodeId) {
+        readableNodes.indexOfFirst { it.id == loadedNodeId }.coerceAtLeast(0)
     }
+    val chapterTransitioning = ReaderChapterNavigation.isTransitioning(activeNodeId, loadedNodeId)
     val isGallery = work?.isGallery == true
     val hasPrevChapter = remember(nodeDetail, readableNodes, currentIndex) {
         nodeDetail?.previous != null || (readableNodes.isNotEmpty() && currentIndex > 0)
@@ -446,7 +465,12 @@ fun InkReaderScreen(
         }.distinct().filterNot { it == payload.node.id }
         if (prefetchIds.isNotEmpty()) {
             scope.launch {
-                container.workRepository.prefetchNodes(workId, prefetchIds)
+                // A failed batch prefetch used to be silent, so a later cold chapter turn had to
+                // hit the network synchronously and could dead-end on failure. Retry once here.
+                if (!container.workRepository.prefetchNodes(workId, prefetchIds)) {
+                    delay(800L)
+                    container.workRepository.prefetchNodes(workId, prefetchIds)
+                }
                 if (holder.nodeDetail?.node?.id == payload.node.id) {
                     refreshAdjacentNodePreviews(payload)
                 }
@@ -470,9 +494,12 @@ fun InkReaderScreen(
     }
     LaunchedEffect(volumeBridge) {
         volumeBridge?.events?.collect { dir ->
-            pageTurnFlow.tryEmit(dir)
+            pageTurnChannel.trySend(dir)
         }
     }
+
+    // System back while the reader chrome is open should dismiss the chrome, not leave the reader.
+    BackHandler(enabled = chromeVisible) { chromeVisible = false }
 
     // System bars policy (Scheme 1A): layout-invariant safe area
     DisposableEffect(activity, chromeVisible, prefs.hideStatusBarInReader, readerTheme.isDark, isGallery) {
@@ -634,7 +661,10 @@ fun InkReaderScreen(
     // 2. Load active chapter (zero-flash cache hit + disk hydration + redirect page preservation + prefetch)
     LaunchedEffect(workId, activeNodeId, holder.forceReloadNonce) {
         val nid = activeNodeId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-        val isForced = holder.forceReloadNonce > 0
+        val isForced = holder.forceReloadNonce > holder.consumedForceReloadNonce
+        // Consume the nonce immediately: a forced reload should only bypass the cache once. Leaving
+        // it latched used to make every later chapter load force a network fetch forever.
+        holder.consumedForceReloadNonce = holder.forceReloadNonce
         val gallery = holder.work?.isGallery == true
 
         // Skip redundant re-fetch when scrolling seamlessly across already-appended chapters
@@ -720,6 +750,8 @@ fun InkReaderScreen(
                     frozenImageRegistry.freezeChapter(payload)
                 }
                 holder.nodeDetail = payload
+                holder.nodeError = null
+                holder.nodeLoading = false
                 savedNodeId = payload.node.id
                 if (payloadIsComic) {
                     val existingIdx = holder.scrollComicEpisodes.indexOfFirst { it.node.id == payload.node.id }
@@ -764,9 +796,10 @@ fun InkReaderScreen(
                 triggerPrefetchForNode(payload)
             }
             is ApiResult.Failure -> {
-                if (holder.nodeDetail == null || holder.nodeDetail?.node?.id != nid) {
-                    holder.nodeError = res.error.message
-                } else {
+                val loadedId = holder.nodeDetail?.node?.id
+                holder.nodeError = res.error.message
+                if (loadedId != null && loadedId == nid) {
+                    // A refresh of the chapter already on screen: keep the content and just toast.
                     showReaderBanner(res.error.message, ReaderBannerTone.ERROR)
                 }
             }
@@ -903,8 +936,16 @@ fun InkReaderScreen(
         targetAnchor: ReaderJumpAnchor? = null,
     ) {
         if (targetNodeId.isBlank()) return
-        val review = holder.work?.reviews?.get(targetNodeId)
-        if (review?.level == "BANNED") {
+        // Unify review gating with the peek/preview path: work.reviews can lag behind a freshly
+        // fetched adjacent preview, which previously let a BANNED target slip past this check (or
+        // blocked a target the preview already knew was readable).
+        val previewReview = when (targetNodeId) {
+            holder.prevNodeDetail?.node?.id -> holder.prevNodeDetail?.review?.level
+            holder.nextNodeDetail?.node?.id -> holder.nextNodeDetail?.review?.level
+            else -> null
+        }
+        val reviewLevel = holder.work?.reviews?.get(targetNodeId)?.level ?: previewReview
+        if (reviewLevel == "BANNED") {
             showReaderBanner("该章节当前禁止查看", ReaderBannerTone.ERROR)
             return
         }
@@ -917,7 +958,17 @@ fun InkReaderScreen(
         } else {
             holder.pendingJumpAnchor = null
         }
-        if (targetNodeId == holder.activeNodeId) return
+        if (targetNodeId == holder.activeNodeId) {
+            val loadedId = holder.nodeDetail?.node?.id
+            if (loadedId == targetNodeId) return
+            if (!ReaderChapterNavigation.shouldForceReload(targetNodeId, loadedId, holder.nodeLoading)) return
+            // activeNodeId already points at this target but its payload never arrived (a failed
+            // request leaves exactly this state). Returning silently here permanently bricked page
+            // turns at the chapter boundary, so force a reload instead.
+            holder.nodeError = null
+            holder.forceReloadNonce += 1
+            return
+        }
         // Synchronously snapshot & flush previous chapter BEFORE mutating activeNodeId
         tracker.flushAsync(
             authenticated = latestAuthed,
@@ -959,6 +1010,7 @@ fun InkReaderScreen(
 
     fun appendNextScrollNode() {
         if (loadingNextScrollChapter) return
+        if (scrollAppendRetryAtMs > System.currentTimeMillis()) return
         val gallery = holder.work?.isGallery == true
         val currentList = if (gallery) holder.scrollComicEpisodes else holder.scrollNovelChapters
         val tail = currentList.lastOrNull() ?: holder.nodeDetail ?: return
@@ -969,7 +1021,11 @@ fun InkReaderScreen(
 
         // Do not auto-append restricted chapters silently; let user confirm or navigate explicitly
         val nextReview = holder.work?.reviews?.get(nextId)?.level
-        if (nextReview == "BANNED" || nextReview == "LIMITED") return
+        if (nextReview == "BANNED" || nextReview == "LIMITED") {
+            scrollAppendRetryAtMs = System.currentTimeMillis() + SCROLL_APPEND_RETRY_COOLDOWN_MS
+            showReaderBanner("下一章当前受限，请从目录打开", ReaderBannerTone.BOUNDARY)
+            return
+        }
         val expectedTailId = tail.node.id
 
         loadingNextScrollChapter = true
@@ -978,8 +1034,16 @@ fun InkReaderScreen(
                 when (val res = container.workRepository.getNode(workId, nextId)) {
                     is ApiResult.Success -> {
                         val payload = res.data
-                        if (!payload.redirectNodeId.isNullOrBlank()) return@launch
-                        if (payload.review.level == "BANNED" || payload.review.level == "LIMITED") return@launch
+                        if (payload.review.level == "BANNED" || payload.review.level == "LIMITED") {
+                            scrollAppendRetryAtMs = System.currentTimeMillis() + SCROLL_APPEND_RETRY_COOLDOWN_MS
+                            showReaderBanner("下一章当前受限，请从目录打开", ReaderBannerTone.BOUNDARY)
+                            return@launch
+                        }
+                        if (!payload.redirectNodeId.isNullOrBlank()) {
+                            scrollAppendRetryAtMs = System.currentTimeMillis() + SCROLL_APPEND_RETRY_COOLDOWN_MS
+                            return@launch
+                        }
+                        scrollAppendRetryAtMs = 0L
                         if (!gallery) {
                             probeMissingChapterImageDimensions(
                                 context = context,
@@ -1007,7 +1071,10 @@ fun InkReaderScreen(
                         }
                         triggerPrefetchForNode(payload)
                     }
-                    is ApiResult.Failure -> Unit
+                    is ApiResult.Failure -> {
+                        scrollAppendRetryAtMs = System.currentTimeMillis() + SCROLL_APPEND_RETRY_COOLDOWN_MS
+                        showReaderBanner(res.error.message, ReaderBannerTone.ERROR)
+                    }
                 }
             } finally {
                 loadingNextScrollChapter = false
@@ -1534,6 +1601,20 @@ fun InkReaderScreen(
             safeInsets = safeInsets,
             chromeVisible = chromeVisible,
             isNight = readerTheme.isDark || isGallery,
+            modifier = Modifier.align(Alignment.TopCenter),
+        )
+
+        // Chapter transition feedback: a slow or failed cross-chapter turn must never look frozen.
+        ReaderChapterStatusPill(
+            loading = chapterTransitioning && nodeError == null,
+            errorMessage = nodeError.takeIf { chapterTransitioning },
+            safeInsets = safeInsets,
+            chromeVisible = chromeVisible,
+            isNight = readerTheme.isDark || isGallery,
+            onRetry = {
+                holder.nodeError = null
+                holder.forceReloadNonce += 1
+            },
             modifier = Modifier.align(Alignment.TopCenter),
         )
     }
