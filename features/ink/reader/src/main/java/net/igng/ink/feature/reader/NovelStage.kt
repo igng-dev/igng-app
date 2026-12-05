@@ -70,8 +70,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import coil3.ImageLoader
-import coil3.request.ImageRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -156,6 +154,10 @@ internal fun NovelStage(
     hasPrevChapter: Boolean,
     hasNextChapter: Boolean,
     preparedPages: PreparedNovelPages?,
+    pageLayouts: NovelPageLayouts,
+    mediaPrefetch: ReaderMediaPrefetch,
+    streamEpoch: Long,
+    scrollAnchor: ReaderScrollAnchor?,
     scrollChapters: List<InkNodeDetailDto>,
     loadingNextScrollChapter: Boolean,
     chapterIndex: Int,
@@ -171,7 +173,6 @@ internal fun NovelStage(
     prefs: InkAppPreferences,
     readerTheme: InkReaderThemeId,
     endpoints: InkSiteEndpoints,
-    imageLoader: ImageLoader,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
     onCloseChrome: () -> Unit,
@@ -181,6 +182,7 @@ internal fun NovelStage(
     onActiveScrollChapterChanged: (InkNodeDetailDto) -> Unit,
     onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
     onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
+    onSaveScrollAnchor: (rowKey: String, offset: Int) -> Unit,
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
     onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
@@ -210,6 +212,9 @@ internal fun NovelStage(
             work = work,
             nodeDetail = nodeDetail,
             scrollChapters = scrollChapters,
+            streamEpoch = streamEpoch,
+            scrollAnchor = scrollAnchor,
+            onSaveScrollAnchor = onSaveScrollAnchor,
             loadingNextScrollChapter = loadingNextScrollChapter,
             chapterIndex = chapterIndex,
             totalChapters = totalChapters,
@@ -248,53 +253,57 @@ internal fun NovelStage(
             modifier = modifier,
         )
     } else {
-        NovelPagedStage(
-            workId = workId,
-            work = work,
-            nodeDetail = nodeDetail,
-            hasPrevChapter = hasPrevChapter,
-            hasNextChapter = hasNextChapter,
-            committedPages = preparedPages,
-            chapterTitle = chapterTitle,
-            chapterIndex = chapterIndex,
-            totalChapters = totalChapters,
-            initialStartFromEnd = initialStartFromEnd,
-            pendingRestore = pendingRestore,
-            savedAnchor = savedAnchor,
-            jumpAnchor = jumpAnchor,
-            chapterBookmarks = chapterBookmarks,
-            chromeVisible = chromeVisible,
-            safeInsets = safeInsets,
-            frozenImageRegistry = frozenImageRegistry,
-            prefs = prefs,
-            readerTheme = readerTheme,
-            bgColor = bgColor,
-            surfaceColor = surfaceColor,
-            inkColor = inkColor,
-            mutedColor = mutedColor,
-            accentColor = accentColor,
-            endpoints = endpoints,
-            imageLoader = imageLoader,
-            unitByBlockId = unitByBlockId,
-            pageTurnEvents = pageTurnEvents,
-            onToggleChrome = onToggleChrome,
-            onCloseChrome = onCloseChrome,
-            onPrevChapter = onPrevChapter,
-            onNextChapter = onNextChapter,
-            onConsumeRestore = onConsumeRestore,
-            onConsumeJumpAnchor = onConsumeJumpAnchor,
-            onSaveMemoryAnchor = onSaveMemoryAnchor,
-            onOpenWorkDetail = onOpenWorkDetail,
-            onOpenChapterComments = onOpenChapterComments,
-            onOpenBlockComments = onOpenBlockComments,
-            onOpenSupplementalMatch = onOpenSupplementalMatch,
-            onReportBlock = onReportBlock,
-            onOpenImageLightbox = onOpenImageLightbox,
-            onVisibleProgress = onVisibleProgress,
-            onCurrentBookmarkState = onCurrentBookmarkState,
-            onShowMessage = onShowMessage,
-            modifier = modifier,
-        )
+        // A chapter commit replaces the pointer handlers and animation state as one unit.
+        key(nodeDetail.node.id) {
+            NovelPagedStage(
+                workId = workId,
+                work = work,
+                nodeDetail = nodeDetail,
+                hasPrevChapter = hasPrevChapter,
+                hasNextChapter = hasNextChapter,
+                committedPages = preparedPages,
+                pageLayouts = pageLayouts,
+                mediaPrefetch = mediaPrefetch,
+                chapterTitle = chapterTitle,
+                chapterIndex = chapterIndex,
+                totalChapters = totalChapters,
+                initialStartFromEnd = initialStartFromEnd,
+                pendingRestore = pendingRestore,
+                savedAnchor = savedAnchor,
+                jumpAnchor = jumpAnchor,
+                chapterBookmarks = chapterBookmarks,
+                chromeVisible = chromeVisible,
+                safeInsets = safeInsets,
+                frozenImageRegistry = frozenImageRegistry,
+                prefs = prefs,
+                readerTheme = readerTheme,
+                bgColor = bgColor,
+                surfaceColor = surfaceColor,
+                inkColor = inkColor,
+                mutedColor = mutedColor,
+                accentColor = accentColor,
+                endpoints = endpoints,
+                unitByBlockId = unitByBlockId,
+                pageTurnEvents = pageTurnEvents,
+                onToggleChrome = onToggleChrome,
+                onCloseChrome = onCloseChrome,
+                onPrevChapter = onPrevChapter,
+                onNextChapter = onNextChapter,
+                onConsumeRestore = onConsumeRestore,
+                onConsumeJumpAnchor = onConsumeJumpAnchor,
+                onSaveMemoryAnchor = onSaveMemoryAnchor,
+                onOpenWorkDetail = onOpenWorkDetail,
+                onOpenChapterComments = onOpenChapterComments,
+                onOpenBlockComments = onOpenBlockComments,
+                onOpenSupplementalMatch = onOpenSupplementalMatch,
+                onReportBlock = onReportBlock,
+                onOpenImageLightbox = onOpenImageLightbox,
+                onVisibleProgress = onVisibleProgress,
+                onCurrentBookmarkState = onCurrentBookmarkState,
+                onShowMessage = onShowMessage,
+                modifier = modifier,
+            )
+        }
     }
 }
 
@@ -304,6 +313,9 @@ private fun NovelScrollStage(
     work: InkWorkDetailDto?,
     nodeDetail: InkNodeDetailDto,
     scrollChapters: List<InkNodeDetailDto>,
+    streamEpoch: Long,
+    scrollAnchor: ReaderScrollAnchor?,
+    onSaveScrollAnchor: (String, Int) -> Unit,
     loadingNextScrollChapter: Boolean,
     chapterIndex: Int,
     totalChapters: Int,
@@ -407,24 +419,31 @@ private fun NovelScrollStage(
     val latestAppendNext by rememberUpdatedState(onAppendNextScrollChapter)
     val latestActiveChapterChanged by rememberUpdatedState(onActiveScrollChapterChanged)
     val latestOnVisibleProgress by rememberUpdatedState(onVisibleProgress)
+    val latestOnSaveScrollAnchor by rememberUpdatedState(onSaveScrollAnchor)
+    val rowsByKey = remember(rows) { rows.withIndex().associateBy { it.value.key } }
     val latestOnSaveAnchor by rememberUpdatedState(onSaveMemoryAnchor)
     val latestOnCurrentBookmarkState by rememberUpdatedState(onCurrentBookmarkState)
 
-    key(streamRootId) {
+    key(streamEpoch) {
+        val rowIndex = scrollAnchor?.let { rowsByKey[it.rowKey]?.index }
+        val semanticIndex = savedAnchor?.blockId?.let { anchorId ->
+            rows.indexOfFirst { it is NovelScrollRow.BlockRow && it.chapter.node.id == nodeDetail.node.id && it.block.id == anchorId }
+                .takeIf { it >= 0 }
+        }
         val listState = rememberLazyListState(
-            initialFirstVisibleItemIndex = savedAnchor?.scrollItemIndex?.coerceAtLeast(0) ?: 0,
-            initialFirstVisibleItemScrollOffset = savedAnchor?.scrollItemOffsetPx?.coerceAtLeast(0) ?: 0,
+            initialFirstVisibleItemIndex = rowIndex ?: semanticIndex ?: 0,
+            initialFirstVisibleItemScrollOffset = if (rowIndex != null) scrollAnchor?.offsetPx ?: 0 else 0,
         )
-        val registry = remember(streamRootId) { NovelSelectableRegistry() }
+        val registry = remember { NovelSelectableRegistry() }
 
-        var selectionRange by remember(streamRootId) { mutableStateOf<TextSelectionRange?>(null) }
+        var selectionRange by remember { mutableStateOf<TextSelectionRange?>(null) }
         BackHandler(enabled = selectionRange != null) { selectionRange = null }
         var stageSize by remember { mutableStateOf(IntSize.Zero) }
-        var lastReportedChapterId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
+        var lastReportedChapterId by remember { mutableStateOf(nodeDetail.node.id) }
         var appliedJumpNonce by remember { mutableIntStateOf(0) }
-        var activeBookmarkChapterId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
-        var activeBookmarkBlock by remember(streamRootId) { mutableStateOf<InkBodyBlockDto?>(nodeDetail.node.blocks.firstOrNull()) }
-        var activeBookmarkProgress by remember(streamRootId) { mutableStateOf(0.0) }
+        var activeBookmarkChapterId by remember { mutableStateOf(nodeDetail.node.id) }
+        var activeBookmarkBlock by remember { mutableStateOf<InkBodyBlockDto?>(nodeDetail.node.blocks.firstOrNull()) }
+        var activeBookmarkProgress by remember { mutableStateOf(0.0) }
 
         val latestSelection by rememberUpdatedState(selectionRange)
         val latestChromeVisible by rememberUpdatedState(chromeVisible)
@@ -517,13 +536,12 @@ private fun NovelScrollStage(
         LaunchedEffect(listState, rows, effectiveChapters) {
             snapshotFlow {
                 Triple(
-                    listState.layoutInfo.visibleItemsInfo.map { it.index },
+                    listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String },
                     listState.firstVisibleItemIndex,
                     listState.firstVisibleItemScrollOffset,
                 )
-            }.collect { (indices, firstIdx, firstOffsetPx) ->
-                if (indices.isEmpty()) return@collect
-                val visibleRows = indices.mapNotNull { rows.getOrNull(it) }
+            }.collect { (keys, firstIdx, firstOffsetPx) ->
+                val visibleRows = keys.mapNotNull { rowsByKey[it]?.value }
                 if (visibleRows.isEmpty()) return@collect
 
                 val topChapter = visibleRows.first().chapter
@@ -554,6 +572,7 @@ private fun NovelScrollStage(
                 val firstValidBlock = visibleBlocksInChapter.firstOrNull { it.id in validMap }
                 val unitIds = visibleBlocksInChapter.mapNotNull { validMap[it.id] }.distinct()
                 latestOnVisibleProgress(topChapterId, firstValidBlock?.id, 0.0, unitIds)
+                latestOnSaveScrollAnchor(visibleRows.first().key, firstOffsetPx)
                 latestOnSaveAnchor(
                     streamRootId,
                     InChapterMemoryAnchor(
@@ -569,7 +588,7 @@ private fun NovelScrollStage(
                     )
                 }
 
-                val lastVisibleIdx = indices.lastOrNull() ?: -1
+                val lastVisibleIdx = rowsByKey[visibleRows.last().key]?.index ?: -1
                 val lastChapter = effectiveChapters.lastOrNull()
                 val lastIdxInWork = lastChapter?.let { readableIds.indexOf(it.node.id) } ?: -1
                 val hasMoreAfterLast = lastChapter != null && (
@@ -844,6 +863,8 @@ private fun NovelPagedStage(
     hasPrevChapter: Boolean,
     hasNextChapter: Boolean,
     committedPages: PreparedNovelPages?,
+    pageLayouts: NovelPageLayouts,
+    mediaPrefetch: ReaderMediaPrefetch,
     chapterTitle: String,
     chapterIndex: Int,
     totalChapters: Int,
@@ -863,7 +884,6 @@ private fun NovelPagedStage(
     mutedColor: Color,
     accentColor: Color,
     endpoints: InkSiteEndpoints,
-    imageLoader: ImageLoader,
     unitByBlockId: Map<String, String>,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
@@ -914,19 +934,19 @@ private fun NovelPagedStage(
             )
         }
 
-        val frozenDims = remember(nodeDetail.node.id, frozenImageRegistry.isChapterFrozen(nodeDetail.node.id)) {
+        val frozenDims = remember(nodeDetail.node.id, nodeDetail.editionVersion, nodeDetail.revisionId) {
             frozenImageRegistry.freezeChapter(nodeDetail)
         }
 
-        val layout = NovelLayoutSpec(metrics, density, layoutDirection, fontResolver, prefs, readerTheme, captionTextStyle)
-        val readySlices = committedPages?.takeIf { it.layout == layout }?.slices
+        val layout = NovelLayoutSpec(metrics, density, layoutDirection, fontResolver, prefs.novelLayoutPreferences(), readerTheme, captionTextStyle)
+        val readySlices = committedPages?.takeIf { it.layout == layout && it.hasNext == hasNextChapter }?.slices
         var paginationAttempt by remember(nodeDetail.node.id) { mutableIntStateOf(0) }
         var preparedPages by remember(nodeDetail.node.id) {
             mutableStateOf<Result<List<NovelPageSlice>>?>(readySlices?.let { Result.success(it) })
         }
         LaunchedEffect(nodeDetail, chapterTitle, layout, frozenDims, hasNextChapter, readySlices, paginationAttempt) {
             preparedPages = try {
-                Result.success(readySlices ?: layout.paginate(nodeDetail, chapterTitle, frozenDims, hasNextChapter))
+                Result.success(readySlices ?: pageLayouts.get(nodeDetail, chapterTitle, layout, frozenDims, hasNextChapter).slices)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -1061,13 +1081,7 @@ private fun NovelPagedStage(
                     }
                 }
             }.distinct()
-            urlsToWarm.forEach { url ->
-                imageLoader.enqueue(
-                    ImageRequest.Builder(context)
-                        .data(url)
-                        .build(),
-                )
-            }
+            mediaPrefetch.warm(urlsToWarm, metrics.contentWidthPx)
         }
 
         // Selection state for the current active chapter/page (keyed on chapter id so pointerInput never mutates stale state)

@@ -9,6 +9,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkNodeDetailDto
@@ -17,6 +19,7 @@ import net.igng.ink.core.model.InkReaderThemeId
 internal data class PreparedNovelPages(
     val layout: NovelLayoutSpec,
     val slices: List<NovelPageSlice>,
+    val hasNext: Boolean,
 )
 
 internal data class NovelLayoutSpec(
@@ -57,3 +60,67 @@ internal data class NovelLayoutSpec(
         }
     }
 }
+
+/** A small session cache of immutable layouts. Only the active viewport pins its model. */
+internal class NovelPageLayouts {
+    private data class Key(
+        val nodeId: String,
+        val editionVersion: Int,
+        val revisionId: Int,
+        val presentation: NovelLayoutSpec,
+        val hasNext: Boolean,
+        val stamp: NovelLayoutStamp,
+    )
+
+    private data class NovelLayoutStamp(
+        val title: String,
+        val commentCounts: Map<String, Int>,
+        val dimensions: Map<String, Pair<Int, Int>?>,
+    )
+
+    private val gate = Mutex()
+    private val pages = LinkedHashMap<Key, PreparedNovelPages>(4, 0.75f, true)
+
+    suspend fun get(
+        payload: InkNodeDetailDto,
+        title: String,
+        layout: NovelLayoutSpec,
+        dimensions: Map<String, Pair<Int, Int>?>,
+        hasNext: Boolean,
+    ): PreparedNovelPages {
+        val key = Key(
+            nodeId = payload.node.id,
+            editionVersion = payload.editionVersion,
+            revisionId = payload.revisionId,
+            presentation = layout,
+            hasNext = hasNext,
+            stamp = NovelLayoutStamp(
+                title,
+                if (layout.preferences.showParagraphComments) payload.commentCounts.blocks else emptyMap(),
+                dimensions,
+            ),
+        )
+        return gate.withLock {
+            pages[key]?.let { return@withLock it }
+            val slices = layout.paginate(payload, title, dimensions, hasNext)
+            PreparedNovelPages(layout, slices, hasNext).also { prepared ->
+                // Very large chapters need only their active viewport's copy.
+                if (slices.size <= 240) {
+                    pages[key] = prepared
+                    if (pages.size > 3) pages.remove(pages.entries.first().key)
+                }
+            }
+        }
+    }
+}
+
+internal fun InkAppPreferences.novelLayoutPreferences(): InkAppPreferences = InkAppPreferences(
+    fontSizeSp = fontSizeSp,
+    fontId = fontId,
+    lineHeightMultiplier = lineHeightMultiplier,
+    paragraphGapDp = paragraphGapDp,
+    horizontalMarginDp = horizontalMarginDp,
+    firstLineIndent = firstLineIndent,
+    uniformTextColor = uniformTextColor,
+    showParagraphComments = showParagraphComments,
+)

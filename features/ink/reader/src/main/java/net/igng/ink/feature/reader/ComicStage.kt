@@ -59,15 +59,14 @@ import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
-import coil3.request.ImageRequest
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
@@ -138,6 +137,10 @@ internal fun ComicStage(
     work: InkWorkDetailDto?,
     nodeDetail: InkNodeDetailDto,
     scrollEpisodes: List<InkNodeDetailDto>,
+    streamEpoch: Long,
+    scrollAnchor: ReaderScrollAnchor?,
+    mediaPrefetch: ReaderMediaPrefetch,
+    onSaveScrollAnchor: (rowKey: String, offset: Int) -> Unit,
     loadingNextEpisode: Boolean,
     episodeIndex: Int,
     totalEpisodes: Int,
@@ -174,6 +177,10 @@ internal fun ComicStage(
             work = work,
             nodeDetail = nodeDetail,
             scrollEpisodes = scrollEpisodes,
+            streamEpoch = streamEpoch,
+            scrollAnchor = scrollAnchor,
+            mediaPrefetch = mediaPrefetch,
+            onSaveScrollAnchor = onSaveScrollAnchor,
             loadingNextEpisode = loadingNextEpisode,
             episodeIndex = episodeIndex,
             totalEpisodes = totalEpisodes,
@@ -202,6 +209,7 @@ internal fun ComicStage(
     } else {
         ComicSinglePageStage(
             container = container,
+            mediaPrefetch = mediaPrefetch,
             workId = workId,
             nodeDetail = nodeDetail,
             initialStartFromEnd = initialStartFromEnd,
@@ -237,6 +245,10 @@ private fun ComicStripScrollStage(
     work: InkWorkDetailDto?,
     nodeDetail: InkNodeDetailDto,
     scrollEpisodes: List<InkNodeDetailDto>,
+    streamEpoch: Long,
+    scrollAnchor: ReaderScrollAnchor?,
+    mediaPrefetch: ReaderMediaPrefetch,
+    onSaveScrollAnchor: (rowKey: String, offset: Int) -> Unit,
     loadingNextEpisode: Boolean,
     episodeIndex: Int,
     totalEpisodes: Int,
@@ -262,7 +274,6 @@ private fun ComicStripScrollStage(
     onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     val navBottom = safeInsets.bottom
     val bgColor = Color(0xFF0E1013)
     val accent = IgngTheme.colors.accent
@@ -317,18 +328,25 @@ private fun ComicStripScrollStage(
     val latestAppendNext by rememberUpdatedState(onAppendNextScrollEpisode)
     val latestActiveEpChanged by rememberUpdatedState(onActiveScrollEpisodeChanged)
     val latestOnVisibleProgress by rememberUpdatedState(onVisibleProgress)
+    val latestOnSaveScrollAnchor by rememberUpdatedState(onSaveScrollAnchor)
+    val rowsByKey = remember(rows) { rows.withIndex().associateBy { it.value.key } }
     val latestOnSaveAnchor by rememberUpdatedState(onSaveMemoryAnchor)
     val latestOnCurrentBookmarkState by rememberUpdatedState(onCurrentBookmarkState)
 
-    key(streamRootId) {
+    key(streamEpoch) {
+        val rowIndex = scrollAnchor?.let { rowsByKey[it.rowKey]?.index }
+        val semanticIndex = savedAnchor?.comicPageId?.let { anchorId ->
+            rows.indexOfFirst { it is ComicStripRow.PageRow && it.episode.node.id == nodeDetail.node.id && it.page.id == anchorId }
+                .takeIf { it >= 0 }
+        }
         val listState = rememberLazyListState(
-            initialFirstVisibleItemIndex = savedAnchor?.scrollItemIndex?.coerceAtLeast(0) ?: 0,
-            initialFirstVisibleItemScrollOffset = savedAnchor?.scrollItemOffsetPx?.coerceAtLeast(0) ?: 0,
+            initialFirstVisibleItemIndex = rowIndex ?: semanticIndex ?: 0,
+            initialFirstVisibleItemScrollOffset = if (rowIndex != null) scrollAnchor?.offsetPx ?: 0 else 0,
         )
-        var lastReportedEpisodeId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
+        var lastReportedEpisodeId by remember { mutableStateOf(nodeDetail.node.id) }
         var appliedJumpNonce by remember { mutableIntStateOf(0) }
-        var activeBookmarkEpId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
-        var activeBookmarkPageIndex by remember(streamRootId) { mutableIntStateOf(0) }
+        var activeBookmarkEpId by remember { mutableStateOf(nodeDetail.node.id) }
+        var activeBookmarkPageIndex by remember { mutableIntStateOf(0) }
 
         // Restore specific comic page from cloud/local position
         LaunchedEffect(pendingRestore?.token, rows) {
@@ -386,7 +404,7 @@ private fun ComicStripScrollStage(
         }
 
         LaunchedEffect(pageTurnEvents, rows.size) {
-            pageTurnEvents.collect { dir ->
+            pageTurnEvents.collectLatest { dir ->
                 val next = (listState.firstVisibleItemIndex + if (dir > 0) 1 else -1)
                     .coerceIn(0, (rows.size - 1).coerceAtLeast(0))
                 listState.animateScrollToItem(next)
@@ -421,13 +439,12 @@ private fun ComicStripScrollStage(
         LaunchedEffect(listState, rows, effectiveEpisodes) {
             snapshotFlow {
                 Triple(
-                    listState.layoutInfo.visibleItemsInfo.map { it.index },
+                    listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String },
                     listState.firstVisibleItemIndex,
                     listState.firstVisibleItemScrollOffset,
                 )
-            }.collect { (indices, firstIdx, firstOffsetPx) ->
-                if (indices.isEmpty()) return@collect
-                val visibleRows = indices.mapNotNull { rows.getOrNull(it) }
+            }.collect { (keys, firstIdx, firstOffsetPx) ->
+                val visibleRows = keys.mapNotNull { rowsByKey[it]?.value }
                 if (visibleRows.isEmpty()) return@collect
 
                 val topEpisode = visibleRows.first().episode
@@ -454,6 +471,7 @@ private fun ComicStripScrollStage(
                     0.0,
                     unitIds,
                 )
+                latestOnSaveScrollAnchor(visibleRows.first().key, firstOffsetPx)
                 latestOnSaveAnchor(
                     streamRootId,
                     InChapterMemoryAnchor(
@@ -469,28 +487,26 @@ private fun ComicStripScrollStage(
                     )
                 }
 
-                // Prefetch next 4 visible panels across the stream
-                val lastVisibleIdx = indices.last()
-                for (ahead in (lastVisibleIdx + 1)..(lastVisibleIdx + 4).coerceAtMost(rows.lastIndex)) {
-                    val pageRow = rows[ahead] as? ComicStripRow.PageRow ?: continue
-                    if (pageRow.pageUrl.isNotBlank()) {
-                        container.imageLoader.enqueue(
-                            ImageRequest.Builder(context)
-                                .data(pageRow.pageUrl)
-                                .build(),
-                        )
-                    }
-                }
-
-                // Warm up & seamlessly append next episode when nearing end of stream
+                val lastVisibleIdx = rowsByKey[visibleRows.last().key]?.index ?: -1
                 val lastEp = effectiveEpisodes.lastOrNull()
                 val lastEpIdx = lastEp?.let { readableIds.indexOf(it.node.id) } ?: -1
                 val nextEpId = lastEp?.next ?: readableIds.getOrNull(lastEpIdx + 1)
                 if (!nextEpId.isNullOrBlank() && lastVisibleIdx >= (rows.lastIndex - 3).coerceAtLeast(0)) {
-                    container.prefetchComicEpisodeImages(workId, nextEpId)
                     latestAppendNext()
                 }
             }
+        }
+
+        LaunchedEffect(listState, rows) {
+            snapshotFlow {
+                val info = listState.layoutInfo
+                val lastKey = info.visibleItemsInfo.lastOrNull()?.key as? String
+                val firstAhead = lastKey?.let { rowsByKey[it]?.index?.plus(1) }
+                val nextRows = if (firstAhead != null) {
+                    rows.subList(firstAhead, (firstAhead + 4).coerceAtMost(rows.size))
+                } else emptyList()
+                info.viewportSize.width to nextRows.filterIsInstance<ComicStripRow.PageRow>().map { it.pageUrl }
+            }.collectLatest { (width, urls) -> mediaPrefetch.warm(urls, width) }
         }
 
         Box(
@@ -623,6 +639,7 @@ private fun ComicStripScrollStage(
 @Composable
 private fun ComicSinglePageStage(
     container: InkAppContainer,
+    mediaPrefetch: ReaderMediaPrefetch,
     workId: Int,
     nodeDetail: InkNodeDetailDto,
     initialStartFromEnd: Boolean,
@@ -647,7 +664,6 @@ private fun ComicSinglePageStage(
     onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val pages = nodeDetail.pages
@@ -730,19 +746,21 @@ private fun ComicSinglePageStage(
         }
 
         LaunchedEffect(pageTurnEvents, nodeDetail.node.id, totalSlides) {
-            pageTurnEvents.collect { dir ->
-                val target = pagerState.currentPage + if (dir >= 0) 1 else -1
+            pageTurnEvents.collectLatest { dir ->
+                val target = pagerState.settledPage + if (dir >= 0) 1 else -1
                 when {
                     target < 0 -> latestOnPrevEpisode(true)
                     target >= totalSlides -> latestOnNextEpisode()
-                    // Isolate the pager animation: a user drag cancels it with CancellationException,
-                    // which used to escape collect() and permanently kill this LaunchedEffect (volume
-                    // key paging silently stopped working for the rest of the chapter).
-                    else -> scope.launch {
-                        runCatching { pagerState.animateScrollToPage(target) }
-                    }
+                    else -> pagerState.animateScrollToPage(target)
                 }
             }
+        }
+
+        LaunchedEffect(pagerState, pageUrls) {
+            snapshotFlow {
+                val from = (pagerState.settledPage + 1).coerceAtMost(pageUrls.size)
+                pagerState.layoutInfo.pageSize to pageUrls.subList(from, (from + 3).coerceAtMost(pageUrls.size))
+            }.collectLatest { (width, urls) -> mediaPrefetch.warm(urls, width) }
         }
 
         LaunchedEffect(pagerState.currentPage, nodeDetail.node.id, pages) {
@@ -758,13 +776,6 @@ private fun ComicSinglePageStage(
                     nodeDetail.node.id,
                     InChapterMemoryAnchor(pageIndex = idx, comicPageId = page.id),
                 )
-                for (ahead in (idx + 1)..(idx + 3).coerceAtMost(pageUrls.lastIndex)) {
-                    container.imageLoader.enqueue(ImageRequest.Builder(context).data(pageUrls[ahead]).build())
-                }
-                val nextNodeId = nodeDetail.next
-                if (!nextNodeId.isNullOrBlank() && idx >= (pages.lastIndex - 2).coerceAtLeast(0)) {
-                    container.prefetchComicEpisodeImages(workId, nextNodeId)
-                }
             }
         }
 

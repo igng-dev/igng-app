@@ -2,6 +2,7 @@ package net.igng.ink.core.data
 
 import java.time.Instant
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.IgngSwrCache
@@ -556,6 +557,8 @@ class InkWorkRepository(
             requireAuth = false,
         )
 
+    private val speculativeNodeFetch = Semaphore(1)
+
     fun peekNode(workId: Int, nodeId: String): InkNodeDetailDto? {
         if (nodeId.isBlank()) return null
         return swrCache.peek<InkNodeDetailDto>(
@@ -620,7 +623,12 @@ class InkWorkRepository(
         return fetched.toApiResult("作品加载失败")
     }
 
-    suspend fun getNode(workId: Int, nodeId: String, forceRefresh: Boolean = false): ApiResult<InkNodeDetailDto> = withContext(Dispatchers.Default) {
+    suspend fun getNode(
+        workId: Int,
+        nodeId: String,
+        forceRefresh: Boolean = false,
+        speculative: Boolean = false,
+    ): ApiResult<InkNodeDetailDto> = withContext(Dispatchers.Default) {
         val key = InkCacheKeys.nodeDetail(workId, nodeId)
         val fetched = swrCache.fetchConditional(
             key = key,
@@ -629,12 +637,20 @@ class InkWorkRepository(
             tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
             force = forceRefresh,
             diskCodec = InkDiskCodecs.chapterNode(workId, nodeId),
+            awaitDiskWrite = false,
         ) { etag ->
-            http.getConditional<InkNodeDetailDto>(
-                path = "ink/works/$workId/nodes/$nodeId",
-                ifNoneMatch = etag,
-                requireAuth = false,
-            ).toConditionalFetchResult()
+            if (speculative && !speculativeNodeFetch.tryAcquire()) {
+                return@fetchConditional Result.failure(ApiException(-1, "reader.prefetch_busy", "正在准备相邻章节"))
+            }
+            try {
+                http.getConditional<InkNodeDetailDto>(
+                    path = "ink/works/$workId/nodes/$nodeId",
+                    ifNoneMatch = etag,
+                    requireAuth = false,
+                ).toConditionalFetchResult()
+            } finally {
+                if (speculative) speculativeNodeFetch.release()
+            }
         }
         fetched.toApiResult("章节加载失败")
     }

@@ -2,8 +2,11 @@ package net.igng.ink.feature.reader
 
 import androidx.compose.ui.text.AnnotatedString
 import net.igng.ink.core.model.InkBodyBlockDto
+import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkNodePayloadDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -33,6 +36,18 @@ class ReaderNavigationAndPaginationTest {
         assertTrue(retry.request.forceRefresh)
         assertFalse(navigation.canPublish(retry, first.request))
         assertTrue(navigation.canPublish(retry, retry.request))
+    }
+
+    @Test
+    fun scrollWindowDoesNotEvictAChapterTheReaderReturnedToWhileLoading() {
+        fun chapter(id: String) = InkNodeDetailDto(node = InkNodePayloadDto(id = id))
+        val first = chapter("first")
+        val second = chapter("second")
+        val incoming = chapter("third")
+        val window = listOf(first, second)
+        assertNull(appendReaderChapter(window, first.node.id, incoming, capacity = 2))
+        assertEquals(listOf(second, incoming), appendReaderChapter(window, second.node.id, incoming, capacity = 2))
+        assertNull(appendReaderChapter(window, second.node.id, second, capacity = 2))
     }
 
     // ---------------------------------------------------------------------

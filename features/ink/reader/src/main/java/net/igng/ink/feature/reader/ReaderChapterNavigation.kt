@@ -49,3 +49,15 @@ internal class ReaderChapterNavigation {
     fun canPublish(transition: ReaderChapterTransition?, request: ReaderChapterRequest): Boolean =
         transition is ReaderChapterTransition.Loading && transition.request.token == request.token
 }
+
+internal fun appendReaderChapter(
+    current: List<InkNodeDetailDto>,
+    visibleId: String?,
+    incoming: InkNodeDetailDto,
+    capacity: Int,
+): List<InkNodeDetailDto>? {
+    if (current.any { it.node.id == incoming.node.id }) return null
+    val trimCount = (current.size + 1 - capacity).coerceAtLeast(0)
+    if (trimCount > current.indexOfFirst { it.node.id == visibleId }) return null
+    return current.drop(trimCount) + incoming
+}
