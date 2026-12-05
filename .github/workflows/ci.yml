@@ -359,7 +359,9 @@ jobs:
           set -euo pipefail
           sdk_bin="$ANDROID_HOME/cmdline-tools/latest/bin"
           image="system-images;android-35;google_apis;x86_64"
-          "$sdk_bin/sdkmanager" --install emulator "$image"
+          "$sdk_bin/sdkmanager" --install emulator platform-tools "$image"
+          adb_bin="$ANDROID_HOME/platform-tools/adb"
+          test -x "$adb_bin"
           sudo chown "$UID" /dev/kvm
           "$ANDROID_HOME/emulator/emulator" -accel-check
           echo no | "$sdk_bin/avdmanager" create avd --name ink-reader-ci --package "$image" --device pixel_6
@@ -370,28 +372,28 @@ jobs:
             > "$test_output/emulator.log" 2>&1 &
           emulator_pid=$!
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
-          timeout 150 adb wait-for-device
-          timeout 150 bash -c 'until adb shell getprop sys.boot_completed | tr -d "\r" | grep -qx 1; do sleep 2; done'
-          adb shell settings put global device_provisioned 1
-          adb shell settings put secure user_setup_complete 1
-          adb shell cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural
-          adb shell settings put secure navigation_mode 2
-          adb shell svc power stayon true
-          adb shell input keyevent KEYCODE_WAKEUP
-          adb shell wm dismiss-keyguard
-          adb shell wm size 720x1600
-          adb shell wm density 280
-          adb install -t features/ink/reader/build/outputs/apk/androidTest/debug/reader-debug-androidTest.apk
-          adb shell atrace --async_start -b 16384 -a net.igng.ink.feature.reader.test view input \
+          timeout 150 "$adb_bin" wait-for-device
+          timeout 150 bash -c 'until "$1" shell getprop sys.boot_completed | tr -d "\r" | grep -qx 1; do sleep 2; done' _ "$adb_bin"
+          "$adb_bin" shell settings put global device_provisioned 1
+          "$adb_bin" shell settings put secure user_setup_complete 1
+          "$adb_bin" shell cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural
+          "$adb_bin" shell settings put secure navigation_mode 2
+          "$adb_bin" shell svc power stayon true
+          "$adb_bin" shell input keyevent KEYCODE_WAKEUP
+          "$adb_bin" shell wm dismiss-keyguard
+          "$adb_bin" shell wm size 720x1600
+          "$adb_bin" shell wm density 280
+          "$adb_bin" install -t features/ink/reader/build/outputs/apk/androidTest/debug/reader-debug-androidTest.apk
+          "$adb_bin" shell atrace --async_start -b 16384 -a net.igng.ink.feature.reader.test view input \
             > "$test_output/trace-start.log" 2>&1 || true
           set +e
-          timeout 300 adb shell am instrument -w -r \
+          timeout 300 "$adb_bin" shell am instrument -w -r \
             -e class net.igng.ink.feature.reader.ReaderChapterDeviceTest \
             net.igng.ink.feature.reader.test/androidx.test.runner.AndroidJUnitRunner | tee "$test_output/results.txt"
           instrument_status=${PIPESTATUS[0]}
           set -e
-          adb shell atrace --async_stop view input > "$test_output/reader.atrace" 2>&1 || true
-          adb shell dumpsys activity exit-info net.igng.ink.feature.reader.test > "$test_output/exit-info.txt" || true
+          "$adb_bin" shell atrace --async_stop view input > "$test_output/reader.atrace" 2>&1 || true
+          "$adb_bin" shell dumpsys activity exit-info net.igng.ink.feature.reader.test > "$test_output/exit-info.txt" || true
           test "$instrument_status" -eq 0
           grep -Eq '^OK \([0-9]+ tests\)' "$test_output/results.txt"
 
