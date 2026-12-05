@@ -1,6 +1,8 @@
 package net.igng.ink.core.data
 
 import java.time.Instant
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.IgngSwrCache
 import net.igng.core.data.toConditionalFetchResult
@@ -566,10 +568,10 @@ class InkWorkRepository(
      * Returns cached chapter payload from memory, falling back to bounded content disk cache
      * so adjacent chapter previews and offline cross-chapter page turns work seamlessly.
      */
-    suspend fun hydrateNode(workId: Int, nodeId: String): InkNodeDetailDto? {
-        if (nodeId.isBlank()) return null
-        peekNode(workId, nodeId)?.let { return it }
-        return swrCache.hydrateFromDisk(
+    suspend fun hydrateNode(workId: Int, nodeId: String): InkNodeDetailDto? = withContext(Dispatchers.Default) {
+        if (nodeId.isBlank()) return@withContext null
+        peekNode(workId, nodeId)?.let { return@withContext it }
+        swrCache.hydrateFromDisk(
             key = InkCacheKeys.nodeDetail(workId, nodeId),
             scope = IgngCacheScope.SESSION_AWARE,
             tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
@@ -618,7 +620,7 @@ class InkWorkRepository(
         return fetched.toApiResult("作品加载失败")
     }
 
-    suspend fun getNode(workId: Int, nodeId: String, forceRefresh: Boolean = false): ApiResult<InkNodeDetailDto> {
+    suspend fun getNode(workId: Int, nodeId: String, forceRefresh: Boolean = false): ApiResult<InkNodeDetailDto> = withContext(Dispatchers.Default) {
         val key = InkCacheKeys.nodeDetail(workId, nodeId)
         val fetched = swrCache.fetchConditional(
             key = key,
@@ -634,7 +636,7 @@ class InkWorkRepository(
                 requireAuth = false,
             ).toConditionalFetchResult()
         }
-        return fetched.toApiResult("章节加载失败")
+        fetched.toApiResult("章节加载失败")
     }
 
     /**
@@ -644,10 +646,10 @@ class InkWorkRepository(
      * @return true when every requested candidate is fresh/cached or the batch request succeeded;
      * false when the batch request failed (callers may retry once).
      */
-    suspend fun prefetchNodes(workId: Int, nodeIds: List<String>): Boolean {
-        if (!swrCache.isPrefetchAllowed()) return false
+    suspend fun prefetchNodes(workId: Int, nodeIds: List<String>): Boolean = withContext(Dispatchers.Default) {
+        if (!swrCache.isPrefetchAllowed()) return@withContext false
         val candidates = nodeIds.filter { it.isNotBlank() }.distinct().take(12)
-        if (candidates.isEmpty()) return true
+        if (candidates.isEmpty()) return@withContext true
         val tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId))
         val targets = candidates.filterNot { nid ->
             swrCache.isCachedAndFresh(
@@ -658,7 +660,7 @@ class InkWorkRepository(
                 diskCodec = InkDiskCodecs.chapterNode(workId, nid),
             )
         }
-        if (targets.isEmpty()) return true
+        if (targets.isEmpty()) return@withContext true
         val res: ApiResult<InkNodesBatchDto> = http.get(
             path = "ink/works/$workId/nodes",
             query = mapOf("ids" to targets.joinToString(",")),
@@ -691,7 +693,7 @@ class InkWorkRepository(
                 )
             }
         }
-        return res is ApiResult.Success
+        res is ApiResult.Success
     }
 
     suspend fun openReadingSession(workId: Int): ApiResult<InkReadingOpenDto> =

@@ -834,12 +834,6 @@ fun ReaderSettingsSheet(
                 checked = prefs.showParagraphComments,
                 onCheckedChange = { v -> onUpdate { it.copy(showParagraphComments = v) } },
             )
-            IgngSwitchRow(
-                title = "边缘滑动优先翻页",
-                subtitle = "左右边缘的下半区滑动交给翻页，不被系统返回手势抢走；关闭后该区域恢复侧滑返回",
-                checked = prefs.edgeSwipePaging,
-                onCheckedChange = { v -> onUpdate { it.copy(edgeSwipePaging = v) } },
-            )
         }
 
         // 4. Comic mode

@@ -728,6 +728,7 @@ internal fun paginateNovelBlocks(
     captionTextStyle: TextStyle,
     frozenImageDims: Map<String, Pair<Int, Int>?>,
     hasNextChapter: Boolean = nodeDetail.next != null,
+    checkCancelled: () -> Unit = {},
 ): List<NovelPageSlice> {
     val maxWidthPx = metrics.contentWidthPx
     val maxHeightPx = metrics.contentHeightPx
@@ -762,6 +763,7 @@ internal fun paginateNovelBlocks(
     }
 
     for (block in nodeDetail.node.blocks) {
+        checkCancelled()
         when (block.type) {
             "divider" -> {
                 val itemH = metrics.dividerHeightPx
@@ -869,6 +871,7 @@ internal fun paginateNovelBlocks(
                 var lineCursor = 0
 
                 while (lineCursor < lineCount) {
+                    checkCancelled()
                     val gapBefore = if (curItems.isEmpty() && !isFirstPage) 0 else paraGapPx
                     val remaining = maxHeightPx - curHeight - gapBefore - extraVerticalPad
                     val singleLineH = (layout.getLineBottom(lineCursor) - layout.getLineTop(lineCursor))
