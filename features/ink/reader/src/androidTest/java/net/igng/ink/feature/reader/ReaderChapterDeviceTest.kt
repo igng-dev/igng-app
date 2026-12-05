@@ -213,7 +213,7 @@ class ReaderChapterDeviceTest {
 
     private fun waitForText(text: String, timeoutMillis: Long = 8_000) {
         compose.waitUntil(timeoutMillis) {
-            compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
         }
     }
 

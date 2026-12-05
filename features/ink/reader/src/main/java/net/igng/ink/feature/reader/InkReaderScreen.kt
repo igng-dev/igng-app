@@ -408,18 +408,15 @@ fun InkReaderScreen(
         val window = activity?.window
         if (window != null) {
             val controller = WindowCompat.getInsetsController(window, window.decorView)
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
             val shouldHideStatusBar = prefs.hideStatusBarInReader && !chromeVisible
             if (shouldHideStatusBar) {
                 controller.hide(WindowInsetsCompat.Type.statusBars())
             } else {
                 controller.show(WindowInsetsCompat.Type.statusBars())
             }
-            if (chromeVisible) {
-                controller.show(WindowInsetsCompat.Type.navigationBars())
-            } else {
-                controller.hide(WindowInsetsCompat.Type.navigationBars())
-            }
+            // Immersive navigation can consume the first edge swipe to reveal the system bars.
+            controller.show(WindowInsetsCompat.Type.navigationBars())
             val lightIcons = !(readerTheme.isDark || isGallery)
             controller.isAppearanceLightStatusBars = lightIcons
             controller.isAppearanceLightNavigationBars = lightIcons

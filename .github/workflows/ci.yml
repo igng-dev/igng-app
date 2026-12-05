@@ -322,21 +322,85 @@ jobs:
             :apps:ink:testDebugUnitTest \
             --no-daemon
 
-      - name: 构建 Ink 阅读器设备测试 APK
-        run: sh ./gradlew :features:ink:reader:assembleDebugAndroidTest --no-daemon
-
-      - uses: actions/upload-artifact@v4
-        if: success()
-        with:
-          name: ink-reader-device-tests-${{ github.event.number || github.sha }}
-          path: features/ink/reader/build/outputs/apk/androidTest/debug/*.apk
-          if-no-files-found: error
-          retention-days: 7
-
       - uses: actions/upload-artifact@v4
         if: success()
         with:
           name: ink-debug-apk-${{ github.event.number || github.sha }}
           path: apps/ink/build/outputs/apk/debug/*.apk
+          if-no-files-found: warn
+          retention-days: 7
+
+  verify-ink-reader-device:
+    name: IGNG Ink 阅读器手势设备测试
+    needs: detect
+    if: needs.detect.outputs.run_ink == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: 构建阅读器设备测试 APK
+        run: sh ./gradlew :features:ink:reader:assembleDebugAndroidTest --no-daemon
+
+      - name: 验证跨章、离线缓存与双侧系统返回
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_bin="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image="system-images;android-35;google_apis;x86_64"
+          "$sdk_bin/sdkmanager" --install emulator "$image"
+          sudo chown "$UID" /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          echo no | "$sdk_bin/avdmanager" create avd --name ink-reader-ci --package "$image" --device pixel_6
+          test_output="$RUNNER_TEMP/ink-reader-test"
+          mkdir -p "$test_output"
+          "$ANDROID_HOME/emulator/emulator" -avd ink-reader-ci -accel on -memory 4096 -cores 2 \
+            -gpu swiftshader_indirect -no-window -no-snapshot -no-boot-anim -no-audio \
+            > "$test_output/emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          timeout 150 adb wait-for-device
+          timeout 150 bash -c 'until adb shell getprop sys.boot_completed | tr -d "\r" | grep -qx 1; do sleep 2; done'
+          adb shell settings put global device_provisioned 1
+          adb shell settings put secure user_setup_complete 1
+          adb shell cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural
+          adb shell settings put secure navigation_mode 2
+          adb shell svc power stayon true
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          adb shell wm size 720x1600
+          adb shell wm density 280
+          adb install -t features/ink/reader/build/outputs/apk/androidTest/debug/reader-debug-androidTest.apk
+          adb shell atrace --async_start -b 16384 -a net.igng.ink.feature.reader.test view input \
+            > "$test_output/trace-start.log" 2>&1 || true
+          set +e
+          timeout 300 adb shell am instrument -w -r \
+            -e class net.igng.ink.feature.reader.ReaderChapterDeviceTest \
+            net.igng.ink.feature.reader.test/androidx.test.runner.AndroidJUnitRunner | tee "$test_output/results.txt"
+          instrument_status=${PIPESTATUS[0]}
+          set -e
+          adb shell atrace --async_stop view input > "$test_output/reader.atrace" 2>&1 || true
+          adb shell dumpsys activity exit-info net.igng.ink.feature.reader.test > "$test_output/exit-info.txt" || true
+          test "$instrument_status" -eq 0
+          grep -Eq '^OK \([0-9]+ tests\)' "$test_output/results.txt"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ink-reader-device-tests-${{ github.event.number || github.sha }}
+          path: |
+            features/ink/reader/build/outputs/apk/androidTest/debug/*.apk
+            ${{ runner.temp }}/ink-reader-test/
           if-no-files-found: warn
           retention-days: 7
