@@ -14,6 +14,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.printToString
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -101,11 +102,11 @@ class ReaderChapterDeviceTest {
     @Test
     fun fiftyTurnsUseTheTargetChapterAndKeepTheButtonsResponsive() {
         openReader()
-        repeat(25) {
+        repeat(25) { cycle ->
             tapTurn(forward = true)
-            waitForText("Fixture beta")
+            waitForText("Fixture beta", context = "forward turn ${cycle + 1}")
             tapTurn(forward = false)
-            waitForText("Fixture alpha")
+            waitForText("Fixture alpha", context = "backward turn ${cycle + 1}")
         }
     }
 
@@ -211,9 +212,14 @@ class ReaderChapterDeviceTest {
         }
     }
 
-    private fun waitForText(text: String, timeoutMillis: Long = 8_000) {
-        compose.waitUntil(timeoutMillis) {
-            compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+    private fun waitForText(text: String, timeoutMillis: Long = 8_000, context: String = "") {
+        try {
+            compose.waitUntil(timeoutMillis) {
+                compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            }
+        } catch (failure: androidx.compose.ui.test.ComposeTimeoutException) {
+            val viewport = runCatching { compose.onRoot().printToString(maxDepth = 5) }.getOrNull()
+            throw AssertionError("Missing '$text' after $context\n$viewport", failure)
         }
     }
 
