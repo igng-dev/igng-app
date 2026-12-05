@@ -9,6 +9,8 @@ internal data class ReaderChapterRequest(
     val restore: PendingChapterRestore? = null,
     val jump: ReaderJumpAnchor? = null,
     val forceRefresh: Boolean = false,
+    /** +1 when the user moved to the immediately following chapter, -1 for the previous one, 0 otherwise. */
+    val direction: Int = 0,
 )
 
 internal sealed interface ReaderChapterTransition {
@@ -27,8 +29,19 @@ internal sealed interface ReaderChapterTransition {
     ) : ReaderChapterTransition
 }
 
+/**
+ * What the reader's chapter request is currently doing, surfaced to the paged reading stage so a
+ * settled cross-chapter flip can keep holding its target page, roll back, or stay put.
+ */
+internal enum class ReaderChapterTurnState {
+    IDLE,
+    LOADING,
+    FAILED,
+}
+
 /** A retained session accepts results only for the current chapter request. */
 internal class ReaderChapterNavigation {
+
     private var nextToken = 0L
 
     fun start(
@@ -37,8 +50,9 @@ internal class ReaderChapterNavigation {
         restore: PendingChapterRestore? = null,
         jump: ReaderJumpAnchor? = null,
         forceRefresh: Boolean = false,
+        direction: Int = 0,
     ): ReaderChapterTransition.Loading = ReaderChapterTransition.Loading(
-        ReaderChapterRequest(++nextToken, nodeId, fromEnd, restore, jump, forceRefresh),
+        ReaderChapterRequest(++nextToken, nodeId, fromEnd, restore, jump, forceRefresh, direction),
     )
 
     fun retry(transition: ReaderChapterTransition, forceRefresh: Boolean): ReaderChapterTransition.Loading =
@@ -60,4 +74,41 @@ internal fun appendReaderChapter(
     val trimCount = (current.size + 1 - capacity).coerceAtLeast(0)
     if (trimCount > current.indexOfFirst { it.node.id == visibleId }) return null
     return current.drop(trimCount) + incoming
+}
+
+/**
+ * Resolves the neighbor-hop direction of a chapter navigation: +1 only when the target is
+ * immediately after the currently visible chapter, -1 only when it is immediately before, 0 for
+ * jumps (TOC, bookmarks, cloud sync) where keeping a neighbor peek would be wrong.
+ */
+internal fun resolveChapterHopDirection(
+    readableIds: List<String>,
+    fromNodeId: String?,
+    targetNodeId: String,
+): Int {
+    if (fromNodeId.isNullOrBlank() || targetNodeId.isBlank()) return 0
+    val fromIndex = readableIds.indexOf(fromNodeId)
+    val targetIndex = readableIds.indexOf(targetNodeId)
+    if (fromIndex < 0 || targetIndex < 0) return 0
+    return when (targetIndex - fromIndex) {
+        1 -> 1
+        -1 -> -1
+        else -> 0
+    }
+}
+
+/**
+ * Picks the neighbor frames that stay valid after a chapter commit.
+ *
+ * When the reader moved to an adjacent chapter, the chapter it just left becomes the peek for the
+ * opposite direction (so immediately swiping back can still animate); the other side is unknown
+ * until the bounded prefetch refreshes it. Non-adjacent jumps clear both sides.
+ */
+internal fun rotatePagedChapterPeeks(
+    outgoing: NovelChapterPeek?,
+    direction: Int,
+): Pair<NovelChapterPeek?, NovelChapterPeek?> = when {
+    outgoing == null || direction == 0 -> null to null
+    direction > 0 -> outgoing to null
+    else -> null to outgoing
 }

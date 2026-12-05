@@ -50,7 +50,7 @@ class ReaderGestureAndBannerPhysicsTest {
     }
 
     @Test
-    fun normalPageTurnCommitsOnShortQuickFlickOr15PercentDragAndCancelsOnReversal() {
+    fun normalPageTurnCommitsOnShortFlickOr10PercentDragAndCancelsOnReversal() {
         val widthPx = 1080f // 360dp at 3x
         val density = 3f
 
@@ -67,12 +67,51 @@ class ReaderGestureAndBannerPhysicsTest {
             ),
         )
 
-        // Slow drag past 15% (162px) even with zero release velocity -> NEXT
+        // Slow drag past 10% (108px = 36dp) even with zero release velocity -> NEXT
         assertEquals(
             NovelDragCommitResult.NEXT,
             resolveNovelDragCommit(
-                rawDragXPx = -170f,
+                rawDragXPx = -115f,
                 velocityXPxPerSec = 0f,
+                fullWidthPx = widthPx,
+                density = density,
+                hasPrevTarget = true,
+                hasNextTarget = true,
+            ),
+        )
+
+        // A 30dp (90px) slow drag stays below the new 10% threshold and snaps back
+        assertEquals(
+            NovelDragCommitResult.NONE,
+            resolveNovelDragCommit(
+                rawDragXPx = -90f,
+                velocityXPxPerSec = 0f,
+                fullWidthPx = widthPx,
+                density = density,
+                hasPrevTarget = true,
+                hasNextTarget = true,
+            ),
+        )
+
+        // Minimal 12dp (36px) flick at 300dp/s (900px/s) is enough for a deliberate page turn
+        assertEquals(
+            NovelDragCommitResult.NEXT,
+            resolveNovelDragCommit(
+                rawDragXPx = -36f,
+                velocityXPxPerSec = -900f,
+                fullWidthPx = widthPx,
+                density = density,
+                hasPrevTarget = true,
+                hasNextTarget = true,
+            ),
+        )
+
+        // The same flick just below the 12dp floor still snaps back
+        assertEquals(
+            NovelDragCommitResult.NONE,
+            resolveNovelDragCommit(
+                rawDragXPx = -33f,
+                velocityXPxPerSec = -900f,
                 fullWidthPx = widthPx,
                 density = density,
                 hasPrevTarget = true,

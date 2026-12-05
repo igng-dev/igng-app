@@ -65,6 +65,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -174,6 +175,11 @@ internal fun NovelStage(
     readerTheme: InkReaderThemeId,
     endpoints: InkSiteEndpoints,
     pageTurnEvents: Flow<Int>,
+    peekPrev: NovelChapterPeek? = null,
+    peekNext: NovelChapterPeek? = null,
+    chapterTurnState: ReaderChapterTurnState = ReaderChapterTurnState.IDLE,
+    onChapterTurnSettledChanged: (Boolean) -> Unit = {},
+    onCancelChapterTurn: () -> Unit = {},
     onToggleChrome: () -> Unit,
     onCloseChrome: () -> Unit,
     onPrevChapter: (startFromEnd: Boolean) -> Unit,
@@ -285,6 +291,11 @@ internal fun NovelStage(
                 endpoints = endpoints,
                 unitByBlockId = unitByBlockId,
                 pageTurnEvents = pageTurnEvents,
+                peekPrev = peekPrev,
+                peekNext = peekNext,
+                chapterTurnState = chapterTurnState,
+                onChapterTurnSettledChanged = onChapterTurnSettledChanged,
+                onCancelChapterTurn = onCancelChapterTurn,
                 onToggleChrome = onToggleChrome,
                 onCloseChrome = onCloseChrome,
                 onPrevChapter = onPrevChapter,
@@ -890,6 +901,11 @@ private fun NovelPagedStage(
     endpoints: InkSiteEndpoints,
     unitByBlockId: Map<String, String>,
     pageTurnEvents: Flow<Int>,
+    peekPrev: NovelChapterPeek?,
+    peekNext: NovelChapterPeek?,
+    chapterTurnState: ReaderChapterTurnState,
+    onChapterTurnSettledChanged: (Boolean) -> Unit,
+    onCancelChapterTurn: () -> Unit,
     onToggleChrome: () -> Unit,
     onCloseChrome: () -> Unit,
     onPrevChapter: (startFromEnd: Boolean) -> Unit,
@@ -1108,6 +1124,14 @@ private fun NovelPagedStage(
         var flipTargetSpec by remember(nodeDetail.node.id) { mutableStateOf<PageCanvasSpec?>(null) }
         var dragDirection by remember(nodeDetail.node.id) { mutableIntStateOf(0) } // +1 next (offset < 0), -1 prev (offset > 0), 0 idle
         var isBoundaryDrag by remember(nodeDetail.node.id) { mutableStateOf(false) }
+        // Cross-chapter turn: the flip keeps running across the chapter boundary and, once settled,
+        // holds the neighbor's page while the screen loads and commits the real chapter. It only
+        // rolls back when the request fails or is cancelled.
+        var isCrossChapterTurn by remember(nodeDetail.node.id) { mutableStateOf(false) }
+        var chapterTurnHolding by remember(nodeDetail.node.id) { mutableStateOf(false) }
+        var chapterTurnDirection by remember(nodeDetail.node.id) { mutableIntStateOf(0) }
+        val latestOnChapterTurnSettledChanged by rememberUpdatedState(onChapterTurnSettledChanged)
+        val latestOnCancelChapterTurn by rememberUpdatedState(onCancelChapterTurn)
         DisposableEffect(nodeDetail.node.id) {
             onDispose {
                 activeFlipJob?.cancel()
@@ -1128,6 +1152,14 @@ private fun NovelPagedStage(
             else -> false
         }
 
+        fun usablePeek(peek: NovelChapterPeek?): NovelChapterPeek? =
+            peek?.takeIf { it.pages.layout == layout && it.pages.slices.isNotEmpty() }
+
+        /**
+         * Resolves the page rendered off the active page edge. Cross-chapter branches reuse the
+         * neighbor chapter's prepared slices so the boundary drag tracks the finger 1:1 (the old
+         * rubber-band-only behavior made a chapter turn feel like it needed a much bigger swipe).
+         */
         fun resolveAdjacentSpec(delta: Int, fromPage: Int = resolveCurrentPageIndex()): PageCanvasSpec? = when {
             delta > 0 && fromPage + 1 < pages.size -> PageCanvasSpec(
                 nodeDetail = nodeDetail,
@@ -1138,6 +1170,17 @@ private fun NovelPagedStage(
                 chapterTitle = chapterTitle,
                 hasNextChapter = hasNextChapter,
             )
+            delta > 0 -> usablePeek(peekNext)?.let { peek ->
+                PageCanvasSpec(
+                    nodeDetail = peek.chapter,
+                    slice = peek.pages.slices.first(),
+                    pageIndex = 0,
+                    pageCount = peek.pages.slices.size,
+                    chapterIndex = (chapterIndex + 1).coerceAtMost((totalChapters - 1).coerceAtLeast(0)),
+                    chapterTitle = InkFormatters.displayNodeTitle(peek.chapter.node),
+                    hasNextChapter = peek.pages.hasNext,
+                )
+            }
             delta < 0 && fromPage - 1 >= 0 -> PageCanvasSpec(
                 nodeDetail = nodeDetail,
                 slice = pages[fromPage - 1],
@@ -1147,19 +1190,45 @@ private fun NovelPagedStage(
                 chapterTitle = chapterTitle,
                 hasNextChapter = hasNextChapter,
             )
+            delta < 0 -> usablePeek(peekPrev)?.let { peek ->
+                PageCanvasSpec(
+                    nodeDetail = peek.chapter,
+                    slice = peek.pages.slices.last(),
+                    pageIndex = peek.pages.slices.lastIndex,
+                    pageCount = peek.pages.slices.size,
+                    chapterIndex = (chapterIndex - 1).coerceAtLeast(0),
+                    chapterTitle = InkFormatters.displayNodeTitle(peek.chapter.node),
+                    hasNextChapter = peek.pages.hasNext,
+                )
+            }
             else -> null
         }
 
-        fun settlePendingFlipIfAny() {
-            activeFlipJob?.cancel()
+        fun resetFlipVisualState() {
+            val job = activeFlipJob
             activeFlipJob = null
-            val pending = pendingCommitAction
+            job?.cancel()
             pendingCommitAction = null
-            pending?.invoke()
             flipTargetSpec = null
             dragDirection = 0
             isBoundaryDrag = false
+            chapterTurnHolding = false
             dragOffsetPx.floatValue = 0f
+        }
+
+        fun endChapterTurn() {
+            if (!isCrossChapterTurn) return
+            isCrossChapterTurn = false
+            chapterTurnHolding = false
+            chapterTurnDirection = 0
+            latestOnChapterTurnSettledChanged(true)
+        }
+
+        fun settlePendingFlipIfAny() {
+            val pending = pendingCommitAction
+            resetFlipVisualState()
+            if (isCrossChapterTurn) endChapterTurn()
+            pending?.invoke()
         }
 
         fun launchFlipAnimation(
@@ -1169,18 +1238,28 @@ private fun NovelPagedStage(
             targetSpec: PageCanvasSpec?,
             direction: Int,
             boundary: Boolean = false,
+            chapterTurn: Boolean = false,
+            holdAfterSettle: Boolean = false,
             onCommit: (() -> Unit)? = null,
         ) {
-            activeFlipJob?.cancel()
+            val previousJob = activeFlipJob
             activeFlipJob = null
+            previousJob?.cancel()
             dragOffsetPx.floatValue = startOffsetX
             flipTargetSpec = targetSpec
             dragDirection = direction
             isBoundaryDrag = boundary
             pendingCommitAction = onCommit
+            if (chapterTurn) {
+                isCrossChapterTurn = true
+                chapterTurnHolding = false
+                chapterTurnDirection = direction
+                latestOnChapterTurnSettledChanged(false)
+            }
 
             val job = scope.launch {
                 val selfJob = coroutineContext[Job]
+                var settled = false
                 try {
                     if (durationMs > 0 && abs(targetOffsetX - startOffsetX) > 0.5f) {
                         animate(
@@ -1196,34 +1275,98 @@ private fun NovelPagedStage(
                     val action = pendingCommitAction
                     pendingCommitAction = null
                     action?.invoke()
+                    if (holdAfterSettle) {
+                        chapterTurnHolding = true
+                        settled = true
+                        latestOnChapterTurnSettledChanged(true)
+                    }
                 } finally {
                     if (activeFlipJob === selfJob) {
                         activeFlipJob = null
                         pendingCommitAction = null
-                        flipTargetSpec = null
-                        dragDirection = 0
-                        isBoundaryDrag = false
-                        dragOffsetPx.floatValue = 0f
+                        if (!settled) {
+                            flipTargetSpec = null
+                            dragDirection = 0
+                            isBoundaryDrag = false
+                            chapterTurnHolding = false
+                            if (isCrossChapterTurn) endChapterTurn()
+                            dragOffsetPx.floatValue = 0f
+                        }
                     }
                 }
             }
             activeFlipJob = job
         }
 
+        /** Rolls a cross-chapter flip back to the page the reader was actually on. */
+        fun revertChapterTurn() {
+            if (!isCrossChapterTurn) return
+            val startOx = dragOffsetPx.floatValue
+            if (abs(startOx) <= 0.5f) {
+                resetFlipVisualState()
+                endChapterTurn()
+                return
+            }
+            launchFlipAnimation(
+                startOffsetX = startOx,
+                targetOffsetX = 0f,
+                durationMs = 180,
+                targetSpec = null,
+                direction = chapterTurnDirection,
+                chapterTurn = true,
+                holdAfterSettle = false,
+            )
+        }
+
         fun animateTurn(delta: Int) {
+            if (delta == 0) return
+            if (isCrossChapterTurn) {
+                // Reversing during a settled cross-chapter turn cancels the pending request and
+                // rolls the page back instead of silently swallowing the tap.
+                if (chapterTurnHolding && (delta > 0) != (chapterTurnDirection > 0)) {
+                    latestOnCancelChapterTurn()
+                }
+                return
+            }
             settlePendingFlipIfAny()
             selectionRange = null
             val curPage = resolveCurrentPageIndex()
             val target = curPage + delta
+            val adjacent = resolveAdjacentSpec(delta, fromPage = curPage)
             if (target < 0) {
-                onPrevChapter(true)
+                if (adjacent != null && prefs.novelFlipMode != InkNovelFlipMode.INSTANT) {
+                    onPrevChapter(true)
+                    launchFlipAnimation(
+                        startOffsetX = 0f,
+                        targetOffsetX = fullWidthPx,
+                        durationMs = 210,
+                        targetSpec = adjacent,
+                        direction = -1,
+                        chapterTurn = true,
+                        holdAfterSettle = true,
+                    )
+                } else {
+                    onPrevChapter(true)
+                }
                 return
             }
             if (target >= pages.size) {
-                onNextChapter()
+                if (adjacent != null && prefs.novelFlipMode != InkNovelFlipMode.INSTANT) {
+                    onNextChapter()
+                    launchFlipAnimation(
+                        startOffsetX = 0f,
+                        targetOffsetX = -fullWidthPx,
+                        durationMs = 210,
+                        targetSpec = adjacent,
+                        direction = +1,
+                        chapterTurn = true,
+                        holdAfterSettle = true,
+                    )
+                } else {
+                    onNextChapter()
+                }
                 return
             }
-            val adjacent = resolveAdjacentSpec(delta, fromPage = curPage)
             if (prefs.novelFlipMode == InkNovelFlipMode.INSTANT) {
                 currentPage = target
                 return
@@ -1260,16 +1403,19 @@ private fun NovelPagedStage(
         }
 
         fun onDragStart(rawDragX: Float) {
+            if (isCrossChapterTurn) return
             settlePendingFlipIfAny()
             selectionRange = null
             updateManualDrag(rawDragX)
         }
 
         fun onDragDelta(rawDragX: Float) {
+            if (isCrossChapterTurn) return
             updateManualDrag(rawDragX)
         }
 
         fun onDragCancel() {
+            if (isCrossChapterTurn) return
             val currentOx = dragOffsetPx.floatValue
             if (abs(currentOx) <= 0.5f) {
                 dragDirection = 0
@@ -1291,6 +1437,7 @@ private fun NovelPagedStage(
         }
 
         fun finishHorizontalDrag(rawDragX: Float, velocityXPxPerSec: Float) {
+            if (isCrossChapterTurn) return
             val curPage = resolveCurrentPageIndex()
             val hasPrevTarget = hasTargetInDirection(-1, fromPage = curPage)
             val hasNextTarget = hasTargetInDirection(+1, fromPage = curPage)
@@ -1328,6 +1475,20 @@ private fun NovelPagedStage(
                             direction = +1,
                             onCommit = { currentPage = curPage + 1 },
                         )
+                        adjacent != null -> {
+                            // Continue the finger's page turn across the chapter boundary: start the
+                            // chapter load immediately and hold the neighbor page until it commits.
+                            onNextChapter()
+                            launchFlipAnimation(
+                                startOffsetX = startOx,
+                                targetOffsetX = -fullWidthPx,
+                                durationMs = 190,
+                                targetSpec = adjacent,
+                                direction = +1,
+                                chapterTurn = true,
+                                holdAfterSettle = true,
+                            )
+                        }
                         else -> {
                             onNextChapter()
                             launchFlipAnimation(
@@ -1354,6 +1515,18 @@ private fun NovelPagedStage(
                             direction = -1,
                             onCommit = { currentPage = curPage - 1 },
                         )
+                        adjacent != null -> {
+                            onPrevChapter(true)
+                            launchFlipAnimation(
+                                startOffsetX = startOx,
+                                targetOffsetX = fullWidthPx,
+                                durationMs = 190,
+                                targetSpec = adjacent,
+                                direction = -1,
+                                chapterTurn = true,
+                                holdAfterSettle = true,
+                            )
+                        }
                         else -> {
                             onPrevChapter(true)
                             launchFlipAnimation(
@@ -1373,7 +1546,35 @@ private fun NovelPagedStage(
             }
         }
 
+        // Hold the settled neighbor page until the screen commits the loaded chapter; roll it back
+        // when the request failed or was cancelled (system back / reversal tap).
+        LaunchedEffect(chapterTurnState, chapterTurnHolding) {
+            if (!chapterTurnHolding) return@LaunchedEffect
+            when (chapterTurnState) {
+                ReaderChapterTurnState.LOADING -> Unit
+                ReaderChapterTurnState.FAILED -> revertChapterTurn()
+                ReaderChapterTurnState.IDLE -> {
+                    // Let the request state settle before treating the turn as abandoned.
+                    delay(120L)
+                    if (chapterTurnHolding) {
+                        latestOnCancelChapterTurn()
+                        revertChapterTurn()
+                    }
+                }
+            }
+        }
+
+        // Never leave the stage frozen on a turned page if the chapter request never settles.
+        LaunchedEffect(isCrossChapterTurn) {
+            if (!isCrossChapterTurn) return@LaunchedEffect
+            delay(15_000L)
+            if (isCrossChapterTurn) latestOnCancelChapterTurn()
+        }
+
+        BackHandler(enabled = isCrossChapterTurn) { latestOnCancelChapterTurn() }
+
         val latestAnimateTurn by rememberUpdatedState(::animateTurn)
+        val latestCrossChapterTurn by rememberUpdatedState(isCrossChapterTurn)
         LaunchedEffect(pageTurnEvents, nodeDetail.node.id) {
             pageTurnEvents.collect { dir -> latestAnimateTurn(if (dir >= 0) 1 else -1) }
         }
@@ -1469,7 +1670,7 @@ private fun NovelPagedStage(
                             var movedBeyondSlop = false
 
                             fun tryLockHorizontalDrag(change: PointerInputChange): Boolean {
-                                if (latestSelection != null || latestChromeVisible) {
+                                if (latestSelection != null || latestChromeVisible || latestCrossChapterTurn) {
                                     return false
                                 }
                                 val dx = change.position.x - startPos.x
@@ -1512,7 +1713,7 @@ private fun NovelPagedStage(
                             // Phase 2A: Long-press fired while finger stayed steady -> start free-range selection
                             if (phase1Ended == null) {
                                 longPressFired = true
-                                if (!latestChromeVisible) {
+                                if (!latestChromeVisible && !latestCrossChapterTurn) {
                                     val hitRange = latestRegistry.findInitialSelectionAt(
                                         stageOffset = startPos,
                                         verticalTolerancePx = with(density) { 20.dp.toPx() },
@@ -1643,7 +1844,9 @@ private fun NovelPagedStage(
                                 latestLeftHandTapMode && rx < 0.33f && ry > 0.55f -> latestAnimateTurn(+1)
                                 rx < 0.30f -> latestAnimateTurn(-1)
                                 rx > 0.70f -> latestAnimateTurn(+1)
-                                else -> latestOnToggleChrome()
+                                // The center tap only toggles chrome when no cross-chapter flip is
+                                // in flight; during one, side taps cancel it and center taps are inert.
+                                else -> if (!latestCrossChapterTurn) latestOnToggleChrome()
                             }
                         }
                     },
@@ -1878,6 +2081,10 @@ private fun NovelPageCanvas(
 
     Column(
         modifier = modifier
+            // Preview pages are painted under the user's finger during a turn; they must not leak
+            // chapter text into the semantics tree (screen readers, accessibility, UI tests) before
+            // the real chapter is committed.
+            .then(if (isPeek) Modifier.clearAndSetSemantics {} else Modifier)
             .fillMaxSize()
             .background(bgColor)
             .padding(

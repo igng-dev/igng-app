@@ -1,6 +1,7 @@
 package net.igng.ink.feature.reader
 
 import android.os.Trace
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
@@ -20,6 +21,19 @@ internal data class PreparedNovelPages(
     val layout: NovelLayoutSpec,
     val slices: List<NovelPageSlice>,
     val hasNext: Boolean,
+)
+
+/**
+ * A fully prepared adjacent chapter kept only for the paged reader's cross-chapter page turn.
+ *
+ * The chapter payload and its paginated slices are produced off the main thread by the bounded
+ * neighbor prefetch, so the reading stage can render the neighbor's first/last page 1:1 under the
+ * user's finger without ever paginating during composition (the reason #41 removed the old peek).
+ */
+@Immutable
+internal data class NovelChapterPeek(
+    val chapter: InkNodeDetailDto,
+    val pages: PreparedNovelPages,
 )
 
 internal data class NovelLayoutSpec(

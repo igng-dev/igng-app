@@ -26,7 +26,7 @@ class ReaderNavigationAndPaginationTest {
     fun retryRetainsTheOriginalAnchorAndRejectsLateCompletions() {
         val navigation = ReaderChapterNavigation()
         val restore = PendingChapterRestore(episodeNodeId = "episode_2", comicPageId = "page_4")
-        val first = navigation.start("episode_2", fromEnd = true, restore = restore)
+        val first = navigation.start("episode_2", fromEnd = true, restore = restore, direction = 1)
         val failed = ReaderChapterTransition.Failed(first.request, "offline")
         assertFalse(navigation.canPublish(failed, first.request))
 
@@ -34,6 +34,8 @@ class ReaderNavigationAndPaginationTest {
         assertEquals(restore, retry.request.restore)
         assertTrue(retry.request.fromEnd)
         assertTrue(retry.request.forceRefresh)
+        // The adjacent-hop direction survives a retry so the post-commit peek rotation stays correct.
+        assertEquals(1, retry.request.direction)
         assertFalse(navigation.canPublish(retry, first.request))
         assertTrue(navigation.canPublish(retry, retry.request))
     }
@@ -48,6 +50,18 @@ class ReaderNavigationAndPaginationTest {
         assertNull(appendReaderChapter(window, first.node.id, incoming, capacity = 2))
         assertEquals(listOf(second, incoming), appendReaderChapter(window, second.node.id, incoming, capacity = 2))
         assertNull(appendReaderChapter(window, second.node.id, second, capacity = 2))
+    }
+
+    @Test
+    fun chapterHopDirectionOnlyReportsImmediatelyAdjacentNeighbors() {
+        val readable = listOf("a", "b", "c", "d")
+        assertEquals(1, resolveChapterHopDirection(readable, fromNodeId = "a", targetNodeId = "b"))
+        assertEquals(-1, resolveChapterHopDirection(readable, fromNodeId = "b", targetNodeId = "a"))
+        // TOC/bookmark/cloud jumps must not keep a neighbor peek around.
+        assertEquals(0, resolveChapterHopDirection(readable, fromNodeId = "a", targetNodeId = "c"))
+        assertEquals(0, resolveChapterHopDirection(readable, fromNodeId = "a", targetNodeId = "a"))
+        assertEquals(0, resolveChapterHopDirection(readable, fromNodeId = null, targetNodeId = "b"))
+        assertEquals(0, resolveChapterHopDirection(readable, fromNodeId = "a", targetNodeId = "missing"))
     }
 
     // ---------------------------------------------------------------------

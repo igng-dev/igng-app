@@ -52,6 +52,21 @@ internal fun computeVisualDragOffsetPx(
     return if (rawDragXPx < 0f) -damped else damped
 }
 
+// A normal page/chapter turn commits at ~10% of the stage width (48dp cap) or a short 12dp flick
+// faster than 300dp/s. These used to be 15% / 72dp and 20dp / 360dp/s, which forced a long drag
+// before the page would commit and made one-handed reading feel heavy.
+private const val TURN_DISTANCE_FRACTION = 0.10f
+private const val TURN_DISTANCE_MAX_DP = 48f
+private const val TURN_FLICK_MIN_DRAG_DP = 12f
+private const val TURN_FLICK_MIN_VELOCITY_DP_PER_S = 300f
+
+// Dead boundaries (first page of the work / last page of the last chapter) keep the stricter
+// thresholds so a micro-nudge cannot spam the "already at the first/last chapter" banners.
+private const val BOUNDARY_DISTANCE_FRACTION = 0.18f
+private const val BOUNDARY_DISTANCE_MAX_DP = 84f
+private const val BOUNDARY_FLICK_MIN_DRAG_DP = 48f
+private const val BOUNDARY_FLICK_MIN_VELOCITY_DP_PER_S = 520f
+
 /**
  * Resolves whether a completed horizontal drag commits a page/chapter turn or snaps back.
  *
@@ -75,18 +90,18 @@ internal fun resolveNovelDragCommit(
         val sameDirectionFlick = velocityXPxPerSec < 0f
         val speed = -velocityXPxPerSec
         return if (hasNextTarget) {
-            val distanceThreshold = minOf(safeWidth * 0.15f, 72f * safeDensity)
-            val flickMinDrag = 20f * safeDensity
-            val flickMinVelocity = 360f * safeDensity
+            val distanceThreshold = minOf(safeWidth * TURN_DISTANCE_FRACTION, TURN_DISTANCE_MAX_DP * safeDensity)
+            val flickMinDrag = TURN_FLICK_MIN_DRAG_DP * safeDensity
+            val flickMinVelocity = TURN_FLICK_MIN_VELOCITY_DP_PER_S * safeDensity
             if (distancePx >= distanceThreshold || (sameDirectionFlick && distancePx >= flickMinDrag && speed >= flickMinVelocity)) {
                 NovelDragCommitResult.NEXT
             } else {
                 NovelDragCommitResult.NONE
             }
         } else {
-            val boundaryDistanceThreshold = minOf(safeWidth * 0.18f, 84f * safeDensity)
-            val boundaryFlickMinDrag = 48f * safeDensity
-            val boundaryFlickMinVelocity = 520f * safeDensity
+            val boundaryDistanceThreshold = minOf(safeWidth * BOUNDARY_DISTANCE_FRACTION, BOUNDARY_DISTANCE_MAX_DP * safeDensity)
+            val boundaryFlickMinDrag = BOUNDARY_FLICK_MIN_DRAG_DP * safeDensity
+            val boundaryFlickMinVelocity = BOUNDARY_FLICK_MIN_VELOCITY_DP_PER_S * safeDensity
             if (distancePx >= boundaryDistanceThreshold ||
                 (sameDirectionFlick && distancePx >= boundaryFlickMinDrag && speed >= boundaryFlickMinVelocity)
             ) {
@@ -102,18 +117,18 @@ internal fun resolveNovelDragCommit(
         val sameDirectionFlick = velocityXPxPerSec > 0f
         val speed = velocityXPxPerSec
         return if (hasPrevTarget) {
-            val distanceThreshold = minOf(safeWidth * 0.15f, 72f * safeDensity)
-            val flickMinDrag = 20f * safeDensity
-            val flickMinVelocity = 360f * safeDensity
+            val distanceThreshold = minOf(safeWidth * TURN_DISTANCE_FRACTION, TURN_DISTANCE_MAX_DP * safeDensity)
+            val flickMinDrag = TURN_FLICK_MIN_DRAG_DP * safeDensity
+            val flickMinVelocity = TURN_FLICK_MIN_VELOCITY_DP_PER_S * safeDensity
             if (distancePx >= distanceThreshold || (sameDirectionFlick && distancePx >= flickMinDrag && speed >= flickMinVelocity)) {
                 NovelDragCommitResult.PREV
             } else {
                 NovelDragCommitResult.NONE
             }
         } else {
-            val boundaryDistanceThreshold = minOf(safeWidth * 0.18f, 84f * safeDensity)
-            val boundaryFlickMinDrag = 48f * safeDensity
-            val boundaryFlickMinVelocity = 520f * safeDensity
+            val boundaryDistanceThreshold = minOf(safeWidth * BOUNDARY_DISTANCE_FRACTION, BOUNDARY_DISTANCE_MAX_DP * safeDensity)
+            val boundaryFlickMinDrag = BOUNDARY_FLICK_MIN_DRAG_DP * safeDensity
+            val boundaryFlickMinVelocity = BOUNDARY_FLICK_MIN_VELOCITY_DP_PER_S * safeDensity
             if (distancePx >= boundaryDistanceThreshold ||
                 (sameDirectionFlick && distancePx >= boundaryFlickMinDrag && speed >= boundaryFlickMinVelocity)
             ) {
