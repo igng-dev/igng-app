@@ -620,7 +620,9 @@ private fun NovelScrollStage(
                     .fillMaxSize()
                     .pointerInput(registry) {
                         awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = true)
+                            // Same rationale as the paged stage: child clickables consume DOWN, so
+                            // scrolling/tap gestures started over them must still reach this parent.
+                            val down = awaitFirstDown(requireUnconsumed = false)
                             val pointerId = down.id
                             val startPos = down.position
                             val touchSlop = viewConfiguration.touchSlop
@@ -989,7 +991,10 @@ private fun NovelPagedStage(
             mutableStateOf(seed)
         }
         var appliedJumpNonce by remember { mutableIntStateOf(0) }
-        var currentPage by remember(nodeDetail.node.id, initialStartFromEnd) {
+        // Deliberately not keyed on initialStartFromEnd: that flag can flip within the same chapter
+        // and used to re-initialize (visibly jump) currentPage. Chapter restores are applied through
+        // the pendingRestore / jumpAnchor effects below instead.
+        var currentPage by remember(nodeDetail.node.id) {
             mutableIntStateOf(initialRestorePage)
         }
         LaunchedEffect(pendingRestore?.token, nodeDetail.node.id, pages) {
@@ -1180,6 +1185,9 @@ private fun NovelPagedStage(
         var dragDirection by remember(nodeDetail.node.id) { mutableIntStateOf(0) } // +1 next (offset < 0), -1 prev (offset > 0), 0 idle
         var isBoundaryDrag by remember(nodeDetail.node.id) { mutableStateOf(false) }
         var isCrossChapterAnimating by remember(nodeDetail.node.id) { mutableStateOf(false) }
+        // A turn requested while a cross-chapter flip is still committing is queued once instead of
+        // being dropped; rapid consecutive flips used to silently lose the second intent.
+        var queuedTurnDelta by remember(nodeDetail.node.id) { mutableIntStateOf(0) }
 
         DisposableEffect(nodeDetail.node.id) {
             onDispose {
@@ -1190,6 +1198,7 @@ private fun NovelPagedStage(
                 dragDirection = 0
                 isBoundaryDrag = false
                 isCrossChapterAnimating = false
+                queuedTurnDelta = 0
                 dragOffsetPx.floatValue = 0f
             }
         }
@@ -1311,7 +1320,11 @@ private fun NovelPagedStage(
         }
 
         fun animateTurn(delta: Int) {
-            if (isCrossChapterAnimating) return
+            if (isCrossChapterAnimating) {
+                // Keep the intent for after the in-flight cross-chapter commit settles.
+                queuedTurnDelta = delta
+                return
+            }
             settlePendingFlipIfAny()
             selectionRange = null
             val curPage = resolveCurrentPageIndex()
@@ -1520,6 +1533,16 @@ private fun NovelPagedStage(
             }
         }
 
+        // Consume a queued turn once the cross-chapter commit settles. When the commit actually
+        // switches chapters this stage is recreated and the queued intent is discarded with it.
+        LaunchedEffect(isCrossChapterAnimating) {
+            if (!isCrossChapterAnimating && queuedTurnDelta != 0) {
+                val pending = queuedTurnDelta
+                queuedTurnDelta = 0
+                animateTurn(pending)
+            }
+        }
+
         // Hardware volume-key turns
         LaunchedEffect(pageTurnEvents, nodeDetail.node.id, pages.size) {
             pageTurnEvents.collect { dir ->
@@ -1584,24 +1607,42 @@ private fun NovelPagedStage(
         )
 
         // Protect the lower-middle thumb swipe strips on left/right edges from Android System Back
-        // (respecting Android's 200dp-per-edge exclusion quota while leaving upper edges free for Back)
-        val edgeExclusionModifier = if (!chromeVisible && selectionRange == null) {
+        // so edge-started horizontal swipes keep turning pages. This deliberately trades away the
+        // system back gesture inside those bands (see prefs.edgeSwipePaging to opt out); the upper
+        // and lower screen edges remain available for Back.
+        //
+        // Each edge is only claimed while a page/chapter actually exists in that direction: at the
+        // very first or very last page of the work the corresponding edge stays free, so a user who
+        // is stuck at a dead boundary can still swipe back out of the reader.
+        val hasPrevEdgeTarget = hasPrevChapter || safePage > 0
+        val hasNextEdgeTarget = hasNextChapter || safePage < pages.lastIndex
+        val edgeExclusionModifier = if (
+            !chromeVisible &&
+            selectionRange == null &&
+            prefs.edgeSwipePaging &&
+            (hasPrevEdgeTarget || hasNextEdgeTarget)
+        ) {
             val edgeW = with(density) { 32.dp.toPx() }
             val maxStripH = with(density) { 180.dp.toPx() }
-            Modifier
-                .systemGestureExclusion { coords ->
+            var modifier: Modifier = Modifier
+            if (hasNextEdgeTarget) {
+                modifier = modifier.systemGestureExclusion { coords ->
                     val w = coords.size.width.toFloat()
                     val h = coords.size.height.toFloat()
                     val stripH = minOf(maxStripH, h * 0.42f)
                     val top = (h * 0.48f).coerceIn(0f, (h - stripH).coerceAtLeast(0f))
                     Rect(left = (w - edgeW).coerceAtLeast(0f), top = top, right = w, bottom = top + stripH)
                 }
-                .systemGestureExclusion { coords ->
+            }
+            if (hasPrevEdgeTarget) {
+                modifier = modifier.systemGestureExclusion { coords ->
                     val h = coords.size.height.toFloat()
                     val stripH = minOf(maxStripH, h * 0.42f)
                     val top = (h * 0.48f).coerceIn(0f, (h - stripH).coerceAtLeast(0f))
                     Rect(left = 0f, top = top, right = edgeW, bottom = top + stripH)
                 }
+            }
+            modifier
         } else {
             Modifier
         }
@@ -1623,7 +1664,11 @@ private fun NovelPagedStage(
                     .pointerInput(nodeDetail.node.id) {
                         val velocityTracker = VelocityTracker()
                         awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = true)
+                            // requireUnconsumed = false: illustrations, comment badges and the
+                            // chapter-end card own a clickable that consumes DOWN in the Main pass
+                            // before this parent sees it. Skipping those gestures made swipes that
+                            // start on top of such content silently do nothing.
+                            val down = awaitFirstDown(requireUnconsumed = false)
                             val pointerId = down.id
                             val startPos = down.position
                             val touchSlop = viewConfiguration.touchSlop
@@ -1692,6 +1737,7 @@ private fun NovelPagedStage(
                                         latestHaptic(IgngHapticKind.Confirm)
                                         selectionRange = hitRange
                                         val anchor = hitRange.anchor
+                                        var convertedSwipe = false
                                         while (true) {
                                             val event = awaitPointerEvent()
                                             val change = event.changes.firstOrNull { it.id == pointerId } ?: break
@@ -1699,6 +1745,23 @@ private fun NovelPagedStage(
                                                 change.consume()
                                                 break
                                             }
+                                            val dx = change.position.x - startPos.x
+                                            val dy = change.position.y - startPos.y
+                                            if (abs(dx) > touchSlop * 2.5f && abs(dx) > abs(dy) * 1.6f) {
+                                                // Long-press followed by an unmistakable horizontal swipe:
+                                                // the user is turning a page, not extending the selection.
+                                                // Hand the gesture over to the page-turn path instead of
+                                                // silently dragging a selection they never wanted.
+                                                selectionRange = null
+                                                convertedSwipe = true
+                                                dragLocked = true
+                                                totalDragX = dx
+                                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                                change.consume()
+                                                latestOnDragStart(totalDragX)
+                                                break
+                                            }
+                                            velocityTracker.addPosition(change.uptimeMillis, change.position)
                                             change.consume()
                                             val sweepFocus = latestRegistry.resolveClosestPoint(change.position, isEndHandle = true)
                                             if (sweepFocus != null) {
@@ -1709,7 +1772,7 @@ private fun NovelPagedStage(
                                                 }
                                             }
                                         }
-                                        return@awaitEachGesture
+                                        if (!convertedSwipe) return@awaitEachGesture
                                     }
                                 }
                                 // Blank margin / footer rest without prose hit: stay alive into Phase 2B
@@ -1769,7 +1832,14 @@ private fun NovelPagedStage(
 
                             // Phase 4: Clean single tap
                             val up = pointerUp ?: return@awaitEachGesture
-                            if (up.isConsumed || movedBeyondSlop || longPressFired) return@awaitEachGesture
+                            if (up.isConsumed || longPressFired) return@awaitEachGesture
+                            // Only reject taps that drifted clearly away from the down point; tiny
+                            // thumb jitter past touchSlop used to swallow the tap entirely.
+                            if (movedBeyondSlop &&
+                                hypot(up.position.x - startPos.x, up.position.y - startPos.y) > touchSlop * 2.5f
+                            ) {
+                                return@awaitEachGesture
+                            }
 
                             if (latestSelection != null) {
                                 selectionRange = null

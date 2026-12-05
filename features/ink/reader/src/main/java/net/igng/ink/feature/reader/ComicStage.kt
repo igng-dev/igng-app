@@ -48,6 +48,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -81,6 +82,24 @@ import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkWorkDetailDto
 import kotlin.math.abs
+
+/**
+ * Unified zoomed-in threshold: the pager scroll switch, the pinch/pan detector and the double-tap
+ * reset all share it so a page can never be "half zoomed" — which used to create a dead band where
+ * swipes were consumed by the pan handler while the pager still expected to page.
+ */
+private const val COMIC_ZOOMED_THRESHOLD = 1.05f
+
+/**
+ * Resolves the next zoom scale for one pinch step. Scales at or below the threshold snap back to
+ * exactly 1x so a page is never left "half zoomed" (pager enabled while the pan handler still owns
+ * single-finger swipes); real zoom is capped at 3.2x.
+ */
+internal fun resolveComicPinchZoom(rawZoom: Float): Float =
+    if (rawZoom <= COMIC_ZOOMED_THRESHOLD) 1f else rawZoom.coerceAtMost(3.2f)
+
+/** Whether [zoom] counts as zoomed-in for both the pager and the pinch/pan detector. */
+internal fun isComicZoomed(zoom: Float): Boolean = zoom > COMIC_ZOOMED_THRESHOLD
 
 private sealed interface ComicStripRow {
     val key: String
@@ -306,8 +325,6 @@ private fun ComicStripScrollStage(
             initialFirstVisibleItemIndex = savedAnchor?.scrollItemIndex?.coerceAtLeast(0) ?: 0,
             initialFirstVisibleItemScrollOffset = savedAnchor?.scrollItemOffsetPx?.coerceAtLeast(0) ?: 0,
         )
-        var stripZoom by remember(streamRootId) { mutableFloatStateOf(1f) }
-        var stripPanX by remember(streamRootId) { mutableFloatStateOf(0f) }
         var lastReportedEpisodeId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
         var appliedJumpNonce by remember { mutableIntStateOf(0) }
         var activeBookmarkEpId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
@@ -479,31 +496,12 @@ private fun ComicStripScrollStage(
         Box(
             modifier = modifier
                 .fillMaxSize()
-                .background(bgColor)
-                .pointerInput(streamRootId) {
-                    detectComicPinchOrZoomedPan(
-                        currentZoom = { stripZoom },
-                        singleFingerPanHorizontalOnly = true,
-                        onTransform = { pan, zoom ->
-                            val nextZoom = (stripZoom * zoom).coerceIn(1f, 2.8f)
-                            stripZoom = nextZoom
-                            stripPanX = if (nextZoom <= 1.02f) 0f else {
-                                val limit = (size.width * (nextZoom - 1f)) / 2f
-                                (stripPanX + pan.x).coerceIn(-limit, limit)
-                            }
-                        },
-                    )
-                },
+                .background(bgColor),
         ) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = stripZoom
-                        scaleY = stripZoom
-                        translationX = stripPanX
-                    },
+                    .fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 36.dp + navBottom),
             ) {
                 items(
@@ -515,14 +513,18 @@ private fun ComicStripScrollStage(
                             val page = row.page
                             val aspect = resolveComicPageAspectRatio(page, row.episode)
                             val imgCommentCount = row.episode.commentCounts.images[page.id] ?: 0
+                            // Per-page zoom: the old implementation scaled the whole LazyColumn with a
+                            // graphicsLayer, which broke hit-testing, dropped vertical panning and made
+                            // double-tap behave inconsistently. Zoom now stays local to the tapped page.
+                            var pageZoom by remember(page.id) { mutableFloatStateOf(1f) }
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .clipToBounds()
                                     .combinedClickable(
                                         onClick = { if (chromeVisible) onCloseChrome() else onToggleChrome() },
                                         onDoubleClick = {
-                                            stripZoom = if (stripZoom > 1.2f) 1f else 2f
-                                            if (stripZoom == 1f) stripPanX = 0f
+                                            pageZoom = if (pageZoom > COMIC_ZOOMED_THRESHOLD) 1f else 2f
                                         },
                                         onLongClick = { onLongPressPage(page, row.pageUrl, row.episode) },
                                     ),
@@ -534,7 +536,11 @@ private fun ComicStripScrollStage(
                                     contentScale = ContentScale.FillWidth,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .aspectRatio(aspect),
+                                        .aspectRatio(aspect)
+                                        .graphicsLayer {
+                                            scaleX = pageZoom
+                                            scaleY = pageZoom
+                                        },
                                 )
 
                                 if (imgCommentCount > 0) {
@@ -692,6 +698,12 @@ private fun ComicSinglePageStage(
             initialPage = initialPageIndex.coerceIn(0, (totalSlides - 1).coerceAtLeast(0)),
             pageCount = { totalSlides },
         )
+        // Single source of truth for page zoom: pager scrolling and the pinch/pan detector must use
+        // the exact same "zoomed" predicate. Previously the pager was only disabled above 1.05x while
+        // the pan detector claimed the gesture above 1.02x, leaving a dead band where single-finger
+        // swipes moved nothing and no page turn happened.
+        var pageZoom by remember { mutableFloatStateOf(1f) }
+        var pagePan by remember { mutableStateOf(Offset.Zero) }
         var currentPageZoomed by remember { mutableStateOf(false) }
         var appliedJumpNonce by remember { mutableIntStateOf(0) }
 
@@ -723,13 +735,20 @@ private fun ComicSinglePageStage(
                 when {
                     target < 0 -> latestOnPrevEpisode(true)
                     target >= totalSlides -> latestOnNextEpisode()
-                    else -> pagerState.animateScrollToPage(target)
+                    // Isolate the pager animation: a user drag cancels it with CancellationException,
+                    // which used to escape collect() and permanently kill this LaunchedEffect (volume
+                    // key paging silently stopped working for the rest of the chapter).
+                    else -> scope.launch {
+                        runCatching { pagerState.animateScrollToPage(target) }
+                    }
                 }
             }
         }
 
         LaunchedEffect(pagerState.currentPage, nodeDetail.node.id, pages) {
             currentPageZoomed = false
+            pageZoom = 1f
+            pagePan = Offset.Zero
             val idx = pagerState.currentPage
             if (idx in pages.indices) {
                 val page = pages[idx]
@@ -841,8 +860,6 @@ private fun ComicSinglePageStage(
                     val url = pageUrls[slideIdx]
                     val aspect = resolveComicPageAspectRatio(page, nodeDetail)
                     val imgCommentCount = nodeDetail.commentCounts.images[page.id] ?: 0
-                    var zoom by remember(page.id) { mutableFloatStateOf(1f) }
-                    var pan by remember(page.id) { mutableStateOf(Offset.Zero) }
 
                     Box(
                         modifier = Modifier
@@ -850,12 +867,12 @@ private fun ComicSinglePageStage(
                             .pointerInput(page.id, slideIdx, rtl, totalSlides) {
                                 detectTapGestures(
                                     onDoubleTap = {
-                                        if (zoom > 1.2f) {
-                                            zoom = 1f
-                                            pan = Offset.Zero
+                                        if (pageZoom > 1.2f) {
+                                            pageZoom = 1f
+                                            pagePan = Offset.Zero
                                             currentPageZoomed = false
                                         } else {
-                                            zoom = 2.2f
+                                            pageZoom = 2.2f
                                             currentPageZoomed = true
                                         }
                                     },
@@ -886,20 +903,20 @@ private fun ComicSinglePageStage(
                             }
                             .pointerInput(page.id) {
                                 detectComicPinchOrZoomedPan(
-                                    currentZoom = { zoom },
+                                    currentZoom = { pageZoom },
                                     singleFingerPanHorizontalOnly = false,
                                     onTransform = { panChange, zoomChange ->
-                                        val next = (zoom * zoomChange).coerceIn(1f, 3.2f)
-                                        zoom = next
-                                        currentPageZoomed = next > 1.05f
-                                        if (next <= 1.02f) {
-                                            pan = Offset.Zero
+                                        val next = resolveComicPinchZoom(pageZoom * zoomChange)
+                                        pageZoom = next
+                                        currentPageZoomed = isComicZoomed(next)
+                                        if (!isComicZoomed(next)) {
+                                            pagePan = Offset.Zero
                                         } else {
                                             val maxX = (size.width * (next - 1f)) / 2f
                                             val maxY = (size.height * (next - 1f)) / 2f
-                                            pan = Offset(
-                                                x = (pan.x + panChange.x).coerceIn(-maxX, maxX),
-                                                y = (pan.y + panChange.y).coerceIn(-maxY, maxY),
+                                            pagePan = Offset(
+                                                x = (pagePan.x + panChange.x).coerceIn(-maxX, maxX),
+                                                y = (pagePan.y + panChange.y).coerceIn(-maxY, maxY),
                                             )
                                         }
                                     },
@@ -916,10 +933,10 @@ private fun ComicSinglePageStage(
                                 .fillMaxWidth()
                                 .aspectRatio(aspect)
                                 .graphicsLayer {
-                                    scaleX = zoom
-                                    scaleY = zoom
-                                    translationX = pan.x
-                                    translationY = pan.y
+                                    scaleX = pageZoom
+                                    scaleY = pageZoom
+                                    translationX = pagePan.x
+                                    translationY = pagePan.y
                                 },
                         )
                         if (imgCommentCount > 0) {
@@ -1133,7 +1150,7 @@ private suspend fun PointerInputScope.detectComicPinchOrZoomedPan(
             if (event.changes.any { it.isConsumed }) break
 
             val pressedCount = event.changes.count { it.pressed }
-            val zoomedIn = currentZoom() > 1.02f
+            val zoomedIn = isComicZoomed(currentZoom())
             val canTransform = pressedCount >= 2 || zoomedIn
             if (!canTransform) continue
 

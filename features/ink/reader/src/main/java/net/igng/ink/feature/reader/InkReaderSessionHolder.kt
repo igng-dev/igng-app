@@ -185,6 +185,8 @@ internal class InkReaderSessionHolder(
     var nodeLoading: Boolean by mutableStateOf(true)
     var nodeError: String? by mutableStateOf(null)
     var forceReloadNonce: Int by mutableIntStateOf(0)
+    /** Highest forceReloadNonce already consumed by the chapter loader (keeps normal loads cached). */
+    var consumedForceReloadNonce: Int = 0
 
     var pendingRestore: PendingChapterRestore? by mutableStateOf(null)
     var lastPositionRevision: Long by mutableLongStateOf(0L)
