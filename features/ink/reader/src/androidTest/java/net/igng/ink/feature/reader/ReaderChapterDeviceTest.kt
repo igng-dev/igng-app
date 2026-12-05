@@ -19,10 +19,16 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlin.random.Random
+import net.igng.core.data.IgngConditionalFetchResult
+import net.igng.core.data.IgngSwrCache
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.model.ThemeMode
 import net.igng.core.network.IgngJson
 import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.data.InkCacheKeys
+import net.igng.ink.core.data.InkDiskCodecs
 import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkDirectoryNodeDto
 import net.igng.ink.core.model.InkNodeDetailDto
@@ -35,6 +41,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -71,7 +78,6 @@ class ReaderChapterDeviceTest {
                     SecondChapter.READY -> chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD)
                     SecondChapter.DELAYED -> chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD)
                         .setBodyDelay(5, TimeUnit.SECONDS)
-                    SecondChapter.LONG -> chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD, long = true)
                     SecondChapter.FAILED -> json("""{"message":"Fixture unavailable"}""").setResponseCode(503)
                     null -> error("The test response must be set")
                 }
@@ -116,8 +122,34 @@ class ReaderChapterDeviceTest {
     }
 
     @Test
-    fun coldLongChapterStartsAtItsFirstParagraph() {
-        secondChapter.set(SecondChapter.LONG)
+    fun reversingAtTheFirstChapterCancelsThePendingNextChapter() {
+        secondChapter.set(SecondChapter.DELAYED)
+        openReader()
+        tapTurn(forward = true)
+        waitForText("正在加载内容…")
+        tapTurn(forward = false)
+        waitForText("已是第一章")
+        compose.onNodeWithText("Fixture alpha", substring = true).assertExists()
+        compose.onNodeWithText("正在加载内容…").assertDoesNotExist()
+    }
+
+    @Test
+    fun coldDiskLongChapterOpensWithoutANetworkResponse() {
+        secondChapter.set(SecondChapter.FAILED)
+        runBlocking {
+            val writer = IgngSwrCache(contentDiskCache = container.contentDiskCache, cacheScope = this)
+            writer.updateSessionStamp(container.swrCache.sessionStamp.value)
+            writer.fetchConditional(
+                key = InkCacheKeys.nodeDetail(workId, SECOND),
+                diskCodec = InkDiskCodecs.chapterNode(workId, SECOND),
+            ) {
+                Result.success(IgngConditionalFetchResult.Modified(
+                    payload(SECOND, "Beta", "Fixture beta", FIRST, THIRD, long = true),
+                    etag = null,
+                ))
+            }.getOrThrow()
+        }
+        assertNull(container.workRepository.peekNode(workId, SECOND))
         openReader()
         tapTurn(forward = true)
         waitForText("Fixture beta", timeoutMillis = 15_000)
@@ -185,46 +217,45 @@ class ReaderChapterDeviceTest {
         }
     }
 
-    private fun chapter(
+    private fun chapter(id: String, name: String, text: String, previous: String?, next: String?): MockResponse =
+        json(IgngJson.instance.encodeToString(InkNodeDetailDto.serializer(), payload(id, name, text, previous, next)))
+
+    private fun payload(
         id: String,
         name: String,
         text: String,
         previous: String?,
         next: String?,
         long: Boolean = false,
-    ): MockResponse =
-        json(IgngJson.instance.encodeToString(
-            InkNodeDetailDto.serializer(),
-            InkNodeDetailDto(
-                node = InkNodePayloadDto(
-                    id = id,
-                    name = name,
-                    blocks = buildList {
-                        add(InkBodyBlockDto(id = "paragraph_$id", type = "text", runs = listOf(InkTextRunDto(text))))
-                        if (long) repeat(180) { index ->
-                            add(InkBodyBlockDto(
-                                id = "long_paragraph_$index",
-                                type = "text",
-                                runs = listOf(InkTextRunDto("这是用于分页测试的合成段落。".repeat(34))),
-                            ))
-                        }
-                    },
-                ),
-                previous = previous,
-                next = next,
-            ),
-        ))
+    ): InkNodeDetailDto = InkNodeDetailDto(
+        node = InkNodePayloadDto(
+            id = id,
+            name = name,
+            blocks = buildList {
+                add(InkBodyBlockDto(id = "paragraph_$id", type = "text", runs = listOf(InkTextRunDto(text))))
+                if (long) repeat(180) { index ->
+                    add(InkBodyBlockDto(
+                        id = "long_paragraph_$index",
+                        type = "text",
+                        runs = listOf(InkTextRunDto("这是用于分页测试的合成段落。".repeat(34))),
+                    ))
+                }
+            },
+        ),
+        previous = previous,
+        next = next,
+    )
 
     private fun json(body: String): MockResponse = MockResponse()
         .setHeader("Content-Type", "application/json")
         .setBody(body)
 
-    private enum class SecondChapter { READY, DELAYED, FAILED, LONG }
+    private enum class SecondChapter { READY, DELAYED, FAILED }
 
     private companion object {
         const val FIRST = "chapter_a"
         const val SECOND = "chapter_b"
         const val THIRD = "chapter_c"
-        val nextWorkId = AtomicInteger(700)
+        val nextWorkId = AtomicInteger(Random.nextInt(1_000_000, 2_000_000_000))
     }
 }

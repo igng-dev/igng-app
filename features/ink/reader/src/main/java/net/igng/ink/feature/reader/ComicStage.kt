@@ -334,11 +334,14 @@ private fun ComicStripScrollStage(
     val latestOnCurrentBookmarkState by rememberUpdatedState(onCurrentBookmarkState)
 
     key(streamEpoch) {
-        val restoreIndex = scrollAnchor?.let { anchor -> rows.indexOfFirst { it.key == anchor.rowKey } }
-        val hasScrollAnchor = restoreIndex != null && restoreIndex >= 0
+        val rowIndex = scrollAnchor?.let { rowsByKey[it.rowKey]?.index }
+        val semanticIndex = savedAnchor?.comicPageId?.let { anchorId ->
+            rows.indexOfFirst { it is ComicStripRow.PageRow && it.episode.node.id == nodeDetail.node.id && it.page.id == anchorId }
+                .takeIf { it >= 0 }
+        }
         val listState = rememberLazyListState(
-            initialFirstVisibleItemIndex = if (hasScrollAnchor) restoreIndex!! else savedAnchor?.scrollItemIndex?.coerceAtLeast(0) ?: 0,
-            initialFirstVisibleItemScrollOffset = if (hasScrollAnchor) scrollAnchor!!.offsetPx else savedAnchor?.scrollItemOffsetPx ?: 0,
+            initialFirstVisibleItemIndex = rowIndex ?: semanticIndex ?: 0,
+            initialFirstVisibleItemScrollOffset = if (rowIndex != null) scrollAnchor?.offsetPx ?: 0 else 0,
         )
         var lastReportedEpisodeId by remember { mutableStateOf(nodeDetail.node.id) }
         var appliedJumpNonce by remember { mutableIntStateOf(0) }

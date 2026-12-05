@@ -239,10 +239,8 @@ internal fun computeNovelImageBoxPx(
 }
 
 /**
- * Session-scoped frozen image dimension table matching site `ReaderImageStore.freezeLayoutDimensions`.
- * Once a chapter is revealed (after initial probe or timeout), its media box dimensions are frozen
- * permanently so late-arriving legacy images render inside their reserved box (`ContentScale.Fit`)
- * without ever resizing or reflowing paginated prose.
+ * Freezes a chapter revision's image geometry from its metadata. Missing sizes use the
+ * standard placeholder even when the image finishes loading later.
  */
 internal class ReaderFrozenImageRegistry {
     private data class ChapterVersion(val id: String, val edition: Int, val revision: Int)

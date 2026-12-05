@@ -55,6 +55,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -63,6 +64,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.rememberConditionalSwrResource
@@ -336,7 +338,7 @@ fun InkReaderScreen(
     val pageTurnFlow = remember(pageTurnChannel) { pageTurnChannel.receiveAsFlow() }
 
     val readableNodes = remember(work?.nodes, work?.readingSequence, work?.type) {
-        work?.readableDirectoryNodes().orEmpty()
+        holder.currentReadableNodes()
     }
     val currentIndex = remember(readableNodes, activeNodeId) {
         readableNodes.indexOfFirst { it.id == activeNodeId }.coerceAtLeast(0)
@@ -380,8 +382,9 @@ fun InkReaderScreen(
     }
 
     // Bind hardware volume-key bridge while reader is open
-    DisposableEffect(volumeBridge, prefs.volumeKeyTurn, chromeVisible, showTocSheet, showSupplementalSheet, showSettingsSheet, discussionTarget) {
-        val shouldIntercept = prefs.volumeKeyTurn &&
+    val canTurnVisiblePage = nodeDetail != null && confirmation == null
+    DisposableEffect(volumeBridge, prefs.volumeKeyTurn, chromeVisible, showTocSheet, showSupplementalSheet, showSettingsSheet, discussionTarget, canTurnVisiblePage) {
+        val shouldIntercept = canTurnVisiblePage && prefs.volumeKeyTurn &&
             !chromeVisible &&
             !showTocSheet &&
             !showSupplementalSheet &&
@@ -489,7 +492,7 @@ fun InkReaderScreen(
             }
         }
 
-        when (val res = container.workRepository.getWorkDetailCached(workId)) {
+        when (val res = withContext(Dispatchers.Default) { container.workRepository.getWorkDetailCached(workId) }) {
             is ApiResult.Success -> {
                 val loadedWork = res.data
                 holder.work = loadedWork
@@ -879,10 +882,12 @@ fun InkReaderScreen(
                         } else if (payload.node.id == nextId && payload.redirectNodeId == null) {
                             val latest = if (isGallery) holder.scrollComicEpisodes else holder.scrollNovelChapters
                             if (latest.lastOrNull()?.node?.id == tail.node.id) {
-                                val retained = latest.drop(trimCount) + payload
-                                if (isGallery) holder.scrollComicEpisodes = retained
-                                else holder.scrollNovelChapters = retained
-                                scrollAppendRetryAtMs = 0L
+                                appendReaderChapter(latest, holder.nodeDetail?.node?.id, payload, READER_SCROLL_WINDOW_SIZE)
+                                    ?.let { retained ->
+                                        if (isGallery) holder.scrollComicEpisodes = retained
+                                        else holder.scrollNovelChapters = retained
+                                        scrollAppendRetryAtMs = 0L
+                                    }
                             }
                         } else {
                             appendError = "后续章节链接无法解析，请从目录打开"
@@ -972,7 +977,7 @@ fun InkReaderScreen(
                 )
             }
 
-            loading != null && currentDetail == null -> Box(
+            currentDetail == null && (loading != null || (work == null && confirmation == null && failure == null)) -> Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
@@ -1007,13 +1012,7 @@ fun InkReaderScreen(
                         totalEpisodes = readableNodes.size,
                         initialStartFromEnd = holder.startFromEndNodeId == currentDetail.node.id,
                         pendingRestore = holder.pendingRestore,
-                        savedAnchor = holder.getAnchor(
-                            if (prefs.comicReadMode == InkComicReadMode.SCROLL) {
-                                holder.scrollComicEpisodes.firstOrNull()?.node?.id ?: currentDetail.node.id
-                            } else {
-                                currentDetail.node.id
-                            },
-                        ),
+                        savedAnchor = holder.getAnchor(currentDetail.node.id),
                         chromeVisible = chromeVisible,
                         jumpAnchor = holder.pendingJumpAnchor,
                         chapterBookmarks = bookmarks,
@@ -1025,12 +1024,20 @@ fun InkReaderScreen(
                         onPrevEpisode = turn@{ fromEnd ->
                             if (holder.visibleEpoch != visibleEpoch) return@turn
                             val prevId = currentDetail.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
-                            if (prevId != null) navigateToNode(prevId, fromEnd = fromEnd) else showReaderBanner("已是第一话", ReaderBannerTone.BOUNDARY)
+                            if (prevId != null) navigateToNode(prevId, fromEnd = fromEnd) else {
+                                holder.markUserNavigation()
+                                holder.cancelTransition()
+                                showReaderBanner("已是第一话", ReaderBannerTone.BOUNDARY)
+                            }
                         },
                         onNextEpisode = turn@{
                             if (holder.visibleEpoch != visibleEpoch) return@turn
                             val nextId = currentDetail.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
-                            if (nextId != null) navigateToNode(nextId, fromEnd = false) else showReaderBanner("已读到最新一话", ReaderBannerTone.BOUNDARY)
+                            if (nextId != null) navigateToNode(nextId, fromEnd = false) else {
+                                holder.markUserNavigation()
+                                holder.cancelTransition()
+                                showReaderBanner("已读到最新一话", ReaderBannerTone.BOUNDARY)
+                            }
                         },
                         onAppendNextScrollEpisode = { appendNextScrollNode() },
                         onActiveScrollEpisodeChanged = { ep ->
@@ -1089,6 +1096,7 @@ fun InkReaderScreen(
                                 episodeKind = epKind,
                                 offset = offset,
                             )
+                            if (prefs.comicReadMode != InkComicReadMode.SCROLL) holder.clearScrollAnchor()
                             holder.recordVisiblePosition(normalized)
                             unitIds.forEach { tracker.recordVisibleUnit(it) }
                             savedNodeId = epId
@@ -1121,13 +1129,7 @@ fun InkReaderScreen(
                         totalChapters = readableNodes.size,
                         initialStartFromEnd = holder.startFromEndNodeId == currentDetail.node.id,
                         pendingRestore = holder.pendingRestore,
-                        savedAnchor = holder.getAnchor(
-                            if (prefs.novelFlipMode == InkNovelFlipMode.SCROLL) {
-                                holder.scrollNovelChapters.firstOrNull()?.node?.id ?: currentDetail.node.id
-                            } else {
-                                currentDetail.node.id
-                            },
-                        ),
+                        savedAnchor = holder.getAnchor(currentDetail.node.id),
                         jumpAnchor = holder.pendingJumpAnchor,
                         chapterBookmarks = bookmarks,
                         chromeVisible = chromeVisible,
@@ -1142,12 +1144,20 @@ fun InkReaderScreen(
                         onPrevChapter = turn@{ fromEnd ->
                             if (holder.visibleEpoch != visibleEpoch) return@turn
                             val prevId = currentDetail.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
-                            if (prevId != null) navigateToNode(prevId, fromEnd = fromEnd) else showReaderBanner("已是第一章", ReaderBannerTone.BOUNDARY)
+                            if (prevId != null) navigateToNode(prevId, fromEnd = fromEnd) else {
+                                holder.markUserNavigation()
+                                holder.cancelTransition()
+                                showReaderBanner("已是第一章", ReaderBannerTone.BOUNDARY)
+                            }
                         },
                         onNextChapter = turn@{
                             if (holder.visibleEpoch != visibleEpoch) return@turn
                             val nextId = currentDetail.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
-                            if (nextId != null) navigateToNode(nextId, fromEnd = false) else showReaderBanner("已读到最新一章", ReaderBannerTone.BOUNDARY)
+                            if (nextId != null) navigateToNode(nextId, fromEnd = false) else {
+                                holder.markUserNavigation()
+                                holder.cancelTransition()
+                                showReaderBanner("已读到最新一章", ReaderBannerTone.BOUNDARY)
+                            }
                         },
                         onAppendNextScrollChapter = { appendNextScrollNode() },
                         onActiveScrollChapterChanged = { ch ->
@@ -1215,18 +1225,13 @@ fun InkReaderScreen(
                         },
                         onVisibleProgress = progress@{ chId, validBlockId, intraOffset, unitIds ->
                             if (holder.visibleEpoch != visibleEpoch || holder.nodeDetail?.node?.id != chId) return@progress
-                            val chDetail = if (currentDetail.node.id == chId) {
-                                currentDetail
-                            } else {
-                                holder.scrollNovelChapters.firstOrNull { it.node.id == chId } ?: currentDetail
-                            }
-                            val validBlockIds = chDetail.units.mapNotNull { it.blockId }.toSet()
                             val normalized = ReadingHeartbeatProtocol.normalizeNovelPosition(
                                 chapterNodeId = chId,
                                 blockId = validBlockId,
-                                validUnitBlockIds = validBlockIds,
+                                validUnitBlockIds = validBlockId?.let(::setOf).orEmpty(),
                                 intraBlockOffset = intraOffset,
                             )
+                            if (prefs.novelFlipMode != InkNovelFlipMode.SCROLL) holder.clearScrollAnchor()
                             holder.recordVisiblePosition(normalized)
                             unitIds.forEach { tracker.recordVisibleUnit(it) }
                             savedNodeId = chId

@@ -88,7 +88,7 @@ class NovelReaderMetricsAndFreezeTest {
             ),
         )
 
-        // Freeze chapter before med_legacy finishes decoding (simulates timeout fallback)
+        // Legacy images reserve a fallback box as soon as the chapter is prepared.
         registry.freezeChapter(detail)
         assertEquals(1200 to 800, registry.resolveDimensions(detail, "med_known"))
         assertNull(registry.resolveDimensions(detail, "med_legacy"))

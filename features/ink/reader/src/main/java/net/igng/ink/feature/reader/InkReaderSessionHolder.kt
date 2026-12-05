@@ -339,13 +339,16 @@ internal class InkReaderSessionHolder(
     }
 
     fun recordVisiblePosition(position: ReaderTrackedPosition) {
-        if (lastPositionEpoch == visibleEpoch && lastPosition != position) {
-            navigationRevision++
+        val sameViewport = lastPositionEpoch == visibleEpoch
+        if (sameViewport && lastPosition == position) return
+        if (sameViewport) {
+            markUserNavigation()
+            cancelTransition()
         }
         lastPositionEpoch = visibleEpoch
         lastPosition = position
         tracker.updatePosition(position, navigationRevision)
-        bumpPositionRevision()
+        lastPositionRevision++
     }
 
     fun nextRestoreToken(): Long {
@@ -377,6 +380,10 @@ internal class InkReaderSessionHolder(
 
     fun getScrollAnchor(): ReaderScrollAnchor? = scrollAnchor
 
+    fun clearScrollAnchor() {
+        scrollAnchor = null
+    }
+
     fun rememberAnchor(episodeNodeId: String, anchor: InChapterMemoryAnchor) {
         if (episodeNodeId.isBlank()) return
         chapterAnchors[episodeNodeId] = anchor
@@ -392,11 +399,17 @@ internal class InkReaderSessionHolder(
         chapterAnchors.remove(episodeNodeId)
     }
 
-    fun bumpPositionRevision() {
-        lastPositionRevision += 1L
-    }
+    private var indexedWork: InkWorkDetailDto? = null
+    private var readableNodes: List<InkDirectoryNodeDto> = emptyList()
 
-    fun currentReadableNodes(): List<InkDirectoryNodeDto> = work?.readableDirectoryNodes().orEmpty()
+    fun currentReadableNodes(): List<InkDirectoryNodeDto> {
+        val current = work
+        if (indexedWork !== current) {
+            indexedWork = current
+            readableNodes = current?.readableDirectoryNodes().orEmpty()
+        }
+        return readableNodes
+    }
 
     fun currentChapterIndex(nodeIdOverride: String? = nodeDetail?.node?.id): Int {
         val list = currentReadableNodes()
