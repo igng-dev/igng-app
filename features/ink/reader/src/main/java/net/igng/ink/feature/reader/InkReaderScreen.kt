@@ -1193,13 +1193,12 @@ fun InkReaderScreen(
                                 nodeId = chId,
                             )
                         },
-                        onOpenBlockComments = { chId, chTitle, block, selectedQuote, isCrossParagraph ->
-                            val quote = selectedQuote?.takeIf { it.isNotBlank() } ?: block.plainText().take(90)
+                        onOpenBlockComments = { chId, chTitle, block ->
                             discussionTarget = DiscussionTarget(
                                 targetType = "BLOCK",
-                                title = "本章说",
-                                subtitle = if (isCrossParagraph) "$chTitle · 锚定起选段落" else chTitle,
-                                quoteExcerpt = quote,
+                                title = blockCommentTitle(block),
+                                subtitle = chTitle,
+                                quoteExcerpt = blockCommentQuote(block),
                                 nodeId = chId,
                                 blockId = block.id,
                             )

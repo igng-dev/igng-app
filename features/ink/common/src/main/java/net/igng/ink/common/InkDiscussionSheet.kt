@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.ThumbUp
@@ -82,7 +84,7 @@ import net.igng.ink.core.model.InkSubmitRatingRequest
  * - Work reviews (WORK)
  * - Volume discussions (VOLUME)
  * - Chapter / Episode discussions (CHAPTER)
- * - Paragraph comments / 本章说 (BLOCK)
+ * - Paragraph comments / 段落想法 (BLOCK)
  * - Comic image comments (IMAGE)
  * - Character discussions (CHARACTER)
  */
@@ -287,13 +289,18 @@ fun InkDiscussionContent(
                         .clip(RoundedCornerShape(2.dp))
                         .background(colors.accent),
                 )
-                Text(
-                    text = quoteExcerpt.trim(),
-                    style = IgngTheme.type.caption,
-                    color = colors.textSecondary,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(max = 180.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        text = quoteExcerpt.trim(),
+                        style = IgngTheme.type.caption,
+                        color = colors.textSecondary,
+                    )
+                }
             }
         }
 
@@ -713,6 +720,10 @@ private fun InkCommentCard(
                 }
             }
 
+            if (comment.originalChanged) {
+                InkAnchorHistory(comment)
+            }
+
             val commentText = comment.text
             if (!commentText.isNullOrBlank()) {
                 Text(
@@ -826,6 +837,36 @@ private fun InkCommentCard(
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Mirrors the web reader's "原段落／图片已更新" disclosure: when the anchored paragraph changed
+ * after the comment was written, readers can reveal the original context that was frozen server-side.
+ */
+@Composable
+private fun InkAnchorHistory(comment: InkCommentItemDto) {
+    val colors = IgngTheme.colors
+    var expanded by remember(comment.id) { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = if (expanded) "收起原评论上下文" else "原段落／图片已更新，查看原评论上下文",
+            style = IgngTheme.type.meta,
+            color = colors.accent,
+            modifier = Modifier.clickable { expanded = !expanded },
+        )
+        if (expanded) {
+            Text(
+                text = comment.context?.takeIf { it.isNotBlank() } ?: "原内容是图片",
+                style = IgngTheme.type.caption,
+                color = colors.textSecondary,
+            )
+            Text(
+                text = "评论不自动迁移至新的内容。",
+                style = IgngTheme.type.meta,
+                color = colors.textMuted,
+            )
         }
     }
 }

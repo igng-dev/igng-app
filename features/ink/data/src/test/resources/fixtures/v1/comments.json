@@ -70,6 +70,43 @@
         }
       ],
       "hidden_reply_count": 0
+    },
+    {
+      "id": 5003,
+      "work_id": 101,
+      "target_type": "BLOCK",
+      "node_id": "ch_00000005",
+      "block_id": "blk_002",
+      "parent_id": null,
+      "root_id": null,
+      "created_at": "2026-11-29T16:00:00Z",
+      "status": "APPROVED",
+      "text": "这一段把信标的伏笔收回来了。",
+      "spoiler": false,
+      "spoiler_source": "NONE",
+      "spoiler_status": "NONE",
+      "is_own": false,
+      "is_author": false,
+      "rating_id": null,
+      "score": null,
+      "redacted": false,
+      "inherited_spoiler": false,
+      "folded": false,
+      "context": "旧版原文：信标熄灭七年之后，第一次出现不属于任何人的回声。",
+      "user": {
+        "id": 1024,
+        "username": "reader_one",
+        "nickname": "墨客读者",
+        "avatar_url": null
+      },
+      "media": [],
+      "counts": {
+        "likes": 3
+      },
+      "liked": false,
+      "original_changed": true,
+      "replies": [],
+      "hidden_reply_count": 0
     }
   ],
   "next_cursor": null,

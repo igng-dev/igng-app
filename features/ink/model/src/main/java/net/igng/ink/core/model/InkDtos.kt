@@ -729,6 +729,8 @@ data class InkCommentItemDto(
     val counts: InkCommentCountsDto = InkCommentCountsDto(),
     val liked: Boolean = false,
     @SerialName("original_changed") val originalChanged: Boolean = false,
+    /** Frozen original paragraph/image context; populated when the anchored block has since changed. */
+    val context: String? = null,
     val replies: List<InkCommentItemDto> = emptyList(),
     @SerialName("hidden_reply_count") val hiddenReplyCount: Int = 0,
 )

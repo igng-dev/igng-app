@@ -186,7 +186,7 @@ internal fun NovelStage(
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
     onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
-    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
+    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto) -> Unit,
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
     onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
@@ -344,7 +344,7 @@ private fun NovelScrollStage(
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
     onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
-    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
+    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto) -> Unit,
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
     onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
@@ -682,7 +682,11 @@ private fun NovelScrollStage(
                                             change.consume()
                                             val focus = registry.resolveClosestPoint(change.position, isEndHandle = true)
                                             if (focus != null) {
-                                                val candidate = TextSelectionRange(anchor, focus)
+                                                val candidate = TextSelectionRange(
+                                                    anchor = anchor,
+                                                    focus = focus,
+                                                    originChunkKey = anchor.chunkKey,
+                                                )
                                                 if (!candidate.isEmpty && candidate != selectionRange) {
                                                     haptic(IgngHapticKind.Tick)
                                                     selectionRange = candidate
@@ -762,7 +766,7 @@ private fun NovelScrollStage(
                                 commentCount = count,
                                 registry = registry,
                                 onOpenBlockComments = {
-                                    onOpenBlockComments(ch.node.id, chTitle, row.block, row.block.plainText().take(120), false)
+                                    onOpenBlockComments(ch.node.id, chTitle, row.block)
                                 },
                                 onOpenImageLightbox = onOpenImageLightbox,
                             )
@@ -816,9 +820,9 @@ private fun NovelScrollStage(
             }
 
             if (resolvedSelection != null) {
-                val selChapter = chapterByBlockId[resolvedSelection.primaryBlock.id] ?: nodeDetail
+                val selChapter = chapterByBlockId[resolvedSelection.targetBlock.id] ?: nodeDetail
                 val selChapterTitle = InkFormatters.displayNodeTitle(selChapter.node)
-                val primaryCount = selChapter.commentCounts.blocks[resolvedSelection.primaryBlock.id] ?: 0
+                val targetCount = selChapter.commentCounts.blocks[resolvedSelection.targetBlock.id] ?: 0
                 NovelSelectionOverlay(
                     selection = resolvedSelection,
                     registry = registry,
@@ -827,7 +831,7 @@ private fun NovelScrollStage(
                     readerTheme = readerTheme,
                     work = work,
                     chapterTitle = selChapterTitle,
-                    primaryBlockCommentCount = primaryCount,
+                    targetBlockCommentCount = targetCount,
                     onUpdateRange = { selectionRange = it },
                     onDismiss = { selectionRange = null },
                     onCopy = { text ->
@@ -839,8 +843,8 @@ private fun NovelScrollStage(
                         onShowMessage("已复制带出处摘录")
                     },
                     onShare = { formatted -> launchTextShare(context, formatted) },
-                    onOpenBlockComments = { block, quote, isCross ->
-                        onOpenBlockComments(selChapter.node.id, selChapterTitle, block, quote, isCross)
+                    onOpenBlockComments = { block ->
+                        onOpenBlockComments(selChapter.node.id, selChapterTitle, block)
                     },
                     onSelectWholeParagraph = {
                         selectionRange?.let { selectionRange = registry.selectWholeParagraphRange(it) }
@@ -895,7 +899,7 @@ private fun NovelPagedStage(
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
     onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
-    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
+    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto) -> Unit,
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
     onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
@@ -1545,7 +1549,11 @@ private fun NovelPagedStage(
                                             change.consume()
                                             val sweepFocus = latestRegistry.resolveClosestPoint(change.position, isEndHandle = true)
                                             if (sweepFocus != null) {
-                                                val candidate = TextSelectionRange(anchor = anchor, focus = sweepFocus)
+                                                val candidate = TextSelectionRange(
+                                                    anchor = anchor,
+                                                    focus = sweepFocus,
+                                                    originChunkKey = anchor.chunkKey,
+                                                )
                                                 if (!candidate.isEmpty && candidate != selectionRange) {
                                                     latestHaptic(IgngHapticKind.Tick)
                                                     selectionRange = candidate
@@ -1805,7 +1813,7 @@ private fun NovelPagedStage(
 
             // Layer 2: Selection highlights, teardrop drag handles & floating action bar
             if (resolvedSelection != null) {
-                val primaryCount = nodeDetail.commentCounts.blocks[resolvedSelection.primaryBlock.id] ?: 0
+                val targetCount = nodeDetail.commentCounts.blocks[resolvedSelection.targetBlock.id] ?: 0
                 NovelSelectionOverlay(
                     selection = resolvedSelection,
                     registry = registry,
@@ -1814,7 +1822,7 @@ private fun NovelPagedStage(
                     readerTheme = readerTheme,
                     work = work,
                     chapterTitle = chapterTitle,
-                    primaryBlockCommentCount = primaryCount,
+                    targetBlockCommentCount = targetCount,
                     onUpdateRange = { selectionRange = it },
                     onDismiss = { selectionRange = null },
                     onCopy = { text ->
@@ -1826,8 +1834,8 @@ private fun NovelPagedStage(
                         onShowMessage("已复制带出处摘录")
                     },
                     onShare = { formatted -> launchTextShare(context, formatted) },
-                    onOpenBlockComments = { block, quote, isCross ->
-                        onOpenBlockComments(nodeDetail.node.id, chapterTitle, block, quote, isCross)
+                    onOpenBlockComments = { block ->
+                        onOpenBlockComments(nodeDetail.node.id, chapterTitle, block)
                     },
                     onSelectWholeParagraph = {
                         selectionRange?.let { selectionRange = registry.selectWholeParagraphRange(it) }
@@ -1860,7 +1868,7 @@ private fun NovelPageCanvas(
     registry: NovelSelectableRegistry?,
     isPeek: Boolean,
     onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
-    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto, quoteExcerpt: String?, isCrossParagraph: Boolean) -> Unit,
+    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
     onOpenWorkDetail: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1933,7 +1941,7 @@ private fun NovelPageCanvas(
                                             surfaceColor = surfaceColor,
                                             interactive = !isPeek,
                                             onClick = {
-                                                onOpenBlockComments(nodeDetail.node.id, spec.chapterTitle, block, block.plainText().take(120), false)
+                                                onOpenBlockComments(nodeDetail.node.id, spec.chapterTitle, block)
                                             },
                                         )
                                     },
@@ -2018,13 +2026,7 @@ private fun NovelPageCanvas(
                             isPeek = isPeek,
                             onOpenImageLightbox = onOpenImageLightbox,
                             onOpenImageComments = {
-                                onOpenBlockComments(
-                                    nodeDetail.node.id,
-                                    spec.chapterTitle,
-                                    item.block,
-                                    item.block.caption?.takeIf { it.isNotBlank() } ?: item.block.alt ?: "正文插图",
-                                    false,
-                                )
+                                onOpenBlockComments(nodeDetail.node.id, spec.chapterTitle, item.block)
                             },
                         )
                     }

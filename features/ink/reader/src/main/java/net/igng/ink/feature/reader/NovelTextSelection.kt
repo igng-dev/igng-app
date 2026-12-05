@@ -103,6 +103,12 @@ internal data class TextSelectionPoint(
 internal data class TextSelectionRange(
     val anchor: TextSelectionPoint,
     val focus: TextSelectionPoint,
+    /**
+     * Chunk where the long-press selection started. Paragraph comments anchor to the paragraph
+     * where the reader started selecting (matching the web reader), even when the selection is
+     * later grown across paragraphs or dragged backwards.
+     */
+    val originChunkKey: String? = null,
 ) {
     val start: TextSelectionPoint get() = if (anchor <= focus) anchor else focus
     val end: TextSelectionPoint get() = if (anchor <= focus) focus else anchor
@@ -112,8 +118,7 @@ internal data class TextSelectionRange(
 internal data class ResolvedNovelSelection(
     val range: TextSelectionRange,
     val selectedText: String,
-    val primaryBlock: InkBodyBlockDto,
-    val isCrossParagraph: Boolean,
+    val targetBlock: InkBodyBlockDto,
     val highlightRects: List<Rect>,
     val startHandleAnchor: Offset,
     val startLineHeight: Float,
@@ -240,6 +245,28 @@ internal fun extractCleanSelectedText(
         lastBlockId = chunk.blockId
     }
     return sb.toString().trim()
+}
+
+/**
+ * Resolves which paragraph (block) a paragraph comment belongs to, mirroring the web reader: the
+ * paragraph where the selection started wins, falling back to the first paragraph touched by the
+ * selection when the origin is unknown. The selected slice itself never defines the comment anchor.
+ */
+internal fun resolveBlockCommentBlockId(
+    chunks: List<PureSelectableChunk>,
+    range: TextSelectionRange,
+): String? {
+    if (range.isEmpty || chunks.isEmpty()) return null
+    val startOrder = range.start.orderIndex
+    val endOrder = range.end.orderIndex
+    val inRange = chunks
+        .sortedBy { it.orderIndex }
+        .filter { it.orderIndex in startOrder..endOrder }
+    if (inRange.isEmpty()) return null
+    val originKey = range.originChunkKey
+    return inRange.firstOrNull { it.key == originKey }?.blockId
+        ?: inRange.firstOrNull { it.key == range.start.chunkKey }?.blockId
+        ?: inRange.first().blockId
 }
 
 internal fun formatShareExcerpt(
@@ -430,6 +457,7 @@ internal class NovelSelectableRegistry {
         return TextSelectionRange(
             anchor = TextSelectionPoint(target.key, target.orderIndex, startOff),
             focus = TextSelectionPoint(target.key, target.orderIndex, endOff),
+            originChunkKey = target.key,
         )
     }
 
@@ -492,6 +520,7 @@ internal class NovelSelectableRegistry {
         return TextSelectionRange(
             anchor = TextSelectionPoint(first.key, first.orderIndex, first.indentPrefixLen),
             focus = TextSelectionPoint(last.key, last.orderIndex, last.selectableEnd),
+            originChunkKey = currentRange.originChunkKey,
         )
     }
 
@@ -515,11 +544,9 @@ internal class NovelSelectableRegistry {
         }
         val cleanText = extractCleanSelectedText(pureChunks, range)
         if (cleanText.isEmpty()) return null
+        val targetBlockId = resolveBlockCommentBlockId(pureChunks, range) ?: return null
 
         val rects = mutableListOf<Rect>()
-        var primaryBlock: InkBodyBlockDto? = null
-        var lastBlockId: String? = null
-        var crossParagraph = false
 
         for (entry in candidates) {
             if (entry.orderIndex < start.orderIndex || entry.orderIndex > end.orderIndex) continue
@@ -534,14 +561,6 @@ internal class NovelSelectableRegistry {
                 entry.selectableEnd
             }
             if (hi <= lo) continue
-
-            if (primaryBlock == null) {
-                primaryBlock = entry.block
-            }
-            if (lastBlockId != null && lastBlockId != entry.block.id) {
-                crossParagraph = true
-            }
-            lastBlockId = entry.block.id
 
             val layout = entry.layoutResult
             val maxValidChar = (entry.text.length - 1).coerceAtLeast(0)
@@ -576,7 +595,7 @@ internal class NovelSelectableRegistry {
             }
         }
 
-        val block = primaryBlock ?: return null
+        val block = candidates.firstOrNull { it.block.id == targetBlockId }?.block ?: return null
         if (rects.isEmpty()) return null
 
         val firstRect = rects.first()
@@ -595,8 +614,7 @@ internal class NovelSelectableRegistry {
         return ResolvedNovelSelection(
             range = range,
             selectedText = cleanText,
-            primaryBlock = block,
-            isCrossParagraph = crossParagraph,
+            targetBlock = block,
             highlightRects = rects,
             startHandleAnchor = Offset(firstRect.left, firstRect.bottom),
             startLineHeight = (firstRect.bottom - firstRect.top).coerceAtLeast(24f),
@@ -620,13 +638,13 @@ internal fun NovelSelectionOverlay(
     readerTheme: InkReaderThemeId,
     work: InkWorkDetailDto?,
     chapterTitle: String,
-    primaryBlockCommentCount: Int,
+    targetBlockCommentCount: Int,
     onUpdateRange: (TextSelectionRange) -> Unit,
     onDismiss: () -> Unit,
     onCopy: (String) -> Unit,
     onCopyExcerptWithSource: (String) -> Unit,
     onShare: (String) -> Unit,
-    onOpenBlockComments: (block: InkBodyBlockDto, quoteExcerpt: String, isCrossParagraph: Boolean) -> Unit,
+    onOpenBlockComments: (block: InkBodyBlockDto) -> Unit,
     onSelectWholeParagraph: () -> Unit,
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
     onLookupText: (String) -> Unit,
@@ -688,7 +706,11 @@ internal fun NovelSelectionOverlay(
                 val probe = Offset(fingerStagePos.x, fingerStagePos.y - cur.startLineHeight * 0.55f)
                 val newStart = registry.resolveClosestPoint(probe, isEndHandle = false) ?: return@SelectionTeardropHandle
                 val fixedEnd = cur.range.end
-                val candidate = TextSelectionRange(anchor = fixedEnd, focus = newStart)
+                val candidate = TextSelectionRange(
+                    anchor = fixedEnd,
+                    focus = newStart,
+                    originChunkKey = cur.range.originChunkKey,
+                )
                 if (!candidate.isEmpty && candidate != cur.range) {
                     haptic(IgngHapticKind.Tick)
                     latestOnUpdate(candidate)
@@ -709,7 +731,11 @@ internal fun NovelSelectionOverlay(
                 val probe = Offset(fingerStagePos.x, fingerStagePos.y - cur.endLineHeight * 0.55f)
                 val newEnd = registry.resolveClosestPoint(probe, isEndHandle = true) ?: return@SelectionTeardropHandle
                 val fixedStart = cur.range.start
-                val candidate = TextSelectionRange(anchor = fixedStart, focus = newEnd)
+                val candidate = TextSelectionRange(
+                    anchor = fixedStart,
+                    focus = newEnd,
+                    originChunkKey = cur.range.originChunkKey,
+                )
                 if (!candidate.isEmpty && candidate != cur.range) {
                     haptic(IgngHapticKind.Tick)
                     latestOnUpdate(candidate)
@@ -750,18 +776,16 @@ internal fun NovelSelectionOverlay(
             NovelSelectionToolbar(
                 readerTheme = readerTheme,
                 selectedText = selection.selectedText,
-                primaryBlockCommentCount = primaryBlockCommentCount,
+                targetBlockCommentCount = targetBlockCommentCount,
                 matchedSupplemental = matchedSupplemental,
                 onCopy = {
                     onCopy(selection.selectedText)
                     onDismiss()
                 },
                 onOpenComment = {
-                    val block = selection.primaryBlock
-                    val quote = selection.selectedText.take(140)
-                    val cross = selection.isCrossParagraph
+                    val block = selection.targetBlock
                     onDismiss()
-                    onOpenBlockComments(block, quote, cross)
+                    onOpenBlockComments(block)
                 },
                 onSelectWholeParagraph = {
                     haptic(IgngHapticKind.Tap)
@@ -796,7 +820,7 @@ internal fun NovelSelectionOverlay(
                     onWebSearch(query)
                 },
                 onReport = {
-                    val block = selection.primaryBlock
+                    val block = selection.targetBlock
                     onDismiss()
                     onReportBlock(block)
                 },
@@ -891,7 +915,7 @@ private fun SelectionTeardropHandle(
 private fun NovelSelectionToolbar(
     readerTheme: InkReaderThemeId,
     selectedText: String,
-    primaryBlockCommentCount: Int,
+    targetBlockCommentCount: Int,
     matchedSupplemental: MatchedSupplementalTarget?,
     onCopy: () -> Unit,
     onOpenComment: () -> Unit,
@@ -968,7 +992,7 @@ private fun NovelSelectionToolbar(
             )
             SelectionActionItem(
                 icon = Icons.Outlined.ChatBubbleOutline,
-                label = if (primaryBlockCommentCount > 0) "段评($primaryBlockCommentCount)" else "写段评",
+                label = if (targetBlockCommentCount > 0) "段评($targetBlockCommentCount)" else "写段评",
                 tint = accentColor,
                 onClick = onOpenComment,
             )

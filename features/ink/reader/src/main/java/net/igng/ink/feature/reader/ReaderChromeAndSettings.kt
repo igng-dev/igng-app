@@ -829,7 +829,7 @@ fun ReaderSettingsSheet(
                 onCheckedChange = { v -> onUpdate { it.copy(uniformTextColor = v) } },
             )
             IgngSwitchRow(
-                title = "显示段评气泡（本章说）",
+                title = "显示段评气泡",
                 subtitle = "仅在已有评论的段落末尾显示轻量计数",
                 checked = prefs.showParagraphComments,
                 onCheckedChange = { v -> onUpdate { it.copy(showParagraphComments = v) } },

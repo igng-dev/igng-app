@@ -1,7 +1,9 @@
 package net.igng.ink.feature.reader
 
+import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkCharacterDto
 import net.igng.ink.core.model.InkLoreEntryDto
+import net.igng.ink.core.model.InkTextRunDto
 import net.igng.ink.core.model.InkWorkDetailDto
 import net.igng.ink.core.model.InkWorkMetadataDto
 import org.junit.Assert.assertEquals
@@ -117,5 +119,71 @@ class NovelTextSelectionTest {
         assertNull(findMatchingSupplemental("终局真相", work))
         // Long multi-sentence selection should not trigger entity lookup
         assertNull(findMatchingSupplemental("这是一段很长很长超过二十四个字的正文摘录林深不应该被误判", work))
+    }
+
+    @Test
+    fun blockCommentAlwaysQuotesTheWholeParagraphAndImageFallbacks() {
+        val longParagraph = "监测仪已经七年没有响过，".repeat(40)
+        val textBlock = InkBodyBlockDto(
+            id = "blk_1",
+            type = "text",
+            runs = listOf(InkTextRunDto(text = "  $longParagraph  ")),
+        )
+        assertEquals(longParagraph, blockCommentQuote(textBlock))
+        assertEquals("段落想法", blockCommentTitle(textBlock))
+
+        val captioned = InkBodyBlockDto(
+            id = "img_1",
+            type = "image",
+            mediaId = "med_1",
+            caption = " 熄灭的信标 ",
+            alt = "插图替代文本",
+        )
+        assertEquals("熄灭的信标", blockCommentQuote(captioned))
+        assertEquals("插图讨论", blockCommentTitle(captioned))
+        assertEquals("插图替代文本", blockCommentQuote(captioned.copy(caption = "   ")))
+        assertEquals("正文插图", blockCommentQuote(captioned.copy(caption = null, alt = null)))
+    }
+
+    @Test
+    fun blockCommentAnchorsToTheParagraphWhereTheSelectionStarted() {
+        val chunks = listOf(
+            PureSelectableChunk(
+                key = "c0",
+                orderIndex = 0,
+                blockId = "blk_1",
+                text = "\u3000\u3000第一段正文。",
+                indentPrefixLen = 2,
+                selectableEnd = 8,
+            ),
+            PureSelectableChunk(
+                key = "c1",
+                orderIndex = 1,
+                blockId = "blk_2",
+                text = "\u3000\u3000第二段正文。",
+                indentPrefixLen = 2,
+                selectableEnd = 8,
+            ),
+        )
+
+        // Forward selection that starts in the first paragraph anchors to the first block.
+        val forward = TextSelectionRange(
+            anchor = TextSelectionPoint("c0", 0, 2),
+            focus = TextSelectionPoint("c1", 1, 5),
+            originChunkKey = "c0",
+        )
+        assertEquals("blk_1", resolveBlockCommentBlockId(chunks, forward))
+
+        // A backwards drag that started in the second paragraph keeps anchoring to that paragraph,
+        // matching the web reader instead of collapsing to the earliest selected paragraph.
+        val backwards = TextSelectionRange(
+            anchor = TextSelectionPoint("c1", 1, 5),
+            focus = TextSelectionPoint("c0", 0, 2),
+            originChunkKey = "c1",
+        )
+        assertEquals("blk_2", resolveBlockCommentBlockId(chunks, backwards))
+
+        // Without a recorded origin the earliest touched paragraph is the deterministic fallback.
+        assertEquals("blk_1", resolveBlockCommentBlockId(chunks, backwards.copy(originChunkKey = null)))
     }
 }
