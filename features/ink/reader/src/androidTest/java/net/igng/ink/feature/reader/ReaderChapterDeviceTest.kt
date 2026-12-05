@@ -1,0 +1,230 @@
+package net.igng.ink.feature.reader
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.test.platform.app.InstrumentationRegistry
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.cancel
+import net.igng.core.designsystem.IgngTheme
+import net.igng.core.model.ThemeMode
+import net.igng.core.network.IgngJson
+import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.model.InkBodyBlockDto
+import net.igng.ink.core.model.InkDirectoryNodeDto
+import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkNodePayloadDto
+import net.igng.ink.core.model.InkSiteEndpoints
+import net.igng.ink.core.model.InkTextRunDto
+import net.igng.ink.core.model.InkWorkDetailDto
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+
+class ReaderChapterDeviceTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val server = MockWebServer()
+    private lateinit var container: InkAppContainer
+    private val secondChapter = AtomicReference(SecondChapter.READY)
+    private val workId = nextWorkId.incrementAndGet()
+
+    @Before
+    fun setUp() {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl?.encodedPath) {
+                "/api/v1/ink/works/$workId" -> json(IgngJson.instance.encodeToString(
+                    InkWorkDetailDto.serializer(),
+                    InkWorkDetailDto(
+                        id = workId,
+                        nodes = listOf(
+                            InkDirectoryNodeDto(id = FIRST, name = "Alpha", order = 1),
+                            InkDirectoryNodeDto(id = SECOND, name = "Beta", order = 2),
+                            InkDirectoryNodeDto(id = THIRD, name = "Gamma", order = 3),
+                        ),
+                        readingSequence = listOf(FIRST, SECOND, THIRD),
+                    ),
+                ))
+                "/api/v1/ink/works/$workId/nodes/$FIRST" -> chapter(FIRST, "Alpha", "Fixture alpha", null, SECOND)
+                "/api/v1/ink/works/$workId/nodes/$SECOND" -> when (secondChapter.get()) {
+                    SecondChapter.READY -> chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD)
+                    SecondChapter.DELAYED -> chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD)
+                        .setBodyDelay(5, TimeUnit.SECONDS)
+                    SecondChapter.LONG -> chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD, long = true)
+                    SecondChapter.FAILED -> json("""{"message":"Fixture unavailable"}""").setResponseCode(503)
+                    null -> error("The test response must be set")
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        val base = server.url("/").toString()
+        container = InkAppContainer(
+            instrumentation.targetContext,
+            endpoints = InkSiteEndpoints(apiBaseUrl = base, ssoBaseUrl = base, inkWebBaseUrl = base, bbsDashBaseUrl = base),
+        )
+    }
+
+    @After
+    fun cleanUp() {
+        container.appScope.cancel()
+        server.shutdown()
+    }
+
+    @Test
+    fun fiftyTurnsUseTheTargetChapterAndKeepTheButtonsResponsive() {
+        openReader()
+        repeat(25) {
+            tapTurn(forward = true)
+            waitForText("Fixture beta")
+            tapTurn(forward = false)
+            waitForText("Fixture alpha")
+        }
+    }
+
+    @Test
+    fun failureKeepsTheOldPageAndRetryCommitsTheNewOne() {
+        secondChapter.set(SecondChapter.FAILED)
+        openReader()
+        tapTurn(forward = true)
+        waitForText("重试")
+        compose.onNodeWithText("Fixture alpha", substring = true).assertExists()
+        secondChapter.set(SecondChapter.READY)
+        compose.onNodeWithText("重试").performClick()
+        waitForText("Fixture beta")
+    }
+
+    @Test
+    fun coldLongChapterStartsAtItsFirstParagraph() {
+        secondChapter.set(SecondChapter.LONG)
+        openReader()
+        tapTurn(forward = true)
+        waitForText("Fixture beta", timeoutMillis = 15_000)
+    }
+
+    @Test
+    fun leftSystemEdgeReturnsDuringChapterLoad() = assertBackDuringLoad(left = true)
+
+    @Test
+    fun rightSystemEdgeReturnsDuringChapterLoad() = assertBackDuringLoad(left = false)
+
+    private fun assertBackDuringLoad(left: Boolean) {
+        val mode = instrumentation.uiAutomation.executeShellCommand("settings get secure navigation_mode")
+            .let { android.os.ParcelFileDescriptor.AutoCloseInputStream(it) }
+            .bufferedReader().use { it.readText().trim() }
+        assertTrue("This device test requires gesture navigation", mode == "2")
+        secondChapter.set(SecondChapter.DELAYED)
+        openReader()
+        tapTurn(forward = true)
+        waitForText("正在加载内容…")
+        val metrics = instrumentation.targetContext.resources.displayMetrics
+        val x = if (left) 1 else metrics.widthPixels - 2
+        val y = (metrics.heightPixels * 0.62f).toInt()
+        instrumentation.uiAutomation.executeShellCommand("input swipe $x $y ${metrics.widthPixels / 2} $y 360")
+            .let { android.os.ParcelFileDescriptor.AutoCloseInputStream(it) }
+            .use { it.readBytes() }
+        waitForText("Reader closed", timeoutMillis = 3_000)
+    }
+
+    private fun openReader() {
+        compose.setContent {
+            IgngTheme(themeMode = ThemeMode.SYSTEM, hapticsEnabled = false) {
+                var reading by remember { mutableStateOf(true) }
+                BackHandler(enabled = reading) { reading = false }
+                if (reading) {
+                    InkReaderScreen(
+                        container = container,
+                        workId = workId,
+                        initialNodeId = FIRST,
+                        explicitNode = true,
+                        onBack = { reading = false },
+                        onOpenWorkDetail = {},
+                        onOpenEssays = {},
+                        onRequireLogin = {},
+                        onShowMessage = {},
+                    )
+                } else {
+                    Text("Reader closed")
+                }
+            }
+        }
+        waitForText("Fixture alpha")
+    }
+
+    private fun tapTurn(forward: Boolean) {
+        compose.onRoot().performTouchInput {
+            val x = width * if (forward) 0.83f else 0.17f
+            click(Offset(x, height * 0.55f))
+        }
+    }
+
+    private fun waitForText(text: String, timeoutMillis: Long = 8_000) {
+        compose.waitUntil(timeoutMillis) {
+            compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    private fun chapter(
+        id: String,
+        name: String,
+        text: String,
+        previous: String?,
+        next: String?,
+        long: Boolean = false,
+    ): MockResponse =
+        json(IgngJson.instance.encodeToString(
+            InkNodeDetailDto.serializer(),
+            InkNodeDetailDto(
+                node = InkNodePayloadDto(
+                    id = id,
+                    name = name,
+                    blocks = buildList {
+                        add(InkBodyBlockDto(id = "paragraph_$id", type = "text", runs = listOf(InkTextRunDto(text))))
+                        if (long) repeat(180) { index ->
+                            add(InkBodyBlockDto(
+                                id = "long_paragraph_$index",
+                                type = "text",
+                                runs = listOf(InkTextRunDto("这是用于分页测试的合成段落。".repeat(34))),
+                            ))
+                        }
+                    },
+                ),
+                previous = previous,
+                next = next,
+            ),
+        ))
+
+    private fun json(body: String): MockResponse = MockResponse()
+        .setHeader("Content-Type", "application/json")
+        .setBody(body)
+
+    private enum class SecondChapter { READY, DELAYED, FAILED, LONG }
+
+    private companion object {
+        const val FIRST = "chapter_a"
+        const val SECOND = "chapter_b"
+        const val THIRD = "chapter_c"
+        val nextWorkId = AtomicInteger(700)
+    }
+}

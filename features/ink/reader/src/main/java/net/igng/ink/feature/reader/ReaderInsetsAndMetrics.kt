@@ -245,21 +245,15 @@ internal fun computeNovelImageBoxPx(
  * without ever resizing or reflowing paginated prose.
  */
 internal class ReaderFrozenImageRegistry {
-    private val frozenByNode = LinkedHashMap<String, Map<String, Pair<Int, Int>?>>()
-    private val probedDims = LinkedHashMap<String, Pair<Int, Int>>()
+    private data class ChapterVersion(val id: String, val edition: Int, val revision: Int)
 
-    fun recordProbedDimension(mediaId: String, width: Int, height: Int) {
-        if (mediaId.isBlank() || width <= 0 || height <= 0) return
-        probedDims[mediaId] = width to height
-    }
+    private val frozen = LinkedHashMap<ChapterVersion, Map<String, Pair<Int, Int>?>>(8, 0.75f, true)
 
-    fun getProbedDimension(mediaId: String): Pair<Int, Int>? = probedDims[mediaId]
-
-    fun isChapterFrozen(nodeId: String): Boolean = frozenByNode.containsKey(nodeId)
+    private fun InkNodeDetailDto.imageLayoutVersion() = ChapterVersion(node.id, editionVersion, revisionId)
 
     fun freezeChapter(nodeDetail: InkNodeDetailDto): Map<String, Pair<Int, Int>?> {
-        val nodeId = nodeDetail.node.id
-        frozenByNode[nodeId]?.let { return it }
+        val version = nodeDetail.imageLayoutVersion()
+        frozen[version]?.let { return it }
         val snapshot = buildMap<String, Pair<Int, Int>?> {
             nodeDetail.node.blocks.forEach { block ->
                 if (block.type == "image") {
@@ -268,14 +262,15 @@ internal class ReaderFrozenImageRegistry {
                         val meta = nodeDetail.mediaMeta[mid]
                         val dims = when {
                             meta != null && meta.width > 0 && meta.height > 0 -> meta.width to meta.height
-                            else -> probedDims[mid]
+                            else -> null
                         }
                         put(mid, dims)
                     }
                 }
             }
         }
-        frozenByNode[nodeId] = snapshot
+        frozen[version] = snapshot
+        if (frozen.size > 8) frozen.remove(frozen.entries.first().key)
         return snapshot
     }
 
@@ -285,7 +280,7 @@ internal class ReaderFrozenImageRegistry {
     ): Pair<Int, Int>? {
         val clean = mediaId.trim()
         if (clean.isEmpty()) return null
-        val frozenMap = frozenByNode[nodeDetail.node.id]
+        val frozenMap = frozen[nodeDetail.imageLayoutVersion()]
         if (frozenMap != null && frozenMap.containsKey(clean)) {
             return frozenMap[clean]
         }
@@ -293,7 +288,7 @@ internal class ReaderFrozenImageRegistry {
         if (meta != null && meta.width > 0 && meta.height > 0) {
             return meta.width to meta.height
         }
-        return probedDims[clean]
+        return null
     }
 }
 

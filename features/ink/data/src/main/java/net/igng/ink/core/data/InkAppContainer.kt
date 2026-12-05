@@ -46,7 +46,6 @@ import net.igng.core.updater.AppUpdateManager
 import net.igng.ink.core.model.InkBootstrapDto
 import net.igng.ink.core.model.InkLibraryDto
 import net.igng.ink.core.model.InkLocalProgressMergeEntry
-import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkSiteEndpoints
 import net.igng.ink.core.model.InkWorkSummaryDto
 
@@ -477,29 +476,6 @@ class InkAppContainer(
                 .precision(Precision.INEXACT)
                 .build()
             coverImageLoader.enqueue(req)
-        }
-    }
-
-    /**
-     * Pre-warms the first 4 page images of the next comic episode once its chapter JSON is cached.
-     */
-    fun prefetchComicEpisodeImages(workId: Int, nextNodeId: String) {
-        if (nextNodeId.isBlank() || !swrCache.isPrefetchAllowed()) return
-        appScope.launch {
-            val node = swrCache.peek<InkNodeDetailDto>(InkCacheKeys.nodeDetail(workId, nextNodeId))
-                ?: swrCache.hydrateFromDisk(
-                    key = InkCacheKeys.nodeDetail(workId, nextNodeId),
-                    scope = IgngCacheScope.SESSION_AWARE,
-                    tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
-                    diskCodec = InkDiskCodecs.chapterNode(workId, nextNodeId),
-                )
-                ?: return@launch
-            node.data.pages.take(4).forEach { page ->
-                val url = page.url?.let { endpoints.resolveMediaUrl(it) }
-                    ?: endpoints.workMediaUrl(workId, page.mediaId)
-                    ?: return@forEach
-                imageLoader.enqueue(ImageRequest.Builder(appContext).data(url).build())
-            }
         }
     }
 

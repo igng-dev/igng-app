@@ -90,13 +90,14 @@ class NovelReaderMetricsAndFreezeTest {
 
         // Freeze chapter before med_legacy finishes decoding (simulates timeout fallback)
         registry.freezeChapter(detail)
-        assertTrue(registry.isChapterFrozen("ch_01"))
         assertEquals(1200 to 800, registry.resolveDimensions(detail, "med_known"))
         assertNull(registry.resolveDimensions(detail, "med_legacy"))
 
         // Even if med_legacy decodes later, frozen chapter must keep null so box never resizes
-        registry.recordProbedDimension("med_legacy", 900, 1600)
-        assertNull(registry.resolveDimensions(detail, "med_legacy"))
+        val enriched = detail.copy(mediaMeta = detail.mediaMeta + ("med_legacy" to InkMediaMetaDto(width = 900, height = 1600)))
+        assertNull(registry.resolveDimensions(enriched, "med_legacy"))
+        val revised = enriched.copy(revisionId = detail.revisionId + 1)
+        assertEquals(900 to 1600, registry.resolveDimensions(revised, "med_legacy"))
     }
 
     @Test

@@ -3,7 +3,9 @@ package net.igng.core.data
 import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -400,6 +402,8 @@ class IgngSwrCache(
      *     in-memory `data` instance (zero UI churn).
      *   - On `200 Modified`: preserves the previous `data` reference when structurally equal (`==`),
      *     or publishes and persists the updated payload & ETag.
+     * With [awaitDiskWrite] disabled, callers can use a published snapshot while the same
+     * producer still owns and persists the cache entry.
      */
     @Suppress("UNCHECKED_CAST")
     suspend fun <T : Any> fetchConditional(
@@ -410,6 +414,7 @@ class IgngSwrCache(
         force: Boolean = false,
         diskCodec: IgngSwrDiskCodec<T>? = null,
         legacyRawProvider: (suspend () -> String?)? = null,
+        awaitDiskWrite: Boolean = true,
         fetcher: suspend (ifNoneMatch: String?) -> Result<IgngConditionalFetchResult<T>>,
     ): Result<T> {
         val stampAtStart = _sessionStamp.value
@@ -433,154 +438,163 @@ class IgngSwrCache(
             "$key|$stampAtStart"
         }
 
-        val existing = inFlight[flightKey]
-        if (existing != null) {
-            return existing.await() as Result<T>
+        suspend fun awaitResult(result: Deferred<Result<Any>>): Result<T> {
+            val value = result.await()
+            return if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
+                Result.failure(sessionChanged())
+            } else value as Result<T>
         }
 
-        val deferred = cacheScope.async {
-            try {
-                if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
-                    return@async Result.failure<Any>(sessionChanged())
-                }
-                val baseEntry = peek<T>(key, scope) ?: existingBefore
-                val etagToSend = baseEntry?.etag?.takeIf { it.isNotBlank() }
+        inFlight[flightKey]?.let { return awaitResult(it) }
+        val published = CompletableDeferred<Result<Any>>()
+        val producer = cacheScope.async(start = CoroutineStart.LAZY) {
+            if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
+                published.complete(Result.failure(sessionChanged()))
+                return@async
+            }
+            val baseEntry = peek<T>(key, scope) ?: existingBefore
+            val etagToSend = baseEntry?.etag?.takeIf { it.isNotBlank() }
 
-                var condRes = try {
-                    fetcher(etagToSend)
+            var condRes = try {
+                fetcher(etagToSend)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+
+            // Defensive recovery: if 304 arrived when local base data disappeared, retry unconditionally once
+            if (condRes.getOrNull() is IgngConditionalFetchResult.NotModified && baseEntry == null) {
+                condRes = try {
+                    fetcher(null)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
                     Result.failure(t)
                 }
+            }
 
-                // Defensive recovery: if 304 arrived when local base data disappeared, retry unconditionally once
-                if (condRes.getOrNull() is IgngConditionalFetchResult.NotModified && baseEntry == null) {
-                    condRes = try {
-                        fetcher(null)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (t: Throwable) {
-                        Result.failure(t)
-                    }
-                }
-
-                val finalRes: Result<Any> = condRes.fold(
-                    onSuccess = { outcome ->
-                        when (outcome) {
-                            is IgngConditionalFetchResult.NotModified -> {
-                                val preserved = baseEntry
-                                    ?: return@fold Result.failure(
-                                        ApiException(304, "client.cache_miss_on_304", "缓存已失效，请重试"),
-                                    )
-                                val now = clockMs()
-                                val effectiveEtag = outcome.etag?.takeIf { it.isNotBlank() } ?: preserved.etag
-                                val renewed = preserved.copy(
-                                    fetchedAtMs = now,
-                                    etag = effectiveEtag,
-                                    isFromDisk = false,
-                                    dirty = false,
-                                    tags = if (tags.isNotEmpty()) tags else preserved.tags,
-                                ) as IgngCacheEntry<Any>
-                                synchronized(lock) {
-                                    if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
-                                        return@fold Result.failure(sessionChanged())
-                                    }
-                                    val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
-                                    slot.scope = scope
-                                    slot.flow.value = renewed
-                                    evictOverflowLocked()
+            val finalRes: Result<Any> = condRes.fold(
+                onSuccess = { outcome ->
+                    when (outcome) {
+                        is IgngConditionalFetchResult.NotModified -> {
+                            val preserved = baseEntry
+                                ?: return@fold Result.failure(
+                                    ApiException(304, "client.cache_miss_on_304", "缓存已失效，请重试"),
+                                )
+                            val now = clockMs()
+                            val effectiveEtag = outcome.etag?.takeIf { it.isNotBlank() } ?: preserved.etag
+                            val renewed = preserved.copy(
+                                fetchedAtMs = now,
+                                etag = effectiveEtag,
+                                isFromDisk = false,
+                                dirty = false,
+                                tags = if (tags.isNotEmpty()) tags else preserved.tags,
+                            ) as IgngCacheEntry<Any>
+                            synchronized(lock) {
+                                if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
+                                    return@fold Result.failure(sessionChanged())
                                 }
-                                if (diskCodec != null && canUseDisk(scope, diskCodec, stampAtStart)) {
-                                    val targetDisk = resolveDiskCache(diskCodec)
-                                    val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtStart)
-                                    if (targetDisk != null) {
-                                        val sameEtag = effectiveEtag == preserved.etag
-                                        val touched = if (sameEtag) targetDisk.touch(diskKey, now) else false
-                                        if (!touched) {
-                                            runCatching {
-                                                val encoded = encodeDiskEnvelope(
-                                                    diskCodec.encode(preserved.data),
-                                                    now,
-                                                    effectiveEtag,
-                                                )
-                                                targetDisk.write(diskKey, encoded)
-                                            }
-                                        }
-                                    }
-                                }
-                                Result.success(preserved.data as Any)
+                                val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
+                                slot.scope = scope
+                                slot.flow.value = renewed
+                                evictOverflowLocked()
                             }
-                            is IgngConditionalFetchResult.Modified -> {
-                                val now = clockMs()
-                                val incomingValue = outcome.data
-                                val newEtag = outcome.etag?.takeIf { it.isNotBlank() }
-                                var publishedValue: T = incomingValue
-                                synchronized(lock) {
-                                    if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
-                                        return@fold Result.failure(sessionChanged())
-                                    }
-                                    val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
-                                    val current = slot.flow.value
-                                    if (current != null &&
-                                        isEntryValidForSession(current, scope, stampAtStart) &&
-                                        current.data == incomingValue
-                                    ) {
-                                        publishedValue = current.data as T
-                                    }
-                                    slot.scope = scope
-                                    slot.flow.value = IgngCacheEntry<Any>(
-                                        data = publishedValue,
-                                        fetchedAtMs = now,
-                                        scope = scope,
-                                        sessionStamp = if (scope == IgngCacheScope.PUBLIC) PUBLIC_SESSION_STAMP else stampAtStart,
-                                        tags = tags,
-                                        isFromDisk = false,
-                                        dirty = false,
-                                        etag = newEtag,
-                                    )
-                                    evictOverflowLocked()
-                                }
-                                if (diskCodec != null && canUseDisk(scope, diskCodec, stampAtStart)) {
-                                    val targetDisk = resolveDiskCache(diskCodec)
-                                    val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtStart)
-                                    if (targetDisk != null) {
+                            if (!awaitDiskWrite) published.complete(Result.success(preserved.data as Any))
+                            if (diskCodec != null && canUseDisk(scope, diskCodec, stampAtStart)) {
+                                val targetDisk = resolveDiskCache(diskCodec)
+                                val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtStart)
+                                if (targetDisk != null) {
+                                    val sameEtag = effectiveEtag == preserved.etag
+                                    val touched = if (sameEtag) targetDisk.touch(diskKey, now) else false
+                                    if (!touched) {
                                         runCatching {
                                             val encoded = encodeDiskEnvelope(
-                                                diskCodec.encode(publishedValue),
+                                                diskCodec.encode(preserved.data),
                                                 now,
-                                                newEtag,
+                                                effectiveEtag,
                                             )
                                             targetDisk.write(diskKey, encoded)
                                         }
                                     }
                                 }
-                                Result.success(publishedValue as Any)
                             }
+                            Result.success(preserved.data as Any)
                         }
-                    },
-                    onFailure = { err ->
-                        if ((err as? ApiException)?.isRateLimited == true) {
-                            recordRateLimited()
+                        is IgngConditionalFetchResult.Modified -> {
+                            val now = clockMs()
+                            val incomingValue = outcome.data
+                            val newEtag = outcome.etag?.takeIf { it.isNotBlank() }
+                            var publishedValue: T = incomingValue
+                            synchronized(lock) {
+                                if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
+                                    return@fold Result.failure(sessionChanged())
+                                }
+                                val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
+                                val current = slot.flow.value
+                                if (current != null &&
+                                    isEntryValidForSession(current, scope, stampAtStart) &&
+                                    current.data == incomingValue
+                                ) {
+                                    publishedValue = current.data as T
+                                }
+                                slot.scope = scope
+                                slot.flow.value = IgngCacheEntry<Any>(
+                                    data = publishedValue,
+                                    fetchedAtMs = now,
+                                    scope = scope,
+                                    sessionStamp = if (scope == IgngCacheScope.PUBLIC) PUBLIC_SESSION_STAMP else stampAtStart,
+                                    tags = tags,
+                                    isFromDisk = false,
+                                    dirty = false,
+                                    etag = newEtag,
+                                )
+                                evictOverflowLocked()
+                            }
+                            if (!awaitDiskWrite) published.complete(Result.success(publishedValue as Any))
+                            if (diskCodec != null && canUseDisk(scope, diskCodec, stampAtStart)) {
+                                val targetDisk = resolveDiskCache(diskCodec)
+                                val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtStart)
+                                if (targetDisk != null) {
+                                    runCatching {
+                                        val encoded = encodeDiskEnvelope(
+                                            diskCodec.encode(publishedValue),
+                                            now,
+                                            newEtag,
+                                        )
+                                        targetDisk.write(diskKey, encoded)
+                                    }
+                                }
+                            }
+                            Result.success(publishedValue as Any)
                         }
-                        Result.failure(err)
-                    },
-                )
-                if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) {
-                    return@async Result.failure<Any>(sessionChanged())
-                }
-                finalRes
-            } finally {
-                inFlight.remove(flightKey)
+                    }
+                },
+                onFailure = { err ->
+                    if ((err as? ApiException)?.isRateLimited == true) {
+                        recordRateLimited()
+                    }
+                    Result.failure(err)
+                },
+            )
+            if (!published.isCompleted) {
+                inFlight.remove(flightKey, published)
+                published.complete(finalRes)
             }
         }
 
-        val raced = inFlight.putIfAbsent(flightKey, deferred)
+        val raced = inFlight.putIfAbsent(flightKey, published)
         if (raced != null) {
-            deferred.cancel()
-            return raced.await() as Result<T>
+            producer.cancel()
+            published.cancel()
+            return awaitResult(raced)
         }
-        return deferred.await() as Result<T>
+        producer.invokeOnCompletion { error ->
+            inFlight.remove(flightKey, published)
+            if (error != null) published.completeExceptionally(error)
+        }
+        producer.start()
+        return awaitResult(published)
     }
 
     private fun sessionChanged() = ApiException(-1, "session_changed", "账号已切换")

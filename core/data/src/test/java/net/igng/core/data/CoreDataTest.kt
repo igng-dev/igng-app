@@ -3,6 +3,7 @@ package net.igng.core.data
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
@@ -46,6 +47,30 @@ class CoreDataTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun cancellingOneCacheWaiterLeavesTheSharedProducerAvailable() = runTest {
+        val cache = IgngSwrCache(cacheScope = backgroundScope)
+        val requested = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val fetchCount = AtomicInteger()
+
+        suspend fun load(): Result<String> = cache.fetch("shared") {
+            fetchCount.incrementAndGet()
+            requested.complete(Unit)
+            finish.await()
+            Result.success("published")
+        }
+
+        val first = async { load() }
+        requested.await()
+        val second = async { load() }
+        first.cancel()
+        finish.complete(Unit)
+
+        assertEquals("published", second.await().getOrThrow())
+        assertEquals(1, fetchCount.get())
     }
 
     @Test

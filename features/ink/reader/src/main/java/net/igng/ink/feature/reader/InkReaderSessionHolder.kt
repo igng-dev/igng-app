@@ -36,6 +36,8 @@ internal data class InChapterMemoryAnchor(
     val comicPageId: String? = null,
 )
 
+internal data class ReaderScrollAnchor(val rowKey: String, val offsetPx: Int)
+
 /**
  * Pure helper to select initial chapter/page when opening the reader in resume vs explicit mode.
  */
@@ -169,6 +171,7 @@ internal class InkReaderSessionHolder(
 ) {
     val tracker = ReadingHeartbeatTracker(container, workId)
     val frozenImageRegistry = ReaderFrozenImageRegistry()
+    val novelPageLayouts = NovelPageLayouts()
 
     var work: InkWorkDetailDto? by mutableStateOf(
         container.swrCache.peek<InkWorkDetailDto>(InkCacheKeys.workDetail(workId))?.data,
@@ -194,8 +197,6 @@ internal class InkReaderSessionHolder(
         private set
     private var jumpNonceSeq: Int = 1
 
-    var prevNodeDetail: InkNodeDetailDto? by mutableStateOf(null)
-    var nextNodeDetail: InkNodeDetailDto? by mutableStateOf(null)
     var workLoadAttempt by mutableIntStateOf(0)
 
     var pendingRestore: PendingChapterRestore? by mutableStateOf(null)
@@ -209,6 +210,7 @@ internal class InkReaderSessionHolder(
     var scrollComicEpisodes: List<InkNodeDetailDto> by mutableStateOf(emptyList())
 
     private var restoreTokenSeq: Long = 0L
+    private var scrollAnchor: ReaderScrollAnchor? = null
     private val chapterAnchors = LinkedHashMap<String, InChapterMemoryAnchor>()
 
     var initialized: Boolean = false
@@ -270,7 +272,10 @@ internal class InkReaderSessionHolder(
         if (!isLoading(request)) return false
         Snapshot.withMutableSnapshot {
             val changed = nodeDetail?.node?.id != chapter.node.id
-            if (changed) clearAnchor(chapter.node.id)
+            if (changed) {
+                clearAnchor(chapter.node.id)
+                scrollAnchor = null
+            }
             // Installing the page model and every chapter-owned anchor is one snapshot.
             nodeDetail = chapter
             preparedNovelPages = novelPages
@@ -295,6 +300,25 @@ internal class InkReaderSessionHolder(
             transition = null
         }
         return true
+    }
+
+    fun updateVisibleRestriction(chapter: InkNodeDetailDto) {
+        if (transition != null || nodeDetail?.node?.id != chapter.node.id) return
+        val request = navigation.start(chapter.node.id).request
+        Snapshot.withMutableSnapshot {
+            nodeDetail = null
+            preparedNovelPages = null
+            visibleEpoch++
+            scrollNovelChapters = emptyList()
+            scrollComicEpisodes = emptyList()
+            scrollAnchor = null
+            tracker.clearViewportPosition()
+            transition = if (chapter.review.level == "BANNED") {
+                ReaderChapterTransition.Failed(request, "该章节当前禁止查看")
+            } else {
+                ReaderChapterTransition.NeedsConfirmation(request, chapter)
+            }
+        }
     }
 
     fun updateVisibleChapter(chapter: InkNodeDetailDto) {
@@ -346,6 +370,12 @@ internal class InkReaderSessionHolder(
             pendingRestore = null
         }
     }
+
+    fun rememberScrollAnchor(rowKey: String, offset: Int) {
+        scrollAnchor = ReaderScrollAnchor(rowKey, offset)
+    }
+
+    fun getScrollAnchor(): ReaderScrollAnchor? = scrollAnchor
 
     fun rememberAnchor(episodeNodeId: String, anchor: InChapterMemoryAnchor) {
         if (episodeNodeId.isBlank()) return

@@ -1,0 +1,93 @@
+package net.igng.ink.feature.reader
+
+import android.content.Context
+import coil3.ImageLoader
+import coil3.request.ImageRequest
+import coil3.size.Dimension
+import coil3.size.Precision
+import coil3.size.Size
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import net.igng.core.network.ApiException
+import net.igng.core.network.ApiResult
+import net.igng.ink.core.data.InkWorkRepository
+import net.igng.ink.core.model.InkNodeDetailDto
+
+/** Scoped to one composed reader session. Calls and leases are managed on the UI dispatcher. */
+internal class ReaderChapterLoader(
+    private val workId: Int,
+    private val repository: InkWorkRepository,
+    private val scope: CoroutineScope,
+) {
+    private data class LoadKey(val nodeId: String, val refresh: Boolean)
+
+    private class Load(val result: Deferred<ApiResult<InkNodeDetailDto>>) {
+        var readers = 0
+    }
+
+    private val running = mutableMapOf<LoadKey, Load>()
+
+    suspend fun load(
+        nodeId: String,
+        forceRefresh: Boolean = false,
+        speculative: Boolean = false,
+    ): ApiResult<InkNodeDetailDto> {
+        val key = LoadKey(nodeId, forceRefresh)
+        val load = running.getOrPut(key) {
+            Load(scope.async(start = CoroutineStart.LAZY) {
+                try {
+                    val cached = if (forceRefresh) null else repository.hydrateNode(workId, nodeId)
+                    if (cached != null) ApiResult.Success(cached)
+                    else repository.getNode(workId, nodeId, forceRefresh = forceRefresh, speculative = speculative)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    ApiResult.Failure(ApiException(-1, "reader.chapter_load", "章节加载失败，请重试"))
+                }
+            })
+        }
+        load.readers++
+        try {
+            val result = load.result.await()
+            if (!speculative && result is ApiResult.Failure && result.error.errorCode == "reader.prefetch_busy") {
+                return repository.getNode(workId, nodeId, forceRefresh = forceRefresh)
+            }
+            return result
+        } finally {
+            load.readers--
+            if (load.readers == 0) {
+                running.remove(key, load)
+                load.result.cancel()
+            }
+        }
+    }
+}
+
+/** At most one speculative image decode runs across the visible page and its neighboring chapter. */
+internal class ReaderMediaPrefetch(private val context: Context, private val loader: ImageLoader) {
+    private val gate = Mutex()
+
+    suspend fun warm(urls: List<String>, widthPx: Int) {
+        if (widthPx <= 0) return
+        val width = widthPx.coerceAtMost(1440)
+        gate.withLock {
+            for (url in urls.asSequence().filter { it.isNotBlank() }.distinct().take(3)) {
+                withTimeoutOrNull(1_500L) {
+                    loader.execute(
+                        ImageRequest.Builder(context)
+                            .data(url)
+                            .size(Size(Dimension.Pixels(width), Dimension.Undefined))
+                            .precision(Precision.INEXACT)
+                            .build(),
+                    )
+                }
+            }
+        }
+    }
+}

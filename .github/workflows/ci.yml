@@ -322,6 +322,17 @@ jobs:
             :apps:ink:testDebugUnitTest \
             --no-daemon
 
+      - name: 构建 Ink 阅读器设备测试 APK
+        run: sh ./gradlew :features:ink:reader:assembleDebugAndroidTest --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: ink-reader-device-tests-${{ github.event.number || github.sha }}
+          path: features/ink/reader/build/outputs/apk/androidTest/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
       - uses: actions/upload-artifact@v4
         if: success()
         with:
