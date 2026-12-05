@@ -1023,7 +1023,7 @@ fun InkReaderScreen(
         val nextReview = holder.work?.reviews?.get(nextId)?.level
         if (nextReview == "BANNED" || nextReview == "LIMITED") {
             scrollAppendRetryAtMs = System.currentTimeMillis() + SCROLL_APPEND_RETRY_COOLDOWN_MS
-            showReaderBanner("下一章当前受限，请从目录打开", ReaderBannerTone.BOUNDARY)
+            showReaderBanner("后续内容当前受限，请从目录打开", ReaderBannerTone.BOUNDARY)
             return
         }
         val expectedTailId = tail.node.id
@@ -1036,7 +1036,7 @@ fun InkReaderScreen(
                         val payload = res.data
                         if (payload.review.level == "BANNED" || payload.review.level == "LIMITED") {
                             scrollAppendRetryAtMs = System.currentTimeMillis() + SCROLL_APPEND_RETRY_COOLDOWN_MS
-                            showReaderBanner("下一章当前受限，请从目录打开", ReaderBannerTone.BOUNDARY)
+                            showReaderBanner("后续内容当前受限，请从目录打开", ReaderBannerTone.BOUNDARY)
                             return@launch
                         }
                         if (!payload.redirectNodeId.isNullOrBlank()) {

@@ -215,7 +215,7 @@ internal fun ReaderChapterStatusPill(
                     strokeWidth = 1.6.dp,
                     color = mutedColor,
                 )
-                Text("正在加载下一章…", style = IgngTheme.type.meta, color = textColor)
+                Text("正在加载内容…", style = IgngTheme.type.meta, color = textColor)
             } else {
                 Text(
                     text = errorMessage ?: "章节加载失败",
