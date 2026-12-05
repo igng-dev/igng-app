@@ -4,6 +4,7 @@ import java.security.MessageDigest
 import net.igng.core.data.IgngFreshnessPolicy
 import net.igng.core.data.jsonDiskCodec
 import net.igng.ink.core.model.InkAuthorPageDto
+import net.igng.ink.core.model.InkBookmarksResponseDto
 import net.igng.ink.core.model.InkBootstrapDto
 import net.igng.ink.core.model.InkEssayDetailDto
 import net.igng.ink.core.model.InkEssaysResponseDto
@@ -35,6 +36,7 @@ object InkCacheTags {
     const val SEARCH = "ink_search"
     const val APPEALS = "ink_appeals"
     const val DEVICES = "ink_devices"
+    const val BOOKMARKS = "ink_bookmarks"
 
     fun work(workId: Int): String = "ink_work_$workId"
 }
@@ -66,6 +68,8 @@ object InkCacheKeys {
         if (atNode.isNullOrBlank()) "ink:work:$workId" else "ink:work:$workId:at:$atNode"
 
     fun nodeDetail(workId: Int, nodeId: String): String = "ink:node:$workId:$nodeId"
+
+    fun bookmarks(workId: Int): String = "ink:work:$workId:bookmarks"
 
     fun authorPage(authorId: Int): String = "ink:author:$authorId"
 
@@ -110,6 +114,7 @@ object InkCachePolicies {
     val Comments = IgngFreshnessPolicy(freshTtlMs = 120_000L)        // 2 min
     val Search = IgngFreshnessPolicy(freshTtlMs = 180_000L)          // 3 min
     val Moderation = IgngFreshnessPolicy(freshTtlMs = 120_000L)      // 2 min
+    val Bookmarks = IgngFreshnessPolicy(freshTtlMs = 300_000L)       // 5 min
     val Devices = IgngFreshnessPolicy(freshTtlMs = 30_000L)          // 30 sec (never persisted to disk)
 
     // Backward-compatible aliases
@@ -178,6 +183,13 @@ object InkDiskCodecs {
     fun materialRepoFile(workId: Int, path: String) = jsonDiskCodec(
         diskKey = "ink_mat_file_${workId}_${shortHash(path.trim())}",
         serializer = InkMaterialRepoFileDto.serializer(),
+        useContentDisk = true,
+    )
+
+    fun bookmarks(workId: Int) = jsonDiskCodec(
+        diskKey = "ink_bookmarks_$workId",
+        serializer = InkBookmarksResponseDto.serializer(),
+        allowUserOnlyDisk = true,
         useContentDisk = true,
     )
 

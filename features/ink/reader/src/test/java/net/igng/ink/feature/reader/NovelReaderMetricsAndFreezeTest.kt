@@ -6,6 +6,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBodyBlockDto
+import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkMediaMetaDto
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNodePayloadDto
@@ -211,5 +212,44 @@ class NovelReaderMetricsAndFreezeTest {
         assertEquals(1, resolvePageIndexForRestore(pages, "blk_body", 0.75, fallbackPage = 0))
         // Fallback ratio when blockId is null
         assertEquals(1, resolvePageIndexForRestore(pages, null, 1.0, fallbackPage = 0))
+    }
+
+    @Test
+    fun findBookmarksOnNovelPageUsesHalfOpenIntervalsOnSplitParagraphs() {
+        val b1 = InkBodyBlockDto(id = "blk_1", runs = listOf(InkTextRunDto("第一段正文内容")))
+        val b2 = InkBodyBlockDto(id = "blk_2", runs = listOf(InkTextRunDto("第二段前半部分第二段后半部分")))
+        val img = InkBodyBlockDto(id = "blk_img", type = "image", mediaId = "med_1", caption = "夜色石桥")
+        val page0 = NovelPageSlice(
+            showChapterHeader = true,
+            showChapterFooter = false,
+            items = listOf(
+                NovelPageItem.TextChunk(b1, AnnotatedString("第一段正文内容"), true, 0, 7, 0, 7, 0),
+                NovelPageItem.TextChunk(b2, AnnotatedString("第二段前半部分"), false, 0, 7, 0, 7, 0),
+            ),
+        )
+        val page1 = NovelPageSlice(
+            showChapterHeader = false,
+            showChapterFooter = true,
+            items = listOf(
+                NovelPageItem.TextChunk(b2, AnnotatedString("第二段后半部分"), true, 7, 14, 0, 7, 0),
+                NovelPageItem.ImageBlock(img, NovelImageBoxPx(800, 600, true), 0),
+            ),
+        )
+
+        val bmStartOfPage1 = InkBookmarkDto(id = 1L, nodeId = "ch_1", blockId = "blk_2", charOffset = 7)
+        val bmInsidePage0 = InkBookmarkDto(id = 2L, nodeId = "ch_1", blockId = "blk_2", charOffset = 3)
+        val bmOnImage = InkBookmarkDto(id = 3L, nodeId = "ch_1", blockId = "blk_img", charOffset = 0)
+        val bmChapterFallback = InkBookmarkDto(id = 4L, nodeId = "ch_1", blockId = null, charOffset = 0)
+        val all = listOf(bmStartOfPage1, bmInsidePage0, bmOnImage, bmChapterFallback)
+
+        // Page 0 matches bmInsidePage0 and chapter-level fallback, NOT boundary charOffset=7 belonging to page 1
+        assertEquals(listOf(2L, 4L), findBookmarksOnNovelPage(page0, all).map { it.id })
+        // Page 1 matches boundary charOffset=7 and image block, NOT page 0's bookmarks
+        assertEquals(listOf(1L, 3L), findBookmarksOnNovelPage(page1, all).map { it.id })
+
+        // Excerpt extraction respects charOffset & image captions
+        assertEquals("第一段正文内容", extractPageExcerpt(page0))
+        assertEquals("第二段后半部分", extractPageExcerpt(page1))
+        assertEquals("[插图] 夜色石桥", extractBlockExcerpt(img))
     }
 }

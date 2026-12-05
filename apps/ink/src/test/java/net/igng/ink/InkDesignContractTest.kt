@@ -137,4 +137,20 @@ class InkDesignContractTest {
             readerScreen.contains("rememberScreenHolder("),
         )
     }
+
+    @Test
+    fun readerTopBarManagesPositionBookmarksWhileShelfLivesInWorkDetail() {
+        val root = repoRoot()
+        val chrome = File(root, "features/ink/reader/src/main/java/net/igng/ink/feature/reader/ReaderChromeAndSettings.kt").readText()
+        assertFalse("ReaderTopChrome must not toggle bookshelf", chrome.contains("onToggleFavorite") || chrome.contains("加入书架") || chrome.contains("移出书架"))
+        assertTrue("ReaderTopChrome must manage current-position bookmarks", chrome.contains("onToggleBookmark") && chrome.contains("当前位置书签"))
+
+        val reader = File(root, "features/ink/reader/src/main/java/net/igng/ink/feature/reader/InkReaderScreen.kt").readText()
+        assertFalse("InkReaderScreen must not call setFavorite during reading", reader.contains("setFavorite("))
+        assertTrue("InkReaderScreen must wire cloud/local bookmarks", reader.contains("createBookmark(") && reader.contains("deleteBookmark("))
+
+        val detail = File(root, "features/ink/work/src/main/java/net/igng/ink/feature/work/WorkDetailScreen.kt").readText()
+        assertTrue("WorkDetailScreen must host bookshelf toggle with bookshelf iconography", detail.contains("CollectionsBookmark") && detail.contains("加入书架"))
+        assertTrue("WorkDetailScreen TOC must expose bookmarks tab", detail.contains("showBookmarksTab = true"))
+    }
 }

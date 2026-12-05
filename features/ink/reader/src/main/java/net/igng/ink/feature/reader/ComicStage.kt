@@ -38,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,6 +74,7 @@ import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngThumbnailImage
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.model.InkAppPreferences
+import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkComicPageDto
 import net.igng.ink.core.model.InkComicReadMode
 import net.igng.ink.core.model.InkFormatters
@@ -124,6 +126,8 @@ internal fun ComicStage(
     pendingRestore: PendingChapterRestore?,
     savedAnchor: InChapterMemoryAnchor?,
     chromeVisible: Boolean,
+    jumpAnchor: ReaderJumpAnchor? = null,
+    chapterBookmarks: List<InkBookmarkDto> = emptyList(),
     safeInsets: ReaderSafeInsets,
     prefs: InkAppPreferences,
     pageTurnEvents: Flow<Int>,
@@ -134,12 +138,14 @@ internal fun ComicStage(
     onAppendNextScrollEpisode: () -> Unit,
     onActiveScrollEpisodeChanged: (InkNodeDetailDto) -> Unit,
     onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
     onOpenEpisodeComments: (episodeNodeId: String, episodeTitle: String) -> Unit,
     onOpenImageComments: (InkComicPageDto, episodeTitle: String) -> Unit,
     onLongPressPage: (InkComicPageDto, String, InkNodeDetailDto) -> Unit,
     onVisibleProgress: (episodeNodeId: String, episodeKind: String, pageId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     if (prefs.comicReadMode == InkComicReadMode.SCROLL) {
@@ -155,6 +161,8 @@ internal fun ComicStage(
             pendingRestore = pendingRestore,
             savedAnchor = savedAnchor,
             chromeVisible = chromeVisible,
+            jumpAnchor = jumpAnchor,
+            chapterBookmarks = chapterBookmarks,
             safeInsets = safeInsets,
             pageTurnEvents = pageTurnEvents,
             onToggleChrome = onToggleChrome,
@@ -162,12 +170,14 @@ internal fun ComicStage(
             onAppendNextScrollEpisode = onAppendNextScrollEpisode,
             onActiveScrollEpisodeChanged = onActiveScrollEpisodeChanged,
             onConsumeRestore = onConsumeRestore,
+            onConsumeJumpAnchor = onConsumeJumpAnchor,
             onSaveMemoryAnchor = onSaveMemoryAnchor,
             onOpenWorkDetail = onOpenWorkDetail,
             onOpenEpisodeComments = onOpenEpisodeComments,
             onOpenImageComments = onOpenImageComments,
             onLongPressPage = onLongPressPage,
             onVisibleProgress = onVisibleProgress,
+            onCurrentBookmarkState = onCurrentBookmarkState,
             modifier = modifier,
         )
     } else {
@@ -179,6 +189,8 @@ internal fun ComicStage(
             pendingRestore = pendingRestore,
             savedAnchor = savedAnchor,
             chromeVisible = chromeVisible,
+            jumpAnchor = jumpAnchor,
+            chapterBookmarks = chapterBookmarks,
             safeInsets = safeInsets,
             rtl = prefs.comicReadMode == InkComicReadMode.PAGE_RTL,
             pageTurnEvents = pageTurnEvents,
@@ -187,10 +199,12 @@ internal fun ComicStage(
             onPrevEpisode = onPrevEpisode,
             onNextEpisode = onNextEpisode,
             onConsumeRestore = onConsumeRestore,
+            onConsumeJumpAnchor = onConsumeJumpAnchor,
             onSaveMemoryAnchor = onSaveMemoryAnchor,
             onOpenImageComments = onOpenImageComments,
             onLongPressPage = onLongPressPage,
             onVisibleProgress = onVisibleProgress,
+            onCurrentBookmarkState = onCurrentBookmarkState,
             modifier = modifier,
         )
     }
@@ -210,6 +224,8 @@ private fun ComicStripScrollStage(
     pendingRestore: PendingChapterRestore?,
     savedAnchor: InChapterMemoryAnchor?,
     chromeVisible: Boolean,
+    jumpAnchor: ReaderJumpAnchor?,
+    chapterBookmarks: List<InkBookmarkDto>,
     safeInsets: ReaderSafeInsets,
     pageTurnEvents: Flow<Int>,
     onToggleChrome: () -> Unit,
@@ -217,12 +233,14 @@ private fun ComicStripScrollStage(
     onAppendNextScrollEpisode: () -> Unit,
     onActiveScrollEpisodeChanged: (InkNodeDetailDto) -> Unit,
     onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
     onOpenEpisodeComments: (episodeNodeId: String, episodeTitle: String) -> Unit,
     onOpenImageComments: (InkComicPageDto, episodeTitle: String) -> Unit,
     onLongPressPage: (InkComicPageDto, String, InkNodeDetailDto) -> Unit,
     onVisibleProgress: (episodeNodeId: String, episodeKind: String, pageId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -281,6 +299,7 @@ private fun ComicStripScrollStage(
     val latestActiveEpChanged by rememberUpdatedState(onActiveScrollEpisodeChanged)
     val latestOnVisibleProgress by rememberUpdatedState(onVisibleProgress)
     val latestOnSaveAnchor by rememberUpdatedState(onSaveMemoryAnchor)
+    val latestOnCurrentBookmarkState by rememberUpdatedState(onCurrentBookmarkState)
 
     key(streamRootId) {
         val listState = rememberLazyListState(
@@ -290,6 +309,9 @@ private fun ComicStripScrollStage(
         var stripZoom by remember(streamRootId) { mutableFloatStateOf(1f) }
         var stripPanX by remember(streamRootId) { mutableFloatStateOf(0f) }
         var lastReportedEpisodeId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
+        var appliedJumpNonce by remember { mutableIntStateOf(0) }
+        var activeBookmarkEpId by remember(streamRootId) { mutableStateOf(nodeDetail.node.id) }
+        var activeBookmarkPageIndex by remember(streamRootId) { mutableIntStateOf(0) }
 
         // Restore specific comic page from cloud/local position
         LaunchedEffect(pendingRestore?.token, rows) {
@@ -310,12 +332,72 @@ private fun ComicStripScrollStage(
             onConsumeRestore(req.episodeNodeId, req.token)
         }
 
+        // Apply exact bookmark jump within continuous comic stream
+        LaunchedEffect(jumpAnchor?.nonce, rows) {
+            val pending = jumpAnchor ?: return@LaunchedEffect
+            if (pending.nonce == appliedJumpNonce) return@LaunchedEffect
+            if (rows.none { it.episode.node.id == pending.nodeId }) return@LaunchedEffect
+            appliedJumpNonce = pending.nonce
+            val byId = pending.pageId?.takeIf { it.isNotBlank() }?.let { pid ->
+                rows.indexOfFirst {
+                    it is ComicStripRow.PageRow &&
+                        it.episode.node.id == pending.nodeId &&
+                        it.page.id == pid
+                }
+            } ?: -1
+            val byIdx = if (byId < 0 && pending.pageIndex != null) {
+                rows.indexOfFirst {
+                    it is ComicStripRow.PageRow &&
+                        it.episode.node.id == pending.nodeId &&
+                        it.pageIndexInEpisode == pending.pageIndex
+                }
+            } else {
+                -1
+            }
+            val targetIdx = when {
+                byId >= 0 -> byId
+                byIdx >= 0 -> byIdx
+                else -> rows.indexOfFirst { it.episode.node.id == pending.nodeId }
+            }
+            if (targetIdx >= 0) {
+                listState.scrollToItem(targetIdx)
+                val row = rows.getOrNull(targetIdx)
+                activeBookmarkEpId = pending.nodeId
+                activeBookmarkPageIndex = (row as? ComicStripRow.PageRow)?.pageIndexInEpisode ?: (pending.pageIndex ?: 0)
+            }
+            onConsumeJumpAnchor(pending.nonce)
+        }
+
         LaunchedEffect(pageTurnEvents, rows.size) {
             pageTurnEvents.collect { dir ->
                 val next = (listState.firstVisibleItemIndex + if (dir > 0) 1 else -1)
                     .coerceIn(0, (rows.size - 1).coerceAtLeast(0))
                 listState.animateScrollToItem(next)
             }
+        }
+
+        LaunchedEffect(activeBookmarkEpId, activeBookmarkPageIndex, effectiveEpisodes, chapterBookmarks) {
+            val ep = effectiveEpisodes.firstOrNull { it.node.id == activeBookmarkEpId } ?: nodeDetail
+            val epPages = ep.pages
+            val total = epPages.size.coerceAtLeast(1)
+            val safeIdx = activeBookmarkPageIndex.coerceIn(0, (epPages.size - 1).coerceAtLeast(0))
+            val page = epPages.getOrNull(safeIdx)
+            val matched = chapterBookmarks.filter { bm ->
+                bm.nodeId == ep.node.id && (
+                    (page != null && bm.pageId == page.id) ||
+                        (bm.pageId.isNullOrBlank() && bm.pageIndex == safeIdx)
+                    )
+            }
+            latestOnCurrentBookmarkState(
+                CurrentBookmarkSnapshot(
+                    nodeId = ep.node.id,
+                    pageId = page?.id,
+                    pageIndex = if (epPages.isNotEmpty()) safeIdx else null,
+                    progressRatio = ((safeIdx + 1).toDouble() / total.toDouble()).coerceIn(0.0, 1.0),
+                    excerpt = if (epPages.isNotEmpty()) "第 ${safeIdx + 1} / $total 页" else InkFormatters.displayNodeTitle(ep.node),
+                ),
+                matched,
+            )
         }
 
         // Track visible panels, prefetch upcoming panels, persist pixel anchor & seamlessly append next episode
@@ -341,8 +423,11 @@ private fun ComicStripScrollStage(
                 val visiblePagesInEp = visibleRows
                     .filterIsInstance<ComicStripRow.PageRow>()
                     .filter { it.episode.node.id == topEpId }
-                val firstPage = visiblePagesInEp.firstOrNull()?.page
+                val firstPageRow = visiblePagesInEp.firstOrNull()
+                val firstPage = firstPageRow?.page
                     ?: topEpisode.pages.firstOrNull()
+                activeBookmarkEpId = topEpId
+                activeBookmarkPageIndex = firstPageRow?.pageIndexInEpisode ?: 0
                 val unitMap = unitsByEpisodeId[topEpId].orEmpty()
                 val unitIds = visiblePagesInEp.mapNotNull { unitMap[it.page.id] }.distinct()
                 latestOnVisibleProgress(
@@ -538,6 +623,8 @@ private fun ComicSinglePageStage(
     pendingRestore: PendingChapterRestore?,
     savedAnchor: InChapterMemoryAnchor?,
     chromeVisible: Boolean,
+    jumpAnchor: ReaderJumpAnchor?,
+    chapterBookmarks: List<InkBookmarkDto>,
     safeInsets: ReaderSafeInsets,
     rtl: Boolean,
     pageTurnEvents: Flow<Int>,
@@ -546,10 +633,12 @@ private fun ComicSinglePageStage(
     onPrevEpisode: (startFromEnd: Boolean) -> Unit,
     onNextEpisode: () -> Unit,
     onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenImageComments: (InkComicPageDto, episodeTitle: String) -> Unit,
     onLongPressPage: (InkComicPageDto, String, InkNodeDetailDto) -> Unit,
     onVisibleProgress: (episodeNodeId: String, episodeKind: String, pageId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -590,6 +679,13 @@ private fun ComicSinglePageStage(
     val latestOnCloseChrome by rememberUpdatedState(onCloseChrome)
     val latestOnPrevEpisode by rememberUpdatedState(onPrevEpisode)
     val latestOnNextEpisode by rememberUpdatedState(onNextEpisode)
+    val latestOnCurrentBookmarkState by rememberUpdatedState(onCurrentBookmarkState)
+
+    fun resolveComicJumpIndex(anchor: ReaderJumpAnchor): Int {
+        val byId = anchor.pageId?.takeIf { it.isNotBlank() }?.let { pid -> pages.indexOfFirst { it.id == pid } } ?: -1
+        if (byId >= 0) return byId
+        return anchor.pageIndex?.coerceIn(0, (pages.size - 1).coerceAtLeast(0)) ?: 0
+    }
 
     key(nodeDetail.node.id) {
         val pagerState = rememberPagerState(
@@ -597,6 +693,16 @@ private fun ComicSinglePageStage(
             pageCount = { totalSlides },
         )
         var currentPageZoomed by remember { mutableStateOf(false) }
+        var appliedJumpNonce by remember { mutableIntStateOf(0) }
+
+        LaunchedEffect(jumpAnchor?.nonce, nodeDetail.node.id, pages.size) {
+            val pending = jumpAnchor ?: return@LaunchedEffect
+            if (pending.nodeId == nodeDetail.node.id && pending.nonce != appliedJumpNonce && pages.isNotEmpty()) {
+                appliedJumpNonce = pending.nonce
+                pagerState.scrollToPage(resolveComicJumpIndex(pending))
+                onConsumeJumpAnchor(pending.nonce)
+            }
+        }
 
         // Apply pending restore (e.g. cloud sync / comic page redirect)
         LaunchedEffect(pendingRestore?.token, nodeDetail.node.id, pages) {
@@ -641,6 +747,28 @@ private fun ComicSinglePageStage(
                     container.prefetchComicEpisodeImages(workId, nextNodeId)
                 }
             }
+        }
+
+        LaunchedEffect(pagerState.currentPage, nodeDetail.node.id, pages, chapterBookmarks) {
+            val total = pages.size.coerceAtLeast(1)
+            val safeIdx = pagerState.currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+            val page = pages.getOrNull(safeIdx)
+            val matched = chapterBookmarks.filter { bm ->
+                bm.nodeId == nodeDetail.node.id && (
+                    (page != null && bm.pageId == page.id) ||
+                        (bm.pageId.isNullOrBlank() && bm.pageIndex == safeIdx)
+                    )
+            }
+            latestOnCurrentBookmarkState(
+                CurrentBookmarkSnapshot(
+                    nodeId = nodeDetail.node.id,
+                    pageId = page?.id,
+                    pageIndex = if (pages.isNotEmpty()) safeIdx else null,
+                    progressRatio = ((safeIdx + 1).toDouble() / total.toDouble()).coerceIn(0.0, 1.0),
+                    excerpt = if (pages.isNotEmpty()) "第 ${safeIdx + 1} / $total 页" else episodeTitle,
+                ),
+                matched,
+            )
         }
 
         // Direct edge-swipe across episodes when pulling past first or last page of the current episode

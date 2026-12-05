@@ -11,12 +11,16 @@ import net.igng.core.network.ConditionalJsonResponse
 import net.igng.core.network.IgngHttpClient
 import net.igng.ink.core.model.InkAuthorBriefDto
 import net.igng.ink.core.model.InkAuthorPageDto
+import net.igng.ink.core.model.InkBookmarkDto
+import net.igng.ink.core.model.InkBookmarksResponseDto
 import net.igng.ink.core.model.InkBootstrapDto
 import net.igng.ink.core.model.InkCommentItemDto
 import net.igng.ink.core.model.InkCommentLikeRequest
 import net.igng.ink.core.model.InkCommentLikeResponseDto
 import net.igng.ink.core.model.InkCommentsResponseDto
 import net.igng.ink.core.model.InkCreateAppealRequest
+import net.igng.ink.core.model.InkCreateBookmarkRequest
+import net.igng.ink.core.model.InkCreateBookmarkResponseDto
 import net.igng.ink.core.model.InkCreateCommentRequest
 import net.igng.ink.core.model.InkCreateReportRequest
 import net.igng.ink.core.model.InkEssayDetailDto
@@ -312,6 +316,81 @@ class InkLibraryRepository(
             swrCache.markStale(InkCacheTags.BOOTSTRAP)
         }
         return res
+    }
+
+    suspend fun listBookmarks(workId: Int): ApiResult<InkBookmarksResponseDto> =
+        http.get("ink/works/$workId/bookmarks", requireAuth = true)
+
+    suspend fun listBookmarksConditional(
+        workId: Int,
+        ifNoneMatch: String? = null,
+    ): ApiResult<ConditionalJsonResponse<InkBookmarksResponseDto>> = http.getConditional(
+        path = "ink/works/$workId/bookmarks",
+        ifNoneMatch = ifNoneMatch,
+        requireAuth = true,
+    )
+
+    suspend fun createBookmark(
+        workId: Int,
+        request: InkCreateBookmarkRequest,
+    ): ApiResult<InkCreateBookmarkResponseDto> {
+        val res: ApiResult<InkCreateBookmarkResponseDto> = http.post(
+            path = "ink/works/$workId/bookmarks",
+            body = request,
+            requireAuth = true,
+        )
+        if (res is ApiResult.Success) {
+            upsertCachedBookmark(workId, res.data.bookmark)
+        }
+        return res
+    }
+
+    suspend fun deleteBookmark(workId: Int, bookmarkId: Long): ApiResult<Unit> {
+        val res = http.deleteNoContent(
+            path = "ink/works/$workId/bookmarks/$bookmarkId",
+            requireAuth = true,
+        )
+        if (res is ApiResult.Success) {
+            removeCachedBookmark(workId, bookmarkId)
+        }
+        return res
+    }
+
+    private fun upsertCachedBookmark(workId: Int, bookmark: InkBookmarkDto) {
+        val key = InkCacheKeys.bookmarks(workId)
+        val codec = InkDiskCodecs.bookmarks(workId)
+        val existing = swrCache.peek<InkBookmarksResponseDto>(key, scope = IgngCacheScope.USER_ONLY)
+        if (existing == null) {
+            swrCache.put(
+                key = key,
+                data = InkBookmarksResponseDto(bookmarks = listOf(bookmark)),
+                scope = IgngCacheScope.USER_ONLY,
+                tags = setOf(InkCacheTags.BOOKMARKS, InkCacheTags.work(workId)),
+                diskCodec = codec,
+            )
+        } else {
+            swrCache.patchAndPersist<InkBookmarksResponseDto>(
+                key = key,
+                scope = IgngCacheScope.USER_ONLY,
+                diskCodec = codec,
+            ) { cur ->
+                val next = listOf(bookmark) + cur.bookmarks.filterNot { it.id == bookmark.id }
+                cur.copy(bookmarks = next.take(200))
+            }
+        }
+        swrCache.markKeyStale(key)
+    }
+
+    private fun removeCachedBookmark(workId: Int, bookmarkId: Long) {
+        val key = InkCacheKeys.bookmarks(workId)
+        swrCache.patchAndPersist<InkBookmarksResponseDto>(
+            key = key,
+            scope = IgngCacheScope.USER_ONLY,
+            diskCodec = InkDiskCodecs.bookmarks(workId),
+        ) { cur ->
+            cur.copy(bookmarks = cur.bookmarks.filterNot { it.id == bookmarkId })
+        }
+        swrCache.markKeyStale(key)
     }
 
     fun optimisticMarkSeen(workId: Int) {
