@@ -76,6 +76,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
@@ -154,6 +155,7 @@ internal fun NovelStage(
     nodeDetail: InkNodeDetailDto,
     hasPrevChapter: Boolean,
     hasNextChapter: Boolean,
+    preparedPages: PreparedNovelPages?,
     scrollChapters: List<InkNodeDetailDto>,
     loadingNextScrollChapter: Boolean,
     chapterIndex: Int,
@@ -252,6 +254,7 @@ internal fun NovelStage(
             nodeDetail = nodeDetail,
             hasPrevChapter = hasPrevChapter,
             hasNextChapter = hasNextChapter,
+            committedPages = preparedPages,
             chapterTitle = chapterTitle,
             chapterIndex = chapterIndex,
             totalChapters = totalChapters,
@@ -502,7 +505,7 @@ private fun NovelScrollStage(
 
         // Volume key scroll support
         LaunchedEffect(pageTurnEvents, rows.size) {
-            pageTurnEvents.collect { dir ->
+            pageTurnEvents.collectLatest { dir ->
                 selectionRange = null
                 val targetIdx = (listState.firstVisibleItemIndex + if (dir > 0) 3 else -3)
                     .coerceIn(0, (rows.size - 1).coerceAtLeast(0))
@@ -840,6 +843,7 @@ private fun NovelPagedStage(
     nodeDetail: InkNodeDetailDto,
     hasPrevChapter: Boolean,
     hasNextChapter: Boolean,
+    committedPages: PreparedNovelPages?,
     chapterTitle: String,
     chapterIndex: Int,
     totalChapters: Int,
@@ -915,11 +919,14 @@ private fun NovelPagedStage(
         }
 
         val layout = NovelLayoutSpec(metrics, density, layoutDirection, fontResolver, prefs, readerTheme, captionTextStyle)
+        val readySlices = committedPages?.takeIf { it.layout == layout }?.slices
         var paginationAttempt by remember(nodeDetail.node.id) { mutableIntStateOf(0) }
-        var preparedPages by remember(nodeDetail.node.id) { mutableStateOf<Result<List<NovelPageSlice>>?>(null) }
-        LaunchedEffect(nodeDetail, chapterTitle, layout, frozenDims, hasNextChapter, paginationAttempt) {
+        var preparedPages by remember(nodeDetail.node.id) {
+            mutableStateOf<Result<List<NovelPageSlice>>?>(readySlices?.let { Result.success(it) })
+        }
+        LaunchedEffect(nodeDetail, chapterTitle, layout, frozenDims, hasNextChapter, readySlices, paginationAttempt) {
             preparedPages = try {
-                Result.success(layout.paginate(nodeDetail, chapterTitle, frozenDims, hasNextChapter))
+                Result.success(readySlices ?: layout.paginate(nodeDetail, chapterTitle, frozenDims, hasNextChapter))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -982,29 +989,26 @@ private fun NovelPagedStage(
         var currentPage by remember(nodeDetail.node.id) {
             mutableIntStateOf(initialRestorePage)
         }
-        LaunchedEffect(pendingRestore?.token, nodeDetail.node.id, pages) {
-            val req = pendingRestore ?: return@LaunchedEffect
-            if (req.episodeNodeId != nodeDetail.node.id) return@LaunchedEffect
-            val targetPage = resolvePageIndexForRestore(pages, req.blockId, req.offset, fallbackPage = currentPage)
-            currentPage = targetPage
-            extractPageAnchor(pages.getOrNull(targetPage))?.let { pageAnchor = it }
-            onConsumeRestore(nodeDetail.node.id, req.token)
-        }
-        LaunchedEffect(pages, nodeDetail.node.id, jumpAnchor?.nonce) {
-            val pending = jumpAnchor
-            if (pending != null && pending.nodeId == nodeDetail.node.id && pending.nonce != appliedJumpNonce && pages.isNotEmpty()) {
-                appliedJumpNonce = pending.nonce
-                val targetAnchor = pending.blockId?.takeIf { it.isNotBlank() }?.let { bid ->
-                    ReadingPageAnchor(bid, pending.charOffset.coerceAtLeast(0))
+        LaunchedEffect(pendingRestore?.token, pages, nodeDetail.node.id, jumpAnchor?.nonce) {
+            val jump = jumpAnchor?.takeIf { it.nodeId == nodeDetail.node.id && it.nonce != appliedJumpNonce }
+            val restore = pendingRestore?.takeIf { it.episodeNodeId == nodeDetail.node.id }
+            when {
+                jump != null -> {
+                    appliedJumpNonce = jump.nonce
+                    val target = jump.blockId?.takeIf { it.isNotBlank() }?.let {
+                        ReadingPageAnchor(it, jump.charOffset.coerceAtLeast(0))
+                    }
+                    currentPage = resolvePageIndexForAnchor(pages, target, 0)
+                    pageAnchor = extractPageAnchor(pages.getOrNull(currentPage))
+                    onConsumeJumpAnchor(jump.nonce)
+                    restore?.let { onConsumeRestore(nodeDetail.node.id, it.token) }
                 }
-                pageAnchor = targetAnchor
-                currentPage = resolvePageIndexForAnchor(pages, targetAnchor, 0)
-                onConsumeJumpAnchor(pending.nonce)
-                return@LaunchedEffect
-            }
-            val resolved = resolvePageIndexForAnchor(pages, pageAnchor, currentPage)
-            if (resolved != currentPage) {
-                currentPage = resolved
+                restore != null -> {
+                    currentPage = resolvePageIndexForRestore(pages, restore.blockId, restore.offset, fallbackPage = currentPage)
+                    pageAnchor = extractPageAnchor(pages.getOrNull(currentPage))
+                    onConsumeRestore(nodeDetail.node.id, restore.token)
+                }
+                else -> currentPage = resolvePageIndexForAnchor(pages, pageAnchor, currentPage)
             }
         }
         val safePage = currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
@@ -1351,11 +1355,9 @@ private fun NovelPagedStage(
             }
         }
 
-        // Hardware volume-key turns
-        LaunchedEffect(pageTurnEvents, nodeDetail.node.id, pages.size) {
-            pageTurnEvents.collect { dir ->
-                animateTurn(if (dir >= 0) 1 else -1)
-            }
+        val latestAnimateTurn by rememberUpdatedState(::animateTurn)
+        LaunchedEffect(pageTurnEvents, nodeDetail.node.id) {
+            pageTurnEvents.collect { dir -> latestAnimateTurn(if (dir >= 0) 1 else -1) }
         }
 
         // Report visible units on current page for server-valid reading coverage & intra-block anchor
@@ -1387,7 +1389,6 @@ private fun NovelPagedStage(
         val latestHaptic by rememberUpdatedState(haptic)
         val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
         val latestOnCloseChrome by rememberUpdatedState(onCloseChrome)
-        val latestAnimateTurn by rememberUpdatedState(::animateTurn)
         val latestOnDragStart by rememberUpdatedState(::onDragStart)
         val latestOnDragDelta by rememberUpdatedState(::onDragDelta)
         val latestOnDragCancel by rememberUpdatedState(::onDragCancel)

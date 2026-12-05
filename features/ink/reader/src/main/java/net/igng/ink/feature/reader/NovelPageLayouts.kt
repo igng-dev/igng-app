@@ -14,6 +14,11 @@ import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkReaderThemeId
 
+internal data class PreparedNovelPages(
+    val layout: NovelLayoutSpec,
+    val slices: List<NovelPageSlice>,
+)
+
 internal data class NovelLayoutSpec(
     val metrics: ReaderPageMetrics,
     val density: Density,
