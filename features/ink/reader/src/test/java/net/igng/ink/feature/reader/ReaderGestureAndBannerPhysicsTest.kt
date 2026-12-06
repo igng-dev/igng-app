@@ -1,5 +1,6 @@
 package net.igng.ink.feature.reader
 
+import net.igng.core.model.MotionIntensity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -242,5 +243,135 @@ class ReaderGestureAndBannerPhysicsTest {
         assertNotNull(err)
         assertEquals(2_400L, err!!.durationMs)
         assertNull(controller.createMessage("   ", ReaderBannerTone.NEUTRAL, nowMs = 2_500L))
+    }
+
+    @Test
+    fun coverDropShadowIsStrictlyBoundedToExposedStripAndFadesAtEdges() {
+        val stageWidth = 1080f
+        val density = 3f
+
+        // Mid-turn seam: strictly 14dp wide starting at seamX, never covering [0, seamX)
+        val midLight = computeCoverDropShadow(seamXPx = 540f, stageWidthPx = stageWidth, density = density, isDark = false)
+        assertNotNull(midLight)
+        assertEquals(540f, midLight!!.leftPx, 0.01f)
+        assertEquals(42f, midLight.widthPx, 0.01f)
+        assertTrue(midLight.leftPx + midLight.widthPx <= stageWidth)
+        assertEquals(0.16f, midLight.startAlpha, 0.001f)
+        assertEquals(0f, midLight.endAlpha, 0.0001f)
+
+        val midDark = computeCoverDropShadow(seamXPx = 540f, stageWidthPx = stageWidth, density = density, isDark = true)
+        assertNotNull(midDark)
+        assertEquals(0.30f, midDark!!.startAlpha, 0.001f)
+
+        // Near right edge (progress > 0.92): width clips to remaining exposed strip and alpha fades smoothly
+        val nearRight = computeCoverDropShadow(seamXPx = 1060f, stageWidthPx = stageWidth, density = density, isDark = false)
+        assertNotNull(nearRight)
+        assertEquals(1060f, nearRight!!.leftPx, 0.01f)
+        assertEquals(20f, nearRight.widthPx, 0.01f)
+        assertTrue("Shadow alpha must fade smoothly near viewport edge", nearRight.startAlpha < 0.16f)
+
+        // Near left edge (progress < 0.08): alpha fades smoothly
+        val nearLeft = computeCoverDropShadow(seamXPx = 27f, stageWidthPx = stageWidth, density = density, isDark = false)
+        assertNotNull(nearLeft)
+        assertTrue("Shadow alpha must fade smoothly near left viewport edge", nearLeft!!.startAlpha < 0.16f)
+
+        // At viewport boundaries or non-finite inputs: no shadow drawn
+        assertNull(computeCoverDropShadow(seamXPx = 0f, stageWidthPx = stageWidth, density = density, isDark = false))
+        assertNull(computeCoverDropShadow(seamXPx = stageWidth, stageWidthPx = stageWidth, density = density, isDark = false))
+        assertNull(computeCoverDropShadow(seamXPx = -10f, stageWidthPx = stageWidth, density = density, isDark = false))
+        assertNull(computeCoverDropShadow(seamXPx = Float.NaN, stageWidthPx = stageWidth, density = density, isDark = false))
+    }
+
+    @Test
+    fun instantDragTriggerMatchesCommitThresholdsAndBoundaryProtection() {
+        val widthPx = 1080f
+        val density = 3f
+
+        // Mid-drag crossing 10% (108px) flips immediately even before lift (zero velocity)
+        assertEquals(
+            NovelDragCommitResult.NEXT,
+            resolveInstantDragTrigger(
+                rawDragXPx = -112f,
+                velocityXPxPerSec = 0f,
+                fullWidthPx = widthPx,
+                density = density,
+                hasPrevTarget = true,
+                hasNextTarget = true,
+            ),
+        )
+
+        // Brisk 12dp (36px) flick triggers immediately mid-drag
+        assertEquals(
+            NovelDragCommitResult.PREV,
+            resolveInstantDragTrigger(
+                rawDragXPx = 38f,
+                velocityXPxPerSec = 1050f,
+                fullWidthPx = widthPx,
+                density = density,
+                hasPrevTarget = true,
+                hasNextTarget = true,
+            ),
+        )
+
+        // Dead boundary still rejects tiny pulls so instant drag won't spam boundary banners
+        assertEquals(
+            NovelDragCommitResult.NONE,
+            resolveInstantDragTrigger(
+                rawDragXPx = 75f,
+                velocityXPxPerSec = 1400f,
+                fullWidthPx = widthPx,
+                density = density,
+                hasPrevTarget = false,
+                hasNextTarget = true,
+            ),
+        )
+    }
+
+    @Test
+    fun flipSpringPhysicsEnforcesNoOvershootAndRespectsMotionIntensity() {
+        assertNull(computeFlipSpringStiffness(isCancelOrSnapBack = false, intensity = MotionIntensity.REDUCED))
+        val fullTurn = computeFlipSpringStiffness(isCancelOrSnapBack = false, intensity = MotionIntensity.FULL)!!
+        val fullCancel = computeFlipSpringStiffness(isCancelOrSnapBack = true, intensity = MotionIntensity.FULL)!!
+        val calmTurn = computeFlipSpringStiffness(isCancelOrSnapBack = false, intensity = MotionIntensity.CALM)!!
+        assertTrue(fullTurn > calmTurn)
+        assertTrue(fullCancel > fullTurn)
+
+        // Opposing release velocity is dropped so the page never kicks backward before turning
+        assertEquals(
+            0f,
+            clampFlipInitialVelocity(
+                rawVelocityPxPerSec = 900f,
+                startOffsetX = -150f,
+                targetOffsetX = -1080f,
+                stageWidthPx = 1080f,
+            ),
+            0.001f,
+        )
+
+        // Same-direction flick velocity is preserved and extreme spikes are bounded
+        assertEquals(
+            -1800f,
+            clampFlipInitialVelocity(
+                rawVelocityPxPerSec = -1800f,
+                startOffsetX = -150f,
+                targetOffsetX = -1080f,
+                stageWidthPx = 1080f,
+            ),
+            0.001f,
+        )
+        assertEquals(
+            -6480f,
+            clampFlipInitialVelocity(
+                rawVelocityPxPerSec = -50_000f,
+                startOffsetX = -150f,
+                targetOffsetX = -1080f,
+                stageWidthPx = 1080f,
+            ),
+            0.001f,
+        )
+
+        // Offset bounds strictly clamp any overshoot beyond start or target
+        assertEquals(-1080f, clampFlipOffsetToBounds(-1140f, startOffsetX = -100f, targetOffsetX = -1080f), 0.001f)
+        assertEquals(-100f, clampFlipOffsetToBounds(40f, startOffsetX = -100f, targetOffsetX = -1080f), 0.001f)
     }
 }

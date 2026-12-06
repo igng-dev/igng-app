@@ -1,7 +1,10 @@
 package net.igng.ink.feature.reader
 
 import androidx.compose.runtime.Immutable
+import net.igng.core.model.MotionIntensity
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Outcome of releasing a locked horizontal page-turn drag on the paginated novel stage.
@@ -156,6 +159,133 @@ internal fun resolveNovelDragCommit(
     }
 
     return NovelDragCommitResult.NONE
+}
+
+/**
+ * Evaluates whether an in-progress horizontal drag in `INSTANT` flip mode has crossed the
+ * intentional turn threshold so the page flips immediately mid-gesture instead of stalling until
+ * finger-up. Shares the same density-scaled thresholds and dead-boundary protection as
+ * [resolveNovelDragCommit].
+ */
+internal fun resolveInstantDragTrigger(
+    rawDragXPx: Float,
+    velocityXPxPerSec: Float,
+    fullWidthPx: Float,
+    density: Float,
+    hasPrevTarget: Boolean,
+    hasNextTarget: Boolean,
+): NovelDragCommitResult = resolveNovelDragCommit(
+    rawDragXPx = rawDragXPx,
+    velocityXPxPerSec = velocityXPxPerSec,
+    fullWidthPx = fullWidthPx,
+    density = density,
+    hasPrevTarget = hasPrevTarget,
+    hasNextTarget = hasNextTarget,
+)
+
+/**
+ * Strictly bounded horizontal shadow strip rendered along a page-turn seam.
+ *
+ * Drawing with explicit `topLeft = Offset(leftPx, 0f)` and `size = Size(widthPx, height)` prevents
+ * Compose `Brush.horizontalGradient`'s default `TileMode.Clamp` from flooding the rest of the page
+ * with the leading edge shadow color.
+ */
+@Immutable
+internal data class NovelPageEdgeShadow(
+    val leftPx: Float,
+    val widthPx: Float,
+    val startAlpha: Float,
+    val endAlpha: Float,
+)
+
+private const val COVER_SHADOW_WIDTH_DP = 14f
+private const val SHADOW_EDGE_FADE_FRACTION = 0.08f
+private const val SHADOW_MIN_WIDTH_PX = 0.5f
+private const val SHADOW_MIN_ALPHA = 0.002f
+
+/**
+ * Computes the cast drop-shadow strip painted onto the **stationary underlying page** immediately
+ * to the right of the moving top page's right edge (`seamXPx`).
+ *
+ * Returns `null` near the left/right viewport edges so the shadow smoothly fades in/out without
+ * hard pops and never covers the reading body of the moving top page.
+ */
+internal fun computeCoverDropShadow(
+    seamXPx: Float,
+    stageWidthPx: Float,
+    density: Float,
+    isDark: Boolean,
+): NovelPageEdgeShadow? {
+    if (!seamXPx.isFinite() || !stageWidthPx.isFinite() || stageWidthPx <= 1f) return null
+    if (seamXPx <= SHADOW_MIN_WIDTH_PX || seamXPx >= stageWidthPx - SHADOW_MIN_WIDTH_PX) return null
+    val progress = (seamXPx / stageWidthPx).coerceIn(0f, 1f)
+    val edgeEnvelope = minOf(
+        progress / SHADOW_EDGE_FADE_FRACTION,
+        (1f - progress) / SHADOW_EDGE_FADE_FRACTION,
+    ).coerceIn(0f, 1f)
+    val safeDensity = density.takeIf { it.isFinite() && it > 0.1f } ?: 1f
+    val widthPx = minOf(COVER_SHADOW_WIDTH_DP * safeDensity, (stageWidthPx - seamXPx).coerceAtLeast(0f))
+    val maxAlpha = if (isDark) 0.30f else 0.16f
+    val startAlpha = maxAlpha * edgeEnvelope
+    if (widthPx <= SHADOW_MIN_WIDTH_PX || startAlpha <= SHADOW_MIN_ALPHA) return null
+    return NovelPageEdgeShadow(
+        leftPx = seamXPx,
+        widthPx = widthPx,
+        startAlpha = startAlpha,
+        endAlpha = 0f,
+    )
+}
+
+/**
+ * Critically-damped (`dampingRatio = 1f`) spring stiffness for physics-driven page turns.
+ *
+ * Returns `null` for [MotionIntensity.REDUCED] so callers snap immediately instead of animating.
+ */
+internal fun computeFlipSpringStiffness(
+    isCancelOrSnapBack: Boolean,
+    intensity: MotionIntensity,
+): Float? = when (intensity) {
+    MotionIntensity.REDUCED -> null
+    MotionIntensity.CALM -> if (isCancelOrSnapBack) 1_500f else 1_200f
+    MotionIntensity.FULL -> if (isCancelOrSnapBack) 2_000f else 1_600f
+}
+
+/**
+ * Sanitizes and clamps a gesture release velocity for a critically-damped page-turn spring:
+ * - Drops velocity opposing the target travel direction (prevents visible kick-back on release).
+ * - Caps magnitude relative to viewport width so noisy tracker spikes remain physically stable.
+ */
+internal fun clampFlipInitialVelocity(
+    rawVelocityPxPerSec: Float,
+    startOffsetX: Float,
+    targetOffsetX: Float,
+    stageWidthPx: Float,
+): Float {
+    val delta = targetOffsetX - startOffsetX
+    if (!rawVelocityPxPerSec.isFinite() || !delta.isFinite() || abs(delta) <= 0.5f) return 0f
+    if (rawVelocityPxPerSec * delta <= 0f) return 0f
+    val safeWidth = stageWidthPx.takeIf { it.isFinite() && it > 1f } ?: 1080f
+    val maxSpeed = max(safeWidth * 6f, 2_400f)
+    return rawVelocityPxPerSec.coerceIn(-maxSpeed, maxSpeed)
+}
+
+/**
+ * Keeps rendered page-turn offset strictly inside `[min(start, target), max(start, target)]`
+ * so critically-damped or high-velocity springs never overshoot past page bounds.
+ */
+internal fun clampFlipOffsetToBounds(
+    valuePx: Float,
+    startOffsetX: Float,
+    targetOffsetX: Float,
+): Float {
+    val low = min(startOffsetX, targetOffsetX)
+    val high = max(startOffsetX, targetOffsetX)
+    return valuePx.coerceIn(low, high)
+}
+
+internal fun computeFlipVisibilityThresholdPx(stageWidthPx: Float): Float {
+    val safeWidth = stageWidthPx.takeIf { it.isFinite() && it > 1f } ?: 1080f
+    return max(1.5f, safeWidth * 0.002f)
 }
 
 internal enum class ReaderBannerTone {

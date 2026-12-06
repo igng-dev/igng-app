@@ -112,3 +112,18 @@ internal fun rotatePagedChapterPeeks(
     direction > 0 -> outgoing to null
     else -> null to outgoing
 }
+
+/**
+ * Pure guard deciding whether an already-prefetched adjacent chapter can be committed directly
+ * without going through `ReaderChapterTransition.Loading` (used by `INSTANT` cross-chapter turns).
+ */
+internal fun isPreparedChapterPeekEligible(
+    currentNodeId: String?,
+    candidate: InkNodeDetailDto,
+    workReviewLevel: String?,
+): Boolean {
+    if (candidate.redirectNodeId != null) return false
+    if (candidate.review.level != "PASSED") return false
+    if (workReviewLevel == "BANNED" || workReviewLevel == "LIMITED") return false
+    return currentNodeId != candidate.node.id
+}

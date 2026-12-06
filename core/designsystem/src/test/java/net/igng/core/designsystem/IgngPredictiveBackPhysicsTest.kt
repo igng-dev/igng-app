@@ -576,4 +576,46 @@ class IgngPredictiveBackPhysicsTest {
         assertEquals(IgngPredictiveBackPhase.Idle, state.phase)
         assertFalse(state.suppressUnderlayDuringCancelSettle)
     }
+
+    @Test
+    fun localBackInterceptorTrackingHandlesMultipleTokensCleanly() {
+        val state = IgngPredictiveBackState()
+        val tokenA = Any()
+        val tokenB = Any()
+
+        assertFalse(state.hasActiveLocalBackInterceptor)
+
+        state.setLocalBackInterceptorActive(tokenA, true)
+        assertTrue(state.hasActiveLocalBackInterceptor)
+
+        state.setLocalBackInterceptorActive(tokenB, true)
+        assertTrue(state.hasActiveLocalBackInterceptor)
+
+        state.setLocalBackInterceptorActive(tokenA, false)
+        assertTrue("Second active interceptor must remain tracked", state.hasActiveLocalBackInterceptor)
+
+        state.setLocalBackInterceptorActive(tokenB, false)
+        assertFalse("Clearing all interceptors restores predictive route back", state.hasActiveLocalBackInterceptor)
+    }
+
+    @Test
+    fun constantChildHoldAnchorLeavesGenerousHoldAliveWindow() {
+        val anchor = IgngPredictiveBackPhysics.CHILD_HOLD_ANCHOR_PROGRESS
+        assertTrue("Anchor must be positive to prime NavHost underlay", anchor > 0f)
+        assertTrue("Anchor must stay small to preserve hold-alive window", anchor <= 0.10f)
+        val remainingHoldMs = ((1f - anchor) * IgngPredictiveBackPhysics.HOLD_ALIVE_DURATION_MS).toInt()
+        for (intensity in listOf(MotionIntensity.FULL, MotionIntensity.CALM)) {
+            for (p in listOf(0f, 0.25f, 0.5f, 1f)) {
+                val commitDurationMs = IgngPredictiveBackPhysics.computeCommitDurationMs(
+                    releaseProgress = p,
+                    velocityPerSec = 0f,
+                    intensity = intensity,
+                )
+                assertTrue(
+                    "Commit ($commitDurationMs ms) must finish well before hold-alive ($remainingHoldMs ms)",
+                    commitDurationMs < remainingHoldMs,
+                )
+            }
+        }
+    }
 }

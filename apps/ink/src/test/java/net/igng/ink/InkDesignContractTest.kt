@@ -136,6 +136,18 @@ class InkDesignContractTest {
             "InkReaderScreen must retain reading session state in a ViewModel-backed holder across child navigation",
             readerScreen.contains("rememberScreenHolder("),
         )
+        assertFalse(
+            "InkReaderScreen must use IgngLocalBackHandler instead of raw BackHandler so IgngPredictiveNavHost never shows a fake peel",
+            readerScreen.contains("BackHandler(") && !readerScreen.contains("IgngLocalBackHandler("),
+        )
+        assertFalse(
+            "NovelStage must use IgngLocalBackHandler instead of raw BackHandler",
+            novelStage.contains("androidx.activity.compose.BackHandler"),
+        )
+        assertFalse(
+            "InkReaderScreen must not import raw BackHandler",
+            readerScreen.contains("androidx.activity.compose.BackHandler"),
+        )
     }
 
     @Test
