@@ -190,6 +190,13 @@ internal class InkReaderSessionHolder(
     var visibleEpoch: Long by mutableLongStateOf(0L)
         private set
 
+    // Prepared adjacent chapters for the paged cross-chapter turn. Kept only while prefetch owns
+    // them; the reading stage validates their layout before rendering and otherwise falls back.
+    var pagedPeekNext: NovelChapterPeek? by mutableStateOf(null, referentialEqualityPolicy())
+        private set
+    var pagedPeekPrev: NovelChapterPeek? by mutableStateOf(null, referentialEqualityPolicy())
+        private set
+
     var startFromEndNodeId: String? by mutableStateOf(null)
         private set
     var undoJumpAnchor: ReaderJumpAnchor? by mutableStateOf(null)
@@ -223,6 +230,7 @@ internal class InkReaderSessionHolder(
         restore: PendingChapterRestore? = null,
         jump: ReaderJumpAnchor? = null,
         forceRefresh: Boolean = false,
+        direction: Int = 0,
     ) {
         if (nodeId.isNullOrBlank()) return
         val current = transition
@@ -239,7 +247,15 @@ internal class InkReaderSessionHolder(
             return
         }
 
-        transition = navigation.start(nodeId, fromEnd, restore, jump, forceRefresh)
+        transition = navigation.start(nodeId, fromEnd, restore, jump, forceRefresh, direction)
+    }
+
+    /** Stores a prepared adjacent chapter for the paged cross-chapter turn preview. */
+    fun rememberPagedPeek(direction: Int, peek: NovelChapterPeek) {
+        when {
+            direction > 0 -> pagedPeekNext = peek
+            direction < 0 -> pagedPeekPrev = peek
+        }
     }
 
     fun retry(expected: ReaderChapterTransition, forceRefresh: Boolean = true) {
@@ -270,8 +286,10 @@ internal class InkReaderSessionHolder(
         comic: Boolean,
     ): Boolean {
         if (!isLoading(request)) return false
+        val outgoingDetail = nodeDetail
+        val outgoingPages = preparedNovelPages
         Snapshot.withMutableSnapshot {
-            val changed = nodeDetail?.node?.id != chapter.node.id
+            val changed = outgoingDetail?.node?.id != chapter.node.id
             if (changed) {
                 clearAnchor(chapter.node.id)
                 scrollAnchor = null
@@ -297,6 +315,16 @@ internal class InkReaderSessionHolder(
                 } else listOf(chapter)
                 scrollComicEpisodes = emptyList()
             }
+            if (changed) {
+                val outgoingPeek = if (!comic && outgoingDetail != null && outgoingPages != null) {
+                    NovelChapterPeek(outgoingDetail, outgoingPages)
+                } else {
+                    null
+                }
+                val (previousPeek, nextPeek) = rotatePagedChapterPeeks(outgoingPeek, request.direction)
+                pagedPeekPrev = previousPeek
+                pagedPeekNext = nextPeek
+            }
             transition = null
         }
         return true
@@ -308,6 +336,8 @@ internal class InkReaderSessionHolder(
         Snapshot.withMutableSnapshot {
             nodeDetail = null
             preparedNovelPages = null
+            pagedPeekPrev = null
+            pagedPeekNext = null
             visibleEpoch++
             scrollNovelChapters = emptyList()
             scrollComicEpisodes = emptyList()

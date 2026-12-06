@@ -15,6 +15,7 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.printToString
+import androidx.compose.ui.test.swipeLeft
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -108,6 +109,16 @@ class ReaderChapterDeviceTest {
             tapTurn(forward = false)
             waitForText("Fixture alpha", context = "backward turn ${cycle + 1}")
         }
+    }
+
+    @Test
+    fun shortSlowDragAtChapterEndTurnsToTheNextChapter() {
+        openReader()
+        compose.onRoot().performTouchInput {
+            // ~11% of the stage width: below the old 15% commit threshold, above the new 10% one.
+            swipeLeft(startX = width * 0.62f, endX = width * 0.51f, durationMillis = 400L)
+        }
+        waitForText("Fixture beta", timeoutMillis = 15_000)
     }
 
     @Test

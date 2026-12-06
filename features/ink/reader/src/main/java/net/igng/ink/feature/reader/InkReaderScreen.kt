@@ -351,6 +351,21 @@ fun InkReaderScreen(
         nodeDetail?.next != null || (readableNodes.isNotEmpty() && currentIndex < readableNodes.lastIndex)
     }
 
+    // Cross-chapter page turn state: the paged stage keeps a painted neighbor page while this
+    // screen loads the real chapter, so the commit must wait until the flip has settled.
+    var chapterTurnSettled by remember(holder) { mutableStateOf(true) }
+    val peekEnabled = !isGallery && prefs.novelFlipMode != InkNovelFlipMode.SCROLL
+    val peekNextId = nodeDetail?.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
+    val peekPrevId = nodeDetail?.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
+    val pagedPeekNext = if (peekEnabled) holder.pagedPeekNext?.takeIf { it.chapter.node.id == peekNextId } else null
+    val pagedPeekPrev = if (peekEnabled) holder.pagedPeekPrev?.takeIf { it.chapter.node.id == peekPrevId } else null
+    val chapterTurnState = when (transition) {
+        is ReaderChapterTransition.Loading -> ReaderChapterTurnState.LOADING
+        is ReaderChapterTransition.Failed, is ReaderChapterTransition.NeedsConfirmation -> ReaderChapterTurnState.FAILED
+        else -> ReaderChapterTurnState.IDLE
+    }
+    LaunchedEffect(visibleEpoch) { chapterTurnSettled = true }
+
     val latestAuthed by rememberUpdatedState(authed)
     val latestScopedUserId by rememberUpdatedState(scopedUserId)
     val latestPrefs by rememberUpdatedState(prefs)
@@ -612,6 +627,16 @@ fun InkReaderScreen(
                 } else null
 
                 if (!holder.isLoading(request)) return@LaunchedEffect
+
+                // A cross-chapter flip must reach its settled neighbor page before the commit
+                // replaces the stage; otherwise the new chapter would cut the animation in half.
+                if (!chapterTurnSettled) {
+                    withTimeoutOrNull(600L) {
+                        while (!chapterTurnSettled) delay(8L)
+                    }
+                }
+                if (!holder.isLoading(request)) return@LaunchedEffect
+
                 val changed = holder.nodeDetail?.node?.id != payload.node.id
                 if (changed) {
                     tracker.flushAsync(
@@ -673,7 +698,7 @@ fun InkReaderScreen(
             val comic = isGallery || candidate.pages.isNotEmpty() || candidate.node.kind == "FOLDER"
             if (!comic && prefs.novelFlipMode != InkNovelFlipMode.SCROLL && candidate.node.blocks.size <= 384) {
                 val hasNext = candidate.next != null || holder.currentChapterIndex(candidate.node.id) < readable.lastIndex
-                try {
+                val prepared = try {
                     holder.novelPageLayouts.get(
                         candidate, InkFormatters.displayNodeTitle(candidate.node), spec,
                         frozenImageRegistry.freezeChapter(candidate), hasNext,
@@ -682,6 +707,15 @@ fun InkReaderScreen(
                     throw cancelled
                 } catch (_: Exception) {
                     // The explicit load path owns errors. Warming should never replace visible content.
+                    null
+                }
+                // Retaining the prepared neighbor (no extra network, slices already cached) is what
+                // lets the paged stage render a 1:1 cross-chapter turn without composing-time layout.
+                if (prepared != null) {
+                    when (id) {
+                        nextId -> holder.rememberPagedPeek(1, NovelChapterPeek(candidate, prepared))
+                        previousId -> holder.rememberPagedPeek(-1, NovelChapterPeek(candidate, prepared))
+                    }
                 }
             }
             if (id == nextId) {
@@ -837,11 +871,17 @@ fun InkReaderScreen(
         if (targetNodeId.isBlank()) return
         holder.markUserNavigation()
         if (recordUndo) captureUndoAnchor()?.let { holder.undoJumpAnchor = it }
+        // Only adjacent chapter hops keep the neighbor-peek animation intent; TOC jumps clear it.
+        val direction = resolveChapterHopDirection(
+            readableIds = holder.currentReadableNodes().map { it.id },
+            fromNodeId = holder.nodeDetail?.node?.id,
+            targetNodeId = targetNodeId,
+        )
         val failed = holder.transition as? ReaderChapterTransition.Failed
         if (targetAnchor == null && failed?.request?.nodeId == targetNodeId && failed.request.fromEnd == fromEnd) {
             holder.retry(failed)
         } else {
-            holder.requestChapter(targetNodeId, fromEnd = fromEnd, jump = targetAnchor)
+            holder.requestChapter(targetNodeId, fromEnd = fromEnd, jump = targetAnchor, direction = direction)
         }
     }
 
@@ -1136,6 +1176,11 @@ fun InkReaderScreen(
                         readerTheme = readerTheme,
                         endpoints = container.endpoints,
                         pageTurnEvents = pageTurnFlow,
+                        peekPrev = pagedPeekPrev,
+                        peekNext = pagedPeekNext,
+                        chapterTurnState = chapterTurnState,
+                        onChapterTurnSettledChanged = { chapterTurnSettled = it },
+                        onCancelChapterTurn = { holder.cancelTransition() },
                         onToggleChrome = { chromeVisible = !chromeVisible },
                         onCloseChrome = { chromeVisible = false },
                         onPrevChapter = turn@{ fromEnd ->
