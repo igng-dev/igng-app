@@ -1976,13 +1976,17 @@ private fun NovelPagedStageContent(
             onVisibleProgress(nodeDetail.node.id, validBlockId, intraOffset, unitIds)
         }
 
-        val activeSecondarySpec = when {
-            flipTargetSpec?.nodeDetail?.node?.id == nodeDetail.node.id -> flipTargetSpec
-            flipTargetSpec?.nodeDetail?.node?.id == preparedChapterTurn?.target?.chapter?.node?.id &&
-                preparedChapterTurn != null -> flipTargetSpec
-            dragDirection > 0 -> resolveAdjacentSpec(+1)
-            dragDirection < 0 -> resolveAdjacentSpec(-1)
-            else -> null
+        val animationTarget = flipTargetSpec?.takeIf { target ->
+            val targetId = target.nodeDetail.node.id
+            if (targetId == nodeDetail.node.id) {
+                true
+            } else {
+                val turn = preparedChapterTurn
+                turn != null && targetId == turn.target.chapter.node.id
+            }
+        }
+        val activeSecondarySpec = animationTarget ?: dragDirection.takeIf { it != 0 }?.let {
+            resolveAdjacentSpec(it)
         }
 
         val latestRegistry by rememberUpdatedState(registry)
