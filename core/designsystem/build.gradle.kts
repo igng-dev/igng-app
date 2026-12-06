@@ -21,6 +21,7 @@ dependencies {
     api(libs.coil.compose)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.browser)
+    implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.navigation.compose)
 
     testImplementation(libs.junit)

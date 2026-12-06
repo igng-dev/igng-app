@@ -37,7 +37,6 @@ sealed interface BbsRoute {
     @Serializable data object Favorites : BbsRoute
     @Serializable data object Following : BbsRoute
     @Serializable data object History : BbsRoute
-    @Serializable data object AccountSecurity : BbsRoute
     @Serializable data object PrivacyPreferences : BbsRoute
     @Serializable data object AppSettings : BbsRoute
     @Serializable data object LoginDevices : BbsRoute

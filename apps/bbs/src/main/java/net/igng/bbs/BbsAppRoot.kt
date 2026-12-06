@@ -517,18 +517,6 @@ fun BbsAppRoot(
                         )
                     }
 
-                    igngComposable<BbsRoute.AccountSecurity> {
-                        AppSettingsScreen(
-                            container = container,
-                            onBack = { navController.popBackStack() },
-                            onOpenLoginDevices = { navController.navigate(BbsRoute.LoginDevices) },
-                            onSignIn = { launchSso(forceSwitchAccount = false) },
-                            onAddAccount = { launchSso(forceSwitchAccount = true) },
-                            onSyncFamilyAccount = ::syncWithFamilyAccount,
-                            onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
-                        )
-                    }
-
                     igngComposable<BbsRoute.PrivacyPreferences> {
                         PrivacyPreferencesScreen(container = container, onBack = { navController.popBackStack() })
                     }

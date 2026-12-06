@@ -23,6 +23,7 @@ class BbsApplication : Application(), SingletonImageLoader.Factory {
             ),
             appVersion = BuildConfig.VERSION_NAME,
             appVersionCode = BuildConfig.VERSION_CODE,
+            appPackageName = BuildConfig.APPLICATION_ID,
         )
         container.warmCoreDiskCaches()
     }

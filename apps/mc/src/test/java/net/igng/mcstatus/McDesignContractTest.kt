@@ -54,6 +54,7 @@ class McDesignContractTest {
 
         val mcApp = File(root, "apps/mc/src/main/java/net/igng/mcstatus/IgngMcApp.kt").readText()
         assertTrue("MC bottom bar must pair Outlined icons with Rounded selected icons", mcApp.contains("Icons.Outlined."))
+        assertTrue("MC root must use unified TopBar pull-to-refresh style", mcApp.contains("IgngPullRefreshStyle.TopBar"))
 
         val backdrop = File(root, "features/mc/common/src/main/java/net/igng/mcstatus/common/McDesignComponents.kt").readText()
         assertFalse("Server Hero backdrop must not draw dense geometric drawLine grids/stripes", backdrop.contains("drawLine("))
@@ -74,8 +75,11 @@ class McDesignContractTest {
         val root = repoRoot()
         val playerCenter = File(root, "features/mc/player/src/main/java/net/igng/mcstatus/feature/player/PlayerCenterScreen.kt").readText()
 
+        assertTrue("PlayerCenter must use unified IgngProfileTopBar", playerCenter.contains("IgngProfileTopBar("))
+        assertTrue("PlayerCenter must use unified BBS-style IgngProfileHeaderCard", playerCenter.contains("IgngProfileHeaderCard("))
         assertTrue("PlayerCenter must group menus with IgngGroupedSection", playerCenter.contains("IgngGroupedSection"))
         assertTrue("PlayerCenter must use monochrome IgngListRow entries", playerCenter.contains("IgngListRow"))
+        assertFalse("PlayerCenter must keep single-line BBS list rows without subtitles", playerCenter.contains("subtitle ="))
         assertFalse("PlayerCenter must not use hardcoded rainbow Color(0x...) tints", playerCenter.contains("Color(0x"))
 
         val ticketTitleCount = Regex("""title\s*=\s*"我的工单"""").findAll(playerCenter).count()
@@ -138,7 +142,7 @@ class McDesignContractTest {
     fun settingsDelegatesLoginDevicesToCompactEntryAndSecondaryScreen() {
         val root = repoRoot()
         val settings = File(root, "apps/mc/src/main/java/net/igng/mcstatus/SettingsScreen.kt").readText()
-        assertTrue("MC SettingsScreen must render compact IgngDevicesSecurityEntryCard", settings.contains("IgngDevicesSecurityEntryCard("))
+        assertTrue("MC SettingsScreen must use unified IgngAppSettingsScaffold", settings.contains("IgngAppSettingsScaffold("))
         assertTrue("MC SettingsScreen.kt must provide secondary IgngDevicesSecurityScreen host", settings.contains("IgngDevicesSecurityScreen("))
         assertFalse("MC SettingsScreen must not inline-expand legacy IgngDevicesSecurityCard", settings.contains("IgngDevicesSecurityCard("))
 

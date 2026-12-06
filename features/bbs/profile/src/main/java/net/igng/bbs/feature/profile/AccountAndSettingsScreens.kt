@@ -1,9 +1,5 @@
 package net.igng.bbs.feature.profile
 
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,19 +23,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.LifecycleResumeEffect
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import net.igng.bbs.core.data.BbsAppContainer
 import net.igng.bbs.core.data.BbsCacheKeys
 import net.igng.bbs.core.data.BbsCachePolicies
@@ -55,26 +46,21 @@ import net.igng.core.data.rememberIgngDevicesResource
 import net.igng.core.data.rememberScreenHolder
 import net.igng.core.data.rememberSwrResource
 import net.igng.core.data.toKotlinResult
-import net.igng.core.designsystem.IgngAboutAppCard
-import net.igng.core.designsystem.IgngAccountVaultCard
 import net.igng.core.designsystem.IgngAmbientCanvas
-import net.igng.core.designsystem.IgngAppUpdateCard
-import net.igng.core.designsystem.IgngAppUpdateSheet
-import net.igng.core.designsystem.IgngAppearanceMotionSettingsCard
+import net.igng.core.designsystem.IgngAppSettingsScaffold
 import net.igng.core.designsystem.IgngBadge
 import net.igng.core.designsystem.IgngBadgeTone
-import net.igng.core.designsystem.IgngBrowserLauncher
-import net.igng.core.designsystem.IgngCacheCard
 import net.igng.core.designsystem.IgngConfirmDialog
-import net.igng.core.designsystem.IgngDevicesSecurityEntryCard
 import net.igng.core.designsystem.IgngDevicesSecurityScreen
 import net.igng.core.designsystem.IgngErrorTile
+import net.igng.core.designsystem.IgngHairlineDivider
 import net.igng.core.designsystem.IgngInfoBanner
 import net.igng.core.designsystem.IgngLoadingCenter
 import net.igng.core.designsystem.IgngPrimaryButton
-import net.igng.core.designsystem.IgngProfileIdentityCard
 import net.igng.core.designsystem.IgngPullToRefreshBox
+import net.igng.core.designsystem.IgngReaderTypographySheet
 import net.igng.core.designsystem.IgngSectionHeader
+import net.igng.core.designsystem.IgngSettingsActionRow
 import net.igng.core.designsystem.IgngSwitchRow
 import net.igng.core.designsystem.IgngTagChip
 import net.igng.core.designsystem.IgngTextField
@@ -82,6 +68,7 @@ import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTile
 import net.igng.core.designsystem.IgngTone
 import net.igng.core.designsystem.IgngTopBar
+import net.igng.core.designsystem.summaryLabel
 import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.network.ApiResult
 
@@ -317,8 +304,6 @@ fun AppSettingsScreen(
     onSyncFamilyAccount: (FamilySharedAccountHint) -> Unit,
     onShowMessage: (String) -> Unit = {},
 ) {
-    val context = LocalContext.current
-    val colors = IgngTheme.colors
     val scope = rememberCoroutineScope()
     val prefs by container.settingsRepository.preferences.collectAsState(initial = AppPreferences())
     val accounts by container.accounts.collectAsState()
@@ -328,13 +313,7 @@ fun AppSettingsScreen(
     val bootstrap by container.bootstrap.collectAsState()
     val updateSnapshot by container.appUpdateManager.snapshot.collectAsState()
 
-    var cacheBytes by remember { mutableLongStateOf(0L) }
-    var clearingCache by remember { mutableStateOf(false) }
-    var showUpdateSheet by remember { mutableStateOf(false) }
-
-    var usernameInput by remember(activeAccount?.username) { mutableStateOf(activeAccount?.username.orEmpty()) }
-    var uploadingAvatar by remember { mutableStateOf(false) }
-    var savingUsername by remember { mutableStateOf(false) }
+    var showReaderSheet by remember { mutableStateOf(false) }
 
     val authed = activeAccount != null && !sessionAuthStatus.requiresReauth
     val devicesController = rememberIgngDevicesResource(
@@ -348,229 +327,108 @@ fun AppSettingsScreen(
         onShowMessage = onShowMessage,
     )
 
-    LaunchedEffect(Unit) {
-        cacheBytes = container.cacheSizeBytes()
-        container.syncFamilyAccountsAndAutoSignIn()
-    }
-
-    LifecycleResumeEffect(Unit) {
-        container.appUpdateManager.onResumeHost()
-        onPauseOrDispose { }
-    }
-
-    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            uploadingAvatar = true
-            val payload = withContext(Dispatchers.IO) {
-                runCatching {
-                    val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
-                    Triple(bytes, mime, "avatar_${System.currentTimeMillis()}.jpg")
-                }.getOrNull()
-            }
-            if (payload != null) {
-                when (val r = container.accountRepository.uploadAvatar(payload.third, payload.second, payload.first)) {
-                    is ApiResult.Success -> {
-                        container.sessionManager.updateActiveProfile(avatarUrl = r.data.avatarUrl)
-                        container.refreshBootstrap(force = true)
-                        onShowMessage("头像已更新并同步")
-                    }
-                    is ApiResult.Failure -> onShowMessage(r.error.message)
-                }
+    IgngAppSettingsScaffold(
+        appName = "IGNG BBS",
+        packageName = container.appPackageName,
+        versionName = container.appVersion,
+        versionCode = container.appVersionCode,
+        activeAccount = activeAccount,
+        accounts = accounts,
+        sessionAuthStatus = sessionAuthStatus,
+        familyAccounts = familyAccounts,
+        avatarUrlOverride = bootstrap?.viewer?.user?.avatarUrl ?: activeAccount?.avatarUrl,
+        devices = devicesController.devices,
+        devicesTotalCount = devicesController.totalCount,
+        devicesLoading = devicesController.isInitialLoading,
+        devicesError = devicesController.error,
+        themeMode = prefs.themeMode,
+        motionIntensity = prefs.motionIntensity,
+        hapticsEnabled = prefs.hapticsEnabled,
+        cacheSubtitlePrefix = "社区快照、图片与更新包",
+        updateSnapshot = updateSnapshot,
+        onBack = onBack,
+        onInitialSync = { container.syncFamilyAccountsAndAutoSignIn() },
+        onResumeUpdateHost = { container.appUpdateManager.onResumeHost() },
+        onSignIn = onSignIn,
+        onAddAccount = onAddAccount,
+        onSyncFamilyAccount = onSyncFamilyAccount,
+        onSwitchAccount = { uid -> container.switchAccount(uid) },
+        onRemoveAccount = { uid -> container.removeAccount(uid) },
+        onLogoutActive = { userId ->
+            if (container.activeAccount.value?.userId != userId) {
+                null
             } else {
-                onShowMessage("无法读取所选图片")
+                container.logoutActive(userId)
             }
-            uploadingAvatar = false
-        }
-    }
-
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-
-    IgngAmbientCanvas {
-        Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
-            IgngTopBar(title = "设置", onBack = onBack)
-            LazyColumn(
-                contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
-                    top = 12.dp,
-                    bottom = 24.dp + navBottom,
-                ),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                // 1. Unified Multi-Account Vault + Cross-App Family SSO
-                item(key = "accounts") {
-                    IgngAccountVaultCard(
-                        activeAccount = activeAccount,
-                        accounts = accounts,
-                        sessionAuthStatus = sessionAuthStatus,
-                        familyAccounts = familyAccounts,
-                        onSignIn = onSignIn,
-                        onAddAccount = onAddAccount,
-                        onSyncFamilyAccount = onSyncFamilyAccount,
-                        onSwitchAccount = { uid ->
-                            scope.launch {
-                                container.switchAccount(uid)
-                                onShowMessage("已切换当前账户")
-                            }
-                        },
-                        onRemoveAccount = { uid ->
-                            container.removeAccount(uid)
-                            onShowMessage("已移除该账户记录")
-                        },
-                        onLogoutActive = {
-                            activeAccount?.userId?.let { userId ->
-                                scope.launch {
-                                    if (container.activeAccount.value?.userId != userId) return@launch
-                                    val revoked = container.logoutActive(userId)
-                                    onShowMessage(if (revoked) "已退出当前账户" else "已在本机退出，请稍后在登录设备中确认")
-                                }
-                            }
-                        },
+        },
+        onUploadAvatar = { fileName, mime, bytes ->
+            when (val r = container.accountRepository.uploadAvatar(fileName, mime, bytes)) {
+                is ApiResult.Success -> {
+                    container.sessionManager.updateActiveProfile(avatarUrl = r.data.avatarUrl)
+                    container.refreshBootstrap(force = true)
+                    Result.success(Unit)
+                }
+                is ApiResult.Failure -> Result.failure(IllegalStateException(r.error.message))
+            }
+        },
+        onSaveUsername = { next ->
+            when (val r = container.accountRepository.updateUsername(next)) {
+                is ApiResult.Success -> {
+                    container.sessionManager.updateActiveProfile(username = r.data.username)
+                    container.refreshBootstrap(force = true)
+                    Result.success(Unit)
+                }
+                is ApiResult.Failure -> Result.failure(IllegalStateException(r.error.message))
+            }
+        },
+        onOpenLoginDevices = onOpenLoginDevices,
+        onThemeModeChange = { scope.launch { container.settingsRepository.setThemeMode(it) } },
+        onMotionIntensityChange = { scope.launch { container.settingsRepository.setMotionIntensity(it) } },
+        onHapticsEnabledChange = { scope.launch { container.settingsRepository.setHapticsEnabled(it) } },
+        loadCacheSizeBytes = { container.cacheSizeBytes() },
+        onClearAllCaches = { container.clearAllCaches() },
+        onCheckUpdateNow = { container.appUpdateManager.checkForUpdatesAsync(manual = true) },
+        onStartUpdate = { container.appUpdateManager.startOneClickUpdate() },
+        onCancelUpdateDownload = { container.appUpdateManager.cancelDownload() },
+        onOpenInstallPermission = { container.appUpdateManager.openInstallPermissionSettings() },
+        onTogglePrerelease = { enabled -> container.appUpdateManager.setIncludePrerelease(enabled) },
+        onShowMessage = onShowMessage,
+        appSpecificSections = {
+            item(key = "bbs_preferences") {
+                IgngTile(modifier = Modifier.fillMaxWidth()) {
+                    IgngSectionHeader(
+                        title = "阅读与社区偏好",
+                        subtitle = "IGNG BBS 专属阅读与通知偏好",
+                        prominent = true,
                     )
-                }
-
-                // 2. Unified Profile Identity & Login Devices Security (shared Client API v1)
-                if (authed) {
-                    item(key = "profile_identity") {
-                        IgngProfileIdentityCard(
-                            activeAccount = activeAccount!!,
-                            avatarUrlOverride = bootstrap?.viewer?.user?.avatarUrl ?: activeAccount?.avatarUrl,
-                            usernameInput = usernameInput,
-                            onUsernameChange = { usernameInput = it },
-                            uploadingAvatar = uploadingAvatar,
-                            savingUsername = savingUsername,
-                            onPickAvatar = {
-                                avatarPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                            },
-                            onSaveUsername = {
-                                val next = usernameInput.trim()
-                                if (next.isEmpty()) return@IgngProfileIdentityCard
-                                scope.launch {
-                                    savingUsername = true
-                                    when (val r = container.accountRepository.updateUsername(next)) {
-                                        is ApiResult.Success -> {
-                                            container.sessionManager.updateActiveProfile(username = r.data.username)
-                                            container.refreshBootstrap(force = true)
-                                            onShowMessage("用户名已更新")
-                                        }
-                                        is ApiResult.Failure -> onShowMessage(r.error.message)
-                                    }
-                                    savingUsername = false
-                                }
-                            },
-                        )
-                    }
-
-                    item(key = "devices") {
-                        IgngDevicesSecurityEntryCard(
-                            devices = devicesController.devices,
-                            totalCount = devicesController.totalCount,
-                            loading = devicesController.isInitialLoading,
-                            error = devicesController.error,
-                            onClick = onOpenLoginDevices,
-                        )
-                    }
-                }
-
-                // 3. Unified Appearance, 3-Tier Motion, Reader Canvas & Haptics
-                item(key = "appearance") {
-                    IgngAppearanceMotionSettingsCard(
-                        themeMode = prefs.themeMode,
-                        motionIntensity = prefs.motionIntensity,
-                        hapticsEnabled = prefs.hapticsEnabled,
-                        onThemeModeChange = { scope.launch { container.settingsRepository.setThemeMode(it) } },
-                        onMotionIntensityChange = { scope.launch { container.settingsRepository.setMotionIntensity(it) } },
-                        onHapticsEnabledChange = { scope.launch { container.settingsRepository.setHapticsEnabled(it) } },
-                        readerTypography = prefs.reader,
-                        onReaderToneChange = { tone ->
-                            scope.launch { container.settingsRepository.updateReaderPrefs { it.copy(canvasTone = tone) } }
-                        },
+                    Spacer(Modifier.height(10.dp))
+                    IgngSettingsActionRow(
+                        title = "默认阅读排版与画布",
+                        subtitle = prefs.reader.summaryLabel(),
+                        onClick = { showReaderSheet = true },
                     )
-                }
-
-                // 4. BBS-Specific Background Sync Preference
-                item(key = "bbs_preferences") {
-                    IgngTile(modifier = Modifier.fillMaxWidth()) {
-                        IgngSectionHeader(
-                            title = "社区与后台同步",
-                            subtitle = "IGNG BBS 专属浏览与通知偏好",
-                            prominent = true,
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        IgngSwitchRow(
-                            title = "后台定期同步未读消息通知",
-                            subtitle = "通过系统 WorkManager 低功耗轮询未读提醒",
-                            checked = prefs.backgroundNotificationsEnabled,
-                            onCheckedChange = { scope.launch { container.settingsRepository.setBackgroundNotificationsEnabled(it) } },
-                        )
-                    }
-                }
-
-                // 5. Unified Cache, Self-Update & About
-                item(key = "cache") {
-                    IgngCacheCard(
-                        cacheBytes = cacheBytes,
-                        subtitlePrefix = "社区快照、更新包与本地图片缓存",
-                        clearing = clearingCache,
-                        onClearCache = {
-                            scope.launch {
-                                clearingCache = true
-                                container.clearAllCaches()
-                                cacheBytes = container.cacheSizeBytes()
-                                clearingCache = false
-                                onShowMessage("本地缓存已清理")
-                            }
+                    Spacer(Modifier.height(4.dp))
+                    IgngHairlineDivider()
+                    Spacer(Modifier.height(4.dp))
+                    IgngSwitchRow(
+                        title = "后台定期同步未读消息通知",
+                        subtitle = "通过系统 WorkManager 低功耗轮询未读提醒",
+                        checked = prefs.backgroundNotificationsEnabled,
+                        onCheckedChange = {
+                            scope.launch { container.settingsRepository.setBackgroundNotificationsEnabled(it) }
                         },
-                    )
-                }
-
-                item(key = "app_update") {
-                    IgngAppUpdateCard(
-                        snapshot = updateSnapshot,
-                        onCheckNow = { container.appUpdateManager.checkForUpdatesAsync(manual = true) },
-                        onStartUpdate = { container.appUpdateManager.startOneClickUpdate() },
-                        onCancelDownload = { container.appUpdateManager.cancelDownload() },
-                        onOpenInstallPermission = {
-                            container.appUpdateManager.openInstallPermissionSettings().onFailure {
-                                onShowMessage("无法打开系统安装权限设置，请在系统应用设置中手动开启")
-                            }
-                        },
-                        onTogglePrerelease = { enabled -> container.appUpdateManager.setIncludePrerelease(enabled) },
-                        onOpenReleasePage = { url -> IgngBrowserLauncher.openExternalUrl(context, url, colors.isDark) },
-                        onOpenDetails = { showUpdateSheet = true },
-                    )
-                }
-
-                item(key = "about") {
-                    IgngAboutAppCard(
-                        appName = "IGNG BBS",
-                        packageName = "net.igng.bbs",
-                        versionName = container.appVersion,
-                        versionCode = container.appVersionCode,
                     )
                 }
             }
-        }
-    }
+        },
+    )
 
-    if (showUpdateSheet) {
-        updateSnapshot.activeRelease?.let { release ->
-            IgngAppUpdateSheet(
-                snapshot = updateSnapshot,
-                release = release,
-                onDismiss = { showUpdateSheet = false },
-                onStartUpdate = { container.appUpdateManager.startOneClickUpdate() },
-                onCancelDownload = { container.appUpdateManager.cancelDownload() },
-                onOpenInstallPermission = {
-                    container.appUpdateManager.openInstallPermissionSettings().onFailure {
-                        onShowMessage("无法打开系统安装权限设置，请在系统应用设置中手动开启")
-                    }
-                },
-                onOpenReleasePage = { url -> IgngBrowserLauncher.openExternalUrl(context, url, colors.isDark) },
-            )
-        }
+    if (showReaderSheet) {
+        IgngReaderTypographySheet(
+            prefs = prefs.reader,
+            onUpdate = { transform -> scope.launch { container.settingsRepository.updateReaderPrefs(transform) } },
+            onDismiss = { showReaderSheet = false },
+        )
     }
 }
 

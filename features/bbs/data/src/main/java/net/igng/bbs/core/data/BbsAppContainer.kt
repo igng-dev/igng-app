@@ -43,6 +43,7 @@ class BbsAppContainer(
     val endpoints: SiteEndpoints,
     val appVersion: String,
     val appVersionCode: Int = 0,
+    val appPackageName: String = context.applicationContext.packageName,
 ) {
     val appContext: Context = context.applicationContext
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

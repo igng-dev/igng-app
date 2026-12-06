@@ -63,6 +63,7 @@ class InkAppContainer(
     val endpoints: InkSiteEndpoints = InkSiteEndpoints(),
     val appVersion: String = "3.14.0",
     val appVersionCode: Int = 31400,
+    val appPackageName: String = context.applicationContext.packageName,
 ) {
     val appContext: Context = context.applicationContext
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

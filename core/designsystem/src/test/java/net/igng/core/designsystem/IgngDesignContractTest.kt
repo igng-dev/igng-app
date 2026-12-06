@@ -6,9 +6,13 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import net.igng.core.model.ReaderCanvasTone
+import net.igng.core.model.ReaderTypographyPrefs
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -95,6 +99,57 @@ class IgngDesignContractTest {
             icon = Icons.Rounded.Home,
         )
         assertEquals(Icons.Rounded.Home, fallback.unselectedIcon)
+    }
+
+    @Test
+    fun readerTypographySummaryLabelFormatsCleanly() {
+        val defaultSummary = ReaderTypographyPrefs().summaryLabel()
+        assertEquals("跟随主题 · 16sp · 1.72x", defaultSummary)
+
+        val warmSerif = ReaderTypographyPrefs(
+            fontSizeSp = 18f,
+            lineHeightMultiplier = 1.85f,
+            canvasTone = ReaderCanvasTone.WARM_PAPER,
+            preferSerif = true,
+        ).summaryLabel()
+        assertEquals("暖纸护眼 · 18sp · 1.85x · 衬线", warmSerif)
+    }
+
+    @Test
+    fun sharedSettingsScaffoldUnifiesCommonCardsAndDelegatesDevices() {
+        val root = repoRoot()
+        val scaffold = File(
+            root,
+            "core/designsystem/src/main/java/net/igng/core/designsystem/IgngProfileAndSettingsScaffold.kt",
+        ).readText()
+        assertTrue("Scaffold must include IgngAccountVaultCard", scaffold.contains("IgngAccountVaultCard("))
+        assertTrue("Scaffold must include IgngProfileIdentityCard", scaffold.contains("IgngProfileIdentityCard("))
+        assertTrue("Scaffold must delegate login devices to compact IgngDevicesSecurityEntryCard", scaffold.contains("IgngDevicesSecurityEntryCard("))
+        assertFalse("Scaffold must not inline legacy IgngDevicesSecurityCard", scaffold.contains("IgngDevicesSecurityCard("))
+        assertTrue("Scaffold must include IgngAppearanceMotionSettingsCard", scaffold.contains("IgngAppearanceMotionSettingsCard("))
+        assertTrue("Scaffold must include IgngCacheCard", scaffold.contains("IgngCacheCard("))
+        assertTrue("Scaffold must include IgngAppUpdateCard", scaffold.contains("IgngAppUpdateCard("))
+        assertTrue("Scaffold must include IgngAboutAppCard", scaffold.contains("IgngAboutAppCard("))
+
+        val settingsComponents = File(
+            root,
+            "core/designsystem/src/main/java/net/igng/core/designsystem/IgngSettingsComponents.kt",
+        ).readText()
+        val appearanceBlock = settingsComponents.substringAfter("fun IgngAppearanceMotionSettingsCard(")
+            .substringBefore("fun IgngReaderTypographySheet(")
+        assertFalse(
+            "Shared IgngAppearanceMotionSettingsCard must stay domain-agnostic (theme, motion, haptics only)",
+            appearanceBlock.contains("ReaderCanvasTone") || appearanceBlock.contains("readerTypography"),
+        )
+    }
+
+    private fun repoRoot(): File {
+        var dir = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        repeat(6) {
+            if (File(dir, "settings.gradle.kts").isFile) return dir
+            dir = dir.parentFile ?: return@repeat
+        }
+        error("Could not locate monorepo root containing settings.gradle.kts")
     }
 
     private fun contrastRatio(fg: Color, bg: Color): Double {

@@ -1,16 +1,9 @@
 package net.igng.mcstatus.feature.player
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
@@ -24,37 +17,26 @@ import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.MilitaryTech
 import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.WorkspacePremium
-import androidx.compose.material.icons.rounded.AccountCircle
-import androidx.compose.material.icons.rounded.ConfirmationNumber
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.rememberSwrResource
 import net.igng.core.data.runSuspendCatching
 import net.igng.core.designsystem.IgngAmbientCanvas
-import net.igng.core.designsystem.IgngAvatar
 import net.igng.core.designsystem.IgngBadge
 import net.igng.core.designsystem.IgngBadgeTone
-import net.igng.core.designsystem.IgngButton
-import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngFamilySsoBanner
 import net.igng.core.designsystem.IgngGroupedSection
 import net.igng.core.designsystem.IgngListRow
+import net.igng.core.designsystem.IgngProfileHeaderCard
+import net.igng.core.designsystem.IgngProfileTopBar
 import net.igng.core.designsystem.IgngPullToRefreshBox
 import net.igng.core.designsystem.IgngSessionExpiredBanner
 import net.igng.core.designsystem.IgngSignInHeroCard
 import net.igng.core.designsystem.IgngTheme
-import net.igng.core.designsystem.IgngTile
-import net.igng.core.designsystem.IgngTopBar
-import net.igng.core.designsystem.IgngUpdateDotBadge
 import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.model.SavedAccount
 import net.igng.core.model.SessionAuthStatus
@@ -134,31 +116,10 @@ fun PlayerCenterScreen(
 
     IgngAmbientCanvas {
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
-            IgngTopBar(
-                title = "我的",
-                subtitle = if (sessionExpired) "登录会话已失效 · 仅展示本地缓存" else null,
-                actions = {
-                    Box {
-                        IconButton(
-                            onClick = { onNavigate(PlayerDestination.SETTINGS) },
-                            modifier = Modifier.size(40.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Settings,
-                                contentDescription = "设置",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                        if (hasAppUpdate) {
-                            IgngUpdateDotBadge(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .offset(x = (-6).dp, y = 6.dp),
-                            )
-                        }
-                    }
-                },
+            IgngProfileTopBar(
+                sessionExpired = sessionExpired,
+                hasAppUpdate = hasAppUpdate,
+                onOpenSettings = { onNavigate(PlayerDestination.SETTINGS) },
             )
 
             IgngPullToRefreshBox(
@@ -178,7 +139,7 @@ fun PlayerCenterScreen(
                         start = 16.dp,
                         end = 16.dp,
                         top = 6.dp,
-                        bottom = bottomPadding.calculateBottomPadding() + 24.dp,
+                        bottom = bottomPadding.calculateBottomPadding() + 20.dp,
                     ),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
@@ -215,74 +176,32 @@ fun PlayerCenterScreen(
                         }
                     }
 
-                    // 1. Player Passport Header Card
+                    // 1. Lightweight BBS-style Player Passport Header Card (tap → Public Passport)
                     item(key = "passport") {
-                        IgngTile(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                IgngAvatar(
-                                    name = activeAccount.displayName,
-                                    avatarUrl = activeAccount.avatarUrl,
-                                    size = 52.dp,
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text(activeAccount.displayName, style = IgngTheme.type.sectionTitle, color = colors.textPrimary)
-                                        if (sessionExpired) {
-                                            IgngBadge("已失效", tone = IgngBadgeTone.Warning)
-                                        } else {
-                                            activeAccount.adminRole?.let { role ->
-                                                IgngBadge(role.label, tone = IgngBadgeTone.Accent)
-                                            }
-                                        }
-                                    }
-                                    Text(
-                                        text = "账户 #${activeAccount.userId} · @${activeAccount.username}",
-                                        style = IgngTheme.type.meta,
-                                        color = colors.textSecondary,
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(12.dp))
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                IgngButton(
-                                    text = "我的公开主页",
-                                    onClick = { onOpenPassport(activeAccount.userIdInt) },
-                                    style = IgngButtonStyle.Secondary,
-                                    icon = Icons.Rounded.AccountCircle,
-                                    compact = true,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                IgngButton(
-                                    text = "创建工单",
-                                    onClick = { onNavigate(PlayerDestination.CREATE_TICKET) },
-                                    style = IgngButtonStyle.Primary,
-                                    icon = Icons.Rounded.ConfirmationNumber,
-                                    compact = true,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
+                        val role = if (!sessionExpired) activeAccount.adminRole else null
+                        IgngProfileHeaderCard(
+                            account = activeAccount,
+                            sessionExpired = sessionExpired,
+                            onClick = { onOpenPassport(activeAccount.userIdInt) },
+                            badges = if (role != null) {
+                                { IgngBadge(role.label, tone = IgngBadgeTone.Accent) }
+                            } else {
+                                null
+                            },
+                        )
                     }
 
                     // 2. Core Service Group (single canonical ticket entry — zero duplication)
                     item(key = "coreGroup") {
-                        IgngGroupedSection(title = "角色与服务") {
+                        IgngGroupedSection(
+                            title = "角色与服务",
+                            actionLabel = "+ 创建工单",
+                            onAction = { onNavigate(PlayerDestination.CREATE_TICKET) },
+                        ) {
                             IgngListRow(
                                 title = "我的工单",
-                                subtitle = when {
-                                    sessionExpired -> "重新授权后查看进行中工单"
-                                    openTicketCount > 0 -> "有 $openTicketCount 张进行中的工单等待跟进"
-                                    else -> "反馈、附件与处理进度"
-                                },
                                 icon = Icons.Outlined.ConfirmationNumber,
-                                trailing = if (openTicketCount > 0) {
+                                trailing = if (!sessionExpired && openTicketCount > 0) {
                                     { IgngBadge("$openTicketCount 进行中", tone = IgngBadgeTone.Accent) }
                                 } else {
                                     null
@@ -292,7 +211,6 @@ fun PlayerCenterScreen(
                             )
                             IgngListRow(
                                 title = "我的角色",
-                                subtitle = "改密、隐私与处罚记录",
                                 value = if (!sessionExpired && boundCount != null) "$boundCount 个" else null,
                                 icon = Icons.Outlined.Person,
                                 onClick = { onNavigate(PlayerDestination.CHARACTERS) },
@@ -300,14 +218,12 @@ fun PlayerCenterScreen(
                             )
                             IgngListRow(
                                 title = "跨服仓库",
-                                subtitle = "物品附魔与流转追踪",
                                 icon = Icons.Outlined.Inventory2,
                                 onClick = { onNavigate(PlayerDestination.VAULT) },
                                 showDivider = true,
                             )
                             IgngListRow(
                                 title = "登录与活动",
-                                subtitle = "进服记录与安全回溯",
                                 icon = Icons.Outlined.History,
                                 onClick = { onNavigate(PlayerDestination.ACTIVITY) },
                                 showDivider = false,
@@ -320,21 +236,18 @@ fun PlayerCenterScreen(
                         IgngGroupedSection(title = "世界与建造") {
                             IgngListRow(
                                 title = "我的领地",
-                                subtitle = "公开设置与描述编辑",
                                 icon = Icons.Outlined.Map,
                                 onClick = { onNavigate(PlayerDestination.LANDS) },
                                 showDivider = true,
                             )
                             IgngListRow(
                                 title = "传送点",
-                                subtitle = "跨服坐标一键复制",
                                 icon = Icons.Outlined.Explore,
                                 onClick = { onNavigate(PlayerDestination.TELEPORTS) },
                                 showDivider = true,
                             )
                             IgngListRow(
                                 title = "我的假人",
-                                subtitle = "实时血量、饥饿度与挂机位置",
                                 icon = Icons.Outlined.SmartToy,
                                 onClick = { onNavigate(PlayerDestination.FAKE_PLAYERS) },
                                 showDivider = false,
@@ -347,28 +260,24 @@ fun PlayerCenterScreen(
                         IgngGroupedSection(title = "身份与荣誉") {
                             IgngListRow(
                                 title = "游戏统计",
-                                subtitle = "游玩、挖掘与生物图鉴",
                                 icon = Icons.Outlined.BarChart,
                                 onClick = { onNavigate(PlayerDestination.STATS) },
                                 showDivider = true,
                             )
                             IgngListRow(
                                 title = "我的勋章",
-                                subtitle = "荣誉陈列与自定义称号",
                                 icon = Icons.Outlined.MilitaryTech,
                                 onClick = { onNavigate(PlayerDestination.MEDALS) },
                                 showDivider = true,
                             )
                             IgngListRow(
                                 title = "完美之人",
-                                subtitle = "资格状态与权益额度",
                                 icon = Icons.Outlined.WorkspacePremium,
                                 onClick = { onNavigate(PlayerDestination.PERFECT) },
                                 showDivider = true,
                             )
                             IgngListRow(
                                 title = "游戏权限",
-                                subtitle = "LuckPerms 组与洞察",
                                 icon = Icons.Outlined.Key,
                                 onClick = { onNavigate(PlayerDestination.PERMISSIONS) },
                                 showDivider = false,
@@ -382,7 +291,6 @@ fun PlayerCenterScreen(
                             IgngGroupedSection(title = "站点管理") {
                                 IgngListRow(
                                     title = "管理员口袋控制台",
-                                    subtitle = "全站工单处理、玩家审计与监控",
                                     icon = Icons.Outlined.AdminPanelSettings,
                                     iconTint = colors.warning,
                                     trailing = { IgngBadge(activeAccount.adminRole!!.label, tone = IgngBadgeTone.Warning) },

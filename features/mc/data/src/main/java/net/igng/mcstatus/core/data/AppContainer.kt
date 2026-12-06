@@ -558,7 +558,6 @@ class IgngAppContainer(
     suspend fun cacheSizeBytes(): Long =
         exploreCache.sizeBytes() +
             wikiCache.sizeBytes() +
-            draftCache.sizeBytes() +
             swrCache.diskSizeBytes() +
             IgngImageLoaderFactory.diskCacheSizeBytes(appContext) +
             appUpdateManager.cacheSizeBytes()

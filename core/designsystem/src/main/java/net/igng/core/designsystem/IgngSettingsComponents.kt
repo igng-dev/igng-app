@@ -137,6 +137,63 @@ fun IgngSwitchRow(
 }
 
 /**
+ * Unified Quiet Craft action row designed to live inside an [IgngTile] settings card alongside
+ * [IgngSwitchRow], matching its horizontal alignment and calm tactile feedback.
+ */
+@Composable
+fun IgngSettingsActionRow(
+    title: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    value: String? = null,
+    enabled: Boolean = true,
+) {
+    val colors = IgngTheme.colors
+    val haptic = rememberIgngHaptics()
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(IgngTheme.radii.sm)
+            .clickable(enabled = enabled) {
+                haptic(IgngHapticKind.Tick)
+                onClick()
+            }
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = IgngTheme.type.bodyMedium,
+                color = if (enabled) colors.textPrimary else colors.textMuted,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = IgngTheme.type.caption,
+                    color = colors.textSecondary,
+                )
+            }
+        }
+        if (!value.isNullOrBlank()) {
+            Text(
+                text = value,
+                style = IgngTheme.type.meta,
+                color = colors.textMuted,
+            )
+        }
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = colors.textMuted,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+/**
  * Unified navigation/action row tile used in Profile / Player Center / Settings hubs.
  */
 @Composable
@@ -190,8 +247,25 @@ fun IgngNavRowTile(
     }
 }
 
+fun ReaderCanvasTone.displayLabel(): String = when (this) {
+    ReaderCanvasTone.DEFAULT -> "跟随主题"
+    ReaderCanvasTone.WARM_PAPER -> "暖纸护眼"
+    ReaderCanvasTone.INK_DARK -> "深墨夜间"
+}
+
+fun ReaderTypographyPrefs.summaryLabel(): String = buildString {
+    append(canvasTone.displayLabel())
+    append(" · ")
+    append(fontSizeSp.toInt())
+    append("sp · ")
+    append(String.format(java.util.Locale.US, "%.2f", lineHeightMultiplier))
+    append("x")
+    if (preferSerif) append(" · 衬线")
+}
+
 /**
- * Unified appearance, 3-tier motion, and haptics settings card shared across IGNG apps.
+ * Unified appearance, 3-tier motion, and haptics settings card shared identically across all IGNG apps.
+ * Domain-specific reader typography / canvas preferences live in each app's dedicated preference card.
  */
 @Composable
 fun IgngAppearanceMotionSettingsCard(
@@ -202,8 +276,6 @@ fun IgngAppearanceMotionSettingsCard(
     onMotionIntensityChange: (MotionIntensity) -> Unit,
     onHapticsEnabledChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
-    readerTypography: ReaderTypographyPrefs? = null,
-    onReaderToneChange: ((ReaderCanvasTone) -> Unit)? = null,
 ) {
     val colors = IgngTheme.colors
     IgngTile(modifier = modifier.fillMaxWidth()) {
@@ -231,24 +303,6 @@ fun IgngAppearanceMotionSettingsCard(
             labelOf = { it.label },
             onSelect = onMotionIntensityChange,
         )
-
-        if (readerTypography != null && onReaderToneChange != null) {
-            Spacer(Modifier.height(14.dp))
-            Text("阅读画布", style = IgngTheme.type.caption.copy(fontWeight = FontWeight.Medium), color = colors.textSecondary)
-            Spacer(Modifier.height(6.dp))
-            IgngSegmentedTabs(
-                items = ReaderCanvasTone.entries,
-                selected = readerTypography.canvasTone,
-                labelOf = {
-                    when (it) {
-                        ReaderCanvasTone.DEFAULT -> "跟随主题"
-                        ReaderCanvasTone.WARM_PAPER -> "暖纸护眼"
-                        ReaderCanvasTone.INK_DARK -> "深墨夜间"
-                    }
-                },
-                onSelect = onReaderToneChange,
-            )
-        }
 
         Spacer(Modifier.height(10.dp))
         IgngSwitchRow(
@@ -317,13 +371,7 @@ fun IgngReaderTypographySheet(
         IgngSegmentedTabs(
             items = ReaderCanvasTone.entries,
             selected = prefs.canvasTone,
-            labelOf = {
-                when (it) {
-                    ReaderCanvasTone.DEFAULT -> "跟随主题"
-                    ReaderCanvasTone.WARM_PAPER -> "暖纸护眼"
-                    ReaderCanvasTone.INK_DARK -> "深墨夜间"
-                }
-            },
+            labelOf = { it.displayLabel() },
             onSelect = { tone -> onUpdate { it.copy(canvasTone = tone) } },
         )
         Spacer(Modifier.height(10.dp))

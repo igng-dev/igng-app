@@ -65,6 +65,8 @@ class BbsDesignContractTest {
         assertFalse("BBS home feed should not regress to per-post BbsPostRowCard", feedHome.contains("BbsPostRowCard("))
 
         val profile = File(root, "features/bbs/profile/src/main/java/net/igng/bbs/feature/profile/ProfileScreens.kt").readText()
+        assertTrue("BBS profile must use unified IgngProfileTopBar", profile.contains("IgngProfileTopBar("))
+        assertTrue("BBS profile must use unified IgngProfileHeaderCard", profile.contains("IgngProfileHeaderCard("))
         assertTrue("BBS profile must group menu items with IgngGroupedSection", profile.contains("IgngGroupedSection"))
         assertTrue("BBS profile must use monochrome IgngListRow entries", profile.contains("IgngListRow"))
 
@@ -85,7 +87,7 @@ class BbsDesignContractTest {
     fun settingsDelegatesLoginDevicesToCompactEntryAndSecondaryScreen() {
         val root = repoRoot()
         val settings = File(root, "features/bbs/profile/src/main/java/net/igng/bbs/feature/profile/AccountAndSettingsScreens.kt").readText()
-        assertTrue("BBS AppSettingsScreen must render compact IgngDevicesSecurityEntryCard", settings.contains("IgngDevicesSecurityEntryCard("))
+        assertTrue("BBS AppSettingsScreen must use unified IgngAppSettingsScaffold", settings.contains("IgngAppSettingsScaffold("))
         assertTrue("BBS profile must provide secondary IgngDevicesSecurityScreen host", settings.contains("IgngDevicesSecurityScreen("))
         assertFalse("BBS AppSettingsScreen must not inline-expand legacy IgngDevicesSecurityCard", settings.contains("IgngDevicesSecurityCard("))
 
