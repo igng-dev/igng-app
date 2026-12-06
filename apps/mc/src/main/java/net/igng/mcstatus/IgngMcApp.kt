@@ -49,9 +49,11 @@ import net.igng.core.designsystem.IgngDockHost
 import net.igng.core.designsystem.IgngNavTabItem
 import net.igng.core.designsystem.IgngPredictiveBackProfile
 import net.igng.core.designsystem.IgngPredictiveNavHost
+import net.igng.core.designsystem.IgngPullRefreshStyle
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.LocalIgngDockBottomPadding
 import net.igng.core.designsystem.LocalIgngPredictiveBackState
+import net.igng.core.designsystem.LocalIgngPullRefreshStyle
 import net.igng.core.designsystem.igngComposable
 import net.igng.core.designsystem.rememberIgngDockBottomPadding
 import net.igng.core.designsystem.rememberIgngPredictiveBackState
@@ -281,6 +283,7 @@ fun IgngMcApp(
         CompositionLocalProvider(
             LocalIgngDockBottomPadding provides bottomBarPadding,
             LocalIgngPredictiveBackState provides predictiveBackState,
+            LocalIgngPullRefreshStyle provides IgngPullRefreshStyle.TopBar,
         ) {
         Box(modifier = Modifier.fillMaxSize()) {
             Scaffold(
@@ -648,15 +651,7 @@ fun IgngMcApp(
                             onSyncFamilyAccount = ::syncWithFamilyAccount,
                             onSwitchAccount = { uid -> container.switchAccount(uid) },
                             onRemoveAccount = { uid -> container.removeAccount(uid) },
-                            onLogoutActive = {
-                                activeAccount?.userId?.let { userId ->
-                                    scope.launch {
-                                        if (container.activeAccount.value?.userId != userId) return@launch
-                                        val revoked = container.logoutActive(userId)
-                                        snackbarHostState.showSnackbar(if (revoked) "已退出当前账户" else "已在本机退出，请稍后在登录设备中确认")
-                                    }
-                                }
-                            },
+                            onRefreshBootstrap = ::refreshBootstrap,
                             onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                         )
                     }

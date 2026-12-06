@@ -70,8 +70,17 @@ class InkDesignContractTest {
         assertTrue("Ink startDestination must be InkRoute.Shelf (Bookshelf)", appRoot.contains("startDestination = InkRoute.Shelf"))
 
         val profile = File(root, "features/ink/profile/src/main/java/net/igng/ink/feature/profile/InkProfileScreens.kt").readText()
-        assertTrue("Ink profile must group menu items with IgngGroupedSection", profile.contains("IgngGroupedSection"))
-        assertTrue("Ink profile must use monochrome IgngListRow entries", profile.contains("IgngListRow"))
+        val profileCenterBlock = profile.substringAfter("fun InkProfileCenterScreen(")
+            .substringBefore("fun FollowedAuthorsScreen(")
+        assertTrue("Ink profile must use unified top-right settings IgngProfileTopBar", profileCenterBlock.contains("IgngProfileTopBar("))
+        assertTrue("Ink profile must use unified BBS-style IgngProfileHeaderCard", profileCenterBlock.contains("IgngProfileHeaderCard("))
+        assertTrue("Ink profile must group menu items with IgngGroupedSection", profileCenterBlock.contains("IgngGroupedSection"))
+        assertTrue("Ink profile must use monochrome IgngListRow entries", profileCenterBlock.contains("IgngListRow"))
+        assertFalse("Ink profile must not regress to list-embedded settings row", profileCenterBlock.contains("账户、安全与应用设置"))
+        assertFalse("Ink profile must not duplicate default reader prefs row outside Settings", profileCenterBlock.contains("默认阅读偏好"))
+        assertFalse("Ink profile must not stack standalone IgngStatTile cards under header", profileCenterBlock.contains("IgngStatTile("))
+        assertFalse("Ink profile must use indented IgngListRow showDivider instead of raw IgngHairlineDivider", profileCenterBlock.contains("IgngHairlineDivider("))
+        assertFalse("Ink profile must keep single-line BBS list rows without subtitles", profileCenterBlock.contains("subtitle ="))
 
         val searchScreens = listOf(
             "features/ink/explore/src/main/java/net/igng/ink/feature/explore/SearchAndAuthorScreens.kt",
@@ -88,7 +97,10 @@ class InkDesignContractTest {
     fun settingsDelegatesLoginDevicesToCompactEntryAndSecondaryScreen() {
         val root = repoRoot()
         val settings = File(root, "features/ink/profile/src/main/java/net/igng/ink/feature/profile/InkProfileScreens.kt").readText()
-        assertTrue("Ink SettingsScreen must render compact IgngDevicesSecurityEntryCard", settings.contains("IgngDevicesSecurityEntryCard("))
+        val settingsBlock = settings.substringAfter("fun InkSettingsScreen(")
+            .substringBefore("fun InkLoginDevicesScreen(")
+        assertTrue("Ink SettingsScreen must use unified IgngAppSettingsScaffold", settingsBlock.contains("IgngAppSettingsScaffold("))
+        assertTrue("Ink SettingsScreen must resolve avatarUrl via endpoints.resolveMediaUrl", settingsBlock.contains("resolveMediaUrl("))
         assertTrue("Ink profile must provide secondary IgngDevicesSecurityScreen host", settings.contains("IgngDevicesSecurityScreen("))
         assertFalse("Ink SettingsScreen must not inline-expand legacy IgngDevicesSecurityCard", settings.contains("IgngDevicesSecurityCard("))
 

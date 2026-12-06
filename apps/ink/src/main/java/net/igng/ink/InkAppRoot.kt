@@ -345,7 +345,6 @@ fun InkAppRoot(
                             onOpenHistory = { navController.navigate(InkRoute.History) },
                             onOpenFollowedAuthors = { navController.navigate(InkRoute.FollowedAuthors) },
                             onOpenAppeals = { navController.navigate(InkRoute.Appeals) },
-                            onOpenDefaultReaderPrefs = { showDefaultReaderPrefs = true },
                             onOpenSettings = { navController.navigate(InkRoute.AppSettings) },
                         )
                     }

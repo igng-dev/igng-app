@@ -13,9 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,9 +26,6 @@ import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -77,6 +72,8 @@ import net.igng.core.designsystem.IgngInfoBanner
 import net.igng.core.designsystem.IgngListRow
 import net.igng.core.designsystem.IgngLoadingCenter
 import net.igng.core.designsystem.IgngPrimaryButton
+import net.igng.core.designsystem.IgngProfileHeaderCard
+import net.igng.core.designsystem.IgngProfileTopBar
 import net.igng.core.designsystem.IgngPullToRefreshBox
 import net.igng.core.designsystem.IgngSecondaryButton
 import net.igng.core.designsystem.IgngSessionExpiredBanner
@@ -86,7 +83,6 @@ import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTile
 import net.igng.core.designsystem.IgngTone
 import net.igng.core.designsystem.IgngTopBar
-import net.igng.core.designsystem.IgngUpdateDotBadge
 import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.network.ApiResult
 
@@ -127,31 +123,10 @@ fun ProfileCenterScreen(
                 .fillMaxSize()
                 .statusBarsPadding(),
         ) {
-            IgngTopBar(
-                title = "我的",
-                subtitle = if (sessionExpired) "登录会话已失效 · 仅展示本地缓存" else null,
-                actions = {
-                    Box {
-                        IconButton(
-                            onClick = onOpenSettings,
-                            modifier = Modifier.size(40.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Settings,
-                                contentDescription = "设置",
-                                tint = colors.textPrimary,
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                        if (updateSnapshot.hasBadgeAlert) {
-                            IgngUpdateDotBadge(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .offset(x = (-6).dp, y = 6.dp),
-                            )
-                        }
-                    }
-                },
+            IgngProfileTopBar(
+                sessionExpired = sessionExpired,
+                hasAppUpdate = updateSnapshot.hasBadgeAlert,
+                onOpenSettings = onOpenSettings,
             )
             IgngPullToRefreshBox(
                 isRefreshing = refreshing,
@@ -210,33 +185,27 @@ fun ProfileCenterScreen(
                         } else {
                             val acc = activeAccount!!
                             val viewer = bootstrap?.viewer
-                            IgngTile(onClick = { onOpenMyProfile(acc.publicUserId) }) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                                    IgngAvatar(avatarUrl = viewer?.user?.avatarUrl ?: acc.avatarUrl, displayName = acc.displayName, size = 54.dp)
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text(acc.displayName, style = IgngTheme.type.subpageTitle, color = colors.textPrimary)
-                                            if (sessionExpired) {
-                                                IgngBadge("已失效", tone = IgngBadgeTone.Warning)
-                                            }
+                            val hasBadges = viewer?.level != null ||
+                                viewer?.risk?.article?.active == true ||
+                                viewer?.risk?.comment?.active == true
+                            IgngProfileHeaderCard(
+                                account = acc,
+                                avatarUrlOverride = viewer?.user?.avatarUrl ?: acc.avatarUrl,
+                                sessionExpired = sessionExpired,
+                                onClick = { onOpenMyProfile(acc.publicUserId) },
+                                badges = if (hasBadges) {
+                                    {
+                                        viewer?.level?.let { lvl ->
+                                            IgngBadge("Lv.$lvl · ${viewer.exp ?: 0} EXP", tone = IgngBadgeTone.Accent)
                                         }
-                                        Spacer(Modifier.height(2.dp))
-                                        Text("@${acc.username} · #${acc.userId}", style = IgngTheme.type.meta, color = colors.textMuted)
-                                        val hasBadges = viewer?.level != null || viewer?.risk?.article?.active == true || viewer?.risk?.comment?.active == true
-                                        if (hasBadges) {
-                                            Spacer(Modifier.height(6.dp))
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                viewer?.level?.let { lvl ->
-                                                    IgngBadge("Lv.$lvl · ${viewer.exp ?: 0} EXP", tone = IgngBadgeTone.Accent)
-                                                }
-                                                if (viewer?.risk?.article?.active == true || viewer?.risk?.comment?.active == true) {
-                                                    IgngBadge("风控观察中", tone = IgngBadgeTone.Warning)
-                                                }
-                                            }
+                                        if (viewer?.risk?.article?.active == true || viewer?.risk?.comment?.active == true) {
+                                            IgngBadge("风控观察中", tone = IgngBadgeTone.Warning)
                                         }
                                     }
-                                }
-                            }
+                                } else {
+                                    null
+                                },
+                            )
                         }
                     }
 
