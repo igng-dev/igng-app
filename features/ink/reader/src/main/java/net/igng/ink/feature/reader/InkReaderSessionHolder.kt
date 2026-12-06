@@ -8,6 +8,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.model.InkDirectoryNodeDto
@@ -208,7 +211,15 @@ internal class InkReaderSessionHolder(
 
     var pendingRestore: PendingChapterRestore? by mutableStateOf(null)
         private set
-    var lastPositionRevision: Long by mutableLongStateOf(0L)
+    private val _positionRevisionFlow = MutableStateFlow(0L)
+    val positionRevisionFlow: StateFlow<Long> = _positionRevisionFlow.asStateFlow()
+
+    /**
+     * Latest bookmark snapshot at the visible page/block. Kept outside Compose snapshot state
+     * because it is only read inside click/undo handlers (never during composition), preventing
+     * full-screen recompositions on every page turn.
+     */
+    var currentBookmarkSnapshot: CurrentBookmarkSnapshot? = null
     var initialCloudSyncReady: Boolean by mutableStateOf(false)
     var hasUserNavigatedManually: Boolean by mutableStateOf(false)
 
@@ -330,6 +341,57 @@ internal class InkReaderSessionHolder(
         return true
     }
 
+    /**
+     * Returns whether an already-prefetched adjacent chapter peek can be committed synchronously
+     * without entering `ReaderChapterTransition.Loading`.
+     */
+    fun canCommitPreparedChapterPeek(peek: NovelChapterPeek): Boolean {
+        val chapter = peek.chapter
+        return isPreparedChapterPeekEligible(
+            currentNodeId = nodeDetail?.node?.id,
+            candidate = chapter,
+            workReviewLevel = work?.reviews?.get(chapter.node.id)?.level,
+        )
+    }
+
+    /**
+     * Atomically commits an already-prefetched and already-paginated adjacent chapter in one
+     * Compose snapshot, bypassing `ReaderChapterTransition.Loading` and coroutine hops so `INSTANT`
+     * cross-chapter turns render in a single frame.
+     */
+    fun commitPreparedChapterPeek(
+        peek: NovelChapterPeek,
+        fromEnd: Boolean,
+        direction: Int,
+    ): Boolean {
+        if (!canCommitPreparedChapterPeek(peek)) return false
+        val chapter = peek.chapter
+        val outgoingDetail = nodeDetail
+        val outgoingPages = preparedNovelPages
+        Snapshot.withMutableSnapshot {
+            clearAnchor(chapter.node.id)
+            scrollAnchor = null
+            nodeDetail = chapter
+            preparedNovelPages = peek.pages
+            visibleEpoch++
+            pendingRestore = null
+            pendingJumpAnchor = null
+            startFromEndNodeId = chapter.node.id.takeIf { fromEnd }
+            scrollNovelChapters = listOf(chapter)
+            scrollComicEpisodes = emptyList()
+            val outgoingPeek = if (outgoingDetail != null && outgoingPages != null) {
+                NovelChapterPeek(outgoingDetail, outgoingPages)
+            } else {
+                null
+            }
+            val (previousPeek, nextPeek) = rotatePagedChapterPeeks(outgoingPeek, direction)
+            pagedPeekPrev = previousPeek
+            pagedPeekNext = nextPeek
+            transition = null
+        }
+        return true
+    }
+
     fun updateVisibleRestriction(chapter: InkNodeDetailDto) {
         if (transition != null || nodeDetail?.node?.id != chapter.node.id) return
         val request = navigation.start(chapter.node.id).request
@@ -378,7 +440,7 @@ internal class InkReaderSessionHolder(
         lastPositionEpoch = visibleEpoch
         lastPosition = position
         tracker.updatePosition(position, navigationRevision)
-        lastPositionRevision++
+        _positionRevisionFlow.value += 1L
     }
 
     fun nextRestoreToken(): Long {

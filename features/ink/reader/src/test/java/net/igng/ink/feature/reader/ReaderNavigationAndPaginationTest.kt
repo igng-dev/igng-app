@@ -4,6 +4,7 @@ import androidx.compose.ui.text.AnnotatedString
 import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNodePayloadDto
+import net.igng.ink.core.model.InkNodeReviewStatusDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -152,5 +153,32 @@ class ReaderNavigationAndPaginationTest {
         assertFalse(isComicZoomed(1.05f))
         assertTrue(isComicZoomed(1.051f))
         assertTrue(isComicZoomed(2.2f))
+    }
+
+    @Test
+    fun preparedChapterPeekEligibilityRejectsRestrictedRedirectAndDuplicateNodes() {
+        val cleanNext = InkNodeDetailDto(
+            node = InkNodePayloadDto(id = "ch_2"),
+            review = InkNodeReviewStatusDto(level = "PASSED"),
+        )
+        assertTrue(isPreparedChapterPeekEligible("ch_1", cleanNext, workReviewLevel = null))
+        assertTrue(isPreparedChapterPeekEligible("ch_1", cleanNext, workReviewLevel = "PASSED"))
+        assertFalse(isPreparedChapterPeekEligible("ch_2", cleanNext, workReviewLevel = null))
+        assertFalse(isPreparedChapterPeekEligible("ch_1", cleanNext, workReviewLevel = "LIMITED"))
+        assertFalse(isPreparedChapterPeekEligible("ch_1", cleanNext, workReviewLevel = "BANNED"))
+        assertFalse(
+            isPreparedChapterPeekEligible(
+                "ch_1",
+                cleanNext.copy(redirectNodeId = "ch_3"),
+                workReviewLevel = null,
+            ),
+        )
+        assertFalse(
+            isPreparedChapterPeekEligible(
+                "ch_1",
+                cleanNext.copy(review = InkNodeReviewStatusDto(level = "LIMITED")),
+                workReviewLevel = null,
+            ),
+        )
     }
 }

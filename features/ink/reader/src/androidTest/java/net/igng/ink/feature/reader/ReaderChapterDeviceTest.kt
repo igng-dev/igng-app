@@ -1,7 +1,11 @@
 package net.igng.ink.feature.reader
 
+import androidx.activity.BackEventCompat
+import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -17,16 +21,26 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.printToString
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeLeft
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.rememberNavController
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.Serializable
 import kotlin.random.Random
 import net.igng.core.data.IgngConditionalFetchResult
 import net.igng.core.data.IgngSwrCache
+import net.igng.core.designsystem.IgngLocalBackHandler
+import net.igng.core.designsystem.IgngPredictiveBackPhase
+import net.igng.core.designsystem.IgngPredictiveBackState
+import net.igng.core.designsystem.IgngPredictiveNavHost
 import net.igng.core.designsystem.IgngTheme
+import net.igng.core.designsystem.igngComposable
+import net.igng.core.designsystem.rememberIgngPredictiveBackState
 import net.igng.core.model.ThemeMode
 import net.igng.core.network.IgngJson
 import net.igng.ink.core.data.InkAppContainer
@@ -45,6 +59,8 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -215,6 +231,146 @@ class ReaderChapterDeviceTest {
     @Test
     fun rightSystemEdgeReturnsDuringChapterLoad() = assertBackDuringLoad(left = false)
 
+    @Test
+    fun predictiveBackWithChromeOpenPreviewsShelfAndReturnsToShelf() {
+        var dispatcher: OnBackPressedDispatcher? = null
+        var navController: NavHostController? = null
+        var backState: IgngPredictiveBackState? = null
+
+        compose.setContent {
+            IgngTheme(themeMode = ThemeMode.SYSTEM, hapticsEnabled = false) {
+                dispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+                val nav = rememberNavController().also { navController = it }
+                val state = rememberIgngPredictiveBackState().also { backState = it }
+                IgngPredictiveNavHost(
+                    navController = nav,
+                    startDestination = TestShelfRoute,
+                    isTopLevelTab = { it?.hasRoute<TestShelfRoute>() == true },
+                    resolveTabId = { if (it?.hasRoute<TestShelfRoute>() == true) "shelf" else null },
+                    predictiveBackState = state,
+                ) {
+                    igngComposable<TestShelfRoute> {
+                        Text("Shelf screen")
+                    }
+                    igngComposable<TestReaderRoute> {
+                        InkReaderScreen(
+                            container = container,
+                            workId = workId,
+                            initialNodeId = FIRST,
+                            explicitNode = true,
+                            onBack = { nav.popBackStack() },
+                            onOpenWorkDetail = {},
+                            onOpenEssays = {},
+                            onRequireLogin = {},
+                            onShowMessage = {},
+                        )
+                    }
+                }
+                LaunchedEffect(nav) {
+                    nav.navigate(TestReaderRoute)
+                }
+            }
+        }
+
+        waitForText("Fixture alpha")
+        // Open top/bottom reader chrome via center tap.
+        compose.onRoot().performTouchInput {
+            click(Offset(width * 0.50f, height * 0.50f))
+        }
+        waitForText("目录")
+
+        compose.runOnUiThread {
+            val d = requireNotNull(dispatcher)
+            d.dispatchOnBackStarted(BackEventCompat(20f, 600f, 0.05f, BackEventCompat.EDGE_LEFT))
+            d.dispatchOnBackProgressed(BackEventCompat(180f, 600f, 0.45f, BackEventCompat.EDGE_LEFT))
+        }
+        compose.waitForIdle()
+
+        assertEquals(IgngPredictiveBackPhase.Dragging, backState?.phase)
+        waitForText("Shelf screen", context = "predictive back preview with chrome open")
+
+        compose.runOnUiThread {
+            requireNotNull(dispatcher).onBackPressed()
+        }
+        compose.waitUntil(5_000) {
+            navController?.currentBackStackEntry?.destination?.hasRoute<TestShelfRoute>() == true
+        }
+        waitForText("Shelf screen", context = "predictive back commit to shelf")
+    }
+
+    @Test
+    fun localBackInterceptorSuppressesFakePeelAndHandlesBackLocally() {
+        var dispatcher: OnBackPressedDispatcher? = null
+        var navController: NavHostController? = null
+        var backState: IgngPredictiveBackState? = null
+        val localInterceptorEnabled = mutableStateOf(true)
+
+        compose.setContent {
+            IgngTheme(themeMode = ThemeMode.SYSTEM, hapticsEnabled = false) {
+                dispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+                val nav = rememberNavController().also { navController = it }
+                val state = rememberIgngPredictiveBackState().also { backState = it }
+                IgngPredictiveNavHost(
+                    navController = nav,
+                    startDestination = TestShelfRoute,
+                    isTopLevelTab = { it?.hasRoute<TestShelfRoute>() == true },
+                    resolveTabId = { if (it?.hasRoute<TestShelfRoute>() == true) "shelf" else null },
+                    predictiveBackState = state,
+                ) {
+                    igngComposable<TestShelfRoute> {
+                        Text("Shelf screen")
+                    }
+                    igngComposable<TestReaderRoute> {
+                        IgngLocalBackHandler(enabled = localInterceptorEnabled.value) {
+                            localInterceptorEnabled.value = false
+                        }
+                        Text("Reader local mode")
+                    }
+                }
+                LaunchedEffect(nav) {
+                    nav.navigate(TestReaderRoute)
+                }
+            }
+        }
+
+        waitForText("Reader local mode")
+
+        compose.runOnUiThread {
+            val d = requireNotNull(dispatcher)
+            d.dispatchOnBackStarted(BackEventCompat(20f, 600f, 0.05f, BackEventCompat.EDGE_LEFT))
+            d.dispatchOnBackProgressed(BackEventCompat(180f, 600f, 0.45f, BackEventCompat.EDGE_LEFT))
+        }
+        compose.waitForIdle()
+
+        assertEquals(IgngPredictiveBackPhase.Idle, backState?.phase)
+        assertTrue(compose.onAllNodesWithText("Shelf screen").fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty())
+
+        compose.runOnUiThread {
+            requireNotNull(dispatcher).onBackPressed()
+        }
+        compose.waitForIdle()
+
+        assertFalse(localInterceptorEnabled.value)
+        assertTrue(navController?.currentBackStackEntry?.destination?.hasRoute<TestReaderRoute>() == true)
+
+        // Next back swipe now previews Shelf and pops cleanly.
+        compose.runOnUiThread {
+            val d = requireNotNull(dispatcher)
+            d.dispatchOnBackStarted(BackEventCompat(20f, 600f, 0.05f, BackEventCompat.EDGE_LEFT))
+            d.dispatchOnBackProgressed(BackEventCompat(180f, 600f, 0.45f, BackEventCompat.EDGE_LEFT))
+        }
+        compose.waitForIdle()
+        assertEquals(IgngPredictiveBackPhase.Dragging, backState?.phase)
+        waitForText("Shelf screen")
+
+        compose.runOnUiThread {
+            requireNotNull(dispatcher).onBackPressed()
+        }
+        compose.waitUntil(5_000) {
+            navController?.currentBackStackEntry?.destination?.hasRoute<TestShelfRoute>() == true
+        }
+    }
+
     private fun assertBackDuringLoad(left: Boolean) {
         val mode = instrumentation.uiAutomation.executeShellCommand("settings get secure navigation_mode")
             .let { android.os.ParcelFileDescriptor.AutoCloseInputStream(it) }
@@ -310,6 +466,12 @@ class ReaderChapterDeviceTest {
         .setBody(body)
 
     private enum class SecondChapter { READY, DELAYED, FAILED }
+
+    @Serializable
+    private data object TestShelfRoute
+
+    @Serializable
+    private data object TestReaderRoute
 
     private companion object {
         const val FIRST = "chapter_a"

@@ -4,6 +4,7 @@ import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.OnBackPressedDispatcherOwner
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.AnimatedContentScope
 import androidx.compose.animation.AnimatedContentTransitionScope
@@ -52,6 +53,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.util.Consumer
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavDeepLink
@@ -183,6 +185,13 @@ object IgngPredictiveBackPhysics {
     const val HOLD_ALIVE_DURATION_MS = 380
     const val CHILD_PROGRESS_MIN = 0.02f
     const val CHILD_PROGRESS_MAX = 0.22f
+    /**
+     * Fixed initial progress relayed once to the child `NavHost`'s `SeekableTransitionState`
+     * on gesture start. Holding a constant anchor keeps the underlying previous destination
+     * composed with >95% of `HOLD_ALIVE_DURATION_MS` remaining on commit, without churning
+     * `NavHost`'s `LaunchedEffect(progress) { seekTo(...) }` at 60–120Hz during the drag.
+     */
+    const val CHILD_HOLD_ANCHOR_PROGRESS = 0.05f
     const val COMMIT_DISPOSE_FALLBACK_TIMEOUT_MS = 1500L
     const val CANCEL_DISPOSE_FALLBACK_TIMEOUT_MS = 260L
 
@@ -578,6 +587,22 @@ class IgngPredictiveBackState {
     private var activeAnimJob: Job? = null
     private var commitAnimFinished: Boolean = false
     private var exitingSurfaceDisposed: Boolean = false
+    private val activeLocalBackInterceptors = mutableSetOf<Any>()
+
+    /**
+     * True while at least one lifecycle-started [IgngLocalBackHandler] inside
+     * [IgngPredictiveNavHost] is enabled and will intercept back ahead of `NavHost`.
+     */
+    val hasActiveLocalBackInterceptor: Boolean
+        get() = activeLocalBackInterceptors.isNotEmpty()
+
+    internal fun setLocalBackInterceptorActive(token: Any, active: Boolean) {
+        if (active) {
+            activeLocalBackInterceptors += token
+        } else {
+            activeLocalBackInterceptors -= token
+        }
+    }
 
     internal fun isSuppressedExiting(entryId: String): Boolean = entryId in suppressedExitingEntryIds
 
@@ -967,6 +992,45 @@ val LocalIgngPredictiveBackState = compositionLocalOf<IgngPredictiveBackState?> 
 fun rememberIgngPredictiveBackState(): IgngPredictiveBackState = remember { IgngPredictiveBackState() }
 
 /**
+ * Screen-local back interceptor aware of [IgngPredictiveNavHost].
+ *
+ * Use this instead of raw `BackHandler` inside destinations hosted by [IgngPredictiveNavHost]
+ * whenever a local UI mode (such as text selection or an in-screen confirmation overlay) consumes
+ * back without popping the navigation route. While enabled and lifecycle-started, it notifies
+ * [LocalIgngPredictiveBackState] so the predictive back relay suppresses route-level card peel
+ * instead of playing a peel animation that cannot pop.
+ */
+@Composable
+fun IgngLocalBackHandler(
+    enabled: Boolean = true,
+    onBack: () -> Unit,
+) {
+    val predictiveBackState = LocalIgngPredictiveBackState.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val token = remember { Any() }
+
+    DisposableEffect(predictiveBackState, lifecycleOwner, enabled) {
+        if (predictiveBackState == null) {
+            onDispose {}
+        } else {
+            fun syncActive() {
+                val started = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                predictiveBackState.setLocalBackInterceptorActive(token, enabled && started)
+            }
+            syncActive()
+            val observer = LifecycleEventObserver { _, _ -> syncActive() }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+                predictiveBackState.setLocalBackInterceptorActive(token, false)
+            }
+        }
+    }
+
+    BackHandler(enabled = enabled, onBack = onBack)
+}
+
+/**
  * Reusable asymmetric rounded shape constructed purely in Draw/GraphicsLayer phase.
  */
 private class AsymmetricRoundedShape(
@@ -1237,26 +1301,33 @@ fun IgngPredictiveNavHost(
         lateinit var childDispatcher: OnBackPressedDispatcher
         lateinit var relayCallback: OnBackPressedCallback
         var childGestureActive = false
+        var pendingDeferredChildCancel = false
+        var activeChildExitingId: String? = null
+        var activeChildEnteringId: String? = null
 
         fun flushChildCancelIfActive() {
             if (childGestureActive) {
                 childGestureActive = false
+                pendingDeferredChildCancel = false
+                activeChildExitingId = null
+                activeChildEnteringId = null
                 childDispatcher.dispatchOnBackCancelled()
+            } else {
+                pendingDeferredChildCancel = false
+                activeChildExitingId = null
+                activeChildEnteringId = null
             }
         }
 
         relayCallback = object : OnBackPressedCallback(false) {
             override fun handleOnBackStarted(backEvent: BackEventCompat) {
-                // If a previous cancel rebound had not yet flushed child cancel, close it before
-                // starting a fresh gesture on childDispatcher.
-                flushChildCancelIfActive()
-
                 val edge = IgngPredictiveBackEdge.fromCompat(backEvent.swipeEdge)
                 val exiting = navController.currentBackStackEntry
                 val entering = navController.previousBackStackEntry
                 val effIntensity = currentIntensity
                 val canAnimate2D = effIntensity != MotionIntensity.REDUCED &&
                     edge != IgngPredictiveBackEdge.NONE &&
+                    !predictiveBackState.hasActiveLocalBackInterceptor &&
                     exiting != null &&
                     entering != null &&
                     exiting.id != entering.id
@@ -1266,6 +1337,15 @@ fun IgngPredictiveNavHost(
                         currentIsTopLevelTab(entering.destination)
                     val targetTab = if (revealDock) currentResolveTabId(entering.destination) else null
                     val visibleIds = navController.visibleEntries.value.mapTo(mutableSetOf()) { it.id }
+
+                    // If a previous cancel rebound had not yet flushed child cancel and the user
+                    // starts another back swipe on the same (exiting -> entering) pair, reuse the
+                    // live child gesture instead of cancelling and restarting it synchronously
+                    // (whose async CancellationException cleanup would clear NavHost's underlay).
+                    val canReusePendingChildGesture = childGestureActive &&
+                        pendingDeferredChildCancel &&
+                        activeChildExitingId == exiting.id &&
+                        activeChildEnteringId == entering.id
 
                     predictiveBackState.startDrag(
                         exitingId = exiting.id,
@@ -1279,23 +1359,35 @@ fun IgngPredictiveNavHost(
                         intensity = effIntensity,
                         visibleEntryIds = visibleIds,
                     )
-                    val relayed = BackEventCompat(
-                        touchX = backEvent.touchX,
-                        touchY = backEvent.touchY,
-                        progress = IgngPredictiveBackPhysics.toRelayChildProgress(backEvent.progress),
-                        swipeEdge = backEvent.swipeEdge,
-                        frameTimeMillis = backEvent.frameTimeMillis,
-                    )
-                    childDispatcher.dispatchOnBackStarted(relayed)
-                    // PredictiveBackHandlerCallback.handleOnBackStarted creates OnBackInstance
-                    // without emitting an initial BackEventCompat to its channel; sending the
-                    // initial relayed progress immediately primes NavHost's underlay on frame 0.
-                    childDispatcher.dispatchOnBackProgressed(relayed)
-                    childGestureActive = true
+                    if (canReusePendingChildGesture) {
+                        pendingDeferredChildCancel = false
+                    } else {
+                        flushChildCancelIfActive()
+                        val relayed = BackEventCompat(
+                            touchX = backEvent.touchX,
+                            touchY = backEvent.touchY,
+                            progress = IgngPredictiveBackPhysics.CHILD_HOLD_ANCHOR_PROGRESS,
+                            swipeEdge = backEvent.swipeEdge,
+                            frameTimeMillis = backEvent.frameTimeMillis,
+                        )
+                        childDispatcher.dispatchOnBackStarted(relayed)
+                        // PredictiveBackHandlerCallback.handleOnBackStarted creates OnBackInstance
+                        // without emitting an initial BackEventCompat to its channel; sending the
+                        // fixed hold anchor once immediately primes NavHost's underlay on frame 0.
+                        childDispatcher.dispatchOnBackProgressed(relayed)
+                        childGestureActive = true
+                        pendingDeferredChildCancel = false
+                        activeChildExitingId = exiting.id
+                        activeChildEnteringId = entering.id
+                    }
                 } else {
+                    flushChildCancelIfActive()
                     predictiveBackState.resetSessionState()
                     childDispatcher.dispatchOnBackStarted(backEvent)
                     childGestureActive = true
+                    pendingDeferredChildCancel = false
+                    activeChildExitingId = null
+                    activeChildEnteringId = null
                 }
             }
 
@@ -1309,14 +1401,9 @@ fun IgngPredictiveNavHost(
                         intensity = effIntensity,
                         onHapticTick = { currentHaptic(IgngHapticKind.Tick) },
                     )
-                    val relayed = BackEventCompat(
-                        touchX = backEvent.touchX,
-                        touchY = backEvent.touchY,
-                        progress = IgngPredictiveBackPhysics.toRelayChildProgress(backEvent.progress),
-                        swipeEdge = backEvent.swipeEdge,
-                        frameTimeMillis = backEvent.frameTimeMillis,
-                    )
-                    childDispatcher.dispatchOnBackProgressed(relayed)
+                    // Keep child NavHost pinned at CHILD_HOLD_ANCHOR_PROGRESS during a 2D session
+                    // instead of forwarding changing progress on every frame (which cancels and
+                    // restarts NavHost's SeekableTransitionState seekTo coroutine at 60–120Hz).
                 } else {
                     childDispatcher.dispatchOnBackProgressed(backEvent)
                 }
@@ -1333,6 +1420,9 @@ fun IgngPredictiveNavHost(
                     // NavHost's async PredictiveBackHandler pop never races with Cancelling/Idle.
                     predictiveBackState.enterCommittingSync()
                     childGestureActive = false
+                    pendingDeferredChildCancel = false
+                    activeChildExitingId = null
+                    activeChildEnteringId = null
                     childDispatcher.onBackPressed()
                     predictiveBackState.runCommitAnimation(
                         scope = scope,
@@ -1341,7 +1431,16 @@ fun IgngPredictiveNavHost(
                         isEntryStillVisible = { id -> navController.visibleEntries.value.any { it.id == id } },
                     )
                 } else {
-                    flushChildCancelIfActive()
+                    // Only flush a deferred cancel left behind by an earlier 2D session; active
+                    // non-2D gestures (e.g. REDUCED motion or a local interceptor) must stay live
+                    // so childDispatcher.onBackPressed() commits them directly.
+                    if (pendingDeferredChildCancel) {
+                        flushChildCancelIfActive()
+                    } else {
+                        childGestureActive = false
+                        activeChildExitingId = null
+                        activeChildEnteringId = null
+                    }
                     predictiveBackState.resetSessionState()
                     childDispatcher.onBackPressed()
                 }
@@ -1352,6 +1451,7 @@ fun IgngPredictiveNavHost(
                     // Defer childDispatcher.dispatchOnBackCancelled() until the spring rebound
                     // restores the foreground card to full-screen, preventing NavHost from
                     // disposing the underlay mid-rebound.
+                    pendingDeferredChildCancel = childGestureActive
                     predictiveBackState.cancelDrag(
                         scope = scope,
                         intensity = currentIntensity,

@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.view.WindowManager
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -33,11 +32,11 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -55,12 +54,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
@@ -77,6 +78,7 @@ import net.igng.core.designsystem.IgngErrorTile
 import net.igng.core.designsystem.IgngHapticKind
 import net.igng.core.designsystem.IgngImageLightbox
 import net.igng.core.designsystem.IgngLoadingCenter
+import net.igng.core.designsystem.IgngLocalBackHandler
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTile
 import net.igng.core.designsystem.rememberIgngHaptics
@@ -154,6 +156,52 @@ private const val READER_SCROLL_WINDOW_SIZE = 5
 private const val SCROLL_APPEND_RETRY_COOLDOWN_MS = 5_000L
 
 /**
+ * Plain process-death backup holder backed by [Saver] so updating the latest reading coordinates
+ * on every page turn does not mutate Compose snapshot state or recompose [InkReaderScreen].
+ */
+private class ReaderSavedPositionState(
+    var nodeId: String? = null,
+    var blockId: String? = null,
+    var offset: Double = 0.0,
+    var comicPageId: String? = null,
+) {
+    companion object {
+        val Saver: Saver<ReaderSavedPositionState, List<Any?>> = Saver(
+            save = { listOf(it.nodeId, it.blockId, it.offset, it.comicPageId) },
+            restore = { saved ->
+                ReaderSavedPositionState(
+                    nodeId = saved.getOrNull(0) as? String,
+                    blockId = saved.getOrNull(1) as? String,
+                    offset = (saved.getOrNull(2) as? Double) ?: 0.0,
+                    comicPageId = saved.getOrNull(3) as? String,
+                )
+            },
+        )
+    }
+}
+
+/**
+ * Event-driven settle barrier for cross-chapter page flips, replacing 8ms polling loops and
+ * avoiding Compose state writes on `InkReaderScreen` when a flip starts or finishes.
+ */
+private class ChapterTurnSettleSignal {
+    private var pending: CompletableDeferred<Unit>? = null
+
+    fun setSettled(settled: Boolean) {
+        if (settled) {
+            pending?.complete(Unit)
+            pending = null
+        } else if (pending == null || pending?.isCompleted == true) {
+            pending = CompletableDeferred()
+        }
+    }
+
+    suspend fun awaitSettled() {
+        pending?.await()
+    }
+}
+
+/**
  * Unified Full-Screen Immersive Reader for both Novels (MANUSCRIPT) and Comics (GALLERY).
  *
  * State is retained in [InkReaderSessionHolder] (ViewModel scoped to `NavBackStackEntry`) plus
@@ -199,11 +247,10 @@ fun InkReaderScreen(
     val holder = rememberScreenHolder(key = "ink_reader_${workId}_${scopedUserId ?: "guest"}") { _ ->
         InkReaderSessionHolder(container = container, workId = workId)
     }
-    // Process-death fallback via SavedState
-    var savedNodeId by rememberSaveable(workId, scopedUserId) { mutableStateOf<String?>(null) }
-    var savedBlockId by rememberSaveable(workId, scopedUserId) { mutableStateOf<String?>(null) }
-    var savedOffset by rememberSaveable(workId, scopedUserId) { mutableDoubleStateOf(0.0) }
-    var savedComicPageId by rememberSaveable(workId, scopedUserId) { mutableStateOf<String?>(null) }
+    // Process-death fallback via SavedState (plain fields mutated in-place; serialized on save)
+    val savedPosition = rememberSaveable(workId, scopedUserId, saver = ReaderSavedPositionState.Saver) {
+        ReaderSavedPositionState()
+    }
 
     // One-time initialization of the retained holder on first creation (or after process death)
     remember(holder) {
@@ -215,15 +262,16 @@ fun InkReaderScreen(
                     !initialTargetPageId.isNullOrBlank() ||
                     initialTargetPageIndex != null
                 )
-            if (!savedNodeId.isNullOrBlank()) {
-                val restoredEp = cachedWork?.resolveEpisodeNodeId(savedNodeId) ?: savedNodeId!!
+            val savedNode = savedPosition.nodeId
+            if (!savedNode.isNullOrBlank()) {
+                val restoredEp = cachedWork?.resolveEpisodeNodeId(savedNode) ?: savedNode
                 holder.requestChapter(
                     nodeId = restoredEp,
                     restore = PendingChapterRestore(
                         episodeNodeId = restoredEp,
-                        blockId = savedBlockId,
-                        offset = savedOffset,
-                        comicPageId = savedComicPageId,
+                        blockId = savedPosition.blockId,
+                        offset = savedPosition.offset,
+                        comicPageId = savedPosition.comicPageId,
                         token = holder.nextRestoreToken(),
                     ),
                 )
@@ -285,7 +333,6 @@ fun InkReaderScreen(
     // re-fired the request and a failure was silently swallowed, leaving the stream looking stuck.
     var scrollAppendRetryAtMs by remember(workId) { mutableStateOf(0L) }
     var bookmarkBusy by remember(workId) { mutableStateOf(false) }
-    var currentBookmarkSnapshot by remember(workId) { mutableStateOf<CurrentBookmarkSnapshot?>(null) }
     var matchedBookmarksAtPos by remember(workId) { mutableStateOf<List<InkBookmarkDto>>(emptyList()) }
 
     val (cloudBookmarksState, _) = rememberConditionalSwrResource<InkBookmarksResponseDto>(
@@ -353,7 +400,7 @@ fun InkReaderScreen(
 
     // Cross-chapter page turn state: the paged stage keeps a painted neighbor page while this
     // screen loads the real chapter, so the commit must wait until the flip has settled.
-    var chapterTurnSettled by remember(holder) { mutableStateOf(true) }
+    val chapterTurnSignal = remember(holder) { ChapterTurnSettleSignal() }
     val peekEnabled = !isGallery && prefs.novelFlipMode != InkNovelFlipMode.SCROLL
     val peekNextId = nodeDetail?.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
     val peekPrevId = nodeDetail?.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
@@ -364,7 +411,7 @@ fun InkReaderScreen(
         is ReaderChapterTransition.Failed, is ReaderChapterTransition.NeedsConfirmation -> ReaderChapterTurnState.FAILED
         else -> ReaderChapterTurnState.IDLE
     }
-    LaunchedEffect(visibleEpoch) { chapterTurnSettled = true }
+    LaunchedEffect(visibleEpoch) { chapterTurnSignal.setSettled(true) }
 
     val latestAuthed by rememberUpdatedState(authed)
     val latestScopedUserId by rememberUpdatedState(scopedUserId)
@@ -414,17 +461,21 @@ fun InkReaderScreen(
         }
     }
 
-    // System back while the reader chrome is open should dismiss the chrome, not leave the reader.
-    BackHandler(enabled = chromeVisible) { chromeVisible = false }
-    BackHandler(enabled = confirmation != null && nodeDetail != null) { holder.cancelTransition() }
+    // Only intercept back locally for the restricted-chapter confirmation overlay; when the
+    // top/bottom reader chrome is open, edge-swipe back previews the bookshelf and exits directly.
+    IgngLocalBackHandler(enabled = confirmation != null && nodeDetail != null) { holder.cancelTransition() }
 
     // System bars policy (Scheme 1A): layout-invariant safe area
     DisposableEffect(activity, chromeVisible, prefs.hideStatusBarInReader, readerTheme.isDark, isGallery) {
         val window = activity?.window
         if (window != null) {
             val controller = WindowCompat.getInsetsController(window, window.decorView)
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
             val shouldHideStatusBar = prefs.hideStatusBarInReader && !chromeVisible
+            controller.systemBarsBehavior = if (shouldHideStatusBar) {
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            } else {
+                WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+            }
             if (shouldHideStatusBar) {
                 controller.hide(WindowInsetsCompat.Type.statusBars())
             } else {
@@ -630,10 +681,8 @@ fun InkReaderScreen(
 
                 // A cross-chapter flip must reach its settled neighbor page before the commit
                 // replaces the stage; otherwise the new chapter would cut the animation in half.
-                if (!chapterTurnSettled) {
-                    withTimeoutOrNull(600L) {
-                        while (!chapterTurnSettled) delay(8L)
-                    }
+                withTimeoutOrNull(600L) {
+                    chapterTurnSignal.awaitSettled()
                 }
                 if (!holder.isLoading(request)) return@LaunchedEffect
 
@@ -734,20 +783,23 @@ fun InkReaderScreen(
         }
     }
 
-    // 3. Debounced position persistence (~1.8s after any page turn / chapter switch)
-    LaunchedEffect(holder.lastPositionRevision, authed, scopedUserId, holder.initialCloudSyncReady) {
-        if (holder.lastPositionRevision <= 0L || !holder.initialCloudSyncReady) return@LaunchedEffect
-        delay(1_800L)
-        delay(220L)
-        if (tracker.hasPositionChangedSinceLastFlush()) {
-            tracker.flushAsync(
-                authenticated = latestAuthed,
-                userId = latestScopedUserId,
-                active = true,
-                readingMode = currentModeString(),
-                localMeta = holder.buildLocalMeta(),
-                allowServerWrite = true,
-            )
+    // 3. Debounced position persistence (~2.0s after any page turn / chapter switch)
+    LaunchedEffect(holder, authed, scopedUserId, holder.initialCloudSyncReady) {
+        if (!holder.initialCloudSyncReady) return@LaunchedEffect
+        holder.positionRevisionFlow.collectLatest { revision ->
+            if (revision <= 0L) return@collectLatest
+            delay(1_800L)
+            delay(220L)
+            if (tracker.hasPositionChangedSinceLastFlush()) {
+                tracker.flushAsync(
+                    authenticated = latestAuthed,
+                    userId = latestScopedUserId,
+                    active = true,
+                    readingMode = currentModeString(),
+                    localMeta = holder.buildLocalMeta(),
+                    allowServerWrite = true,
+                )
+            }
         }
     }
 
@@ -851,7 +903,7 @@ fun InkReaderScreen(
 
     fun captureUndoAnchor(): ReaderJumpAnchor? {
         val nid = holder.nodeDetail?.node?.id ?: return null
-        val snap = currentBookmarkSnapshot?.takeIf { it.nodeId == nid }
+        val snap = holder.currentBookmarkSnapshot?.takeIf { it.nodeId == nid }
         return ReaderJumpAnchor(
             nodeId = nid,
             blockId = snap?.blockId,
@@ -883,6 +935,41 @@ fun InkReaderScreen(
         } else {
             holder.requestChapter(targetNodeId, fromEnd = fromEnd, jump = targetAnchor, direction = direction)
         }
+    }
+
+    fun tryInstantPreparedChapterTurn(
+        targetId: String,
+        peek: NovelChapterPeek?,
+        fromEnd: Boolean,
+        direction: Int,
+    ): Boolean {
+        if (latestPrefs.novelFlipMode != InkNovelFlipMode.INSTANT) return false
+        val spec = novelLayout ?: return false
+        val candidate = peek?.takeIf {
+            it.chapter.node.id == targetId &&
+                it.pages.layout == spec &&
+                it.pages.slices.isNotEmpty()
+        } ?: return false
+        if (!holder.canCommitPreparedChapterPeek(candidate)) return false
+        holder.markUserNavigation()
+        tracker.flushAsync(
+            authenticated = latestAuthed,
+            userId = latestScopedUserId,
+            active = true,
+            readingMode = currentModeString(),
+            localMeta = holder.buildLocalMeta(),
+            allowServerWrite = holder.initialCloudSyncReady,
+        )
+        tracker.clearViewportPosition()
+        if (!holder.commitPreparedChapterPeek(candidate, fromEnd = fromEnd, direction = direction)) {
+            return false
+        }
+        tracker.enqueueTelemetry(
+            type = "CHAPTER_OPEN",
+            targetId = candidate.chapter.node.id,
+            label = InkFormatters.displayNodeTitle(candidate.chapter.node),
+        )
+        return true
     }
 
     fun appendNextScrollNode(retry: Boolean = false) {
@@ -1136,15 +1223,17 @@ fun InkReaderScreen(
                             if (prefs.comicReadMode != InkComicReadMode.SCROLL) holder.clearScrollAnchor()
                             holder.recordVisiblePosition(normalized)
                             unitIds.forEach { tracker.recordVisibleUnit(it) }
-                            savedNodeId = epId
-                            savedBlockId = null
-                            savedOffset = normalized.offset
-                            savedComicPageId = pageId
+                            savedPosition.nodeId = epId
+                            savedPosition.blockId = null
+                            savedPosition.offset = normalized.offset
+                            savedPosition.comicPageId = pageId
                         },
                         onCurrentBookmarkState = { snapshot, matched ->
                             if (holder.visibleEpoch == visibleEpoch && holder.nodeDetail?.node?.id == snapshot.nodeId) {
-                                currentBookmarkSnapshot = snapshot
-                                matchedBookmarksAtPos = matched
+                                holder.currentBookmarkSnapshot = snapshot
+                                if (matchedBookmarksAtPos != matched) {
+                                    matchedBookmarksAtPos = matched
+                                }
                             }
                         },
                     )
@@ -1179,14 +1268,18 @@ fun InkReaderScreen(
                         peekPrev = pagedPeekPrev,
                         peekNext = pagedPeekNext,
                         chapterTurnState = chapterTurnState,
-                        onChapterTurnSettledChanged = { chapterTurnSettled = it },
+                        onChapterTurnSettledChanged = { chapterTurnSignal.setSettled(it) },
                         onCancelChapterTurn = { holder.cancelTransition() },
                         onToggleChrome = { chromeVisible = !chromeVisible },
                         onCloseChrome = { chromeVisible = false },
                         onPrevChapter = turn@{ fromEnd ->
                             if (holder.visibleEpoch != visibleEpoch) return@turn
                             val prevId = currentDetail.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
-                            if (prevId != null) navigateToNode(prevId, fromEnd = fromEnd) else {
+                            if (prevId != null) {
+                                if (!tryInstantPreparedChapterTurn(prevId, holder.pagedPeekPrev, fromEnd = fromEnd, direction = -1)) {
+                                    navigateToNode(prevId, fromEnd = fromEnd)
+                                }
+                            } else {
                                 holder.markUserNavigation()
                                 holder.cancelTransition()
                                 showReaderBanner("已是第一章", ReaderBannerTone.BOUNDARY)
@@ -1195,7 +1288,11 @@ fun InkReaderScreen(
                         onNextChapter = turn@{
                             if (holder.visibleEpoch != visibleEpoch) return@turn
                             val nextId = currentDetail.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
-                            if (nextId != null) navigateToNode(nextId, fromEnd = false) else {
+                            if (nextId != null) {
+                                if (!tryInstantPreparedChapterTurn(nextId, holder.pagedPeekNext, fromEnd = false, direction = 1)) {
+                                    navigateToNode(nextId, fromEnd = false)
+                                }
+                            } else {
                                 holder.markUserNavigation()
                                 holder.cancelTransition()
                                 showReaderBanner("已读到最新一章", ReaderBannerTone.BOUNDARY)
@@ -1275,15 +1372,17 @@ fun InkReaderScreen(
                             if (prefs.novelFlipMode != InkNovelFlipMode.SCROLL) holder.clearScrollAnchor()
                             holder.recordVisiblePosition(normalized)
                             unitIds.forEach { tracker.recordVisibleUnit(it) }
-                            savedNodeId = chId
-                            savedBlockId = normalized.blockId
-                            savedOffset = normalized.offset
-                            savedComicPageId = null
+                            savedPosition.nodeId = chId
+                            savedPosition.blockId = normalized.blockId
+                            savedPosition.offset = normalized.offset
+                            savedPosition.comicPageId = null
                         },
                         onCurrentBookmarkState = { snapshot, matched ->
                             if (holder.visibleEpoch == visibleEpoch && holder.nodeDetail?.node?.id == snapshot.nodeId) {
-                                currentBookmarkSnapshot = snapshot
-                                matchedBookmarksAtPos = matched
+                                holder.currentBookmarkSnapshot = snapshot
+                                if (matchedBookmarksAtPos != matched) {
+                                    matchedBookmarksAtPos = matched
+                                }
                             }
                         },
                         onShowMessage = { msg -> showReaderBanner(msg, ReaderBannerTone.NEUTRAL) },
@@ -1312,7 +1411,7 @@ fun InkReaderScreen(
                     return@ReaderTopChrome
                 }
                 val nid = activeNodeId?.takeIf { it.isNotBlank() } ?: return@ReaderTopChrome
-                val snap = currentBookmarkSnapshot?.takeIf { it.nodeId == nid }
+                val snap = holder.currentBookmarkSnapshot?.takeIf { it.nodeId == nid }
                     ?: CurrentBookmarkSnapshot(nodeId = nid, excerpt = chapterTitle)
                 haptic(IgngHapticKind.Confirm)
                 scope.launch {
