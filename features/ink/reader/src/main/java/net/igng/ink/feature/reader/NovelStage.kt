@@ -2186,7 +2186,9 @@ private fun NovelPagedStageContent(
             if (isCrossChapterTurn) latestOnCancelChapterTurn()
         }
 
-        val latestAnimateTurn by rememberUpdatedState(::animateTurn)
+        val latestAnimateTurn by rememberUpdatedState<(Int, Float?) -> Unit> { direction, tapY ->
+            animateTurn(direction, tapY)
+        }
         val latestCrossChapterTurn by rememberUpdatedState(isCrossChapterTurn)
         LaunchedEffect(pageTurnEvents, nodeDetail.node.id) {
             pageTurnEvents.collect { dir -> latestAnimateTurn(if (dir >= 0) 1 else -1, null) }
@@ -2222,11 +2224,21 @@ private fun NovelPagedStageContent(
         val latestHaptic by rememberUpdatedState(haptic)
         val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
         val latestOnCloseChrome by rememberUpdatedState(onCloseChrome)
-        val latestOnDragStart by rememberUpdatedState(::onDragStart)
-        val latestOnDragDelta by rememberUpdatedState(::onDragDelta)
-        val latestOnDragCancel by rememberUpdatedState(::onDragCancel)
-        val latestFinishDrag by rememberUpdatedState(::finishHorizontalDrag)
-        val latestTryInstantDragTurn by rememberUpdatedState(::tryInstantDragTurn)
+        val latestOnDragStart by rememberUpdatedState<(Float, Float, Float, Float) -> Unit> { x, y, touchX, touchY ->
+            onDragStart(x, y, touchX, touchY)
+        }
+        val latestOnDragDelta by rememberUpdatedState<(Float, Float) -> Unit> { x, y ->
+            onDragDelta(x, y)
+        }
+        val latestOnDragCancel by rememberUpdatedState<(Float) -> Unit> { velocity ->
+            onDragCancel(velocity)
+        }
+        val latestFinishDrag by rememberUpdatedState<(Float, Float, Float) -> Unit> { dx, vx, vy ->
+            finishHorizontalDrag(dx, vx, vy)
+        }
+        val latestTryInstantDragTurn by rememberUpdatedState<(Float, Float) -> Boolean> { dx, velocity ->
+            tryInstantDragTurn(dx, velocity)
+        }
 
         registry.trackRevision = selectionRange != null
         val resolvedSelection = if (selectionRange == null) {
