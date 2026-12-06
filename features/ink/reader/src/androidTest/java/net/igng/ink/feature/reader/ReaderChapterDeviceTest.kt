@@ -33,6 +33,7 @@ import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
 import androidx.test.platform.app.InstrumentationRegistry
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -65,6 +66,7 @@ import net.igng.ink.core.model.InkNodePayloadDto
 import net.igng.ink.core.model.InkNodeReviewStatusDto
 import net.igng.ink.core.model.InkNovelFlipMode
 import net.igng.ink.core.model.InkSiteEndpoints
+import net.igng.ink.core.model.InkTelemetryBatchRequest
 import net.igng.ink.core.model.InkTextRunDto
 import net.igng.ink.core.model.InkWorkDetailDto
 import okhttp3.mockwebserver.Dispatcher
@@ -90,6 +92,7 @@ class ReaderChapterDeviceTest {
     private val secondChapter = AtomicReference(SecondChapter.READY)
     @Volatile private var multipageFirst = false
     private val secondRequests = AtomicInteger()
+    private val chapterOpens = ConcurrentLinkedQueue<String>()
     private val releaseSecond = CountDownLatch(1)
     private val volumeBridge = InkVolumeKeyBridge()
     private lateinit var originalPreferences: InkAppPreferences
@@ -111,6 +114,11 @@ class ReaderChapterDeviceTest {
                         readingSequence = listOf(FIRST, SECOND, THIRD),
                     ),
                 ))
+                "/api/v1/ink/works/$workId/telemetry" -> {
+                    val batch = IgngJson.instance.decodeFromString(InkTelemetryBatchRequest.serializer(), request.body.readUtf8())
+                    batch.events.filter { it.type == "CHAPTER_OPEN" }.mapNotNullTo(chapterOpens) { it.targetId }
+                    json("""{"ok":true}""")
+                }
                 "/api/v1/ink/works/$workId/nodes/$FIRST" -> json(IgngJson.instance.encodeToString(
                     InkNodeDetailDto.serializer(), payload(FIRST, "Alpha", "Fixture alpha", null, SECOND, extraBlocks = if (multipageFirst) 18 else 0),
                 ))
@@ -124,11 +132,15 @@ class ReaderChapterDeviceTest {
                             if (!releaseSecond.await(15, TimeUnit.SECONDS)) error("Fixture gate never released")
                             chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD)
                         }
-                        SecondChapter.BANNED -> json(IgngJson.instance.encodeToString(
+                        SecondChapter.BANNED, SecondChapter.LIMITED -> json(IgngJson.instance.encodeToString(
                             InkNodeDetailDto.serializer(),
                             payload(SECOND, "Beta", "Fixture beta", FIRST, THIRD).copy(
-                                review = InkNodeReviewStatusDto("BANNED", null),
+                                review = InkNodeReviewStatusDto(requireNotNull(secondChapter.get()).name, null),
                             ),
+                        ))
+                        SecondChapter.REDIRECT -> json(IgngJson.instance.encodeToString(
+                            InkNodeDetailDto.serializer(),
+                            payload(SECOND, "Beta", "Fixture beta", FIRST, THIRD).copy(redirectNodeId = THIRD),
                         ))
                         SecondChapter.FAILED -> json("""{"message":"Fixture unavailable"}""").setResponseCode(503)
                         null -> error("The test response must be set")
@@ -306,7 +318,7 @@ class ReaderChapterDeviceTest {
     fun onlyACommittedChapterUpdatesThePersistedReadingNode() {
         secondChapter.set(SecondChapter.BLOCKED)
         openReader()
-        compose.waitUntil(10_000) { localReadingNode() == FIRST }
+        compose.waitUntil(10_000) { localReadingNode() == FIRST && FIRST in chapterOpens }
         tapTurn(forward = true)
         waitForText("正在加载内容…")
         assertEquals(FIRST, localReadingNode())
@@ -315,13 +327,15 @@ class ReaderChapterDeviceTest {
         releaseSecond.countDown()
         jitterTap(0.5f, 0f)
         assertEquals(FIRST, localReadingNode())
+        assertFalse(SECOND in chapterOpens)
         tapTurn(forward = true)
         waitForText("Fixture beta")
-        compose.waitUntil(10_000) { localReadingNode() == SECOND }
+        compose.waitUntil(10_000) { localReadingNode() == SECOND && SECOND in chapterOpens }
+        assertEquals(listOf(FIRST, SECOND), chapterOpens.toList())
     }
 
     private fun localReadingNode(): String? = runBlocking {
-        container.settingsRepository.snapshotLocalReadHistory().firstOrNull { it.workId == workId }?.nodeId
+        container.settingsRepository.snapshotLocalReadHistory().firstOrNull { it.workId == workId }?.effectiveEpisodeNodeId
     }
 
     @Test
@@ -409,6 +423,27 @@ class ReaderChapterDeviceTest {
         waitForText("该章节当前禁止查看")
         compose.onNodeWithText("Fixture beta", substring = true).assertDoesNotExist()
         compose.onNodeWithText("Fixture alpha", substring = true).assertExists()
+    }
+
+    @Test
+    fun aLimitedTargetIsHiddenUntilTheExistingConfirmationSucceeds() {
+        secondChapter.set(SecondChapter.LIMITED)
+        openReader()
+        tapTurn(forward = true)
+        val confirm = "我已知晓，继续阅读"
+        waitForText(confirm)
+        compose.onNodeWithText("Fixture beta", substring = true).assertDoesNotExist()
+        compose.onNodeWithText(confirm).performClick()
+        waitForText("Fixture beta")
+    }
+
+    @Test
+    fun redirectPayloadIsNeverThePageThatOpens() {
+        secondChapter.set(SecondChapter.REDIRECT)
+        openReader()
+        tapTurn(forward = true)
+        waitForText("Fixture gamma")
+        compose.onNodeWithText("Fixture beta", substring = true).assertDoesNotExist()
     }
 
     @Test
@@ -799,7 +834,7 @@ class ReaderChapterDeviceTest {
         .setHeader("Content-Type", "application/json")
         .setBody(body)
 
-    private enum class SecondChapter { READY, DELAYED, BLOCKED, BANNED, FAILED }
+    private enum class SecondChapter { READY, DELAYED, BLOCKED, BANNED, LIMITED, REDIRECT, FAILED }
 
     @Serializable
     private data object TestShelfRoute
