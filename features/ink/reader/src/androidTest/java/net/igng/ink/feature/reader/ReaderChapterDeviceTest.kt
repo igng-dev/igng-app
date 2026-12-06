@@ -5,13 +5,21 @@ import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -25,10 +33,12 @@ import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
 import androidx.test.platform.app.InstrumentationRegistry
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlin.random.Random
@@ -41,15 +51,18 @@ import net.igng.core.designsystem.IgngPredictiveNavHost
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.igngComposable
 import net.igng.core.designsystem.rememberIgngPredictiveBackState
+import net.igng.core.model.MotionIntensity
 import net.igng.core.model.ThemeMode
 import net.igng.core.network.IgngJson
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkDiskCodecs
+import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkDirectoryNodeDto
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNodePayloadDto
+import net.igng.ink.core.model.InkNodeReviewStatusDto
 import net.igng.ink.core.model.InkNovelFlipMode
 import net.igng.ink.core.model.InkSiteEndpoints
 import net.igng.ink.core.model.InkTextRunDto
@@ -75,6 +88,11 @@ class ReaderChapterDeviceTest {
     private val server = MockWebServer()
     private lateinit var container: InkAppContainer
     private val secondChapter = AtomicReference(SecondChapter.READY)
+    @Volatile private var multipageFirst = false
+    private val secondRequests = AtomicInteger()
+    private val releaseSecond = CountDownLatch(1)
+    private val volumeBridge = InkVolumeKeyBridge()
+    private lateinit var originalPreferences: InkAppPreferences
     private val workId = nextWorkId.incrementAndGet()
 
     @Before
@@ -93,14 +111,30 @@ class ReaderChapterDeviceTest {
                         readingSequence = listOf(FIRST, SECOND, THIRD),
                     ),
                 ))
-                "/api/v1/ink/works/$workId/nodes/$FIRST" -> chapter(FIRST, "Alpha", "Fixture alpha", null, SECOND)
-                "/api/v1/ink/works/$workId/nodes/$SECOND" -> when (secondChapter.get()) {
-                    SecondChapter.READY -> chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD)
-                    SecondChapter.DELAYED -> chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD)
-                        .setBodyDelay(5, TimeUnit.SECONDS)
-                    SecondChapter.FAILED -> json("""{"message":"Fixture unavailable"}""").setResponseCode(503)
-                    null -> error("The test response must be set")
+                "/api/v1/ink/works/$workId/nodes/$FIRST" -> json(IgngJson.instance.encodeToString(
+                    InkNodeDetailDto.serializer(), payload(FIRST, "Alpha", "Fixture alpha", null, SECOND, extraBlocks = if (multipageFirst) 18 else 0),
+                ))
+                "/api/v1/ink/works/$workId/nodes/$SECOND" -> {
+                    secondRequests.incrementAndGet()
+                    when (secondChapter.get()) {
+                        SecondChapter.READY -> chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD)
+                        SecondChapter.DELAYED -> chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD)
+                            .setBodyDelay(5, TimeUnit.SECONDS)
+                        SecondChapter.BLOCKED -> {
+                            if (!releaseSecond.await(15, TimeUnit.SECONDS)) error("Fixture gate never released")
+                            chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD)
+                        }
+                        SecondChapter.BANNED -> json(IgngJson.instance.encodeToString(
+                            InkNodeDetailDto.serializer(),
+                            payload(SECOND, "Beta", "Fixture beta", FIRST, THIRD).copy(
+                                review = InkNodeReviewStatusDto("BANNED", null),
+                            ),
+                        ))
+                        SecondChapter.FAILED -> json("""{"message":"Fixture unavailable"}""").setResponseCode(503)
+                        null -> error("The test response must be set")
+                    }
                 }
+                "/api/v1/ink/works/$workId/nodes/$THIRD" -> chapter(THIRD, "Gamma", "Fixture gamma", SECOND, null)
                 else -> MockResponse().setResponseCode(404)
             }
         }
@@ -110,15 +144,309 @@ class ReaderChapterDeviceTest {
             instrumentation.targetContext,
             endpoints = InkSiteEndpoints(apiBaseUrl = base, ssoBaseUrl = base, inkWebBaseUrl = base, bbsDashBaseUrl = base),
         )
+        runBlocking {
+            originalPreferences = container.settingsRepository.preferences.first()
+            container.settingsRepository.updatePreferences { InkAppPreferences() }
+        }
     }
 
     @After
     fun cleanUp() {
+        releaseSecond.countDown()
         runBlocking {
-            container.settingsRepository.updatePreferences { it.copy(novelFlipMode = InkNovelFlipMode.COVER) }
+            container.settingsRepository.updatePreferences { originalPreferences }
         }
         container.appScope.cancel()
         server.shutdown()
+    }
+
+    @Test
+    fun smallHorizontalJitterStillUsesTheDownRegion() {
+        openReader()
+        val slop = android.view.ViewConfiguration.get(instrumentation.targetContext).scaledTouchSlop
+        for (factor in listOf(0f, 0.8f, 1.2f, 1.5f)) {
+            jitterTap(0.5f, slop * factor)
+            waitForText("目录")
+            jitterTap(0.5f, -slop * factor)
+            compose.onNodeWithText("目录").assertDoesNotExist()
+            jitterTap(0.83f, -slop * factor)
+            waitForText("Fixture beta")
+            jitterTap(0.17f, slop * factor)
+            waitForText("Fixture alpha")
+        }
+    }
+
+    @Test
+    fun fastDownswipeInSettingsKeepsTheSheetOpen() {
+        openReader()
+        jitterTap(0.5f, 0f)
+        waitForText("设置")
+        compose.onNodeWithText("设置").performClick()
+        waitForText("亮度跟随系统")
+        compose.onNodeWithText("亮度跟随系统").performTouchInput {
+            swipe(center, center + Offset(0f, 720f), durationMillis = 130)
+        }
+        waitForText("阅读排版与偏好", timeoutMillis = 2_000)
+    }
+
+    @Test
+    fun switchingFromCoverAndInstantToSimulationShowsIntermediateFramesInTheSameChapter() {
+        multipageFirst = true
+        openReader()
+        for (initial in listOf(InkNovelFlipMode.COVER, InkNovelFlipMode.INSTANT)) {
+            setFlipMode(initial)
+            setFlipMode(InkNovelFlipMode.SIMULATION)
+            compose.mainClock.autoAdvance = false
+            try {
+                val before = sampleReaderFrame()
+                tapTurn(forward = true)
+                compose.mainClock.advanceTimeBy(80)
+                val first = sampleReaderFrame()
+                compose.mainClock.advanceTimeBy(80)
+                val second = sampleReaderFrame()
+                compose.mainClock.advanceTimeBy(480)
+                val after = sampleReaderFrame()
+                assertTrue("The first transition frame is missing after $initial", first != before && first != after)
+                assertTrue("The second curl frame is missing after $initial", second != first && second != after)
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
+            setFlipMode(initial)
+            tapTurn(forward = false)
+            waitForText("Fixture alpha")
+        }
+    }
+
+    private fun setFlipMode(mode: InkNovelFlipMode) {
+        runBlocking { container.settingsRepository.updatePreferences { it.copy(novelFlipMode = mode) } }
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun settingsStaysOpenWhileScrollingAndFirstIndependentTapWorksAfterTwentyDismissals() {
+        openReader()
+        repeat(20) { round ->
+            jitterTap(0.5f, 0f)
+            waitForText("设置")
+            compose.onNodeWithText("设置").performClick()
+            waitForText("亮度跟随系统")
+            val title = "阅读排版与偏好"
+            val dialog = compose.onNode(isRoot() and hasAnyDescendant(hasText(title)), useUnmergedTree = true)
+            repeat(round % 3) {
+                dialog.performTouchInput {
+                    swipe(Offset(width * 0.6f, height * 0.88f), Offset(width * 0.6f, height * 0.34f), 150)
+                }
+            }
+            dialog.performTouchInput {
+                swipe(Offset(width * 0.6f, height * 0.28f), Offset(width * 0.6f, height * 0.95f), 130)
+            }
+            waitForText(title, context = "downward fling in settings round ${round + 1}")
+            if (round % 3 == 0) {
+                runBlocking {
+                    container.settingsRepository.updatePreferences {
+                        it.copy(fontSizeSp = if (it.fontSizeSp < 20f) 21f else 17f, lineHeightMultiplier = 1.65f)
+                    }
+                }
+            }
+            when (round % 3) {
+                0 -> compose.onNodeWithContentDescription("关闭").performClick()
+                1 -> instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+                else -> dialog.performTouchInput { click(Offset(width * 0.50f, height * 0.047f)) }
+            }
+            compose.waitUntil(4_000) {
+                compose.onAllNodesWithText(title).fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()
+            }
+            compose.onNodeWithText("Fixture alpha", substring = true).assertExists()
+            jitterTap(0.5f, 0f)
+            waitForText("目录", context = "first tap after settings round ${round + 1}")
+            jitterTap(0.5f, 0f)
+            tapTurn(forward = true)
+            waitForText("Fixture beta")
+            tapTurn(forward = false)
+            waitForText("Fixture alpha")
+        }
+    }
+
+    @Test
+    fun delayedNeighborSharesOneRequestAndCurlsBeforePublishingTheTarget() {
+        secondChapter.set(SecondChapter.BLOCKED)
+        runBlocking { container.settingsRepository.updatePreferences { it.copy(novelFlipMode = InkNovelFlipMode.SIMULATION) } }
+        openReader()
+        compose.waitUntil(5_000) { secondRequests.get() >= 1 }
+        tapTurn(forward = true)
+        waitForText("正在加载内容…")
+        compose.onNodeWithText("Fixture alpha", substring = true).assertExists()
+        compose.onNodeWithText("Fixture beta", substring = true).assertDoesNotExist()
+        val before = sampleReaderFrame()
+        compose.mainClock.autoAdvance = false
+        try {
+            releaseSecond.countDown()
+            compose.waitUntil(10_000) {
+                compose.mainClock.advanceTimeBy(16)
+                compose.onAllNodesWithText("正在加载内容…").fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()
+            }
+            compose.mainClock.advanceTimeBy(64)
+            val first = sampleReaderFrame()
+            compose.mainClock.advanceTimeBy(80)
+            val second = sampleReaderFrame()
+            assertTrue(first != before)
+            assertTrue(second != first && second != before)
+            compose.onNodeWithText("Fixture alpha", substring = true).assertExists()
+            compose.onNodeWithText("Fixture beta", substring = true).assertDoesNotExist()
+            compose.mainClock.advanceTimeBy(600)
+        } finally {
+            compose.mainClock.autoAdvance = true
+            releaseSecond.countDown()
+        }
+        waitForText("Fixture beta")
+        assertEquals(1, secondRequests.get())
+    }
+
+    @Test
+    fun onlyACommittedChapterUpdatesThePersistedReadingNode() {
+        secondChapter.set(SecondChapter.BLOCKED)
+        openReader()
+        compose.waitUntil(10_000) { localReadingNode() == FIRST }
+        tapTurn(forward = true)
+        waitForText("正在加载内容…")
+        assertEquals(FIRST, localReadingNode())
+        jitterTap(0.5f, 0f)
+        waitForText("目录")
+        releaseSecond.countDown()
+        jitterTap(0.5f, 0f)
+        assertEquals(FIRST, localReadingNode())
+        tapTurn(forward = true)
+        waitForText("Fixture beta")
+        compose.waitUntil(10_000) { localReadingNode() == SECOND }
+    }
+
+    private fun localReadingNode(): String? = runBlocking {
+        container.settingsRepository.snapshotLocalReadHistory().firstOrNull { it.workId == workId }?.nodeId
+    }
+
+    @Test
+    fun chapterButtonsLandAtTheStartAndVolumeBackLandsAtTheEnd() {
+        multipageFirst = true
+        runBlocking {
+            container.settingsRepository.updatePreferences {
+                it.copy(volumeKeyTurn = true, novelFlipMode = InkNovelFlipMode.SIMULATION)
+            }
+        }
+        openReader()
+        jitterTap(0.5f, 0f)
+        waitForText("下一章")
+        compose.onNodeWithText("下一章").performClick()
+        waitForText("Fixture beta")
+        jitterTap(0.5f, 0f)
+        waitForText("上一章")
+        compose.onNodeWithText("上一章").performClick()
+        waitForText("Fixture alpha")
+
+        jitterTap(0.5f, 0f)
+        waitForText("下一章")
+        compose.onNodeWithText("下一章").performClick()
+        waitForText("Fixture beta")
+        compose.waitUntil(4_000) { volumeBridge.interceptActive }
+        assertTrue(volumeBridge.dispatch(-1))
+        waitForText("Fixture alpha end")
+        assertTrue(volumeBridge.dispatch(1))
+        waitForText("Fixture beta")
+        assertEquals(1, secondRequests.get())
+    }
+
+    @Test
+    fun modeChangeCancelsThePendingTurnAndALateResponseCannotPublishIt() {
+        secondChapter.set(SecondChapter.BLOCKED)
+        openReader()
+        tapTurn(forward = true)
+        waitForText("正在加载内容…")
+        setFlipMode(InkNovelFlipMode.SIMULATION)
+        releaseSecond.countDown()
+        compose.waitUntil(4_000) {
+            compose.onAllNodesWithText("正在加载内容…").fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()
+        }
+        compose.onNodeWithText("Fixture alpha", substring = true).assertExists()
+        compose.onNodeWithText("Fixture beta", substring = true).assertDoesNotExist()
+        tapTurn(forward = true)
+        waitForText("Fixture beta")
+    }
+
+    @Test
+    fun systemAnimationScaleZeroCommitsOnlyOnce() {
+        multipageFirst = true
+        val scale = shell("settings get global animator_duration_scale").trim()
+        shell("settings put global animator_duration_scale 0")
+        try {
+            setFlipMode(InkNovelFlipMode.SIMULATION)
+            openReader()
+            val before = sampleReaderFrame()
+            compose.mainClock.autoAdvance = false
+            try {
+                tapTurn(forward = true)
+                compose.mainClock.advanceTimeBy(48)
+                val first = sampleReaderFrame()
+                compose.mainClock.advanceTimeBy(480)
+                assertTrue(first != before)
+                assertEquals(first, sampleReaderFrame())
+                compose.onNodeWithText("第 2/", substring = true).assertExists()
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
+        } finally {
+            shell(if (scale == "null") "settings delete global animator_duration_scale" else "settings put global animator_duration_scale $scale")
+        }
+    }
+
+    private fun shell(command: String): String =
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command))
+            .bufferedReader().use { it.readText() }
+
+    @Test
+    fun aBannedTargetCannotBeDrawnOrCommitted() {
+        secondChapter.set(SecondChapter.BANNED)
+        openReader()
+        tapTurn(forward = true)
+        waitForText("该章节当前禁止查看")
+        compose.onNodeWithText("Fixture beta", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Fixture alpha", substring = true).assertExists()
+    }
+
+    @Test
+    fun bezierFallbackShowsTwoFramesInReducedMotion() {
+        multipageFirst = true
+        runBlocking { container.settingsRepository.updatePreferences { it.copy(novelFlipMode = InkNovelFlipMode.SIMULATION) } }
+        openReader(forceBezier = true, motion = MotionIntensity.REDUCED)
+        compose.mainClock.autoAdvance = false
+        try {
+            val before = sampleReaderFrame()
+            tapTurn(forward = true)
+            compose.mainClock.advanceTimeBy(48)
+            val first = sampleReaderFrame()
+            compose.mainClock.advanceTimeBy(32)
+            val second = sampleReaderFrame()
+            compose.mainClock.advanceTimeBy(240)
+            val after = sampleReaderFrame()
+            assertTrue(first != before && first != after)
+            assertTrue(second != first && second != after)
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
+    private fun sampleReaderFrame(): List<Int> {
+        val bitmap = compose.onRoot().captureToImage().toPixelMap()
+        return (bitmap.height / 5 until bitmap.height * 4 / 5 step 7).flatMap { y ->
+            (0 until bitmap.width step 7).map { x -> bitmap[x, y].toArgb() }
+        }
+    }
+
+    private fun jitterTap(fraction: Float, drift: Float) {
+        compose.onRoot().performTouchInput {
+            val start = Offset(width * fraction, height * 0.55f)
+            down(start)
+            moveTo(start + Offset(drift, 0f), delayMillis = 50)
+            up()
+        }
     }
 
     @Test
@@ -214,7 +542,7 @@ class ReaderChapterDeviceTest {
                 diskCodec = InkDiskCodecs.chapterNode(workId, SECOND),
             ) {
                 Result.success(IgngConditionalFetchResult.Modified(
-                    payload(SECOND, "Beta", "Fixture beta", FIRST, THIRD, long = true),
+                    payload(SECOND, "Beta", "Fixture beta", FIRST, THIRD, extraBlocks = 400),
                     etag = null,
                 ))
             }.getOrThrow()
@@ -223,6 +551,7 @@ class ReaderChapterDeviceTest {
         openReader()
         tapTurn(forward = true)
         waitForText("Fixture beta", timeoutMillis = 15_000)
+        assertEquals(0, secondRequests.get())
     }
 
     @Test
@@ -389,25 +718,27 @@ class ReaderChapterDeviceTest {
         waitForText("Reader closed", timeoutMillis = 3_000)
     }
 
-    private fun openReader() {
+    private fun openReader(forceBezier: Boolean = false, motion: MotionIntensity = MotionIntensity.FULL) {
         compose.setContent {
-            IgngTheme(themeMode = ThemeMode.SYSTEM, hapticsEnabled = false) {
-                var reading by remember { mutableStateOf(true) }
-                BackHandler(enabled = reading) { reading = false }
-                if (reading) {
-                    InkReaderScreen(
-                        container = container,
-                        workId = workId,
-                        initialNodeId = FIRST,
-                        explicitNode = true,
-                        onBack = { reading = false },
-                        onOpenWorkDetail = {},
-                        onOpenEssays = {},
-                        onRequireLogin = {},
-                        onShowMessage = {},
-                    )
-                } else {
-                    Text("Reader closed")
+            CompositionLocalProvider(LocalInkVolumeKeyBridge provides volumeBridge, LocalForceBezierPageCurl provides forceBezier) {
+                IgngTheme(themeMode = ThemeMode.SYSTEM, motionIntensity = motion, hapticsEnabled = false) {
+                    var reading by remember { mutableStateOf(true) }
+                    BackHandler(enabled = reading) { reading = false }
+                    if (reading) {
+                        InkReaderScreen(
+                            container = container,
+                            workId = workId,
+                            initialNodeId = FIRST,
+                            explicitNode = true,
+                            onBack = { reading = false },
+                            onOpenWorkDetail = {},
+                            onOpenEssays = {},
+                            onRequireLogin = {},
+                            onShowMessage = {},
+                        )
+                    } else {
+                        Text("Reader closed")
+                    }
                 }
             }
         }
@@ -441,20 +772,23 @@ class ReaderChapterDeviceTest {
         text: String,
         previous: String?,
         next: String?,
-        long: Boolean = false,
+        extraBlocks: Int = 0,
     ): InkNodeDetailDto = InkNodeDetailDto(
         node = InkNodePayloadDto(
             id = id,
             name = name,
             blocks = buildList {
                 add(InkBodyBlockDto(id = "paragraph_$id", type = "text", runs = listOf(InkTextRunDto(text))))
-                if (long) repeat(180) { index ->
+                repeat(extraBlocks) { index ->
                     add(InkBodyBlockDto(
                         id = "long_paragraph_$index",
                         type = "text",
-                        runs = listOf(InkTextRunDto("这是用于分页测试的合成段落。".repeat(34))),
+                        runs = listOf(InkTextRunDto("合成段落 ${index + 1}。" + "这是用于分页测试的合成段落。".repeat(if (extraBlocks > 100) 4 else 34))),
                     ))
                 }
+                if (extraBlocks > 0) add(InkBodyBlockDto(
+                    id = "end_$id", type = "text", runs = listOf(InkTextRunDto("$text end")),
+                ))
             },
         ),
         previous = previous,
@@ -465,7 +799,7 @@ class ReaderChapterDeviceTest {
         .setHeader("Content-Type", "application/json")
         .setBody(body)
 
-    private enum class SecondChapter { READY, DELAYED, FAILED }
+    private enum class SecondChapter { READY, DELAYED, BLOCKED, BANNED, FAILED }
 
     @Serializable
     private data object TestShelfRoute

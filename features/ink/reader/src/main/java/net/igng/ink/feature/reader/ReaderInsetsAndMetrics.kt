@@ -722,6 +722,7 @@ internal fun paginateNovelBlocks(
     frozenImageDims: Map<String, Pair<Int, Int>?>,
     hasNextChapter: Boolean = nodeDetail.next != null,
     checkCancelled: () -> Unit = {},
+    onFirstPage: (NovelPageSlice) -> Unit = {},
 ): List<NovelPageSlice> {
     val maxWidthPx = metrics.contentWidthPx
     val maxHeightPx = metrics.contentHeightPx
@@ -743,13 +744,13 @@ internal fun paginateNovelBlocks(
     fun nextGapBefore(): Int = if (curItems.isEmpty() && !isFirstPage) 0 else paraGapPx
 
     fun commitPage(withFooter: Boolean = false) {
-        pages.add(
-            NovelPageSlice(
-                showChapterHeader = isFirstPage,
-                showChapterFooter = withFooter,
-                items = curItems.toList(),
-            ),
+        val slice = NovelPageSlice(
+            showChapterHeader = isFirstPage,
+            showChapterFooter = withFooter,
+            items = curItems.toList(),
         )
+        pages.add(slice)
+        if (isFirstPage) onFirstPage(slice)
         curItems = mutableListOf()
         curHeight = 0
         isFirstPage = false
@@ -942,6 +943,6 @@ internal fun paginateNovelBlocks(
     }
 
     return pages.ifEmpty {
-        listOf(NovelPageSlice(showChapterHeader = true, showChapterFooter = true, items = emptyList()))
+        listOf(NovelPageSlice(showChapterHeader = true, showChapterFooter = true, items = emptyList()).also(onFirstPage))
     }
 }

@@ -1,6 +1,30 @@
 package net.igng.ink.feature.reader
 
+import kotlinx.coroutines.CompletableDeferred
 import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkNovelFlipMode
+
+internal sealed interface NovelTurnGesture {
+    data class Tap(val yFraction: Float) : NovelTurnGesture
+    data class Drag(val velocityX: Float, val velocityY: Float) : NovelTurnGesture
+    data object VolumeKey : NovelTurnGesture
+    data object ChapterButton : NovelTurnGesture
+}
+
+internal data class NovelChapterTurn(
+    val sourceEpoch: Long,
+    val layout: NovelLayoutSpec,
+    val mode: InkNovelFlipMode,
+    val gesture: NovelTurnGesture,
+)
+
+internal class PreparedNovelChapterTurn(
+    val request: ReaderChapterRequest,
+    val target: NovelChapterPeek,
+    val confirmedLimited: Boolean,
+) {
+    val finished = CompletableDeferred<Boolean>()
+}
 
 internal data class ReaderChapterRequest(
     val token: Long,
@@ -11,6 +35,7 @@ internal data class ReaderChapterRequest(
     val forceRefresh: Boolean = false,
     /** +1 when the user moved to the immediately following chapter, -1 for the previous one, 0 otherwise. */
     val direction: Int = 0,
+    val turn: NovelChapterTurn? = null,
 )
 
 internal sealed interface ReaderChapterTransition {
@@ -29,16 +54,6 @@ internal sealed interface ReaderChapterTransition {
     ) : ReaderChapterTransition
 }
 
-/**
- * What the reader's chapter request is currently doing, surfaced to the paged reading stage so a
- * settled cross-chapter flip can keep holding its target page, roll back, or stay put.
- */
-internal enum class ReaderChapterTurnState {
-    IDLE,
-    LOADING,
-    FAILED,
-}
-
 /** A retained session accepts results only for the current chapter request. */
 internal class ReaderChapterNavigation {
 
@@ -51,8 +66,9 @@ internal class ReaderChapterNavigation {
         jump: ReaderJumpAnchor? = null,
         forceRefresh: Boolean = false,
         direction: Int = 0,
+        turn: NovelChapterTurn? = null,
     ): ReaderChapterTransition.Loading = ReaderChapterTransition.Loading(
-        ReaderChapterRequest(++nextToken, nodeId, fromEnd, restore, jump, forceRefresh, direction),
+        ReaderChapterRequest(++nextToken, nodeId, fromEnd, restore, jump, forceRefresh, direction, turn),
     )
 
     fun retry(transition: ReaderChapterTransition, forceRefresh: Boolean): ReaderChapterTransition.Loading =
@@ -76,25 +92,17 @@ internal fun appendReaderChapter(
     return current.drop(trimCount) + incoming
 }
 
-/**
- * Resolves the neighbor-hop direction of a chapter navigation: +1 only when the target is
- * immediately after the currently visible chapter, -1 only when it is immediately before, 0 for
- * jumps (TOC, bookmarks, cloud sync) where keeping a neighbor peek would be wrong.
- */
-internal fun resolveChapterHopDirection(
+/** Prefer the chapter payload's neighbor; the directory provides a fallback. */
+internal fun resolveReaderNeighbor(
+    chapter: InkNodeDetailDto?,
     readableIds: List<String>,
-    fromNodeId: String?,
-    targetNodeId: String,
-): Int {
-    if (fromNodeId.isNullOrBlank() || targetNodeId.isBlank()) return 0
-    val fromIndex = readableIds.indexOf(fromNodeId)
-    val targetIndex = readableIds.indexOf(targetNodeId)
-    if (fromIndex < 0 || targetIndex < 0) return 0
-    return when (targetIndex - fromIndex) {
-        1 -> 1
-        -1 -> -1
-        else -> 0
-    }
+    direction: Int,
+): String? {
+    if (chapter == null || direction == 0) return null
+    val explicit = if (direction < 0) chapter.previous else chapter.next
+    if (!explicit.isNullOrBlank() && explicit != chapter.node.id) return explicit
+    val index = readableIds.indexOf(chapter.node.id)
+    return if (index >= 0) readableIds.getOrNull(index + direction) else null
 }
 
 /**
@@ -114,16 +122,18 @@ internal fun rotatePagedChapterPeeks(
 }
 
 /**
- * Pure guard deciding whether an already-prefetched adjacent chapter can be committed directly
- * without going through `ReaderChapterTransition.Loading` (used by `INSTANT` cross-chapter turns).
+ * Guard shared by speculative drawing and direct reuse of a prepared chapter.
  */
 internal fun isPreparedChapterPeekEligible(
     currentNodeId: String?,
     candidate: InkNodeDetailDto,
     workReviewLevel: String?,
+    confirmedLimited: Boolean = false,
 ): Boolean {
     if (candidate.redirectNodeId != null) return false
-    if (candidate.review.level != "PASSED") return false
-    if (workReviewLevel == "BANNED" || workReviewLevel == "LIMITED") return false
+    if (candidate.review.level != "PASSED" &&
+        !(candidate.review.level == "LIMITED" && confirmedLimited)
+    ) return false
+    if (workReviewLevel == "BANNED" || (workReviewLevel == "LIMITED" && !confirmedLimited)) return false
     return currentNodeId != candidate.node.id
 }

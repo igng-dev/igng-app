@@ -8,7 +8,13 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -18,9 +24,17 @@ import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkReaderThemeId
 
 internal data class PreparedNovelPages(
-    val layout: NovelLayoutSpec,
+    val key: NovelPageLayouts.Key,
     val slices: List<NovelPageSlice>,
-    val hasNext: Boolean,
+) {
+    val layout: NovelLayoutSpec get() = key.presentation
+    val hasNext: Boolean get() = key.hasNext
+}
+
+internal data class NovelChapterFirstPage(
+    val chapter: InkNodeDetailDto,
+    val key: NovelPageLayouts.Key,
+    val slice: NovelPageSlice,
 )
 
 /**
@@ -44,12 +58,14 @@ internal data class NovelLayoutSpec(
     val preferences: InkAppPreferences,
     val theme: InkReaderThemeId,
     val captionStyle: TextStyle,
+    val sessionStamp: String,
 ) {
     suspend fun paginate(
         payload: InkNodeDetailDto,
         title: String,
         imageDimensions: Map<String, Pair<Int, Int>?>,
         hasNext: Boolean,
+        onFirstPage: (NovelPageSlice) -> Unit,
     ): List<NovelPageSlice> = withContext(Dispatchers.Default) {
         Trace.beginSection("Ink:paginateNovel")
         try {
@@ -68,6 +84,7 @@ internal data class NovelLayoutSpec(
                 frozenImageDims = imageDimensions,
                 hasNextChapter = hasNext,
                 checkCancelled = { ensureActive() },
+                onFirstPage = onFirstPage,
             )
         } finally {
             Trace.endSection()
@@ -76,55 +93,98 @@ internal data class NovelLayoutSpec(
 }
 
 /** A small session cache of immutable layouts. Only the active viewport pins its model. */
-internal class NovelPageLayouts {
-    private data class Key(
+internal class NovelPageLayouts(private val scope: CoroutineScope) {
+    data class Key(
         val nodeId: String,
         val editionVersion: Int,
         val revisionId: Int,
         val presentation: NovelLayoutSpec,
         val hasNext: Boolean,
-        val stamp: NovelLayoutStamp,
-    )
-
-    private data class NovelLayoutStamp(
         val title: String,
         val commentCounts: Map<String, Int>,
         val dimensions: Map<String, Pair<Int, Int>?>,
     )
 
+    private class Layout(
+        val firstPage: CompletableDeferred<NovelPageSlice>,
+        val result: Deferred<PreparedNovelPages>,
+    ) {
+        var readers = 0
+    }
+
     private val gate = Mutex()
     private val pages = LinkedHashMap<Key, PreparedNovelPages>(4, 0.75f, true)
+    private val pending = mutableMapOf<Key, Layout>()
 
     suspend fun get(
         payload: InkNodeDetailDto,
-        title: String,
-        layout: NovelLayoutSpec,
-        dimensions: Map<String, Pair<Int, Int>?>,
-        hasNext: Boolean,
+        key: Key,
+        onFirstPage: ((NovelPageSlice) -> Unit)? = null,
     ): PreparedNovelPages {
-        val key = Key(
+        val cached: PreparedNovelPages?
+        val layout: Layout?
+        gate.withLock {
+            cached = pages[key]
+            layout = if (cached == null) pending.getOrPut(key) {
+                val firstPage = CompletableDeferred<NovelPageSlice>()
+                val result = scope.async(start = CoroutineStart.LAZY) {
+                    val slices = key.presentation.paginate(payload, key.title, key.dimensions, key.hasNext) {
+                        firstPage.complete(it)
+                    }
+                    PreparedNovelPages(key, slices)
+                }
+                result.invokeOnCompletion { failure ->
+                    if (failure != null) firstPage.completeExceptionally(failure)
+                }
+                Layout(firstPage, result)
+            }.also { it.readers++ } else null
+        }
+        if (cached != null) {
+            onFirstPage?.invoke(cached.slices.first())
+            return cached
+        }
+        checkNotNull(layout)
+        try {
+            layout.result.start()
+            if (onFirstPage != null) onFirstPage(layout.firstPage.await())
+            val result = layout.result.await()
+            gate.withLock {
+                // Very large layouts are retained by their active viewport or explicit preview.
+                if (result.slices.size <= 240) {
+                    pages[key] = result
+                    if (pages.size > 3) pages.remove(pages.entries.first().key)
+                }
+            }
+            return result
+        } finally {
+            withContext(NonCancellable) {
+                gate.withLock {
+                    if (--layout.readers == 0) {
+                        pending.remove(key, layout)
+                        layout.result.cancel()
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        fun key(
+            payload: InkNodeDetailDto,
+            title: String,
+            layout: NovelLayoutSpec,
+            dimensions: Map<String, Pair<Int, Int>?>,
+            hasNext: Boolean,
+        ): Key = Key(
             nodeId = payload.node.id,
             editionVersion = payload.editionVersion,
             revisionId = payload.revisionId,
             presentation = layout,
             hasNext = hasNext,
-            stamp = NovelLayoutStamp(
-                title,
-                if (layout.preferences.showParagraphComments) payload.commentCounts.blocks else emptyMap(),
-                dimensions,
-            ),
+            title = title,
+            commentCounts = if (layout.preferences.showParagraphComments) payload.commentCounts.blocks else emptyMap(),
+            dimensions = dimensions,
         )
-        return gate.withLock {
-            pages[key]?.let { return@withLock it }
-            val slices = layout.paginate(payload, title, dimensions, hasNext)
-            PreparedNovelPages(layout, slices, hasNext).also { prepared ->
-                // Very large chapters need only their active viewport's copy.
-                if (slices.size <= 240) {
-                    pages[key] = prepared
-                    if (pages.size > 3) pages.remove(pages.entries.first().key)
-                }
-            }
-        }
     }
 }
 

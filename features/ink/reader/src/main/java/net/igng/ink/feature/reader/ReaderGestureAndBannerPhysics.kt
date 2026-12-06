@@ -15,6 +15,25 @@ internal enum class NovelDragCommitResult {
     PREV,
 }
 
+internal enum class NovelTapRegion { PREVIOUS, MENU, NEXT }
+
+internal fun novelTapRegion(x: Float, y: Float, leftHand: Boolean): NovelTapRegion = when {
+    leftHand && x < 0.33f && y > 0.55f -> NovelTapRegion.NEXT
+    x < 0.30f -> NovelTapRegion.PREVIOUS
+    x > 0.70f -> NovelTapRegion.NEXT
+    else -> NovelTapRegion.MENU
+}
+
+internal fun isNovelTap(
+    maxDisplacementPx: Float,
+    touchSlopPx: Float,
+    durationMs: Long,
+    longPress: Boolean,
+    dragDecision: NovelDragCommitResult = NovelDragCommitResult.NONE,
+): Boolean = !longPress && dragDecision == NovelDragCommitResult.NONE &&
+    (maxDisplacementPx <= touchSlopPx ||
+        (durationMs <= 200 && maxDisplacementPx <= touchSlopPx * 1.5f))
+
 /**
  * Decides whether pointer displacement from touch-down should lock into a horizontal page-turn drag.
  *

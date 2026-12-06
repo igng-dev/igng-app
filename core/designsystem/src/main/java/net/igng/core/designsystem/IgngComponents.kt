@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -63,6 +64,7 @@ import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -76,6 +78,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,6 +101,7 @@ import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
 import coil3.decode.DataSource
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Quiet Craft root canvas.
@@ -1245,40 +1249,59 @@ fun IgngDetailSheet(
     title: String? = null,
     subtitle: String? = null,
     scrollable: Boolean = false,
+    sheetGesturesEnabled: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = IgngTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val heading: @Composable ColumnScope.() -> Unit = {
+        if (!title.isNullOrBlank()) {
+            Text(text = title, style = IgngTheme.type.subpageTitle, color = colors.textPrimary)
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(text = subtitle, style = IgngTheme.type.caption, color = colors.textSecondary)
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        sheetGesturesEnabled = sheetGesturesEnabled,
+        dragHandle = if (sheetGesturesEnabled) ({ BottomSheetDefaults.DragHandle() }) else null,
         containerColor = colors.tile,
         contentColor = colors.textPrimary,
         scrimColor = colors.scrim,
         shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
     ) {
-        val scrollMod = if (scrollable) {
-            Modifier.verticalScroll(rememberScrollState())
-        } else {
-            Modifier
-        }
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .then(scrollMod)
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
-        ) {
-            if (!title.isNullOrBlank()) {
-                Text(text = title, style = IgngTheme.type.subpageTitle, color = colors.textPrimary)
-                if (!subtitle.isNullOrBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(text = subtitle, style = IgngTheme.type.caption, color = colors.textSecondary)
-                }
-                Spacer(Modifier.height(16.dp))
+        val scrollMod = if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier
+        val contentModifier = Modifier.fillMaxWidth().navigationBarsPadding()
+        if (sheetGesturesEnabled) {
+            Column(
+                contentModifier.then(scrollMod).padding(horizontal = 20.dp).padding(bottom = 24.dp),
+            ) {
+                heading()
+                content()
             }
-            content()
+        } else {
+            Column(contentModifier.fillMaxHeight(0.94f).padding(horizontal = 20.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Column(Modifier.weight(1f), content = heading)
+                    IconButton(onClick = {
+                        scope.launch {
+                            sheetState.hide()
+                            if (!sheetState.isVisible) onDismiss()
+                        }
+                    }) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭")
+                    }
+                }
+                Column(Modifier.fillMaxWidth().then(scrollMod).padding(bottom = 24.dp), content = content)
+            }
         }
     }
 }

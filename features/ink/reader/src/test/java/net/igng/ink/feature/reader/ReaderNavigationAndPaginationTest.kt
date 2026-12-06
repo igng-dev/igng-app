@@ -54,15 +54,15 @@ class ReaderNavigationAndPaginationTest {
     }
 
     @Test
-    fun chapterHopDirectionOnlyReportsImmediatelyAdjacentNeighbors() {
-        val readable = listOf("a", "b", "c", "d")
-        assertEquals(1, resolveChapterHopDirection(readable, fromNodeId = "a", targetNodeId = "b"))
-        assertEquals(-1, resolveChapterHopDirection(readable, fromNodeId = "b", targetNodeId = "a"))
-        // TOC/bookmark/cloud jumps must not keep a neighbor peek around.
-        assertEquals(0, resolveChapterHopDirection(readable, fromNodeId = "a", targetNodeId = "c"))
-        assertEquals(0, resolveChapterHopDirection(readable, fromNodeId = "a", targetNodeId = "a"))
-        assertEquals(0, resolveChapterHopDirection(readable, fromNodeId = null, targetNodeId = "b"))
-        assertEquals(0, resolveChapterHopDirection(readable, fromNodeId = "a", targetNodeId = "missing"))
+    fun adjacencyUsesThePayloadNeighborOrTheCurrentDirectoryIndex() {
+        val chapter = InkNodeDetailDto(node = InkNodePayloadDto(id = "b"))
+        val readable = listOf("a", "b", "c")
+        assertEquals("a", resolveReaderNeighbor(chapter, readable, -1))
+        assertEquals("c", resolveReaderNeighbor(chapter, readable, 1))
+        assertEquals("d", resolveReaderNeighbor(chapter.copy(next = "d"), readable, 1))
+        assertNull(resolveReaderNeighbor(chapter.copy(node = InkNodePayloadDto(id = "a")), readable, -1))
+        assertNull(resolveReaderNeighbor(chapter, listOf("x", "y"), 1))
+        assertNull(resolveReaderNeighbor(null, readable, 1))
     }
 
     // ---------------------------------------------------------------------

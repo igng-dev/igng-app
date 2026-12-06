@@ -24,6 +24,7 @@ internal class ReaderChapterLoader(
     private val workId: Int,
     private val repository: InkWorkRepository,
     private val scope: CoroutineScope,
+    private val mayPrefetch: () -> Boolean,
 ) {
     private data class LoadKey(val nodeId: String, val refresh: Boolean)
 
@@ -41,22 +42,14 @@ internal class ReaderChapterLoader(
         val key = LoadKey(nodeId, forceRefresh)
         val load = running.getOrPut(key) {
             Load(scope.async(start = CoroutineStart.LAZY) {
-                try {
-                    val cached = if (forceRefresh) null else repository.hydrateNode(workId, nodeId)
-                    if (cached != null) ApiResult.Success(cached)
-                    else repository.getNode(workId, nodeId, forceRefresh = forceRefresh, speculative = speculative)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    ApiResult.Failure(ApiException(-1, "reader.chapter_load", "章节加载失败，请重试"))
-                }
+                fetchNode(nodeId, forceRefresh, speculative)
             })
         }
         load.readers++
         try {
             val result = load.result.await()
             if (!speculative && result is ApiResult.Failure && result.error.errorCode == "reader.prefetch_busy") {
-                return repository.getNode(workId, nodeId, forceRefresh = forceRefresh)
+                return fetchNode(nodeId, forceRefresh, speculative = false)
             }
             return result
         } finally {
@@ -67,6 +60,26 @@ internal class ReaderChapterLoader(
             }
         }
     }
+    private suspend fun fetchNode(nodeId: String, forceRefresh: Boolean, speculative: Boolean): ApiResult<InkNodeDetailDto> {
+        return try {
+            val offline = if (forceRefresh) null else repository.hydrateNode(workId, nodeId)
+            if (offline != null) {
+                repository.peekFreshNode(workId, nodeId)?.let { return ApiResult.Success(it) }
+            }
+            if (speculative && !mayPrefetch()) {
+                return ApiResult.Failure(ApiException(-1, "reader.prefetch_busy", "正在准备相邻章节"))
+            }
+            val result = repository.getNode(workId, nodeId, forceRefresh = forceRefresh, speculative = speculative)
+            if (!speculative && offline != null && result is ApiResult.Failure && result.error.isNetworkOrServer) {
+                ApiResult.Success(offline)
+            } else result
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            ApiResult.Failure(ApiException(-1, "reader.chapter_load", "章节加载失败，请重试"))
+        }
+    }
+
 }
 
 /** At most one speculative image decode runs across the visible page and its neighboring chapter. */

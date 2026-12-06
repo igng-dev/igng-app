@@ -1,8 +1,10 @@
 package net.igng.ink.feature.reader
 
+import android.content.pm.ApplicationInfo
 import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
 import android.os.Build
+import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -11,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -28,6 +31,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import java.util.concurrent.atomic.AtomicBoolean
 import net.igng.ink.core.model.InkReaderThemeId
 import kotlin.math.hypot
 import kotlin.math.max
@@ -206,6 +211,9 @@ internal data class SimulationCurlRenderState(
  * When idle or when another direction is active, both renderers short-circuit with zero offscreen
  * overhead so the live Compose tree handles text selection, comments, images, and accessibility.
  */
+internal val LocalForceBezierPageCurl = staticCompositionLocalOf { false }
+private val reportedShaderFailure = AtomicBoolean()
+
 @Composable
 internal fun rememberSimulationCurlModifier(
     renderState: State<SimulationCurlRenderState>,
@@ -213,9 +221,15 @@ internal fun rememberSimulationCurlModifier(
     readerTheme: InkReaderThemeId,
 ): Modifier {
     val paperStyle = remember(readerTheme) { resolveSimulationPaperStyle(readerTheme) }
-    val agslShader = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            runCatching { createAgslCylinderShader() }.getOrNull()
+    val debug = LocalContext.current.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+    val forceBezier = LocalForceBezierPageCurl.current
+    val agslShader = remember(forceBezier, debug) {
+        if (!forceBezier && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { createAgslCylinderShader() }.onFailure { failure ->
+                if (debug && reportedShaderFailure.compareAndSet(false, true)) {
+                    Log.d("InkPageCurl", "AGSL initialization failed; using Bézier curl", failure)
+                }
+            }.getOrNull()
         } else {
             null
         }
