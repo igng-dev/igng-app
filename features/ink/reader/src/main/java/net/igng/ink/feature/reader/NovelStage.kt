@@ -975,7 +975,8 @@ private fun NovelPagedStage(
                 Result.failure(failure)
             }
         }
-        val pages = preparedPages?.getOrNull() ?: run {
+        val pages = preparedPages?.getOrNull()
+        if (pages == null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 if (preparedPages?.isFailure == true) {
                     IgngErrorTile(message = "本章排版失败", onRetry = {
@@ -986,8 +987,126 @@ private fun NovelPagedStage(
                     IgngLoadingCenter(loading = true)
                 }
             }
-            return@BoxWithConstraints
+        } else {
+            val fullWidthPx = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
+            val fullHeightPx = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
+            NovelPagedStageContent(
+                workId = workId,
+                work = work,
+                nodeDetail = nodeDetail,
+                pages = pages,
+                layout = layout,
+                metrics = metrics,
+                fullWidthPx = fullWidthPx,
+                fullHeightPx = fullHeightPx,
+                hasPrevChapter = hasPrevChapter,
+                hasNextChapter = hasNextChapter,
+                mediaPrefetch = mediaPrefetch,
+                chapterTitle = chapterTitle,
+                chapterIndex = chapterIndex,
+                totalChapters = totalChapters,
+                initialStartFromEnd = initialStartFromEnd,
+                pendingRestore = pendingRestore,
+                savedAnchor = savedAnchor,
+                jumpAnchor = jumpAnchor,
+                chapterBookmarks = chapterBookmarks,
+                chromeVisible = chromeVisible,
+                safeInsets = safeInsets,
+                prefs = prefs,
+                readerTheme = readerTheme,
+                bgColor = bgColor,
+                surfaceColor = surfaceColor,
+                inkColor = inkColor,
+                mutedColor = mutedColor,
+                accentColor = accentColor,
+                endpoints = endpoints,
+                unitByBlockId = unitByBlockId,
+                pageTurnEvents = pageTurnEvents,
+                peekPrev = peekPrev,
+                peekNext = peekNext,
+                chapterTurnState = chapterTurnState,
+                onChapterTurnSettledChanged = onChapterTurnSettledChanged,
+                onCancelChapterTurn = onCancelChapterTurn,
+                onToggleChrome = onToggleChrome,
+                onCloseChrome = onCloseChrome,
+                onPrevChapter = onPrevChapter,
+                onNextChapter = onNextChapter,
+                onConsumeRestore = onConsumeRestore,
+                onConsumeJumpAnchor = onConsumeJumpAnchor,
+                onSaveMemoryAnchor = onSaveMemoryAnchor,
+                onOpenWorkDetail = onOpenWorkDetail,
+                onOpenChapterComments = onOpenChapterComments,
+                onOpenBlockComments = onOpenBlockComments,
+                onOpenSupplementalMatch = onOpenSupplementalMatch,
+                onReportBlock = onReportBlock,
+                onOpenImageLightbox = onOpenImageLightbox,
+                onVisibleProgress = onVisibleProgress,
+                onCurrentBookmarkState = onCurrentBookmarkState,
+                onShowMessage = onShowMessage,
+            )
         }
+    }
+}
+
+@Composable
+private fun NovelPagedStageContent(
+    workId: Int,
+    work: InkWorkDetailDto?,
+    nodeDetail: InkNodeDetailDto,
+    pages: List<NovelPageSlice>,
+    layout: NovelLayoutSpec,
+    metrics: ReaderPageMetrics,
+    fullWidthPx: Float,
+    fullHeightPx: Float,
+    hasPrevChapter: Boolean,
+    hasNextChapter: Boolean,
+    mediaPrefetch: ReaderMediaPrefetch,
+    chapterTitle: String,
+    chapterIndex: Int,
+    totalChapters: Int,
+    initialStartFromEnd: Boolean,
+    pendingRestore: PendingChapterRestore?,
+    savedAnchor: InChapterMemoryAnchor?,
+    jumpAnchor: ReaderJumpAnchor?,
+    chapterBookmarks: List<InkBookmarkDto>,
+    chromeVisible: Boolean,
+    safeInsets: ReaderSafeInsets,
+    prefs: InkAppPreferences,
+    readerTheme: InkReaderThemeId,
+    bgColor: Color,
+    surfaceColor: Color,
+    inkColor: Color,
+    mutedColor: Color,
+    accentColor: Color,
+    endpoints: InkSiteEndpoints,
+    unitByBlockId: Map<String, String>,
+    pageTurnEvents: Flow<Int>,
+    peekPrev: NovelChapterPeek?,
+    peekNext: NovelChapterPeek?,
+    chapterTurnState: ReaderChapterTurnState,
+    onChapterTurnSettledChanged: (Boolean) -> Unit,
+    onCancelChapterTurn: () -> Unit,
+    onToggleChrome: () -> Unit,
+    onCloseChrome: () -> Unit,
+    onPrevChapter: (startFromEnd: Boolean) -> Unit,
+    onNextChapter: () -> Unit,
+    onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
+    onConsumeJumpAnchor: (nonce: Int) -> Unit,
+    onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
+    onOpenWorkDetail: () -> Unit,
+    onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
+    onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto) -> Unit,
+    onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
+    onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
+    onOpenImageLightbox: (url: String, caption: String?) -> Unit,
+    onVisibleProgress: (chapterNodeId: String, blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit,
+    onShowMessage: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val haptic = rememberIgngHaptics()
 
         // Preserve exact reading sentence anchor across child navigation, layout prefs & comment updates
         val initialRestorePage = remember(nodeDetail.node.id, initialStartFromEnd) {
@@ -1120,8 +1239,6 @@ private fun NovelPagedStage(
         // Drag / flip transition state (offset & curl geometry are read strictly in
         // graphicsLayer/drawWithContent so dragging never recomposes NovelPageCanvas per frame)
         val dragOffsetPx = remember(nodeDetail.node.id) { mutableFloatStateOf(0f) }
-        val fullWidthPx = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
-        val fullHeightPx = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
         val reducedMotion = prefs.motionIntensity == MotionIntensity.REDUCED
         val simulationRenderState = remember(nodeDetail.node.id) {
             mutableStateOf(SimulationCurlRenderState.idle(fullWidthPx, fullHeightPx))
@@ -1235,8 +1352,10 @@ private fun NovelPagedStage(
             resetFlipVisualState()
         }
 
-        LaunchedEffect(fullWidthPx, fullHeightPx) {
-            if (!isCrossChapterTurn) resetFlipVisualState()
+        LaunchedEffect(fullWidthPx, fullHeightPx, prefs.novelFlipMode) {
+            if (prefs.novelFlipMode == InkNovelFlipMode.SIMULATION && !isCrossChapterTurn) {
+                resetFlipVisualState()
+            }
         }
 
         fun endChapterTurn() {
@@ -2042,16 +2161,24 @@ private fun NovelPagedStage(
             }
         }
 
-        val forwardSimulationCurlMod = rememberSimulationCurlModifier(
-            renderState = simulationRenderState,
-            targetDirection = +1,
-            readerTheme = readerTheme,
-        )
-        val backwardSimulationCurlMod = rememberSimulationCurlModifier(
-            renderState = simulationRenderState,
-            targetDirection = -1,
-            readerTheme = readerTheme,
-        )
+        val forwardSimulationCurlMod = if (prefs.novelFlipMode == InkNovelFlipMode.SIMULATION) {
+            rememberSimulationCurlModifier(
+                renderState = simulationRenderState,
+                targetDirection = +1,
+                readerTheme = readerTheme,
+            )
+        } else {
+            Modifier
+        }
+        val backwardSimulationCurlMod = if (prefs.novelFlipMode == InkNovelFlipMode.SIMULATION) {
+            rememberSimulationCurlModifier(
+                renderState = simulationRenderState,
+                targetDirection = -1,
+                readerTheme = readerTheme,
+            )
+        } else {
+            Modifier
+        }
 
         val currentSpec = PageCanvasSpec(
             nodeDetail = nodeDetail,
@@ -2477,7 +2604,6 @@ private fun NovelPagedStage(
                 )
             }
         }
-    }
 }
 
 @Composable

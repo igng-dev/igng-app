@@ -213,26 +213,27 @@ internal fun rememberSimulationCurlModifier(
     readerTheme: InkReaderThemeId,
 ): Modifier {
     val paperStyle = remember(readerTheme) { resolveSimulationPaperStyle(readerTheme) }
-
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        val shader = remember {
+    val agslShader = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching { createAgslCylinderShader() }.getOrNull()
-        }
-        if (shader != null) {
-            return rememberAgslCylinderModifier(
-                shader = shader,
-                renderState = renderState,
-                targetDirection = targetDirection,
-                paperStyle = paperStyle,
-            )
+        } else {
+            null
         }
     }
-
-    return rememberBezierCurlModifier(
-        renderState = renderState,
-        targetDirection = targetDirection,
-        paperStyle = paperStyle,
-    )
+    return if (agslShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        rememberAgslCylinderModifier(
+            shader = agslShader,
+            renderState = renderState,
+            targetDirection = targetDirection,
+            paperStyle = paperStyle,
+        )
+    } else {
+        rememberBezierCurlModifier(
+            renderState = renderState,
+            targetDirection = targetDirection,
+            paperStyle = paperStyle,
+        )
+    }
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
