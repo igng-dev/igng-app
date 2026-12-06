@@ -153,4 +153,29 @@ class InkDesignContractTest {
         assertTrue("WorkDetailScreen must host bookshelf toggle with bookshelf iconography", detail.contains("CollectionsBookmark") && detail.contains("加入书架"))
         assertTrue("WorkDetailScreen TOC must expose bookmarks tab", detail.contains("showBookmarksTab = true"))
     }
+
+    @Test
+    fun paragraphCommentsAnchorWholeParagraphsInsteadOfSelectedSlices() {
+        val root = repoRoot()
+        val forbidden = listOf(
+            "本章说",
+            "plainText().take(120)",
+            "plainText().take(90)",
+            "selectedText.take(140)",
+        )
+        val violations = inkMainKotlinFiles().mapNotNull { file ->
+            val src = file.readText()
+            forbidden.firstOrNull { src.contains(it) }?.let { "${file.name}: $it" }
+        }
+        assertTrue(
+            "Ink 段评必须锚定段落并引用整段原文（对齐站点），选区不得成为评论原文: $violations",
+            violations.isEmpty(),
+        )
+
+        val readerScreen = File(root, "features/ink/reader/src/main/java/net/igng/ink/feature/reader/InkReaderScreen.kt").readText()
+        assertTrue(
+            "InkReaderScreen must derive paragraph comment title/quote from the whole block",
+            readerScreen.contains("blockCommentTitle(block)") && readerScreen.contains("blockCommentQuote(block)"),
+        )
+    }
 }

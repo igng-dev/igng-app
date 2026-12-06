@@ -135,11 +135,20 @@ class DtoDeserializationTest {
     @Test
     fun deserializesCommentsEssaysMaterialRepoAndModeration() {
         val comments = json.decodeFromString(InkCommentsResponseDto.serializer(), loadFixture("comments.json"))
-        assertEquals(1, comments.comments.size)
+        assertEquals(2, comments.comments.size)
         assertTrue(comments.comments[0].isAuthor)
         assertEquals(1, comments.comments[0].replies.size)
         assertEquals(1, comments.hiddenSpoilerCount)
         assertNotNull(comments.mine)
+
+        // Paragraph comments stay bound to a stable block id and carry the frozen original context
+        // when the anchored paragraph has been edited since the comment was written.
+        val blockComment = comments.comments[1]
+        assertEquals("BLOCK", blockComment.targetType)
+        assertEquals("ch_00000005", blockComment.nodeId)
+        assertEquals("blk_002", blockComment.blockId)
+        assertTrue(blockComment.originalChanged)
+        assertEquals("旧版原文：信标熄灭七年之后，第一次出现不属于任何人的回声。", blockComment.context)
 
         val essays = json.decodeFromString(InkEssaysResponseDto.serializer(), loadFixture("essays.json"))
         assertEquals(1, essays.essays.size)
