@@ -15,6 +15,7 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.printToString
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeLeft
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.TimeUnit
@@ -35,6 +36,7 @@ import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkDirectoryNodeDto
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNodePayloadDto
+import net.igng.ink.core.model.InkNovelFlipMode
 import net.igng.ink.core.model.InkSiteEndpoints
 import net.igng.ink.core.model.InkTextRunDto
 import net.igng.ink.core.model.InkWorkDetailDto
@@ -96,6 +98,9 @@ class ReaderChapterDeviceTest {
 
     @After
     fun cleanUp() {
+        runBlocking {
+            container.settingsRepository.updatePreferences { it.copy(novelFlipMode = InkNovelFlipMode.COVER) }
+        }
         container.appScope.cancel()
         server.shutdown()
     }
@@ -119,6 +124,43 @@ class ReaderChapterDeviceTest {
             swipeLeft(startX = width * 0.62f, endX = width * 0.51f, durationMillis = 400L)
         }
         waitForText("Fixture beta", timeoutMillis = 15_000)
+    }
+
+    @Test
+    fun simulationModeTurnsForwardAndBackwardWith360DragAndTap() {
+        runBlocking {
+            container.settingsRepository.updatePreferences { it.copy(novelFlipMode = InkNovelFlipMode.SIMULATION) }
+        }
+        openReader()
+        // 360-degree diagonal drag from bottom-right toward upper-left across chapter boundary
+        compose.onRoot().performTouchInput {
+            swipe(
+                start = Offset(width * 0.86f, height * 0.80f),
+                end = Offset(width * 0.28f, height * 0.36f),
+                durationMillis = 360L,
+            )
+        }
+        waitForText("Fixture beta", timeoutMillis = 15_000)
+
+        // 360-degree diagonal backward unroll drag from left toward lower-right
+        compose.onRoot().performTouchInput {
+            swipe(
+                start = Offset(width * 0.16f, height * 0.32f),
+                end = Offset(width * 0.78f, height * 0.72f),
+                durationMillis = 360L,
+            )
+        }
+        waitForText("Fixture alpha", timeoutMillis = 15_000)
+
+        // Upper-right tap triggers TOP_CORNER curl arc; lower-left tap triggers BOTTOM_CORNER backward arc
+        compose.onRoot().performTouchInput {
+            click(Offset(width * 0.84f, height * 0.24f))
+        }
+        waitForText("Fixture beta", timeoutMillis = 15_000)
+        compose.onRoot().performTouchInput {
+            click(Offset(width * 0.16f, height * 0.78f))
+        }
+        waitForText("Fixture alpha", timeoutMillis = 15_000)
     }
 
     @Test
