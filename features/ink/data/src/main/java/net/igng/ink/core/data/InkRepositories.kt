@@ -567,6 +567,11 @@ class InkWorkRepository(
         )?.data
     }
 
+    fun peekFreshNode(workId: Int, nodeId: String): InkNodeDetailDto? =
+        swrCache.peek<InkNodeDetailDto>(InkCacheKeys.nodeDetail(workId, nodeId), IgngCacheScope.SESSION_AWARE)
+            ?.takeIf { it.isFresh(System.currentTimeMillis(), InkCachePolicies.Node) }
+            ?.data
+
     /**
      * Returns cached chapter payload from memory, falling back to bounded content disk cache
      * so adjacent chapter previews and offline cross-chapter page turns work seamlessly.

@@ -174,7 +174,7 @@ internal class InkReaderSessionHolder(
 ) {
     val tracker = ReadingHeartbeatTracker(container, workId)
     val frozenImageRegistry = ReaderFrozenImageRegistry()
-    val novelPageLayouts = NovelPageLayouts()
+    val novelPageLayouts = NovelPageLayouts(container.appScope)
 
     var work: InkWorkDetailDto? by mutableStateOf(
         container.swrCache.peek<InkWorkDetailDto>(InkCacheKeys.workDetail(workId))?.data,
@@ -242,12 +242,14 @@ internal class InkReaderSessionHolder(
         jump: ReaderJumpAnchor? = null,
         forceRefresh: Boolean = false,
         direction: Int = 0,
+        turn: NovelChapterTurn? = null,
     ) {
         if (nodeId.isNullOrBlank()) return
         val current = transition
         if (!forceRefresh && current is ReaderChapterTransition.Loading &&
             current.request.nodeId == nodeId && current.request.fromEnd == fromEnd &&
-            current.request.restore == restore && current.request.jump == jump
+            current.request.restore == restore && current.request.jump == jump &&
+            (current.request.turn == null) == (turn == null)
         ) return
 
         if (!forceRefresh && nodeDetail?.node?.id == nodeId) {
@@ -258,10 +260,20 @@ internal class InkReaderSessionHolder(
             return
         }
 
-        transition = navigation.start(nodeId, fromEnd, restore, jump, forceRefresh, direction)
+        transition = navigation.start(nodeId, fromEnd, restore, jump, forceRefresh, direction, turn)
     }
 
     /** Stores a prepared adjacent chapter for the paged cross-chapter turn preview. */
+    var previewSessionStamp by mutableStateOf<String?>(null)
+        private set
+
+    fun resetPreviewsForSession(stamp: String) {
+        if (previewSessionStamp == stamp) return
+        previewSessionStamp = stamp
+        pagedPeekPrev = null
+        pagedPeekNext = null
+    }
+
     fun rememberPagedPeek(direction: Int, peek: NovelChapterPeek) {
         when {
             direction > 0 -> pagedPeekNext = peek
@@ -275,8 +287,12 @@ internal class InkReaderSessionHolder(
         }
     }
 
-    fun cancelTransition() {
-        transition = null
+    fun cancelTransition(token: Long? = null) {
+        if (token == null || transition?.request?.token == token) transition = null
+    }
+
+    fun rememberVisiblePages(epoch: Long, chapter: InkNodeDetailDto, pages: PreparedNovelPages) {
+        if (visibleEpoch == epoch && nodeDetail === chapter) preparedNovelPages = pages
     }
 
     fun isLoading(request: ReaderChapterRequest): Boolean = navigation.canPublish(transition, request)
@@ -332,7 +348,7 @@ internal class InkReaderSessionHolder(
                 } else {
                     null
                 }
-                val (previousPeek, nextPeek) = rotatePagedChapterPeeks(outgoingPeek, request.direction)
+                val (previousPeek, nextPeek) = rotatePagedChapterPeeks(outgoingPeek, request.direction.takeIf { chapter.node.id == request.nodeId } ?: 0)
                 pagedPeekPrev = previousPeek
                 pagedPeekNext = nextPeek
             }
@@ -341,59 +357,8 @@ internal class InkReaderSessionHolder(
         return true
     }
 
-    /**
-     * Returns whether an already-prefetched adjacent chapter peek can be committed synchronously
-     * without entering `ReaderChapterTransition.Loading`.
-     */
-    fun canCommitPreparedChapterPeek(peek: NovelChapterPeek): Boolean {
-        val chapter = peek.chapter
-        return isPreparedChapterPeekEligible(
-            currentNodeId = nodeDetail?.node?.id,
-            candidate = chapter,
-            workReviewLevel = work?.reviews?.get(chapter.node.id)?.level,
-        )
-    }
-
-    /**
-     * Atomically commits an already-prefetched and already-paginated adjacent chapter in one
-     * Compose snapshot, bypassing `ReaderChapterTransition.Loading` and coroutine hops so `INSTANT`
-     * cross-chapter turns render in a single frame.
-     */
-    fun commitPreparedChapterPeek(
-        peek: NovelChapterPeek,
-        fromEnd: Boolean,
-        direction: Int,
-    ): Boolean {
-        if (!canCommitPreparedChapterPeek(peek)) return false
-        val chapter = peek.chapter
-        val outgoingDetail = nodeDetail
-        val outgoingPages = preparedNovelPages
-        Snapshot.withMutableSnapshot {
-            clearAnchor(chapter.node.id)
-            scrollAnchor = null
-            nodeDetail = chapter
-            preparedNovelPages = peek.pages
-            visibleEpoch++
-            pendingRestore = null
-            pendingJumpAnchor = null
-            startFromEndNodeId = chapter.node.id.takeIf { fromEnd }
-            scrollNovelChapters = listOf(chapter)
-            scrollComicEpisodes = emptyList()
-            val outgoingPeek = if (outgoingDetail != null && outgoingPages != null) {
-                NovelChapterPeek(outgoingDetail, outgoingPages)
-            } else {
-                null
-            }
-            val (previousPeek, nextPeek) = rotatePagedChapterPeeks(outgoingPeek, direction)
-            pagedPeekPrev = previousPeek
-            pagedPeekNext = nextPeek
-            transition = null
-        }
-        return true
-    }
-
-    fun updateVisibleRestriction(chapter: InkNodeDetailDto) {
-        if (transition != null || nodeDetail?.node?.id != chapter.node.id) return
+    fun updateVisibleRestriction(expectedEpoch: Long, chapter: InkNodeDetailDto) {
+        if (visibleEpoch != expectedEpoch || nodeDetail?.node?.id != chapter.node.id) return
         val request = navigation.start(chapter.node.id).request
         Snapshot.withMutableSnapshot {
             nodeDetail = null

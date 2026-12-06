@@ -182,6 +182,7 @@ internal fun ReaderChapterStatusPill(
     isNight: Boolean,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
+    onCancel: (() -> Unit)? = null,
 ) {
     val hasError = !errorMessage.isNullOrBlank()
     if (!loading && !hasError) return
@@ -216,6 +217,14 @@ internal fun ReaderChapterStatusPill(
                     color = mutedColor,
                 )
                 Text("正在加载内容…", style = IgngTheme.type.meta, color = textColor)
+                if (onCancel != null) {
+                    Text(
+                        "取消",
+                        style = IgngTheme.type.badge,
+                        color = accent,
+                        modifier = Modifier.clickable(onClick = onCancel).padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
             } else {
                 Text(
                     text = errorMessage ?: "章节加载失败",
@@ -632,6 +641,7 @@ fun ReaderSettingsSheet(
     isGallery: Boolean?,
     onUpdate: ((InkAppPreferences) -> InkAppPreferences) -> Unit,
     onDismiss: () -> Unit,
+    sheetGesturesEnabled: Boolean = true,
 ) {
     val colors = IgngTheme.colors
 
@@ -644,6 +654,7 @@ fun ReaderSettingsSheet(
         },
         subtitle = "调整实时生效并自动保存",
         scrollable = true,
+        sheetGesturesEnabled = sheetGesturesEnabled,
     ) {
         // 1. Brightness
         IgngSwitchRow(

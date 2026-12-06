@@ -32,6 +32,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -39,6 +40,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -54,7 +56,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
@@ -88,8 +89,8 @@ import net.igng.ink.common.InkDiscussionSheet
 import net.igng.ink.common.InkReportSheet
 import net.igng.ink.common.InkTocSheet
 import net.igng.ink.core.data.InkAppContainer
-import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
+import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCacheTags
 import net.igng.ink.core.data.InkDiskCodecs
 import net.igng.ink.core.model.InkAppPreferences
@@ -145,6 +146,25 @@ private data class LightboxPayload(
     val titles: List<String> = emptyList(),
 )
 
+private class NeighborPrefetchPosition {
+    private var page: Int? = null
+    private var count = 0
+    private var direction = 0
+
+    fun update(index: Int, pageCount: Int) {
+        val previous = page
+        if (previous != null && previous != index && count == pageCount) {
+            direction = if (index > previous) 1 else -1
+        }
+        page = index
+        count = pageCount
+    }
+
+    fun directions(entryDirection: Int): List<Int> =
+        if ((page ?: 0) <= 1 && (direction.takeIf { it != 0 } ?: entryDirection) < 0) listOf(-1, 1)
+        else listOf(1, -1)
+}
+
 private data class LongPressedComicTarget(
     val page: InkComicPageDto,
     val url: String,
@@ -177,27 +197,6 @@ private class ReaderSavedPositionState(
                 )
             },
         )
-    }
-}
-
-/**
- * Event-driven settle barrier for cross-chapter page flips, replacing 8ms polling loops and
- * avoiding Compose state writes on `InkReaderScreen` when a flip starts or finishes.
- */
-private class ChapterTurnSettleSignal {
-    private var pending: CompletableDeferred<Unit>? = null
-
-    fun setSettled(settled: Boolean) {
-        if (settled) {
-            pending?.complete(Unit)
-            pending = null
-        } else if (pending == null || pending?.isCompleted == true) {
-            pending = CompletableDeferred()
-        }
-    }
-
-    suspend fun awaitSettled() {
-        pending?.await()
     }
 }
 
@@ -312,7 +311,11 @@ fun InkReaderScreen(
 
     val tracker = holder.tracker
     val frozenImageRegistry = holder.frozenImageRegistry
-    val chapterLoader = remember(holder, scope) { ReaderChapterLoader(workId, container.workRepository, scope) }
+    val cacheSessionStamp by container.swrCache.sessionStamp.collectAsState()
+    val chapterLoader = remember(holder, scope, cacheSessionStamp) {
+        ReaderChapterLoader(workId, container.workRepository, scope, container.swrCache::isPrefetchAllowed)
+    }
+    SideEffect { holder.resetPreviewsForSession(cacheSessionStamp) }
     val mediaPrefetch = remember(holder) { ReaderMediaPrefetch(container.appContext, container.imageLoader) }
     val work = holder.work
     val workError = holder.workError
@@ -381,7 +384,7 @@ fun InkReaderScreen(
     val remoteSyncEvent by tracker.remotePositionSync.collectAsState()
     // Page-turn intents (hardware volume keys) travel through a small channel so presses landing
     // while the reading stage is being re-created are not silently dropped.
-    val pageTurnChannel = remember { Channel<Int>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST) }
+    val pageTurnChannel = remember { Channel<Int>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST) }
     val pageTurnFlow = remember(pageTurnChannel) { pageTurnChannel.receiveAsFlow() }
 
     val readableNodes = remember(work?.nodes, work?.readingSequence, work?.type) {
@@ -398,20 +401,81 @@ fun InkReaderScreen(
         nodeDetail?.next != null || (readableNodes.isNotEmpty() && currentIndex < readableNodes.lastIndex)
     }
 
-    // Cross-chapter page turn state: the paged stage keeps a painted neighbor page while this
-    // screen loads the real chapter, so the commit must wait until the flip has settled.
-    val chapterTurnSignal = remember(holder) { ChapterTurnSettleSignal() }
     val peekEnabled = !isGallery && prefs.novelFlipMode != InkNovelFlipMode.SCROLL
-    val peekNextId = nodeDetail?.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
-    val peekPrevId = nodeDetail?.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
-    val pagedPeekNext = if (peekEnabled) holder.pagedPeekNext?.takeIf { it.chapter.node.id == peekNextId } else null
-    val pagedPeekPrev = if (peekEnabled) holder.pagedPeekPrev?.takeIf { it.chapter.node.id == peekPrevId } else null
-    val chapterTurnState = when (transition) {
-        is ReaderChapterTransition.Loading -> ReaderChapterTurnState.LOADING
-        is ReaderChapterTransition.Failed, is ReaderChapterTransition.NeedsConfirmation -> ReaderChapterTurnState.FAILED
-        else -> ReaderChapterTurnState.IDLE
+    val readableIds = remember(readableNodes) { readableNodes.map { it.id } }
+    val peekNextId = resolveReaderNeighbor(nodeDetail, readableIds, 1)
+    val peekPrevId = resolveReaderNeighbor(nodeDetail, readableIds, -1)
+    var preparedTurn by remember(holder) { mutableStateOf<PreparedNovelChapterTurn?>(null) }
+    var menuAfterTurn by remember(holder) { mutableStateOf<Long?>(null) }
+    var queuedTurn by remember(holder) { mutableStateOf<Pair<Long, Int>?>(null) }
+    var turnAfterCommit by remember(holder) { mutableStateOf<Pair<Long, Int>?>(null) }
+    var entryDirection by remember(holder) { mutableIntStateOf(1) }
+    val prefetchPosition = remember(holder, visibleEpoch) { NeighborPrefetchPosition() }
+
+    fun canPreview(
+        chapter: InkNodeDetailDto,
+        confirmedLimited: Boolean = false,
+        requireFresh: Boolean = true,
+    ): Boolean {
+        if (holder.previewSessionStamp != container.swrCache.sessionStamp.value) return false
+        val current = holder.nodeDetail?.node?.id
+        val knownLevel = holder.work?.reviews?.get(chapter.node.id)?.level
+        val cached = if (requireFresh) container.workRepository.peekFreshNode(workId, chapter.node.id)
+            else container.workRepository.peekNode(workId, chapter.node.id)
+        return cached == chapter && isPreparedChapterPeekEligible(current, chapter, knownLevel, confirmedLimited)
     }
-    LaunchedEffect(visibleEpoch) { chapterTurnSignal.setSettled(true) }
+
+    fun neighborId(direction: Int): String? = resolveReaderNeighbor(
+        holder.nodeDetail, holder.currentReadableNodes().map { it.id }, direction,
+    )
+
+    // Collect the entries so invalidation can remove a drawn preview even while the animation
+    // only updates graphics layers and the screen would otherwise have no reason to recompose.
+    @Composable
+    fun observeNeighbor(nodeId: String?) = if (nodeId != null) {
+        remember(container, workId, nodeId) {
+            container.swrCache.observe<InkNodeDetailDto>(InkCacheKeys.nodeDetail(workId, nodeId))
+        }.collectAsState().value
+    } else null
+
+    val nextEntry = observeNeighbor(peekNextId)
+    val prevEntry = observeNeighbor(peekPrevId)
+    val pagedPeekNext = holder.pagedPeekNext?.takeIf {
+        peekEnabled && nextEntry?.data == it.chapter && canPreview(it.chapter)
+    }
+    val pagedPeekPrev = holder.pagedPeekPrev?.takeIf {
+        peekEnabled && prevEntry?.data == it.chapter && canPreview(it.chapter)
+    }
+    val pendingNovelTurn = loading?.request?.takeIf { it.turn != null }
+    fun canDrawTurn(turn: PreparedNovelChapterTurn): Boolean =
+        neighborId(turn.request.direction) == turn.target.chapter.node.id &&
+            canPreview(turn.target.chapter, turn.confirmedLimited, turn.requireFresh)
+
+    val visiblePreparedTurn = preparedTurn?.takeIf {
+        val entry = if (it.request.direction < 0) prevEntry else nextEntry
+        pendingNovelTurn?.token == it.request.token && entry?.data == it.target.chapter && canDrawTurn(it)
+    }
+    val invalidatedTurn = preparedTurn?.takeIf {
+        pendingNovelTurn?.token == it.request.token && visiblePreparedTurn == null
+    }
+    LaunchedEffect(invalidatedTurn) {
+        if (invalidatedTurn != null && !canDrawTurn(invalidatedTurn)) invalidatedTurn.finished.complete(false)
+    }
+    LaunchedEffect(visibleEpoch) {
+        turnAfterCommit?.takeIf { it.first == visibleEpoch }?.let {
+            turnAfterCommit = null
+            pageTurnChannel.trySend(it.second)
+        }
+    }
+
+    var showTurnWait by remember(pendingNovelTurn?.token) { mutableStateOf(false) }
+    LaunchedEffect(pendingNovelTurn?.token, visiblePreparedTurn) {
+        showTurnWait = false
+        if (pendingNovelTurn != null && visiblePreparedTurn == null) {
+            delay(180L)
+            showTurnWait = true
+        }
+    }
 
     val latestAuthed by rememberUpdatedState(authed)
     val latestScopedUserId by rememberUpdatedState(scopedUserId)
@@ -622,17 +686,42 @@ fun InkReaderScreen(
         }
     }
 
-    // Pending requests own their load and layout. Until commit, the previous viewport remains live.
-    LaunchedEffect(holder, loading?.request?.token, novelLayout, prefs.novelFlipMode) {
+    fun hasFollowingChapter(chapter: InkNodeDetailDto): Boolean {
+        val readable = holder.currentReadableNodes()
+        val index = readable.indexOfFirst { it.id == chapter.node.id }
+        return chapter.next != null || (index >= 0 && index < readable.lastIndex)
+    }
+
+    fun preparedKey(chapter: InkNodeDetailDto, spec: NovelLayoutSpec) = NovelPageLayouts.key(
+        payload = chapter,
+        title = InkFormatters.displayNodeTitle(chapter.node),
+        layout = spec,
+        dimensions = frozenImageRegistry.freezeChapter(chapter),
+        hasNext = hasFollowingChapter(chapter),
+    )
+
+    // A paged turn owns one target and its completion signal from preparation to commit.
+    LaunchedEffect(holder, loading?.request?.token, novelLayout, prefs.novelFlipMode, cacheSessionStamp) {
         val request = loading?.request ?: return@LaunchedEffect
         if (!holder.isLoading(request)) return@LaunchedEffect
+        val turn = request.turn
+        if (turn != null && (turn.layout != novelLayout || turn.mode != prefs.novelFlipMode ||
+                turn.sourceEpoch != holder.visibleEpoch || neighborId(request.direction) != request.nodeId)
+        ) {
+            holder.cancelTransition(request.token)
+            return@LaunchedEffect
+        }
 
         try {
             var targetId = request.nodeId
             var restore = request.restore
             val visited = mutableSetOf<String>()
             while (visited.size < 8 && visited.add(targetId)) {
-                val payload = when (val result = withTimeoutOrNull(12_000L) {
+                val warm = if (turn != null && !request.forceRefresh && targetId == request.nodeId) {
+                    val peek = if (request.direction < 0) holder.pagedPeekPrev else holder.pagedPeekNext
+                    peek?.takeIf { it.chapter.node.id == targetId && canPreview(it.chapter) }
+                } else null
+                val payload = warm?.chapter ?: when (val result = withTimeoutOrNull(12_000L) {
                     chapterLoader.load(targetId, forceRefresh = request.forceRefresh)
                 }) {
                     is ApiResult.Success -> result.data
@@ -646,6 +735,7 @@ fun InkReaderScreen(
                     }
                 }
                 if (!holder.isLoading(request)) return@LaunchedEffect
+                val requireFresh = turn != null && container.workRepository.peekFreshNode(workId, payload.node.id) != null
                 val redirect = payload.redirectNodeId?.takeIf { it.isNotBlank() }
                 if (redirect != null) {
                     restore = PendingChapterRestore(
@@ -656,35 +746,84 @@ fun InkReaderScreen(
                     targetId = redirect
                     continue
                 }
-                val level = payload.review.level
-                if (level == "BANNED" || holder.work?.reviews?.get(payload.node.id)?.level == "BANNED") {
-                    holder.fail(request, "该章节当前禁止查看")
-                    return@LaunchedEffect
+
+                fun cachedChapter() = container.workRepository.peekNode(workId, payload.node.id)
+                fun reviewLevel(): String? {
+                    val chapterLevel = payload.review.level
+                    val cachedLevel = cachedChapter()?.review?.level
+                    val knownLevel = holder.work?.reviews?.get(payload.node.id)?.level
+                    return when {
+                        "BANNED" in listOf(chapterLevel, cachedLevel, knownLevel) -> "BANNED"
+                        "LIMITED" in listOf(chapterLevel, cachedLevel, knownLevel) -> "LIMITED"
+                        else -> null
+                    }
                 }
-                if ((level == "LIMITED" || holder.work?.reviews?.get(payload.node.id)?.level == "LIMITED") &&
-                    !container.settingsRepository.isLimitedConfirmedFlow(workId, payload.node.id).first()
-                ) {
-                    holder.awaitConfirmation(request, payload)
-                    return@LaunchedEffect
+
+                val limitedConfirmed = reviewLevel() == "LIMITED" &&
+                    container.settingsRepository.isLimitedConfirmedFlow(workId, payload.node.id).first()
+                fun accessAllowed(): Boolean = when (reviewLevel()) {
+                    "BANNED" -> {
+                        holder.fail(request, "该章节当前禁止查看")
+                        false
+                    }
+                    "LIMITED" -> {
+                        if (!limitedConfirmed) holder.awaitConfirmation(request, cachedChapter() ?: payload)
+                        limitedConfirmed
+                    }
+                    else -> true
                 }
+                if (!holder.isLoading(request) || !accessAllowed()) return@LaunchedEffect
 
                 val comic = holder.work?.isGallery == true || payload.pages.isNotEmpty() || payload.node.kind == "FOLDER"
                 val prepared = if (!comic && prefs.novelFlipMode != InkNovelFlipMode.SCROLL) {
                     val spec = novelLayout ?: return@LaunchedEffect
-                    val dimensions = frozenImageRegistry.freezeChapter(payload)
-                    val index = holder.currentChapterIndex(payload.node.id)
-                    val hasNext = payload.next != null || index < holder.currentReadableNodes().lastIndex
-                    holder.novelPageLayouts.get(payload, InkFormatters.displayNodeTitle(payload.node), spec, dimensions, hasNext)
+                    val key = preparedKey(payload, spec)
+                    warm?.pages?.takeIf { it.key == key }
+                        ?: withTimeoutOrNull(12_000L) { holder.novelPageLayouts.get(payload, key) }
+                        ?: run {
+                            holder.fail(request, "章节排版超时，请重试")
+                            return@LaunchedEffect
+                        }
                 } else null
+                if (!holder.isLoading(request) || !accessAllowed()) return@LaunchedEffect
 
-                if (!holder.isLoading(request)) return@LaunchedEffect
-
-                // A cross-chapter flip must reach its settled neighbor page before the commit
-                // replaces the stage; otherwise the new chapter would cut the animation in half.
-                withTimeoutOrNull(600L) {
-                    chapterTurnSignal.awaitSettled()
+                if (turn != null && prepared != null && payload.node.id == request.nodeId) {
+                    if (prepared.key != preparedKey(payload, turn.layout) ||
+                        neighborId(request.direction) != request.nodeId
+                    ) {
+                        holder.cancelTransition(request.token)
+                        return@LaunchedEffect
+                    }
+                    // This payload was accepted by the foreground loader, which can explicitly
+                    // return the session's last cached copy when revalidation fails offline.
+                    if (!canPreview(payload, limitedConfirmed, requireFresh)) {
+                        holder.fail(request, "章节内容已更新，请重试")
+                        return@LaunchedEffect
+                    }
+                }
+                if (turn != null && turn.mode != InkNovelFlipMode.INSTANT && prepared != null &&
+                    payload.node.id == request.nodeId
+                ) {
+                    val ready = PreparedNovelChapterTurn(request, NovelChapterPeek(payload, prepared), limitedConfirmed, requireFresh)
+                    preparedTurn = ready
+                    val finished = withTimeoutOrNull(8_000L) { ready.finished.await() }
+                    if (!holder.isLoading(request) || !accessAllowed()) return@LaunchedEffect
+                    if (finished != true || !canDrawTurn(ready) ||
+                        prepared.key != preparedKey(payload, turn.layout)
+                    ) {
+                        if (finished == null) holder.fail(request, "翻页未完成，请重试")
+                        else holder.cancelTransition(request.token)
+                        return@LaunchedEffect
+                    }
                 }
                 if (!holder.isLoading(request)) return@LaunchedEffect
+                if (cacheSessionStamp != container.swrCache.sessionStamp.value || (turn != null &&
+                        (turn.sourceEpoch != holder.visibleEpoch || turn.mode != latestPrefs.novelFlipMode ||
+                            turn.layout != novelLayout || neighborId(request.direction) != request.nodeId))
+                ) {
+                    holder.cancelTransition(request.token)
+                    return@LaunchedEffect
+                }
 
                 val changed = holder.nodeDetail?.node?.id != payload.node.id
                 if (changed) {
@@ -696,79 +835,77 @@ fun InkReaderScreen(
                         localMeta = holder.buildLocalMeta(),
                         allowServerWrite = holder.initialCloudSyncReady,
                     )
+                    tracker.clearViewportPosition()
                 }
-                if (changed) tracker.clearViewportPosition()
                 if (holder.commitChapter(request, payload, restore, prepared, comic)) {
                     if (changed) tracker.enqueueTelemetry(
                         type = "CHAPTER_OPEN",
                         targetId = payload.node.id,
                         label = InkFormatters.displayNodeTitle(payload.node),
                     )
+                    if (changed && request.direction != 0) entryDirection = request.direction
+                    if (menuAfterTurn == request.token) chromeVisible = true
+                    queuedTurn?.takeIf { it.first == request.token }?.let { (_, direction) ->
+                        if (menuAfterTurn != request.token) turnAfterCommit = holder.visibleEpoch to direction
+                    }
                 }
                 return@LaunchedEffect
             }
             holder.fail(request, "章节链接无法解析")
         } catch (cancelled: CancellationException) {
+            if (turn != null) holder.cancelTransition(request.token)
             throw cancelled
-        } catch (exception: Exception) {
+        } catch (_: Exception) {
             holder.fail(request, "章节准备失败，请重试")
+        } finally {
+            if (preparedTurn?.request?.token == request.token) preparedTurn = null
+            if (menuAfterTurn == request.token) menuAfterTurn = null
+            if (queuedTurn?.first == request.token) queuedTurn = null
         }
     }
 
-    LaunchedEffect(holder, activeNodeId, visibleEpoch, transition, novelLayout, prefs.novelFlipMode) {
+    var firstNextPage by remember(holder, visibleEpoch, novelLayout, cacheSessionStamp) {
+        mutableStateOf<NovelChapterFirstPage?>(null)
+    }
+    LaunchedEffect(holder, visibleEpoch, peekNextId, peekPrevId, novelLayout, peekEnabled, cacheSessionStamp) {
+        var neighborMedia = emptyList<String>()
         val current = nodeDetail ?: return@LaunchedEffect
-        if (transition != null || !container.swrCache.isPrefetchAllowed()) return@LaunchedEffect
-        // Give the first visible frame and the next user intent priority over warming.
-        delay(300L)
-
-        val refreshed = withTimeoutOrNull(5_000L) {
-            container.workRepository.getNode(workId, current.node.id, speculative = true)
-        }?.let { it as? ApiResult.Success }?.data
-        if (refreshed != null &&
-            (refreshed.review.level == "BANNED" || (refreshed.review.level == "LIMITED" &&
-                !container.settingsRepository.isLimitedConfirmedFlow(workId, refreshed.node.id).first()))
-        ) {
-            holder.updateVisibleRestriction(refreshed)
-            return@LaunchedEffect
-        }
-
-        val readable = holder.currentReadableNodes()
-        val index = readable.indexOfFirst { it.id == current.node.id }
-        val nextId = current.next ?: readable.getOrNull(index + 1)?.id?.takeIf { index >= 0 }
-        val previousId = current.previous ?: readable.getOrNull(index - 1)?.id
-        for (id in listOfNotNull(nextId, previousId).distinct()) {
-            if (id == current.node.id || !container.swrCache.isPrefetchAllowed()) continue
+        val spec = novelLayout ?: return@LaunchedEffect
+        withFrameNanos { }
+        for (direction in prefetchPosition.directions(entryDirection)) {
+            val id = neighborId(direction) ?: continue
+            if (id == current.node.id) continue
             val knownLevel = holder.work?.reviews?.get(id)?.level
             if (knownLevel == "LIMITED" || knownLevel == "BANNED") continue
-            val candidate = withTimeoutOrNull(5_000L) { chapterLoader.load(id, speculative = true) }
-                ?.let { it as? ApiResult.Success }?.data ?: continue
-            if (candidate.redirectNodeId != null || candidate.review.level != "PASSED") continue
-            val spec = novelLayout ?: continue
+            val existing = if (direction > 0) holder.pagedPeekNext else holder.pagedPeekPrev
+            val candidate = existing?.chapter?.takeIf { it.node.id == id && canPreview(it) }
+                ?: withTimeoutOrNull(5_000L) { chapterLoader.load(id, speculative = true) }
+                    ?.let { it as? ApiResult.Success }?.data
+                ?: continue
+            if (!canPreview(candidate) || candidate.node.id != id) continue
             val comic = isGallery || candidate.pages.isNotEmpty() || candidate.node.kind == "FOLDER"
-            if (!comic && prefs.novelFlipMode != InkNovelFlipMode.SCROLL && candidate.node.blocks.size <= 384) {
-                val hasNext = candidate.next != null || holder.currentChapterIndex(candidate.node.id) < readable.lastIndex
-                val prepared = try {
-                    holder.novelPageLayouts.get(
-                        candidate, InkFormatters.displayNodeTitle(candidate.node), spec,
-                        frozenImageRegistry.freezeChapter(candidate), hasNext,
-                    )
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // The explicit load path owns errors. Warming should never replace visible content.
-                    null
-                }
-                // Retaining the prepared neighbor (no extra network, slices already cached) is what
-                // lets the paged stage render a 1:1 cross-chapter turn without composing-time layout.
-                if (prepared != null) {
-                    when (id) {
-                        nextId -> holder.rememberPagedPeek(1, NovelChapterPeek(candidate, prepared))
-                        previousId -> holder.rememberPagedPeek(-1, NovelChapterPeek(candidate, prepared))
+            if (!comic && peekEnabled) {
+                val key = preparedKey(candidate, spec)
+                if (existing?.pages?.key != key) {
+                    try {
+                        val layout = holder.novelPageLayouts.get(candidate, key) { first ->
+                            if (direction > 0 && candidate.node.blocks.size > 384 &&
+                                holder.visibleEpoch == visibleEpoch && novelLayout == spec &&
+                                neighborId(direction) == id && canPreview(candidate)
+                            ) firstNextPage = NovelChapterFirstPage(candidate, key, first)
+                        }
+                        if (holder.visibleEpoch == visibleEpoch && novelLayout == spec &&
+                            neighborId(direction) == id && canPreview(candidate)
+                        ) holder.rememberPagedPeek(direction, NovelChapterPeek(candidate, layout))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Only the foreground request surfaces a preparation error.
                     }
                 }
             }
-            if (id == nextId) {
-                val urls = if (comic) {
+            if (direction > 0) {
+                neighborMedia = if (comic) {
                     candidate.pages.take(2).mapNotNull { page ->
                         page.url?.let { container.endpoints.resolveMediaUrl(it, workId) }
                             ?: candidate.resolveMediaUrl(workId, page.mediaId, container.endpoints)
@@ -778,9 +915,29 @@ fun InkReaderScreen(
                         .mapNotNull { block -> block.mediaId?.let { candidate.resolveMediaUrl(workId, it, container.endpoints) } }
                         .toList()
                 }
-                mediaPrefetch.warm(urls, spec.metrics.contentWidthPx)
             }
         }
+        mediaPrefetch.warm(neighborMedia, spec.metrics.contentWidthPx)
+    }
+
+    // Revalidate the displayed chapter independently of cached neighbor preparation.
+    LaunchedEffect(holder, visibleEpoch) {
+        val current = nodeDetail ?: return@LaunchedEffect
+        delay(300L)
+        if (!container.swrCache.isPrefetchAllowed()) return@LaunchedEffect
+        val refreshed = withTimeoutOrNull(5_000L) {
+            var result = container.workRepository.getNode(workId, current.node.id, speculative = true)
+            while (result is ApiResult.Failure && result.error.errorCode == "reader.prefetch_busy") {
+                delay(500L)
+                if (!container.swrCache.isPrefetchAllowed()) break
+                result = container.workRepository.getNode(workId, current.node.id, speculative = true)
+            }
+            result
+        }?.let { it as? ApiResult.Success }?.data
+        if (refreshed != null &&
+            (refreshed.review.level == "BANNED" || (refreshed.review.level == "LIMITED" &&
+                !container.settingsRepository.isLimitedConfirmedFlow(workId, refreshed.node.id).first()))
+        ) holder.updateVisibleRestriction(visibleEpoch, refreshed)
     }
 
     // 3. Debounced position persistence (~2.0s after any page turn / chapter switch)
@@ -831,6 +988,8 @@ fun InkReaderScreen(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    (holder.transition as? ReaderChapterTransition.Loading)?.request?.takeIf { it.turn != null }
+                        ?.let { holder.cancelTransition(it.token) }
                     if (holder.lastPausedAtMs == 0L || event == Lifecycle.Event.ON_PAUSE) {
                         holder.lastPausedAtMs = System.currentTimeMillis()
                     }
@@ -923,53 +1082,64 @@ fun InkReaderScreen(
         if (targetNodeId.isBlank()) return
         holder.markUserNavigation()
         if (recordUndo) captureUndoAnchor()?.let { holder.undoJumpAnchor = it }
-        // Only adjacent chapter hops keep the neighbor-peek animation intent; TOC jumps clear it.
-        val direction = resolveChapterHopDirection(
-            readableIds = holder.currentReadableNodes().map { it.id },
-            fromNodeId = holder.nodeDetail?.node?.id,
-            targetNodeId = targetNodeId,
-        )
-        val failed = holder.transition as? ReaderChapterTransition.Failed
-        if (targetAnchor == null && failed?.request?.nodeId == targetNodeId && failed.request.fromEnd == fromEnd) {
-            holder.retry(failed)
-        } else {
-            holder.requestChapter(targetNodeId, fromEnd = fromEnd, jump = targetAnchor, direction = direction)
-        }
+        holder.requestChapter(targetNodeId, fromEnd = fromEnd, jump = targetAnchor)
     }
 
-    fun tryInstantPreparedChapterTurn(
-        targetId: String,
-        peek: NovelChapterPeek?,
-        fromEnd: Boolean,
-        direction: Int,
-    ): Boolean {
-        if (latestPrefs.novelFlipMode != InkNovelFlipMode.INSTANT) return false
-        val spec = novelLayout ?: return false
-        val candidate = peek?.takeIf {
-            it.chapter.node.id == targetId &&
-                it.pages.layout == spec &&
-                it.pages.slices.isNotEmpty()
-        } ?: return false
-        if (!holder.canCommitPreparedChapterPeek(candidate)) return false
-        holder.markUserNavigation()
-        tracker.flushAsync(
-            authenticated = latestAuthed,
-            userId = latestScopedUserId,
-            active = true,
-            readingMode = currentModeString(),
-            localMeta = holder.buildLocalMeta(),
-            allowServerWrite = holder.initialCloudSyncReady,
-        )
-        tracker.clearViewportPosition()
-        if (!holder.commitPreparedChapterPeek(candidate, fromEnd = fromEnd, direction = direction)) {
-            return false
+    fun requestNovelTurn(direction: Int, fromEnd: Boolean, gesture: NovelTurnGesture, expectedToken: Long? = null) {
+        if (holder.visibleEpoch != visibleEpoch || showSettingsSheet) return
+        val pending = (holder.transition as? ReaderChapterTransition.Loading)?.request?.takeIf { it.turn != null }
+        if (pending?.token != expectedToken) return
+        if (pending != null) {
+            if (pending.direction != direction) {
+                holder.cancelTransition(pending.token)
+                queuedTurn = null
+                if (neighborId(direction) == null) {
+                    showReaderBanner(if (direction < 0) "已是第一章" else "已读到最新一章", ReaderBannerTone.BOUNDARY)
+                }
+            } else if (preparedTurn?.request?.token == pending.token) {
+                queuedTurn = pending.token to direction
+            }
+            return
         }
-        tracker.enqueueTelemetry(
-            type = "CHAPTER_OPEN",
-            targetId = candidate.chapter.node.id,
-            label = InkFormatters.displayNodeTitle(candidate.chapter.node),
+        val targetId = neighborId(direction)
+        if (targetId == null) {
+            showReaderBanner(if (direction < 0) "已是第一章" else "已读到最新一章", ReaderBannerTone.BOUNDARY)
+            return
+        }
+        val spec = novelLayout ?: return
+        holder.markUserNavigation()
+        val failed = holder.transition as? ReaderChapterTransition.Failed
+        holder.requestChapter(
+            nodeId = targetId,
+            fromEnd = fromEnd,
+            forceRefresh = failed?.request?.nodeId == targetId,
+            direction = direction,
+            turn = NovelChapterTurn(visibleEpoch, spec, latestPrefs.novelFlipMode, gesture),
         )
-        return true
+    }
+
+    fun retryChapter(requested: ReaderChapterTransition, forceRefresh: Boolean = true) {
+        val request = requested.request
+        if (holder.transition?.request?.token != request.token) return
+        val turn = request.turn
+        if (turn == null) {
+            holder.retry(requested, forceRefresh)
+            return
+        }
+        val spec = novelLayout ?: return
+        if (turn.sourceEpoch != holder.visibleEpoch || neighborId(request.direction) != request.nodeId) {
+            holder.cancelTransition(request.token)
+            return
+        }
+        holder.requestChapter(
+            nodeId = request.nodeId,
+            fromEnd = request.fromEnd,
+            restore = request.restore,
+            jump = request.jump,
+            forceRefresh = forceRefresh,
+            direction = request.direction,
+            turn = turn.copy(layout = spec, mode = latestPrefs.novelFlipMode).takeIf { peekEnabled },
+        )
     }
 
     fun appendNextScrollNode(retry: Boolean = false) {
@@ -1074,7 +1244,7 @@ fun InkReaderScreen(
     BoxWithConstraints(
         modifier = Modifier.fillMaxSize().background(stageBg),
     ) {
-        val spec = remember(maxWidth, maxHeight, safeInsets, prefs, readerTheme, density, layoutDirection, fontResolver, captionStyle) {
+        val spec = remember(maxWidth, maxHeight, safeInsets, prefs, readerTheme, density, layoutDirection, fontResolver, captionStyle, cacheSessionStamp) {
             NovelLayoutSpec(
                 computeReaderPageMetrics(maxWidth, maxHeight, safeInsets, prefs, density),
                 density,
@@ -1083,6 +1253,7 @@ fun InkReaderScreen(
                 prefs.novelLayoutPreferences(),
                 readerTheme,
                 captionStyle,
+                cacheSessionStamp,
             )
         }
         SideEffect { novelLayout = spec }
@@ -1116,7 +1287,7 @@ fun InkReaderScreen(
             ) {
                 IgngErrorTile(
                     message = failure.message,
-                    onRetry = { holder.retry(failure) },
+                    onRetry = { retryChapter(failure) },
                 )
             }
 
@@ -1265,39 +1436,30 @@ fun InkReaderScreen(
                         readerTheme = readerTheme,
                         endpoints = container.endpoints,
                         pageTurnEvents = pageTurnFlow,
+                        acceptsInput = !showSettingsSheet,
+                        layoutSessionStamp = cacheSessionStamp,
+                        onPageViewport = prefetchPosition::update,
+                        firstNextPage = firstNextPage?.takeIf {
+                            peekEnabled && nextEntry?.data == it.chapter && canPreview(it.chapter)
+                        },
                         peekPrev = pagedPeekPrev,
                         peekNext = pagedPeekNext,
-                        chapterTurnState = chapterTurnState,
-                        onChapterTurnSettledChanged = { chapterTurnSignal.setSettled(it) },
-                        onCancelChapterTurn = { holder.cancelTransition() },
+                        pendingChapterTurn = pendingNovelTurn,
+                        preparedChapterTurn = visiblePreparedTurn,
+                        onRequestChapterTurn = ::requestNovelTurn,
+                        onChapterTurnMenu = { token ->
+                            if (holder.transition?.request?.token == token) {
+                                if (visiblePreparedTurn?.request?.token == token) {
+                                    menuAfterTurn = token
+                                } else {
+                                    holder.cancelTransition(token)
+                                    chromeVisible = true
+                                }
+                            }
+                        },
+                        onPreparedPages = { pages -> holder.rememberVisiblePages(visibleEpoch, currentDetail, pages) },
                         onToggleChrome = { chromeVisible = !chromeVisible },
                         onCloseChrome = { chromeVisible = false },
-                        onPrevChapter = turn@{ fromEnd ->
-                            if (holder.visibleEpoch != visibleEpoch) return@turn
-                            val prevId = currentDetail.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
-                            if (prevId != null) {
-                                if (!tryInstantPreparedChapterTurn(prevId, holder.pagedPeekPrev, fromEnd = fromEnd, direction = -1)) {
-                                    navigateToNode(prevId, fromEnd = fromEnd)
-                                }
-                            } else {
-                                holder.markUserNavigation()
-                                holder.cancelTransition()
-                                showReaderBanner("已是第一章", ReaderBannerTone.BOUNDARY)
-                            }
-                        },
-                        onNextChapter = turn@{
-                            if (holder.visibleEpoch != visibleEpoch) return@turn
-                            val nextId = currentDetail.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
-                            if (nextId != null) {
-                                if (!tryInstantPreparedChapterTurn(nextId, holder.pagedPeekNext, fromEnd = false, direction = 1)) {
-                                    navigateToNode(nextId, fromEnd = false)
-                                }
-                            } else {
-                                holder.markUserNavigation()
-                                holder.cancelTransition()
-                                showReaderBanner("已读到最新一章", ReaderBannerTone.BOUNDARY)
-                            }
-                        },
                         onAppendNextScrollChapter = { appendNextScrollNode() },
                         onActiveScrollChapterChanged = { ch ->
                             if (holder.visibleEpoch == visibleEpoch && holder.nodeDetail?.node?.id != ch.node.id) {
@@ -1502,7 +1664,10 @@ fun InkReaderScreen(
             onPrevChapter = {
                 val prevId = nodeDetail?.previous ?: readableNodes.getOrNull(currentIndex - 1)?.id
                 if (prevId != null) {
-                    navigateToNode(prevId)
+                    if (peekEnabled) {
+                        chromeVisible = false
+                        requestNovelTurn(-1, false, NovelTurnGesture.ChapterButton)
+                    } else navigateToNode(prevId)
                 } else {
                     showReaderBanner(if (isGallery) "已是第一话" else "已是第一章", ReaderBannerTone.BOUNDARY)
                 }
@@ -1510,7 +1675,10 @@ fun InkReaderScreen(
             onNextChapter = {
                 val nextId = nodeDetail?.next ?: readableNodes.getOrNull(currentIndex + 1)?.id
                 if (nextId != null) {
-                    navigateToNode(nextId)
+                    if (peekEnabled) {
+                        chromeVisible = false
+                        requestNovelTurn(1, false, NovelTurnGesture.ChapterButton)
+                    } else navigateToNode(nextId)
                 } else {
                     showReaderBanner(if (isGallery) "已读到最新一话" else "已读到最新一章", ReaderBannerTone.BOUNDARY)
                 }
@@ -1547,6 +1715,7 @@ fun InkReaderScreen(
                 }
             },
             onOpenSettings = {
+                pendingNovelTurn?.let { holder.cancelTransition(it.token) }
                 chromeVisible = false
                 showSettingsSheet = true
             },
@@ -1564,12 +1733,13 @@ fun InkReaderScreen(
 
         if (currentDetail != null) {
             ReaderChapterStatusPill(
-                loading = loading != null,
+                loading = loading != null && (pendingNovelTurn == null || showTurnWait),
                 errorMessage = failure?.message ?: appendError,
                 safeInsets = safeInsets,
                 chromeVisible = chromeVisible,
                 isNight = readerTheme.isDark || isGallery,
-                onRetry = { if (failure != null) holder.retry(failure) else appendNextScrollNode(retry = true) },
+                onRetry = { if (failure != null) retryChapter(failure) else appendNextScrollNode(retry = true) },
+                onCancel = pendingNovelTurn?.let { request -> { holder.cancelTransition(request.token) } },
                 modifier = Modifier.align(Alignment.TopCenter),
             )
         }
@@ -1578,11 +1748,11 @@ fun InkReaderScreen(
                 isBanned = false,
                 reason = confirmation.chapter.review.reason,
                 hasNext = confirmation.chapter.next != null,
-                onBack = { if (nodeDetail == null) onBack() else holder.cancelTransition() },
+                onBack = { if (nodeDetail == null) onBack() else holder.cancelTransition(confirmation.request.token) },
                 onContinue = {
                     scope.launch {
                         container.settingsRepository.confirmLimitedChapter(workId, confirmation.chapter.node.id)
-                        holder.retry(confirmation, forceRefresh = false)
+                        retryChapter(confirmation, forceRefresh = false)
                     }
                 },
                 onNext = { confirmation.chapter.next?.let { navigateToNode(it) } },
@@ -1668,6 +1838,7 @@ fun InkReaderScreen(
                 scope.launch { container.settingsRepository.updatePreferences(transform) }
             },
             onDismiss = { showSettingsSheet = false },
+            sheetGesturesEnabled = isGallery,
         )
     }
 

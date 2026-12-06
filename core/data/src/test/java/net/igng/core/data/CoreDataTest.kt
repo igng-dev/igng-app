@@ -7,6 +7,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.builtins.serializer
 import net.igng.core.model.CoreDailyLoginDto
@@ -399,6 +401,40 @@ class CoreDataTest {
         } finally {
             coreDir.deleteRecursively()
             contentDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun swrCachePersistsBackToBackMutationsInOrder() = runTest {
+        val dir = Files.createTempDirectory("igng-swr-order-test").toFile()
+        try {
+            val now = AtomicLong(10_000L)
+            val disk = IgngLocalJsonCache(dir)
+            val codec = jsonDiskCodec("shelf", String.serializer(), allowUserOnlyDisk = true)
+            val cache = IgngSwrCache(diskCache = disk, clockMs = { now.get() }, cacheScope = backgroundScope)
+            cache.updateSessionStamp(IgngSwrCache.buildSessionStamp(7L, 1, "ACTIVE"))
+
+            cache.put("user:shelf", "v0", scope = IgngCacheScope.USER_ONLY, diskCodec = codec)
+            repeat(20) { idx ->
+                cache.patchAndPersist<String>(
+                    key = "user:shelf",
+                    scope = IgngCacheScope.USER_ONLY,
+                    diskCodec = codec,
+                ) { "v${idx + 1}" }
+            }
+            backgroundScope.coroutineContext.job.children.toList().joinAll()
+
+            val cold = IgngSwrCache(diskCache = disk, clockMs = { now.get() }, cacheScope = backgroundScope)
+            cold.updateSessionStamp(IgngSwrCache.buildSessionStamp(7L, 2, "ACTIVE"))
+            val hydrated = cold.hydrateFromDiskSync(
+                key = "user:shelf",
+                scope = IgngCacheScope.USER_ONLY,
+                diskCodec = codec,
+            )
+            assertNotNull(hydrated)
+            assertEquals("v20", hydrated!!.data)
+        } finally {
+            dir.deleteRecursively()
         }
     }
 }

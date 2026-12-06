@@ -11,6 +11,29 @@ import org.junit.Test
 class ReaderGestureAndBannerPhysicsTest {
 
     @Test
+    fun shortTapSurvivesTentativeDragButNeverConsumesACommittedFlickOrFoldback() {
+        val slop = 24f
+        for (displacement in listOf(0f, 19.2f, 28.8f, 36f)) {
+            assertTrue(isNovelTap(displacement, slop, 50, longPress = false))
+        }
+        assertFalse(isNovelTap(36f, slop, 50, longPress = false, NovelDragCommitResult.NEXT))
+        assertFalse(isNovelTap(70f, slop, 80, longPress = false))
+        assertFalse(isNovelTap(36f, slop, 201, longPress = false))
+        assertFalse(isNovelTap(0f, slop, 600, longPress = true))
+    }
+
+    @Test
+    fun theLeftHandCornerTakesPrecedenceOverTheNormalRegions() {
+        assertEquals(NovelTapRegion.PREVIOUS, novelTapRegion(0.299f, 0.6f, leftHand = false))
+        assertEquals(NovelTapRegion.MENU, novelTapRegion(0.3f, 0.6f, leftHand = false))
+        assertEquals(NovelTapRegion.MENU, novelTapRegion(0.7f, 0.6f, leftHand = false))
+        assertEquals(NovelTapRegion.NEXT, novelTapRegion(0.701f, 0.6f, leftHand = false))
+        assertEquals(NovelTapRegion.NEXT, novelTapRegion(0.329f, 0.551f, leftHand = true))
+        assertEquals(NovelTapRegion.MENU, novelTapRegion(0.33f, 0.551f, leftHand = true))
+        assertEquals(NovelTapRegion.PREVIOUS, novelTapRegion(0.25f, 0.55f, leftHand = true))
+    }
+
+    @Test
     fun horizontalLockAcceptsOneHandedCurvedThumbArcsAndRejectsVerticalScrolls() {
         val touchSlopPx = 24f // 8dp at 3x density
 

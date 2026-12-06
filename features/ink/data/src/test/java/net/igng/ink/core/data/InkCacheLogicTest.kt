@@ -3,6 +3,8 @@ package net.igng.ink.core.data
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.test.runTest
 import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.IgngLocalJsonCache
@@ -160,8 +162,8 @@ class InkCacheLogicTest {
             assertEquals(1, afterRemove.favorites.size)
             assertEquals(101, afterRemove.favorites.first().id)
 
-            // Wait briefly for background disk write inside backgroundScope
-            kotlinx.coroutines.delay(50L)
+            // Wait for background disk writes inside backgroundScope to complete on Dispatchers.IO
+            backgroundScope.coroutineContext.job.children.toList().joinAll()
 
             // 3. Cold-start cache instance synchronously hydrates the patched shelf
             val coldSwr = IgngSwrCache(diskCache = disk, clockMs = { now.get() }, cacheScope = backgroundScope)
