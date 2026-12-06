@@ -30,6 +30,23 @@ class ReaderGestureAndBannerPhysicsTest {
     }
 
     @Test
+    fun simulationCurlLockAcceptsTallPhoneCornerDiagonalsAndRejectsVerticalSwipes() {
+        val touchSlopPx = 24f
+
+        // Bottom-right to upper-left diagonal on a 9:20 phone (~59 deg off horizontal, |dx|/|dy| = 0.59)
+        assertTrue(shouldLockSimulationCurlDrag(dxPx = -41.7f, dyPx = -70.4f, touchSlopPx = touchSlopPx))
+        // Upper-left to bottom-right diagonal backward unroll
+        assertTrue(shouldLockSimulationCurlDrag(dxPx = 36f, dyPx = 64f, touchSlopPx = touchSlopPx))
+
+        // Mostly vertical pulls must still be rejected
+        assertFalse(shouldLockSimulationCurlDrag(dxPx = -22f, dyPx = -65f, touchSlopPx = touchSlopPx))
+        assertFalse(shouldLockSimulationCurlDrag(dxPx = 8f, dyPx = 40f, touchSlopPx = touchSlopPx))
+
+        // Micro tap jitter below horizontal slop must remain a tap
+        assertFalse(shouldLockSimulationCurlDrag(dxPx = -12f, dyPx = -2f, touchSlopPx = touchSlopPx))
+    }
+
+    @Test
     fun visualDragOffsetFollows1To1WithTargetAndAppliesRubberBandAtDeadBoundary() {
         val widthPx = 1080f
         val density = 3f

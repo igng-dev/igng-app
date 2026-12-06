@@ -31,6 +31,22 @@ internal fun shouldLockHorizontalDrag(
 }
 
 /**
+ * Wider directional lock for 360° SIMULATION page curls: grabbing a bottom-right or top-right
+ * corner on a tall 20:9 phone and peeling diagonally toward the opposite corner naturally runs
+ * ~58°–65° off horizontal (`|dx| / |dy| ≈ 0.48–0.62`), while still rejecting mostly-vertical pulls.
+ */
+internal fun shouldLockSimulationCurlDrag(
+    dxPx: Float,
+    dyPx: Float,
+    touchSlopPx: Float,
+): Boolean {
+    val absX = abs(dxPx)
+    val absY = abs(dyPx)
+    val minHorizontalPx = (touchSlopPx * 0.85f).coerceAtLeast(1f)
+    return absX >= minHorizontalPx && absX >= absY * 0.45f
+}
+
+/**
  * Maps raw horizontal drag displacement into the rendered page offset:
  * - 1:1 direct tracking when another page or adjacent chapter exists in that direction.
  * - Soft rubber-band resistance (capped at ~28dp) when pulling past the very first or very last page,

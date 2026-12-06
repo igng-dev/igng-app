@@ -2143,6 +2143,7 @@ private fun NovelPagedStageContent(
         val latestSelection by rememberUpdatedState(selectionRange)
         val latestChromeVisible by rememberUpdatedState(chromeVisible)
         val latestLeftHandTapMode by rememberUpdatedState(prefs.leftHandTapMode)
+        val latestFlipMode by rememberUpdatedState(prefs.novelFlipMode)
         val latestHaptic by rememberUpdatedState(haptic)
         val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
         val latestOnCloseChrome by rememberUpdatedState(onCloseChrome)
@@ -2232,7 +2233,12 @@ private fun NovelPagedStageContent(
                                 }
                                 val dx = change.position.x - startPos.x
                                 val dy = change.position.y - startPos.y
-                                if (!shouldLockHorizontalDrag(dx, dy, touchSlop)) return false
+                                val shouldLock = if (latestFlipMode == InkNovelFlipMode.SIMULATION) {
+                                    shouldLockSimulationCurlDrag(dx, dy, touchSlop)
+                                } else {
+                                    shouldLockHorizontalDrag(dx, dy, touchSlop)
+                                }
+                                if (!shouldLock) return false
                                 dragLocked = true
                                 totalDragX = dx
                                 change.consume()
