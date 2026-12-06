@@ -1197,10 +1197,12 @@ private fun NovelPagedStageContent(
             }
         }
         var pageAnchor by remember(nodeDetail.node.id) {
-            val seed = if (pendingRestore != null && pendingRestore.episodeNodeId == nodeDetail.node.id) {
-                extractPageAnchor(pages.getOrNull(initialRestorePage))
-            } else {
-                savedAnchor
+            val seed = when {
+                jumpAnchor != null && jumpAnchor.nodeId == nodeDetail.node.id ->
+                    resolveJumpAnchor(pages, jumpAnchor.blockId, jumpAnchor.charOffset)
+                pendingRestore != null && pendingRestore.episodeNodeId == nodeDetail.node.id ->
+                    resolveRestoreAnchor(pages, pendingRestore.blockId, pendingRestore.offset)
+                else -> savedAnchor
                     ?.takeIf { !it.blockId.isNullOrBlank() }
                     ?.let { ReadingPageAnchor(it.blockId!!, it.charOffset) }
             }
@@ -1219,17 +1221,16 @@ private fun NovelPagedStageContent(
             when {
                 jump != null -> {
                     appliedJumpNonce = jump.nonce
-                    val target = jump.blockId?.takeIf { it.isNotBlank() }?.let {
-                        ReadingPageAnchor(it, jump.charOffset.coerceAtLeast(0))
-                    }
+                    val target = resolveJumpAnchor(pages, jump.blockId, jump.charOffset)
                     currentPage = resolvePageIndexForAnchor(pages, target, 0)
-                    pageAnchor = extractPageAnchor(pages.getOrNull(currentPage))
+                    pageAnchor = target ?: extractPageAnchor(pages.getOrNull(currentPage))
                     onConsumeJumpAnchor(jump.nonce)
                     restore?.let { onConsumeRestore(nodeDetail.node.id, it.token) }
                 }
                 restore != null -> {
+                    val restoreAnchor = resolveRestoreAnchor(pages, restore.blockId, restore.offset)
                     currentPage = resolvePageIndexForRestore(pages, restore.blockId, restore.offset, fallbackPage = currentPage)
-                    pageAnchor = extractPageAnchor(pages.getOrNull(currentPage))
+                    pageAnchor = restoreAnchor ?: extractPageAnchor(pages.getOrNull(currentPage))
                     onConsumeRestore(nodeDetail.node.id, restore.token)
                 }
                 else -> currentPage = resolvePageIndexForAnchor(pages, pageAnchor, currentPage)

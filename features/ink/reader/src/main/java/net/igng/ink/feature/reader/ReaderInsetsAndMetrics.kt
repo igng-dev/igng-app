@@ -384,6 +384,52 @@ internal fun resolvePageIndexForAnchor(
     }
 }
 
+internal fun resolveJumpAnchor(
+    pages: List<NovelPageSlice>,
+    blockId: String?,
+    charOffset: Int,
+): ReadingPageAnchor? {
+    val cleanBlock = blockId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val found = pages.any { slice ->
+        slice.items.any { item ->
+            (item is NovelPageItem.TextChunk && item.block.id == cleanBlock) ||
+                (item is NovelPageItem.ImageBlock && item.block.id == cleanBlock)
+        }
+    }
+    return if (found) ReadingPageAnchor(cleanBlock, charOffset.coerceAtLeast(0)) else null
+}
+
+internal fun resolveRestoreAnchor(
+    pages: List<NovelPageSlice>,
+    blockId: String?,
+    offset: Double,
+): ReadingPageAnchor? {
+    val cleanBlock = blockId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    var found = false
+    var totalBlockChars = 0
+    for (slice in pages) {
+        for (item in slice.items) {
+            when (item) {
+                is NovelPageItem.TextChunk -> if (item.block.id == cleanBlock) {
+                    found = true
+                    totalBlockChars = maxOf(totalBlockChars, item.blockPlainEnd)
+                }
+                is NovelPageItem.ImageBlock -> if (item.block.id == cleanBlock) {
+                    found = true
+                }
+                NovelPageItem.DividerBlock -> Unit
+            }
+        }
+    }
+    if (!found) return null
+    val charOffset = if (totalBlockChars > 0) {
+        (offset.coerceIn(0.0, 0.999) * totalBlockChars.toDouble()).toInt()
+    } else {
+        0
+    }
+    return ReadingPageAnchor(cleanBlock, charOffset)
+}
+
 /**
  * Resolves a persisted cloud/local `(blockId, offset)` reading position to its exact page index.
  * Matches web `Reader.js` semantics where `offset` is the intra-block fraction `[0.0, 1.0)`.
@@ -395,24 +441,11 @@ internal fun resolvePageIndexForRestore(
     fallbackPage: Int = 0,
 ): Int {
     if (pages.isEmpty()) return 0
-    val cleanBlock = blockId?.trim()?.takeIf { it.isNotEmpty() }
-    if (cleanBlock != null) {
-        var totalBlockChars = 0
-        for (slice in pages) {
-            for (item in slice.items) {
-                if (item is NovelPageItem.TextChunk && item.block.id == cleanBlock) {
-                    totalBlockChars = maxOf(totalBlockChars, item.blockPlainEnd)
-                }
-            }
-        }
-        val charOffset = if (totalBlockChars > 0) {
-            (offset.coerceIn(0.0, 0.999) * totalBlockChars.toDouble()).toInt()
-        } else {
-            0
-        }
+    val anchor = resolveRestoreAnchor(pages, blockId, offset)
+    if (anchor != null) {
         return resolvePageIndexForAnchor(
             pages = pages,
-            anchor = ReadingPageAnchor(cleanBlock, charOffset),
+            anchor = anchor,
             fallbackPage = fallbackPage,
         )
     }

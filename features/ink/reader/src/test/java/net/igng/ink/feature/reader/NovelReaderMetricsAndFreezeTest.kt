@@ -253,4 +253,48 @@ class NovelReaderMetricsAndFreezeTest {
         assertEquals("第二段后半部分", extractPageExcerpt(page1))
         assertEquals("[插图] 夜色石桥", extractBlockExcerpt(img))
     }
+
+    @Test
+    fun restoreAndJumpAnchorsSurviveReflowWhenTargetBlockMovesToNextPage() {
+        val leading = InkBodyBlockDto(id = "blk_lead", runs = listOf(InkTextRunDto("前一段落长文本内容")))
+        val target = InkBodyBlockDto(id = "blk_end", runs = listOf(InkTextRunDto("章节末尾锚点段落")))
+
+        val compactPages = listOf(
+            NovelPageSlice(
+                showChapterHeader = false,
+                showChapterFooter = true,
+                items = listOf(
+                    NovelPageItem.TextChunk(leading, AnnotatedString("前一段落长文本内容"), true, 0, 9, 0, 9, 0),
+                    NovelPageItem.TextChunk(target, AnnotatedString("章节末尾锚点段落"), true, 0, 8, 0, 8, 0),
+                ),
+            ),
+        )
+        val reflowedPages = listOf(
+            NovelPageSlice(
+                showChapterHeader = false,
+                showChapterFooter = false,
+                items = listOf(
+                    NovelPageItem.TextChunk(leading, AnnotatedString("前一段落长文本内容"), true, 0, 9, 0, 9, 0),
+                ),
+            ),
+            NovelPageSlice(
+                showChapterHeader = false,
+                showChapterFooter = true,
+                items = listOf(
+                    NovelPageItem.TextChunk(target, AnnotatedString("章节末尾锚点段落"), true, 0, 8, 0, 8, 0),
+                ),
+            ),
+        )
+
+        val restoredAnchor = resolveRestoreAnchor(compactPages, "blk_end", 0.0)
+        assertEquals(ReadingPageAnchor("blk_end", 0), restoredAnchor)
+        assertEquals(1, resolvePageIndexForAnchor(reflowedPages, restoredAnchor, fallbackPage = 0))
+
+        val jumpedAnchor = resolveJumpAnchor(compactPages, "blk_end", 4)
+        assertEquals(ReadingPageAnchor("blk_end", 4), jumpedAnchor)
+        assertEquals(1, resolvePageIndexForAnchor(reflowedPages, jumpedAnchor, fallbackPage = 0))
+
+        assertEquals(null, resolveRestoreAnchor(compactPages, "missing_block", 0.5))
+        assertEquals(null, resolveJumpAnchor(compactPages, "missing_block", 0))
+    }
 }
