@@ -22,6 +22,7 @@ internal class PreparedNovelChapterTurn(
     val request: ReaderChapterRequest,
     val target: NovelChapterPeek,
     val confirmedLimited: Boolean,
+    val requireFresh: Boolean,
 ) {
     val finished = CompletableDeferred<Boolean>()
 }

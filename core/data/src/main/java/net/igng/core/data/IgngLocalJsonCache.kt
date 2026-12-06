@@ -15,6 +15,7 @@ class IgngLocalJsonCache(
     private val maxFiles: Int = 0,
 ) {
     private val pruneLock = Any()
+    private val writeLocks = Array(16) { Any() }
 
     init {
         dir.mkdirs()
@@ -40,18 +41,21 @@ class IgngLocalJsonCache(
     }
 
     fun writeBlocking(key: String, raw: String) {
-        runCatching {
-            if (!dir.exists()) dir.mkdirs()
-            val safe = sanitize(key)
-            val tmp = File(dir, "$safe.tmp")
-            val target = File(dir, "$safe.json")
-            tmp.writeText(raw, Charsets.UTF_8)
-            if (!tmp.renameTo(target)) {
-                target.writeText(raw, Charsets.UTF_8)
-                tmp.delete()
-            }
-            if (maxBytes > 0L || maxFiles > 0) {
-                pruneIfNeeded(protectedFileName = target.name)
+        val safe = sanitize(key)
+        val stripe = writeLocks[(safe.hashCode() and 0x7fffffff) % writeLocks.size]
+        synchronized(stripe) {
+            runCatching {
+                if (!dir.exists()) dir.mkdirs()
+                val tmp = File(dir, "$safe.tmp")
+                val target = File(dir, "$safe.json")
+                tmp.writeText(raw, Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(raw, Charsets.UTF_8)
+                    tmp.delete()
+                }
+                if (maxBytes > 0L || maxFiles > 0) {
+                    pruneIfNeeded(protectedFileName = target.name)
+                }
             }
         }
     }

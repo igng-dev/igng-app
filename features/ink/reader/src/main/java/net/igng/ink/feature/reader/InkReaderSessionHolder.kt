@@ -357,8 +357,8 @@ internal class InkReaderSessionHolder(
         return true
     }
 
-    fun updateVisibleRestriction(chapter: InkNodeDetailDto) {
-        if (nodeDetail?.node?.id != chapter.node.id) return
+    fun updateVisibleRestriction(expectedEpoch: Long, chapter: InkNodeDetailDto) {
+        if (visibleEpoch != expectedEpoch || nodeDetail?.node?.id != chapter.node.id) return
         val request = navigation.start(chapter.node.id).request
         Snapshot.withMutableSnapshot {
             nodeDetail = null

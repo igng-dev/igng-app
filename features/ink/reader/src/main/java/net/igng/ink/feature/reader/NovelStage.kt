@@ -203,7 +203,7 @@ internal fun NovelStage(
     onPageViewport: (Int, Int) -> Unit,
     pendingChapterTurn: ReaderChapterRequest? = null,
     preparedChapterTurn: PreparedNovelChapterTurn? = null,
-    onRequestChapterTurn: (Int, Boolean, NovelTurnGesture) -> Unit,
+    onRequestChapterTurn: (Int, Boolean, NovelTurnGesture, Long?) -> Unit,
     onChapterTurnMenu: (Long) -> Unit,
     onPreparedPages: (PreparedNovelPages) -> Unit,
     onToggleChrome: () -> Unit,
@@ -948,7 +948,7 @@ private fun NovelPagedStage(
     onPageViewport: (Int, Int) -> Unit,
     pendingChapterTurn: ReaderChapterRequest?,
     preparedChapterTurn: PreparedNovelChapterTurn?,
-    onRequestChapterTurn: (Int, Boolean, NovelTurnGesture) -> Unit,
+    onRequestChapterTurn: (Int, Boolean, NovelTurnGesture, Long?) -> Unit,
     onChapterTurnMenu: (Long) -> Unit,
     onPreparedPages: (PreparedNovelPages) -> Unit,
     onToggleChrome: () -> Unit,
@@ -1145,7 +1145,7 @@ private fun NovelPagedStageContent(
     onPageViewport: (Int, Int) -> Unit,
     pendingChapterTurn: ReaderChapterRequest?,
     preparedChapterTurn: PreparedNovelChapterTurn?,
-    onRequestChapterTurn: (Int, Boolean, NovelTurnGesture) -> Unit,
+    onRequestChapterTurn: (Int, Boolean, NovelTurnGesture, Long?) -> Unit,
     onChapterTurnMenu: (Long) -> Unit,
     onToggleChrome: () -> Unit,
     onCloseChrome: () -> Unit,
@@ -1582,7 +1582,7 @@ private fun NovelPagedStageContent(
             if (delta == 0 || !acceptsInput) return
             val gesture = tapYFraction?.let { NovelTurnGesture.Tap(it) } ?: NovelTurnGesture.VolumeKey
             if (isCrossChapterTurn) {
-                onRequestChapterTurn(delta, delta < 0, gesture)
+                onRequestChapterTurn(delta, delta < 0, gesture, pendingChapterTurn?.token)
                 return
             }
             if (!layoutReady) {
@@ -1595,7 +1595,7 @@ private fun NovelPagedStageContent(
             val curPage = resolveCurrentPageIndex()
             val target = curPage + delta
             if (target !in pages.indices) {
-                onRequestChapterTurn(delta, delta < 0, gesture)
+                onRequestChapterTurn(delta, delta < 0, gesture, null)
                 return
             }
             val adjacent = resolveAdjacentSpec(delta, fromPage = curPage)
@@ -1818,7 +1818,7 @@ private fun NovelPagedStageContent(
             val current = resolveCurrentPageIndex()
             val target = current + direction
             if (target !in pages.indices) {
-                onRequestChapterTurn(direction, direction < 0, NovelTurnGesture.Drag(velocityX, velocityY))
+                onRequestChapterTurn(direction, direction < 0, NovelTurnGesture.Drag(velocityX, velocityY), null)
                 if (!hasTargetInDirection(direction, current)) onDragCancel(velocityX)
                 return
             }
@@ -1950,6 +1950,7 @@ private fun NovelPagedStageContent(
             animateTurn(direction, tapY)
         }
         val latestCrossChapterTurn by rememberUpdatedState(pendingChapterTurn)
+        val latestRequestChapterTurn by rememberUpdatedState(onRequestChapterTurn)
         LaunchedEffect(layoutReady, acceptsInput) {
             if (layoutReady && acceptsInput) pageTurnAfterLayout?.let { (direction, tapY) ->
                 pageTurnAfterLayout = null
@@ -1976,6 +1977,8 @@ private fun NovelPagedStageContent(
             onVisibleProgress(nodeDetail.node.id, validBlockId, intraOffset, unitIds)
         }
 
+        val invalidatedTurn = drawnTurnToken != null &&
+            drawnTurnToken != preparedChapterTurn?.request?.token
         val animationTarget = flipTargetSpec?.takeIf { target ->
             val targetId = target.nodeDetail.node.id
             if (targetId == nodeDetail.node.id) {
@@ -1985,8 +1988,8 @@ private fun NovelPagedStageContent(
                 turn != null && targetId == turn.target.chapter.node.id
             }
         }
-        val activeSecondarySpec = animationTarget ?: dragDirection.takeIf { it != 0 }?.let {
-            resolveAdjacentSpec(it)
+        val activeSecondarySpec = if (invalidatedTurn) null else {
+            animationTarget ?: dragDirection.takeIf { it != 0 }?.let { resolveAdjacentSpec(it) }
         }
 
         val latestRegistry by rememberUpdatedState(registry)
@@ -2081,6 +2084,7 @@ private fun NovelPagedStageContent(
                             val down = awaitFirstDown(requireUnconsumed = false)
                             val pointerId = down.id
                             val inputVersion = latestInputVersion
+                            val pendingAtDown = latestCrossChapterTurn
                             val beganOnChild = down.isConsumed
                             val startPos = down.position
                             val touchSlop = viewConfiguration.touchSlop
@@ -2098,7 +2102,7 @@ private fun NovelPagedStageContent(
                             var maxDisplacement = 0f
 
                             fun primaryChange(event: PointerEvent): PointerInputChange? {
-                                if (inputVersion != latestInputVersion ||
+                                if (inputVersion != latestInputVersion || pendingAtDown?.token != latestCrossChapterTurn?.token ||
                                     event.changes.any { it.id != pointerId && it.pressed }
                                 ) return null
                                 val change = event.changes.firstOrNull { it.id == pointerId } ?: return null
@@ -2129,7 +2133,7 @@ private fun NovelPagedStageContent(
                             }
 
                             fun tryLockHorizontalDrag(change: PointerInputChange): Boolean {
-                                if (latestSelection != null || latestChromeVisible || latestCrossChapterTurn != null) {
+                                if (latestSelection != null || latestChromeVisible) {
                                     return false
                                 }
                                 val dx = change.position.x - startPos.x
@@ -2143,6 +2147,7 @@ private fun NovelPagedStageContent(
                                 dragLocked = true
                                 totalDragX = dx
                                 change.consume()
+                                if (pendingAtDown != null) return true
                                 if (latestFlipMode == InkNovelFlipMode.INSTANT) {
                                     val velocityX = velocityTracker.calculateVelocity().x
                                     if (latestTryInstantDragTurn(totalDragX, velocityX)) {
@@ -2285,6 +2290,7 @@ private fun NovelPagedStageContent(
                                         break
                                     }
                                     change.consume()
+                                    if (pendingAtDown != null) continue
                                     if (latestFlipMode == InkNovelFlipMode.INSTANT) {
                                         if (!instantTurnFired) {
                                             val velocityX = velocityTracker.calculateVelocity().x
@@ -2298,7 +2304,7 @@ private fun NovelPagedStageContent(
                                 }
                                 if (!instantTurnFired) {
                                     if (dragCancelled) {
-                                        if (inputVersion == latestInputVersion) latestOnDragCancel(0f)
+                                        if (pendingAtDown == null && inputVersion == latestInputVersion) latestOnDragCancel(0f)
                                     } else {
                                         val up = pointerUp ?: return@awaitEachGesture
                                         val velocity = velocityTracker.calculateVelocity()
@@ -2309,8 +2315,20 @@ private fun NovelPagedStageContent(
                                                 up.uptimeMillis - down.uptimeMillis, longPressFired, decision,
                                             )
                                         ) {
-                                            latestResetFlip()
+                                            if (pendingAtDown == null) latestResetFlip()
                                             dispatchTap()
+                                        } else if (pendingAtDown != null) {
+                                            val reverse = if (pendingAtDown.direction > 0) NovelDragCommitResult.PREV
+                                                else NovelDragCommitResult.NEXT
+                                            if (decision == reverse) {
+                                                val direction = -pendingAtDown.direction
+                                                latestRequestChapterTurn(
+                                                    direction,
+                                                    direction < 0,
+                                                    NovelTurnGesture.Drag(velocity.x, velocity.y),
+                                                    pendingAtDown.token,
+                                                )
+                                            }
                                         } else {
                                             latestFinishDrag(totalDragX, velocity.x, velocity.y)
                                         }
@@ -2404,7 +2422,7 @@ private fun NovelPagedStageContent(
                     prefs.novelFlipMode == InkNovelFlipMode.COVER
 
                 // Current active reading page (all offset & curl reads deferred to layer/draw phase)
-                val topModifier = when (prefs.novelFlipMode) {
+                val topModifier = if (invalidatedTurn) Modifier else when (prefs.novelFlipMode) {
                     InkNovelFlipMode.SLIDE -> Modifier.graphicsLayer {
                         translationX = dragOffsetPx.floatValue
                     }

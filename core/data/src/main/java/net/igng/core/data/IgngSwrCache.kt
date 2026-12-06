@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -190,6 +191,7 @@ class IgngSwrCache(
 
     private val lock = Any()
     private val slots = LinkedHashMap<String, CacheSlot>(64, 0.75f, true)
+    private val latestDiskWriteJobs = HashMap<String, Job>()
     private val inFlight = ConcurrentHashMap<String, Deferred<Result<Any>>>()
     private val tagInvalidatedAtMs = ConcurrentHashMap<String, Long>()
 
@@ -286,22 +288,45 @@ class IgngSwrCache(
             dirty = false,
             etag = etag,
         )
+        var pendingWrite: Job? = null
         synchronized(lock) {
             val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }
             slot.scope = scope
             slot.flow.value = entry
             evictOverflowLocked()
-        }
-        val targetDisk = diskCodec?.let { resolveDiskCache(it) }
-        if (diskCodec != null && targetDisk != null && !isFromDisk && canUseDisk(scope, diskCodec, stamp)) {
-            val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stamp)
-            cacheScope.launch {
-                runCatching {
-                    val encoded = encodeDiskEnvelope(diskCodec.encode(data), fetchedAtMs, etag)
-                    targetDisk.write(diskKey, encoded)
+            val targetDisk = diskCodec?.let { resolveDiskCache(it) }
+            if (diskCodec != null && targetDisk != null && !isFromDisk && canUseDisk(scope, diskCodec, stamp)) {
+                val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stamp)
+                pendingWrite = enqueueDiskWriteLocked(targetDisk, diskKey) {
+                    encodeDiskEnvelope(diskCodec.encode(data), fetchedAtMs, etag)
                 }
             }
         }
+        pendingWrite?.start()
+    }
+
+    private fun enqueueDiskWriteLocked(
+        targetDisk: IgngLocalJsonCache,
+        diskKey: String,
+        encode: () -> String,
+    ): Job {
+        val lockKey = "${System.identityHashCode(targetDisk)}:$diskKey"
+        val previous = latestDiskWriteJobs[lockKey]
+        val job = cacheScope.launch(start = CoroutineStart.LAZY) {
+            previous?.join()
+            runSuspendCatching {
+                targetDisk.write(diskKey, encode())
+            }
+        }
+        latestDiskWriteJobs[lockKey] = job
+        job.invokeOnCompletion {
+            synchronized(lock) {
+                if (latestDiskWriteJobs[lockKey] === job) {
+                    latestDiskWriteJobs.remove(lockKey)
+                }
+            }
+        }
+        return job
     }
 
     /**
@@ -659,9 +684,7 @@ class IgngSwrCache(
         diskCodec: IgngSwrDiskCodec<T>? = null,
         transform: (T) -> T,
     ) {
-        var persistedValue: T? = null
-        var persistedAtMs = 0L
-        var stampAtPatch = ""
+        var pendingWrite: Job? = null
         synchronized(lock) {
             val slot = slots[key] ?: return
             val cur = slot.flow.value ?: return
@@ -669,22 +692,20 @@ class IgngSwrCache(
             val updated = runCatching { transform(cur.data as T) }.getOrNull() ?: return
             if (updated !== cur.data && updated != cur.data) {
                 slot.flow.value = cur.copy(data = updated, etag = null)
-                persistedValue = updated
-                persistedAtMs = cur.fetchedAtMs.takeIf { it > 0L } ?: clockMs()
-                stampAtPatch = _sessionStamp.value
-            }
-        }
-        val toSave = persistedValue ?: return
-        if (diskCodec != null && canUseDisk(scope, diskCodec, stampAtPatch)) {
-            val targetDisk = resolveDiskCache(diskCodec) ?: return
-            val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtPatch)
-            cacheScope.launch {
-                runCatching {
-                    val encoded = encodeDiskEnvelope(diskCodec.encode(toSave), persistedAtMs, etag = null)
-                    targetDisk.write(diskKey, encoded)
+                val persistedAtMs = cur.fetchedAtMs.takeIf { it > 0L } ?: clockMs()
+                val stampAtPatch = _sessionStamp.value
+                if (diskCodec != null && canUseDisk(scope, diskCodec, stampAtPatch)) {
+                    val targetDisk = resolveDiskCache(diskCodec)
+                    if (targetDisk != null) {
+                        val diskKey = scopedDiskKey(diskCodec.diskKey, scope, stampAtPatch)
+                        pendingWrite = enqueueDiskWriteLocked(targetDisk, diskKey) {
+                            encodeDiskEnvelope(diskCodec.encode(updated), persistedAtMs, etag = null)
+                        }
+                    }
                 }
             }
         }
+        pendingWrite?.start()
     }
 
     /**

@@ -48,8 +48,15 @@ internal class ReaderChapterLoader(
         load.readers++
         try {
             val result = load.result.await()
-            if (!speculative && result is ApiResult.Failure && result.error.errorCode == "reader.prefetch_busy") {
-                return fetchNode(nodeId, forceRefresh, speculative = false)
+            if (!speculative && result is ApiResult.Failure) {
+                if (result.error.errorCode == "reader.prefetch_busy") {
+                    return fetchNode(nodeId, forceRefresh, speculative = false)
+                }
+                // A foreground request may have joined a speculative revalidation.
+                // Give it the same offline fallback as a request that started the flight.
+                if (!forceRefresh && result.error.isNetworkOrServer) {
+                    repository.peekNode(workId, nodeId)?.let { return ApiResult.Success(it) }
+                }
             }
             return result
         } finally {
