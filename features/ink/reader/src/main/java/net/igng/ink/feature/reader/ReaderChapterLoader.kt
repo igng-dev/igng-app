@@ -25,6 +25,7 @@ internal class ReaderChapterLoader(
     private val repository: InkWorkRepository,
     private val scope: CoroutineScope,
     private val mayPrefetch: () -> Boolean,
+    private val isNetworkConnected: () -> Boolean = { true },
 ) {
     private data class LoadKey(val nodeId: String, val refresh: Boolean)
 
@@ -71,10 +72,19 @@ internal class ReaderChapterLoader(
         return try {
             val offline = if (forceRefresh) null else repository.hydrateNode(workId, nodeId)
             if (offline != null) {
+                if (repository.isNodeOfflineAvailable(workId, nodeId)) {
+                    return ApiResult.Success(offline)
+                }
                 repository.peekFreshNode(workId, nodeId)?.let { return ApiResult.Success(it) }
             }
             if (speculative && !mayPrefetch()) {
                 return ApiResult.Failure(ApiException(-1, "reader.prefetch_busy", "正在准备相邻章节"))
+            }
+            if (!isNetworkConnected()) {
+                if (offline != null) return ApiResult.Success(offline)
+                return ApiResult.Failure(
+                    ApiException(0, "reader.offline_not_downloaded", "当前无网络，本章尚未下载到本地"),
+                )
             }
             val result = repository.getNode(workId, nodeId, forceRefresh = forceRefresh, speculative = speculative)
             if (!speculative && offline != null && result is ApiResult.Failure && result.error.isNetworkOrServer) {

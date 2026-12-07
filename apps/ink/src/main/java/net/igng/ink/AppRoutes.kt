@@ -14,6 +14,7 @@ sealed interface InkRoute {
     // Secondary Discovery & Library Flows
     @Serializable data class Search(val initialType: String? = null) : InkRoute
     @Serializable data object History : InkRoute
+    @Serializable data object Downloads : InkRoute
     @Serializable data object Stats : InkRoute
     @Serializable data object FollowedAuthors : InkRoute
     @Serializable data class Author(val authorId: Int) : InkRoute
@@ -54,6 +55,7 @@ object AppRoutes {
                 "manga", "comics" -> InkRoute.Comics()
                 "library", "shelf" -> InkRoute.Shelf
                 "history" -> InkRoute.History
+                "downloads", "offline" -> InkRoute.Downloads
                 "stats" -> InkRoute.Stats
                 "appeals" -> InkRoute.Appeals
                 "settings" -> InkRoute.AppSettings

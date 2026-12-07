@@ -70,6 +70,7 @@ import net.igng.ink.feature.profile.InkSettingsScreen
 import net.igng.ink.feature.profile.MyAppealsScreen
 import net.igng.ink.feature.reader.InkReaderScreen
 import net.igng.ink.feature.reader.ReaderSettingsSheet
+import net.igng.ink.feature.shelf.InkDownloadsScreen
 import net.igng.ink.feature.shelf.ReadingHistoryScreen
 import net.igng.ink.feature.shelf.ReadingStatsScreen
 import net.igng.ink.feature.shelf.ShelfHomeScreen
@@ -301,10 +302,12 @@ fun InkAppRoot(
                             onOpenWorkDetail = { workId -> navController.navigate(InkRoute.WorkDetail(workId)) },
                             onOpenSearch = { navController.navigate(InkRoute.Search()) },
                             onOpenHistory = { navController.navigate(InkRoute.History) },
+                            onOpenDownloads = { navController.navigate(InkRoute.Downloads) },
                             onOpenExploreNovels = { navigateTopLevel(InkRoute.Novels()) },
                             onOpenExploreComics = { navigateTopLevel(InkRoute.Comics()) },
                             onLogin = { launchSso() },
                             onSyncFamilyAccount = ::syncWithFamilyAccount,
+                            onShowMessage = ::showToast,
                         )
                     }
 
@@ -343,6 +346,7 @@ fun InkAppRoot(
                             onSyncFamilyAccount = ::syncWithFamilyAccount,
                             onOpenStats = { navController.navigate(InkRoute.Stats) },
                             onOpenHistory = { navController.navigate(InkRoute.History) },
+                            onOpenDownloads = { navController.navigate(InkRoute.Downloads) },
                             onOpenFollowedAuthors = { navController.navigate(InkRoute.FollowedAuthors) },
                             onOpenAppeals = { navController.navigate(InkRoute.Appeals) },
                             onOpenSettings = { navController.navigate(InkRoute.AppSettings) },
@@ -369,6 +373,19 @@ fun InkAppRoot(
                                 navController.navigate(InkRoute.Reader(workId, nodeId, explicitNode = false))
                             },
                             onOpenWorkDetail = { workId -> navController.navigate(InkRoute.WorkDetail(workId)) },
+                        )
+                    }
+
+                    // Offline Downloads Manager
+                    igngComposable<InkRoute.Downloads> {
+                        InkDownloadsScreen(
+                            container = container,
+                            onBack = { navController.popBackStack() },
+                            onOpenReader = { workId, nodeId ->
+                                navController.navigate(InkRoute.Reader(workId, nodeId, explicitNode = false))
+                            },
+                            onOpenWorkDetail = { workId -> navController.navigate(InkRoute.WorkDetail(workId)) },
+                            onShowMessage = ::showToast,
                         )
                     }
 
@@ -462,6 +479,7 @@ fun InkAppRoot(
                             },
                             onOpenEssays = { workId -> navController.navigate(InkRoute.Essays(workId)) },
                             onOpenBackstage = { workId -> navController.navigate(InkRoute.Backstage(workId)) },
+                            onOpenDownloads = { navController.navigate(InkRoute.Downloads) },
                             onRequireLogin = { launchSso() },
                             onShowMessage = ::showToast,
                         )
@@ -485,6 +503,7 @@ fun InkAppRoot(
                             onOpenEssayDetail = { workId, essayId ->
                                 navController.navigate(InkRoute.EssayDetail(workId, essayId))
                             },
+                            onOpenDownloads = { navController.navigate(InkRoute.Downloads) },
                             onRequireLogin = { launchSso() },
                             onShowMessage = ::showToast,
                         )
@@ -541,6 +560,7 @@ fun InkAppRoot(
                             onBack = { navController.popBackStack() },
                             onOpenLoginDevices = { navController.navigate(InkRoute.LoginDevices) },
                             onOpenDefaultReaderPrefs = { showDefaultReaderPrefs = true },
+                            onOpenDownloads = { navController.navigate(InkRoute.Downloads) },
                             onSignIn = { launchSso(forceSwitchAccount = false) },
                             onAddAccount = { launchSso(forceSwitchAccount = true) },
                             onSyncFamilyAccount = ::syncWithFamilyAccount,

@@ -267,6 +267,7 @@ internal fun ReaderTopChrome(
     onOpenChapterComments: () -> Unit = {},
     onOpenWorkDetail: () -> Unit,
     onOpenEssays: () -> Unit,
+    onOpenDownload: () -> Unit = {},
     onRefreshChapter: () -> Unit,
     onReportChapter: () -> Unit,
     modifier: Modifier = Modifier,
@@ -375,6 +376,10 @@ internal fun ReaderTopChrome(
                                 onClick = { menuExpanded = false; onOpenEssays() },
                             )
                         }
+                        DropdownMenuItem(
+                            text = { Text("离线缓存章节", style = IgngTheme.type.bodyMedium) },
+                            onClick = { menuExpanded = false; onOpenDownload() },
+                        )
                         DropdownMenuItem(
                             text = { Text("重新加载本章", style = IgngTheme.type.bodyMedium) },
                             onClick = { menuExpanded = false; onRefreshChapter() },

@@ -87,6 +87,7 @@ import net.igng.core.designsystem.rememberIgngHaptics
 import net.igng.core.model.SessionAuthStatus
 import net.igng.core.network.ApiResult
 import net.igng.ink.common.InkDiscussionSheet
+import net.igng.ink.common.InkOfflineDownloadSheet
 import net.igng.ink.common.InkReportSheet
 import net.igng.ink.common.InkTocSheet
 import net.igng.ink.core.data.InkAppContainer
@@ -94,6 +95,7 @@ import net.igng.ink.core.data.InkCachePolicies
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCacheTags
 import net.igng.ink.core.data.InkDiskCodecs
+import net.igng.ink.core.data.InkOfflineBookmarkLogic
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkBookmarksResponseDto
@@ -223,6 +225,7 @@ fun InkReaderScreen(
     onOpenWorkDetail: (Int) -> Unit,
     onOpenEssays: (Int) -> Unit,
     onOpenEssayDetail: (workId: Int, essayId: Int) -> Unit = { _, _ -> },
+    onOpenDownloads: () -> Unit = {},
     onRequireLogin: () -> Unit,
     @Suppress("UNUSED_PARAMETER")
     onShowMessage: (String) -> Unit,
@@ -316,8 +319,16 @@ fun InkReaderScreen(
     val frozenImageRegistry = holder.frozenImageRegistry
     val cacheSessionStamp by container.swrCache.sessionStamp.collectAsState()
     val chapterLoader = remember(holder, scope, cacheSessionStamp) {
-        ReaderChapterLoader(workId, container.workRepository, scope, container.swrCache::isPrefetchAllowed)
+        ReaderChapterLoader(
+            workId = workId,
+            repository = container.workRepository,
+            scope = scope,
+            mayPrefetch = container.swrCache::isPrefetchAllowed,
+            isNetworkConnected = container::isNetworkConnected,
+        )
     }
+    val completedByWork by container.offlineStorage.completedNodesByWork.collectAsState()
+    val downloadedNodeIds = completedByWork[workId].orEmpty()
     SideEffect { holder.resetPreviewsForSession(cacheSessionStamp) }
     val mediaPrefetch = remember(holder) { ReaderMediaPrefetch(container.appContext, container.imageLoader) }
     val work = holder.work
@@ -353,10 +364,24 @@ fun InkReaderScreen(
     ) { etag ->
         container.libraryRepository.listBookmarksConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
     }
-    val guestBookmarks by container.settingsRepository
-        .localBookmarksFlow(scopeKey = "guest", workId = workId)
-        .collectAsState(initial = emptyList())
-    val bookmarks = if (authed) cloudBookmarksState.data?.bookmarks.orEmpty() else guestBookmarks
+    val bookmarkScopeKey = remember(scopedUserId) { InkOfflineBookmarkLogic.scopeKeyForUser(scopedUserId) }
+    val localScopedBookmarks by remember(bookmarkScopeKey, workId) {
+        container.settingsRepository.localBookmarksFlow(scopeKey = bookmarkScopeKey, workId = workId)
+    }.collectAsState(initial = emptyList())
+    val pendingDeletedBookmarkIds by remember(bookmarkScopeKey, workId) {
+        container.settingsRepository.pendingBookmarkDeletesFlow(scopeKey = bookmarkScopeKey, workId = workId)
+    }.collectAsState(initial = emptySet())
+    val bookmarks = remember(authed, cloudBookmarksState.data?.bookmarks, localScopedBookmarks, pendingDeletedBookmarkIds) {
+        if (authed) {
+            InkOfflineBookmarkLogic.mergeBookmarks(
+                cloud = cloudBookmarksState.data?.bookmarks.orEmpty(),
+                pendingLocal = localScopedBookmarks,
+                pendingDeleteIds = pendingDeletedBookmarkIds,
+            )
+        } else {
+            localScopedBookmarks
+        }
+    }
     val bannerController = remember(workId) { ReaderBannerController() }
     var activeBanner by remember(workId) { mutableStateOf<ReaderBannerMessage?>(null) }
 
@@ -375,6 +400,7 @@ fun InkReaderScreen(
 
     // Drawers & Sheets
     var showTocSheet by remember { mutableStateOf(false) }
+    var showDownloadSheet by remember { mutableStateOf(false) }
     var showSupplementalSheet by remember { mutableStateOf(false) }
     var supplementalFocus by remember { mutableStateOf<MatchedSupplementalTarget?>(null) }
     var showSettingsSheet by remember { mutableStateOf(false) }
@@ -655,9 +681,39 @@ fun InkReaderScreen(
             }
         }
 
-        when (val res = withContext(Dispatchers.Default) { container.workRepository.getWorkDetailCached(workId) }) {
+        // Seed offline WorkDetail immediately before any network revalidation so offline cold opens
+        // resolve TOC, chapter ordering, and comic episode/page mapping in <2ms.
+        if (holder.work == null) {
+            container.workRepository.readOfflineWorkDetail(workId)?.let { offlineWork ->
+                holder.work = offlineWork
+                if (holder.targetNodeId.isNullOrBlank()) {
+                    val target = ReaderResumeResolver.resolveInitialTarget(
+                        explicitNode = explicitNode,
+                        routeNodeId = initialNodeId,
+                        work = offlineWork,
+                        localNodeId = localRecord?.nodeId,
+                        localEpisodeNodeId = localRecord?.episodeNodeId,
+                        localBlockId = localRecord?.blockId,
+                        localOffset = localRecord?.offset ?: 0.0,
+                        localPendingSync = localRecord?.pendingSync == true,
+                        authenticated = authed,
+                        token = holder.nextRestoreToken(),
+                    )
+                    val fallbackOfflineId = target.episodeNodeId ?: offlineWork.readableDirectoryNodes()
+                        .firstOrNull { container.offlineStorage.isNodeDownloaded(workId, it.id) }?.id
+                    holder.requestChapter(fallbackOfflineId, restore = target.restore)
+                }
+            }
+        }
+
+        val detailRes = if (container.isNetworkConnected() || holder.work == null) {
+            withContext(Dispatchers.Default) { container.workRepository.getWorkDetailCached(workId) }
+        } else {
+            ApiResult.Success(holder.work!!)
+        }
+        when (detailRes) {
             is ApiResult.Success -> {
-                val loadedWork = res.data
+                val loadedWork = detailRes.data
                 holder.work = loadedWork
                 val curActive = holder.targetNodeId
                 if (curActive.isNullOrBlank()) {
@@ -692,14 +748,15 @@ fun InkReaderScreen(
                     }
                 }
             }
-            is ApiResult.Failure -> if (holder.work == null) holder.workError = res.error.message
+            is ApiResult.Failure -> if (holder.work == null) holder.workError = detailRes.error.message
         }
 
         if (authed) {
-            // Upload any dirty offline read for this work BEFORE opening session so server LWW keeps newer offline read
+            // Upload any dirty offline read & queued bookmarks for this work BEFORE opening session
             if (localRecord?.pendingSync == true) {
                 container.syncPendingLocalProgress(workIdFilter = workId)
             }
+            container.syncPendingLocalBookmarks(workIdFilter = workId)
             val needFreshOpen = holder.lastSyncedUserId != scopedUserId || !holder.initialCloudSyncReady
             val outcome = tracker.openSession(authenticated = true, forceReopen = needFreshOpen)
             holder.lastSyncedUserId = scopedUserId
@@ -1255,20 +1312,19 @@ fun InkReaderScreen(
         scope.launch {
             bookmarkBusy = true
             var firstError: String? = null
+            var anyQueuedOffline = false
             targets.forEach { bm ->
-                if (authed && !bm.localOnly) {
-                    when (val res = container.libraryRepository.deleteBookmark(workId, bm.id)) {
-                        is ApiResult.Success -> Unit
-                        is ApiResult.Failure -> if (firstError == null) firstError = res.error.message
-                    }
-                } else {
-                    container.settingsRepository.removeLocalBookmark("guest", workId, bm.id)
+                when (val res = container.deleteBookmark(workId, bm)) {
+                    is ApiResult.Success -> if (!res.data) anyQueuedOffline = true
+                    is ApiResult.Failure -> if (firstError == null) firstError = res.error.message
                 }
             }
             bookmarkBusy = false
             val err = firstError
             if (err != null) {
                 showReaderBanner(err, ReaderBannerTone.ERROR)
+            } else if (anyQueuedOffline) {
+                showReaderBanner("已本地移除书签，联网后自动同步", ReaderBannerTone.NEUTRAL)
             } else {
                 showReaderBanner(toastMessage, ReaderBannerTone.NEUTRAL)
             }
@@ -1652,38 +1708,26 @@ fun InkReaderScreen(
                 haptic(IgngHapticKind.Confirm)
                 scope.launch {
                     bookmarkBusy = true
-                    if (authed) {
-                        val req = InkCreateBookmarkRequest(
-                            nodeId = nid,
-                            blockId = snap.blockId,
-                            charOffset = snap.charOffset,
-                            pageId = snap.pageId,
-                            pageIndex = snap.pageIndex,
-                            progressRatio = snap.progressRatio,
-                            chapterTitle = chapterTitle,
-                            excerpt = snap.excerpt,
-                        )
-                        when (val res = container.libraryRepository.createBookmark(workId, req)) {
-                            is ApiResult.Success -> showReaderBanner("已添加书签", ReaderBannerTone.NEUTRAL)
-                            is ApiResult.Failure -> showReaderBanner(res.error.message, ReaderBannerTone.ERROR)
+                    val req = InkCreateBookmarkRequest(
+                        nodeId = nid,
+                        blockId = snap.blockId,
+                        charOffset = snap.charOffset,
+                        pageId = snap.pageId,
+                        pageIndex = snap.pageIndex,
+                        progressRatio = snap.progressRatio,
+                        chapterTitle = chapterTitle,
+                        excerpt = snap.excerpt,
+                    )
+                    when (val res = container.createBookmark(workId, req)) {
+                        is ApiResult.Success -> {
+                            val msg = when {
+                                res.data -> "已添加书签"
+                                authed -> "已暂存本机书签，联网后自动同步"
+                                else -> "已添加书签（本机）"
+                            }
+                            showReaderBanner(msg, ReaderBannerTone.NEUTRAL)
                         }
-                    } else {
-                        container.settingsRepository.saveLocalBookmark(
-                            scopeKey = "guest",
-                            bookmark = InkBookmarkDto(
-                                workId = workId,
-                                nodeId = nid,
-                                blockId = snap.blockId,
-                                charOffset = snap.charOffset,
-                                pageId = snap.pageId,
-                                pageIndex = snap.pageIndex,
-                                progressRatio = snap.progressRatio,
-                                chapterTitle = chapterTitle,
-                                excerpt = snap.excerpt,
-                                localOnly = true,
-                            ),
-                        )
-                        showReaderBanner("已添加书签（本机）", ReaderBannerTone.NEUTRAL)
+                        is ApiResult.Failure -> showReaderBanner(res.error.message, ReaderBannerTone.ERROR)
                     }
                     bookmarkBusy = false
                 }
@@ -1705,6 +1749,14 @@ fun InkReaderScreen(
             onOpenEssays = {
                 chromeVisible = false
                 onOpenEssays(workId)
+            },
+            onOpenDownload = {
+                chromeVisible = false
+                if (work != null) {
+                    showDownloadSheet = true
+                } else {
+                    showReaderBanner("作品目录尚未加载完成", ReaderBannerTone.NEUTRAL)
+                }
             },
             onRefreshChapter = {
                 chromeVisible = false
@@ -1842,6 +1894,8 @@ fun InkReaderScreen(
             currentNodeId = activeNodeId,
             bookmarks = bookmarks,
             showBookmarksTab = true,
+            downloadedNodeIds = downloadedNodeIds,
+            isOffline = !container.isNetworkConnected(),
             onSelectChapter = { node ->
                 showTocSheet = false
                 navigateToNode(node.id, recordUndo = true)
@@ -1873,6 +1927,18 @@ fun InkReaderScreen(
                 )
             },
             onDismiss = { showTocSheet = false },
+        )
+    }
+
+    if (showDownloadSheet && work != null) {
+        InkOfflineDownloadSheet(
+            container = container,
+            work = work,
+            currentNodeId = activeNodeId,
+            preferRemainingPreset = true,
+            onOpenDownloadsManager = onOpenDownloads,
+            onShowMessage = { msg -> showReaderBanner(msg, ReaderBannerTone.NEUTRAL) },
+            onDismiss = { showDownloadSheet = false },
         )
     }
 

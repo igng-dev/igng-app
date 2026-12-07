@@ -549,6 +549,7 @@ class InkLibraryRepository(
 class InkWorkRepository(
     private val http: IgngHttpClient,
     private val swrCache: IgngSwrCache,
+    private val offlineStorage: InkOfflineStorage? = null,
 ) {
     suspend fun getWorkDetail(workId: Int, atNode: String? = null): ApiResult<InkWorkDetailDto> =
         http.get(
@@ -558,6 +559,15 @@ class InkWorkRepository(
         )
 
     private val speculativeNodeFetch = Semaphore(1)
+
+    fun isNodeOfflineAvailable(workId: Int, nodeId: String): Boolean =
+        offlineStorage?.isNodeDownloaded(workId, nodeId) == true
+
+    suspend fun readOfflineWorkDetail(workId: Int): InkWorkDetailDto? =
+        offlineStorage?.readWorkDetail(workId)
+
+    suspend fun readOfflineWorkDetailRaw(workId: Int): String? =
+        offlineStorage?.readWorkDetailRaw(workId)
 
     fun peekNode(workId: Int, nodeId: String): InkNodeDetailDto? {
         if (nodeId.isBlank()) return null
@@ -573,18 +583,33 @@ class InkWorkRepository(
             ?.data
 
     /**
-     * Returns cached chapter payload from memory, falling back to bounded content disk cache
-     * so adjacent chapter previews and offline cross-chapter page turns work seamlessly.
+     * Returns cached chapter payload from memory, then persistent offline library storage,
+     * falling back to bounded content disk cache so adjacent chapter previews and offline
+     * cross-chapter page turns work seamlessly with zero network latency.
      */
     suspend fun hydrateNode(workId: Int, nodeId: String): InkNodeDetailDto? = withContext(Dispatchers.Default) {
         if (nodeId.isBlank()) return@withContext null
         peekNode(workId, nodeId)?.let { return@withContext it }
+        offlineStorage?.readNode(workId, nodeId)?.let { offlineNode ->
+            seedInMemoryNode(workId, nodeId, offlineNode)
+            return@withContext offlineNode
+        }
         swrCache.hydrateFromDisk(
             key = InkCacheKeys.nodeDetail(workId, nodeId),
             scope = IgngCacheScope.SESSION_AWARE,
             tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
             diskCodec = InkDiskCodecs.chapterNode(workId, nodeId),
         )?.data
+    }
+
+    private fun seedInMemoryNode(workId: Int, nodeId: String, payload: InkNodeDetailDto) {
+        swrCache.put(
+            key = InkCacheKeys.nodeDetail(workId, nodeId),
+            scope = IgngCacheScope.SESSION_AWARE,
+            data = payload,
+            tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
+            diskCodec = null,
+        )
     }
 
     fun updateCachedNode(workId: Int, nodeId: String, payload: InkNodeDetailDto) {
@@ -622,10 +647,28 @@ class InkWorkRepository(
             tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
             force = forceRefresh,
             diskCodec = InkDiskCodecs.workDetail(workId, atNode),
+            legacyRawProvider = if (atNode.isNullOrBlank()) {
+                { offlineStorage?.readWorkDetailRaw(workId) }
+            } else {
+                null
+            },
         ) { etag ->
             getWorkDetailConditional(workId, atNode = atNode, ifNoneMatch = etag).toConditionalFetchResult()
         }
-        return fetched.toApiResult("作品加载失败")
+        val apiRes = fetched.toApiResult("作品加载失败")
+        if (apiRes is ApiResult.Failure && atNode.isNullOrBlank() && apiRes.error.isNetworkOrServer) {
+            offlineStorage?.readWorkDetail(workId)?.let { offlineWork ->
+                swrCache.put(
+                    key = InkCacheKeys.workDetail(workId, null),
+                    scope = IgngCacheScope.SESSION_AWARE,
+                    data = offlineWork,
+                    tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
+                    diskCodec = null,
+                )
+                return ApiResult.Success(offlineWork)
+            }
+        }
+        return apiRes
     }
 
     suspend fun getNode(
@@ -634,6 +677,12 @@ class InkWorkRepository(
         forceRefresh: Boolean = false,
         speculative: Boolean = false,
     ): ApiResult<InkNodeDetailDto> = withContext(Dispatchers.Default) {
+        if (!forceRefresh) {
+            offlineStorage?.readNode(workId, nodeId)?.let { offlineNode ->
+                seedInMemoryNode(workId, nodeId, offlineNode)
+                return@withContext ApiResult.Success(offlineNode)
+            }
+        }
         val key = InkCacheKeys.nodeDetail(workId, nodeId)
         val fetched = swrCache.fetchConditional(
             key = key,
@@ -657,7 +706,31 @@ class InkWorkRepository(
                 if (speculative) speculativeNodeFetch.release()
             }
         }
-        fetched.toApiResult("章节加载失败")
+        val apiRes = fetched.toApiResult("章节加载失败")
+        if (apiRes is ApiResult.Failure && apiRes.error.isNetworkOrServer) {
+            offlineStorage?.readNode(workId, nodeId)?.let { offlineNode ->
+                seedInMemoryNode(workId, nodeId, offlineNode)
+                return@withContext ApiResult.Success(offlineNode)
+            }
+        }
+        apiRes
+    }
+
+    /**
+     * Fetches up to 35 chapter/episode payloads in a single Client API v1 batch request
+     * (`GET /api/v1/ink/works/{work_id}/nodes?ids=...`). Used by the offline download engine.
+     */
+    suspend fun fetchNodesBatch(
+        workId: Int,
+        nodeIds: List<String>,
+    ): ApiResult<InkNodesBatchDto> {
+        val clean = nodeIds.filter { it.isNotBlank() }.distinct().take(35)
+        if (clean.isEmpty()) return ApiResult.Success(InkNodesBatchDto())
+        return http.get(
+            path = "ink/works/$workId/nodes",
+            query = mapOf("ids" to clean.joinToString(",")),
+            requireAuth = false,
+        )
     }
 
     /**
@@ -673,13 +746,14 @@ class InkWorkRepository(
         if (candidates.isEmpty()) return@withContext true
         val tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId))
         val targets = candidates.filterNot { nid ->
-            swrCache.isCachedAndFresh(
-                key = InkCacheKeys.nodeDetail(workId, nid),
-                scope = IgngCacheScope.SESSION_AWARE,
-                policy = InkCachePolicies.Node,
-                tags = tags,
-                diskCodec = InkDiskCodecs.chapterNode(workId, nid),
-            )
+            offlineStorage?.isNodeDownloaded(workId, nid) == true ||
+                swrCache.isCachedAndFresh(
+                    key = InkCacheKeys.nodeDetail(workId, nid),
+                    scope = IgngCacheScope.SESSION_AWARE,
+                    policy = InkCachePolicies.Node,
+                    tags = tags,
+                    diskCodec = InkDiskCodecs.chapterNode(workId, nid),
+                )
         }
         if (targets.isEmpty()) return@withContext true
         val res: ApiResult<InkNodesBatchDto> = http.get(

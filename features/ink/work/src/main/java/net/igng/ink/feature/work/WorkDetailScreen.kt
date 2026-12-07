@@ -30,13 +30,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.outlined.Article
 import androidx.compose.material.icons.outlined.CollectionsBookmark
+import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CollectionsBookmark
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -85,6 +89,7 @@ import net.igng.core.model.SessionAuthStatus
 import net.igng.core.network.ApiResult
 import net.igng.ink.common.InkCoverArt
 import net.igng.ink.common.InkDiscussionSheet
+import net.igng.ink.common.InkOfflineDownloadSheet
 import net.igng.ink.common.InkReportSheet
 import net.igng.ink.common.InkTocSheet
 import net.igng.ink.core.data.InkAppContainer
@@ -92,14 +97,17 @@ import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
 import net.igng.ink.core.data.InkCacheTags
 import net.igng.ink.core.data.InkDiskCodecs
+import net.igng.ink.core.data.InkOfflineBookmarkLogic
 import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkBookmarksResponseDto
 import net.igng.ink.core.model.InkCommentItemDto
 import net.igng.ink.core.model.InkCommentsResponseDto
 import net.igng.ink.core.model.InkCreateReportRequest
 import net.igng.ink.core.model.InkDirectoryNodeDto
+import net.igng.ink.core.model.InkDownloadTaskState
 import net.igng.ink.core.model.InkEssaysResponseDto
 import net.igng.ink.core.model.InkFormatters
+import net.igng.ink.core.model.InkOfflineWorkSummary
 import net.igng.ink.core.model.InkWorkDetailDto
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -114,6 +122,7 @@ fun WorkDetailScreen(
     onOpenTag: (type: String, tag: String) -> Unit,
     onOpenEssays: (Int) -> Unit,
     onOpenBackstage: (Int) -> Unit,
+    onOpenDownloads: () -> Unit = {},
     onRequireLogin: () -> Unit,
     onShowMessage: (String) -> Unit,
 ) {
@@ -139,10 +148,18 @@ fun WorkDetailScreen(
         policy = InkCachePolicies.WorkDetail,
         tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
         diskCodec = InkDiskCodecs.workDetail(workId),
+        legacyRawProvider = { container.workRepository.readOfflineWorkDetailRaw(workId) },
         slotKey = "ink_work_detail_$workId",
     ) { etag ->
         container.workRepository.getWorkDetailConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
     }
+
+    val offlineCatalog by container.offlineStorage.catalog.collectAsState()
+    val completedByWork by container.offlineStorage.completedNodesByWork.collectAsState()
+    val downloadTasks by container.offlineDownloadManager.tasks.collectAsState()
+    val offlineSummary = offlineCatalog[workId]
+    val downloadedNodeIds = completedByWork[workId].orEmpty()
+    val activeDownloadTask = downloadTasks[workId]
 
     val work = workState.data
     var favoriteOverride by remember(workId) { mutableStateOf<Boolean?>(null) }
@@ -151,6 +168,21 @@ fun WorkDetailScreen(
 
     LaunchedEffect(work?.favorite) {
         favoriteOverride = null
+    }
+    LaunchedEffect(work?.editionVersion, work?.nodes?.size) {
+        val loaded = work ?: return@LaunchedEffect
+        if (container.offlineStorage.hasWork(workId)) {
+            container.offlineStorage.recordObservedRemoteVersion(
+                workId = workId,
+                editionVersion = loaded.editionVersion,
+                nodeCount = loaded.readableDirectoryNodes().size,
+            )
+        }
+    }
+    LaunchedEffect(isAuthenticated, workId) {
+        if (isAuthenticated) {
+            container.syncPendingLocalBookmarks(workIdFilter = workId)
+        }
     }
 
     val (cloudBookmarksState, cloudBookmarksHandle) = rememberConditionalSwrResource<InkBookmarksResponseDto>(
@@ -165,10 +197,24 @@ fun WorkDetailScreen(
     ) { etag ->
         container.libraryRepository.listBookmarksConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
     }
-    val guestBookmarks by container.settingsRepository
-        .localBookmarksFlow(scopeKey = "guest", workId = workId)
-        .collectAsState(initial = emptyList())
-    val bookmarks = if (authed) cloudBookmarksState.data?.bookmarks.orEmpty() else guestBookmarks
+    val bookmarkScopeKey = remember(scopedUserId) { InkOfflineBookmarkLogic.scopeKeyForUser(scopedUserId) }
+    val localScopedBookmarks by remember(bookmarkScopeKey, workId) {
+        container.settingsRepository.localBookmarksFlow(scopeKey = bookmarkScopeKey, workId = workId)
+    }.collectAsState(initial = emptyList())
+    val pendingDeletedBookmarkIds by remember(bookmarkScopeKey, workId) {
+        container.settingsRepository.pendingBookmarkDeletesFlow(scopeKey = bookmarkScopeKey, workId = workId)
+    }.collectAsState(initial = emptySet())
+    val bookmarks = remember(authed, cloudBookmarksState.data?.bookmarks, localScopedBookmarks, pendingDeletedBookmarkIds) {
+        if (authed) {
+            InkOfflineBookmarkLogic.mergeBookmarks(
+                cloud = cloudBookmarksState.data?.bookmarks.orEmpty(),
+                pendingLocal = localScopedBookmarks,
+                pendingDeleteIds = pendingDeletedBookmarkIds,
+            )
+        } else {
+            localScopedBookmarks
+        }
+    }
 
     // Non-blocking SWR-backed secondary previews shared with WorkEssaysListScreen & InkDiscussionSheet.
     // Novel essays live directly inside the novel reader (chapter/volume/book endings); only comics
@@ -211,6 +257,7 @@ fun WorkDetailScreen(
     val totalReviewHint = reviewsState.data?.comments?.size ?: 0
 
     var showTocSheet by remember { mutableStateOf(false) }
+    var showDownloadSheet by remember { mutableStateOf(false) }
     var showReviewsSheet by remember { mutableStateOf(false) }
     var volumeDiscussionTarget by remember { mutableStateOf<InkDirectoryNodeDto?>(null) }
     var showReportSheet by remember { mutableStateOf(false) }
@@ -269,6 +316,46 @@ fun WorkDetailScreen(
                     actions = {
                         if (work != null) {
                             IconButton(
+                                onClick = { showDownloadSheet = true },
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                when {
+                                    activeDownloadTask != null && activeDownloadTask.isActive -> {
+                                        CircularProgressIndicator(
+                                            progress = { activeDownloadTask.progressFraction.coerceAtLeast(0.08f) },
+                                            strokeWidth = 2.dp,
+                                            color = colors.accent,
+                                            trackColor = colors.line,
+                                            modifier = Modifier.size(19.dp),
+                                        )
+                                    }
+                                    offlineSummary?.hasUpdate == true -> {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SystemUpdateAlt,
+                                            contentDescription = "更新离线章节",
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                    downloadedNodeIds.isNotEmpty() -> {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DownloadDone,
+                                            contentDescription = "管理离线下载",
+                                            tint = colors.success,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                    else -> {
+                                        Icon(
+                                            imageVector = Icons.Outlined.DownloadForOffline,
+                                            contentDescription = "离线下载",
+                                            tint = colors.textPrimary,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            IconButton(
                                 onClick = {
                                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                         type = "text/plain"
@@ -316,6 +403,7 @@ fun WorkDetailScreen(
                         scope.launch {
                             if (isAuthenticated) {
                                 container.syncPendingLocalProgress(workIdFilter = workId)
+                                container.syncPendingLocalBookmarks(workIdFilter = workId)
                             }
                             workHandle.refresh()
                             if (work?.isGallery == true) essaysHandle.silentRefresh()
@@ -424,7 +512,10 @@ fun WorkDetailScreen(
                                     latestNode = latestNode,
                                     resumeNode = if (hasStartedReading) resumeNode else null,
                                     unitLabel = unitLabel,
+                                    offlineSummary = offlineSummary,
+                                    activeDownloadTask = activeDownloadTask,
                                     onOpenToc = { showTocSheet = true },
+                                    onOpenDownload = { showDownloadSheet = true },
                                     onOpenChapter = { node ->
                                         val review = work.reviews[node.id]
                                         if (review?.level == "BANNED") {
@@ -549,6 +640,8 @@ fun WorkDetailScreen(
             currentNodeId = if (hasStartedReading) resumeEpisodeId else null,
             bookmarks = bookmarks,
             showBookmarksTab = true,
+            downloadedNodeIds = downloadedNodeIds,
+            isOffline = !container.isNetworkConnected(),
             onSelectChapter = { node ->
                 showTocSheet = false
                 onOpenReader(work.id, node.id, true)
@@ -564,14 +657,9 @@ fun WorkDetailScreen(
             },
             onDeleteBookmark = { bm ->
                 scope.launch {
-                    if (authed && !bm.localOnly) {
-                        when (val res = container.libraryRepository.deleteBookmark(work.id, bm.id)) {
-                            is ApiResult.Success -> onShowMessage("已删除书签")
-                            is ApiResult.Failure -> onShowMessage(res.error.message)
-                        }
-                    } else {
-                        container.settingsRepository.removeLocalBookmark("guest", work.id, bm.id)
-                        onShowMessage("已删除书签")
+                    when (val res = container.deleteBookmark(work.id, bm)) {
+                        is ApiResult.Success -> onShowMessage(if (res.data) "已删除书签" else "已本地移除，联网后同步")
+                        is ApiResult.Failure -> onShowMessage(res.error.message)
                     }
                 }
             },
@@ -580,6 +668,17 @@ fun WorkDetailScreen(
                 volumeDiscussionTarget = vol
             },
             onDismiss = { showTocSheet = false },
+        )
+    }
+
+    if (showDownloadSheet && work != null) {
+        InkOfflineDownloadSheet(
+            container = container,
+            work = work,
+            currentNodeId = if (hasStartedReading) resumeEpisodeId else null,
+            onOpenDownloadsManager = onOpenDownloads,
+            onShowMessage = onShowMessage,
+            onDismiss = { showDownloadSheet = false },
         )
     }
 
@@ -849,7 +948,10 @@ private fun DirectoryEntryCard(
     latestNode: InkDirectoryNodeDto?,
     resumeNode: InkDirectoryNodeDto?,
     unitLabel: String,
+    offlineSummary: InkOfflineWorkSummary?,
+    activeDownloadTask: InkDownloadTaskState?,
     onOpenToc: () -> Unit,
+    onOpenDownload: () -> Unit,
     onOpenChapter: (InkDirectoryNodeDto) -> Unit,
 ) {
     val colors = IgngTheme.colors
@@ -900,6 +1002,60 @@ private fun DirectoryEntryCard(
                 color = colors.accent,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        // Compact inline offline status / quick download bar
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.tileSoft)
+                .clickable(onClick = onOpenDownload)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = when {
+                    offlineSummary?.hasUpdate == true -> Icons.Rounded.SystemUpdateAlt
+                    (offlineSummary?.downloadedNodeCount ?: 0) > 0 -> Icons.Rounded.DownloadDone
+                    else -> Icons.Outlined.DownloadForOffline
+                },
+                contentDescription = null,
+                tint = when {
+                    activeDownloadTask?.isActive == true || offlineSummary?.hasUpdate == true -> colors.accent
+                    (offlineSummary?.downloadedNodeCount ?: 0) > 0 -> colors.success
+                    else -> colors.textSecondary
+                },
+                modifier = Modifier.size(15.dp),
+            )
+            Text(
+                text = when {
+                    activeDownloadTask != null && activeDownloadTask.isActive ->
+                        "离线下载中 · ${activeDownloadTask.doneCount}/${activeDownloadTask.totalTargetCount} $unitLabel"
+                    offlineSummary?.hasUpdate == true ->
+                        "已离线 ${offlineSummary.downloadedNodeCount} $unitLabel · 有新章可更新"
+                    offlineSummary != null && offlineSummary.downloadedNodeCount > 0 ->
+                        "已离线 ${offlineSummary.downloadedNodeCount}/${readableNodes.size} $unitLabel · ${InkFormatters.formatStorageSize(offlineSummary.totalBytes)}"
+                    else -> "离线下载到本地，无网络也能打开阅读"
+                },
+                style = IgngTheme.type.meta,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = when {
+                    activeDownloadTask?.isActive == true -> "查看"
+                    offlineSummary?.hasUpdate == true -> "更新"
+                    (offlineSummary?.downloadedNodeCount ?: 0) > 0 -> "管理"
+                    else -> "下载"
+                },
+                style = IgngTheme.type.meta.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.accent,
             )
         }
 
