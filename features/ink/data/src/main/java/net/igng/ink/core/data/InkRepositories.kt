@@ -45,6 +45,7 @@ import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNodesBatchDto
 import net.igng.ink.core.model.InkOkResponseDto
 import net.igng.ink.core.model.InkRatingSubmitResponseDto
+import net.igng.ink.core.model.InkReaderBundleDto
 import net.igng.ink.core.model.InkReadingHeartbeatRequest
 import net.igng.ink.core.model.InkReadingHeartbeatResponseDto
 import net.igng.ink.core.model.InkReadingOpenDto
@@ -80,6 +81,7 @@ class InkDiscoverRepository(
         path = "ink/works",
         query = buildWorksQuery(type, q, tag, authorId, sortBy, includeAiFull, cursor, limit),
         requireAuth = false,
+        anonymous = authorId == null || authorId <= 0,
     )
 
     suspend fun listWorksConditional(
@@ -97,6 +99,7 @@ class InkDiscoverRepository(
         query = buildWorksQuery(type, q, tag, authorId, sortBy, includeAiFull, cursor, limit),
         ifNoneMatch = ifNoneMatch,
         requireAuth = false,
+        anonymous = authorId == null || authorId <= 0,
     )
 
     suspend fun listRecommended(type: String? = null): ApiResult<InkRecommendResponseDto> =
@@ -104,6 +107,7 @@ class InkDiscoverRepository(
             path = "ink/recommend",
             query = if (!type.isNullOrBlank()) mapOf("type" to type) else emptyMap(),
             requireAuth = false,
+            anonymous = true,
         )
 
     suspend fun listRecommendedConditional(
@@ -115,6 +119,7 @@ class InkDiscoverRepository(
             query = if (!type.isNullOrBlank()) mapOf("type" to type) else emptyMap(),
             ifNoneMatch = ifNoneMatch,
             requireAuth = false,
+            anonymous = true,
         )
 
     suspend fun listTags(q: String? = null): ApiResult<InkTagsResponseDto> =
@@ -122,6 +127,7 @@ class InkDiscoverRepository(
             path = "ink/tags",
             query = if (!q.isNullOrBlank()) mapOf("q" to q.trim()) else emptyMap(),
             requireAuth = false,
+            anonymous = true,
         )
 
     suspend fun listTagsConditional(
@@ -133,6 +139,7 @@ class InkDiscoverRepository(
             query = if (!q.isNullOrBlank()) mapOf("q" to q.trim()) else emptyMap(),
             ifNoneMatch = ifNoneMatch,
             requireAuth = false,
+            anonymous = true,
         )
 
     suspend fun getAuthorPage(
@@ -569,6 +576,71 @@ class InkWorkRepository(
     suspend fun readOfflineWorkDetailRaw(workId: Int): String? =
         offlineStorage?.readWorkDetailRaw(workId)
 
+    private fun canReadNodeAnonymously(workId: Int, nodeId: String? = null, targetIds: List<String> = emptyList()): Boolean {
+        val cached = swrCache.peek<InkWorkDetailDto>(
+            key = InkCacheKeys.workDetail(workId),
+            scope = IgngCacheScope.SESSION_AWARE,
+        )?.data ?: return false
+        if (cached.visibility != "PUBLIC") return false
+        if (cached.isOwner) return false
+        if (cached.moderation.level != "NORMAL") return false
+        if (!nodeId.isNullOrBlank() && cached.reviews[nodeId]?.level == "BANNED") return false
+        if (targetIds.any { cached.reviews[it]?.level == "BANNED" }) return false
+        return true
+    }
+
+    /**
+     * Fetches work metadata + initial chapter + optional bookmarks in a single round-trip
+     * (`GET /api/v1/ink/works/{work_id}/reader-bundle`) and seeds [swrCache] + disk caches
+     * so downstream readers and bookmark observers hydrate in 0 ms without duplicate HTTP calls.
+     */
+    suspend fun getReaderBundle(
+        workId: Int,
+        nodeId: String? = null,
+        includeBookmarks: Boolean = false,
+    ): ApiResult<InkReaderBundleDto> = withContext(Dispatchers.Default) {
+        val query = buildMap {
+            if (!nodeId.isNullOrBlank()) put("node_id", nodeId)
+            if (includeBookmarks) put("include_bookmarks", "1")
+        }
+        val res: ApiResult<InkReaderBundleDto> = http.get(
+            path = "ink/works/$workId/reader-bundle",
+            query = query,
+            requireAuth = false,
+        )
+        if (res is ApiResult.Success) {
+            val bundle = res.data
+            swrCache.put(
+                key = InkCacheKeys.workDetail(workId),
+                scope = IgngCacheScope.SESSION_AWARE,
+                data = bundle.work,
+                tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
+                diskCodec = InkDiskCodecs.workDetail(workId),
+            )
+            val bundleNode = bundle.node
+            val actualNodeId = bundleNode?.node?.id?.takeIf { it.isNotBlank() } ?: bundle.resolvedNodeId
+            if (bundleNode != null && !actualNodeId.isNullOrBlank()) {
+                swrCache.put(
+                    key = InkCacheKeys.nodeDetail(workId, actualNodeId),
+                    scope = IgngCacheScope.SESSION_AWARE,
+                    data = bundleNode,
+                    tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
+                    diskCodec = InkDiskCodecs.chapterNode(workId, actualNodeId),
+                )
+            }
+            if (includeBookmarks) {
+                swrCache.put(
+                    key = InkCacheKeys.bookmarks(workId),
+                    scope = IgngCacheScope.USER_ONLY,
+                    data = InkBookmarksResponseDto(bookmarks = bundle.bookmarks),
+                    tags = setOf(InkCacheTags.BOOKMARKS, InkCacheTags.work(workId)),
+                    diskCodec = InkDiskCodecs.bookmarks(workId),
+                )
+            }
+        }
+        res
+    }
+
     fun peekNode(workId: Int, nodeId: String): InkNodeDetailDto? {
         if (nodeId.isBlank()) return null
         return swrCache.peek<InkNodeDetailDto>(
@@ -697,11 +769,28 @@ class InkWorkRepository(
                 return@fetchConditional Result.failure(ApiException(-1, "reader.prefetch_busy", "正在准备相邻章节"))
             }
             try {
-                http.getConditional<InkNodeDetailDto>(
+                val preferAnonymous = canReadNodeAnonymously(workId, nodeId = nodeId)
+                val first = http.getConditional<InkNodeDetailDto>(
                     path = "ink/works/$workId/nodes/$nodeId",
                     ifNoneMatch = etag,
                     requireAuth = false,
-                ).toConditionalFetchResult()
+                    anonymous = preferAnonymous,
+                )
+                val finalResult = if (
+                    preferAnonymous &&
+                    first is ApiResult.Failure &&
+                    first.error.statusCode in setOf(401, 403, 404)
+                ) {
+                    http.getConditional<InkNodeDetailDto>(
+                        path = "ink/works/$workId/nodes/$nodeId",
+                        ifNoneMatch = etag,
+                        requireAuth = false,
+                        anonymous = false,
+                    )
+                } else {
+                    first
+                }
+                finalResult.toConditionalFetchResult()
             } finally {
                 if (speculative) speculativeNodeFetch.release()
             }
@@ -756,11 +845,27 @@ class InkWorkRepository(
                 )
         }
         if (targets.isEmpty()) return@withContext true
-        val res: ApiResult<InkNodesBatchDto> = http.get(
+        val preferAnonymous = canReadNodeAnonymously(workId, targetIds = targets)
+        val firstRes: ApiResult<InkNodesBatchDto> = http.get(
             path = "ink/works/$workId/nodes",
             query = mapOf("ids" to targets.joinToString(",")),
             requireAuth = false,
+            anonymous = preferAnonymous,
         )
+        val res: ApiResult<InkNodesBatchDto> = if (
+            preferAnonymous &&
+            firstRes is ApiResult.Failure &&
+            firstRes.error.statusCode in setOf(401, 403, 404)
+        ) {
+            http.get(
+                path = "ink/works/$workId/nodes",
+                query = mapOf("ids" to targets.joinToString(",")),
+                requireAuth = false,
+                anonymous = false,
+            )
+        } else {
+            firstRes
+        }
         if (res is ApiResult.Success) {
             val batchMeta = res.data.mediaMeta
             val batchDelivery = res.data.mediaDelivery

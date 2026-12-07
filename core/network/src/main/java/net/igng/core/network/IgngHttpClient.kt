@@ -5,9 +5,12 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.KSerializer
@@ -18,12 +21,17 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.serializer
 import net.igng.core.model.IgngCoreEndpoints
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 
 object IgngJson {
     val instance: Json = Json {
@@ -76,7 +84,7 @@ class IgngHttpClient(
             val original = chain.request()
             val urlStr = original.url.toString()
             val skipAuth = original.header(SKIP_AUTH_HEADER) != null
-            val session = original.tag(RequestSession::class.java) ?: tokenRefresher?.snapshot()
+            val session = if (skipAuth) null else (original.tag(RequestSession::class.java) ?: tokenRefresher?.snapshot())
             val reqBuilder = original.newBuilder()
                 .tag(RequestSession::class.java, session)
                 .removeHeader(SKIP_AUTH_HEADER)
@@ -84,7 +92,7 @@ class IgngHttpClient(
 
             val trusted = endpoints.isTrustedAuthHost(urlStr)
             if (trusted) {
-                if (tokenRefresher?.isCurrent(session) == false) throw SessionChanged()
+                if (!skipAuth && tokenRefresher?.isCurrent(session) == false) throw SessionChanged()
                 reqBuilder
                     .header("X-Client-Id", config.clientId)
                     .header("X-Client-Version", config.clientVersion)
@@ -100,7 +108,7 @@ class IgngHttpClient(
                 }
             }
             val response = chain.proceed(reqBuilder.build())
-            if (trusted && tokenRefresher?.isCurrent(session) == false) {
+            if (trusted && !skipAuth && tokenRefresher?.isCurrent(session) == false) {
                 response.close()
                 throw SessionChanged()
             }
@@ -110,24 +118,41 @@ class IgngHttpClient(
             if (extraInterceptor != null) addInterceptor(extraInterceptor)
         }
 
+    private val apiDispatcher = Dispatcher().apply {
+        maxRequests = 32
+        maxRequestsPerHost = 8
+    }
+
+    private val mediaDispatcher = Dispatcher().apply {
+        maxRequests = 48
+        maxRequestsPerHost = 12
+    }
+
     val okHttpClient: OkHttpClient = configureCoreInterceptors(
         builder = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS),
+            .dispatcher(apiDispatcher)
+            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS),
         defaultAccept = "application/json",
         extraInterceptor = extraInterceptor,
     ).build()
 
     /**
-     * Derived OkHttpClient for Coil image loading & binary media fetching.
-     * Shares connection pool & dispatcher with [okHttpClient], sends an image-first `Accept`
-     * header on trusted IGNG hosts, attaches auth ONLY to trusted hosts, and transparently handles
-     * 401 responses via [SingleFlightTokenRefresher] with safe anonymous fallback for public media.
+     * Dedicated OkHttpClient for Coil image loading & binary media fetching.
+     * Uses an isolated [Dispatcher] and [ConnectionPool] separate from [okHttpClient] so bulk
+     * image downloads can never starve JSON API requests, sends an image-first `Accept` header on
+     * trusted IGNG hosts, attaches auth ONLY to trusted hosts, and transparently handles 401
+     * responses via [SingleFlightTokenRefresher] with safe anonymous fallback for public media.
      */
-    val mediaOkHttpClient: OkHttpClient = okHttpClient.newBuilder()
+    val mediaOkHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(mediaDispatcher)
+        .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
         .apply {
-            interceptors().clear()
             // Outermost interceptor: if a public media GET carrying a Bearer token receives
             // 503 server.dependency_unavailable from the gateway's identity authority, retry once
             // anonymously through core interceptors (so SKIP_AUTH_HEADER is stripped before wire).
@@ -217,6 +242,7 @@ class IgngHttpClient(
         requireAuth: Boolean = false,
         tokenOverride: String? = null,
         suppressAuthNotify: Boolean = false,
+        anonymous: Boolean = false,
     ): ApiResult<T> = executeJson(
         method = "GET",
         path = path,
@@ -226,6 +252,7 @@ class IgngHttpClient(
         requireAuth = requireAuth,
         tokenOverride = tokenOverride,
         suppressAuthNotify = suppressAuthNotify,
+        anonymous = anonymous,
     )
 
     suspend inline fun <reified T> getConditional(
@@ -235,6 +262,7 @@ class IgngHttpClient(
         requireAuth: Boolean = false,
         tokenOverride: String? = null,
         suppressAuthNotify: Boolean = false,
+        anonymous: Boolean = false,
     ): ApiResult<ConditionalJsonResponse<T>> = executeConditionalJson(
         path = path,
         query = query,
@@ -243,6 +271,7 @@ class IgngHttpClient(
         requireAuth = requireAuth,
         tokenOverride = tokenOverride,
         suppressAuthNotify = suppressAuthNotify,
+        anonymous = anonymous,
     )
 
     suspend inline fun <reified Req, reified Res> post(
@@ -384,16 +413,18 @@ class IgngHttpClient(
         requireAuth: Boolean = false,
         tokenOverride: String? = null,
         suppressAuthNotify: Boolean = false,
+        anonymous: Boolean = false,
     ): ApiResult<T> = withContext(Dispatchers.IO) {
         val url = buildUrl(path, query)
-        val session = if (tokenOverride.isNullOrBlank()) tokenRefresher?.snapshot() else null
+        val forceAnonymous = anonymous && !requireAuth && tokenOverride.isNullOrBlank()
+        val session = if (forceAnonymous || !tokenOverride.isNullOrBlank()) null else tokenRefresher?.snapshot()
         val maxAttempts = if (method == "GET") 2 else 1
         var attempt = 0
         var lastError: ApiException? = null
 
         while (attempt < maxAttempts) {
             attempt++
-            val tokenBefore = tokenOverride?.takeIf { it.isNotBlank() } ?: tokenProvider()
+            val tokenBefore = if (forceAnonymous) null else (tokenOverride?.takeIf { it.isNotBlank() } ?: tokenProvider())
             if (requireAuth && tokenBefore.isNullOrBlank()) {
                 return@withContext ApiResult.Failure(
                     createApiException(401, "auth.token_missing", "请先登录 IGNG 账户"),
@@ -402,11 +433,12 @@ class IgngHttpClient(
             val effectiveIdem = idempotencyKey ?: autoIdempotencyKey(method, url)
             val outcome = executeWithSessionHandling(
                 allowAnonymousFallback = !requireAuth && method == "GET" && tokenOverride.isNullOrBlank(),
-                suppressAuthNotify = suppressAuthNotify || !tokenOverride.isNullOrBlank(),
-                allowRefresh = tokenOverride.isNullOrBlank(),
+                suppressAuthNotify = suppressAuthNotify || !tokenOverride.isNullOrBlank() || forceAnonymous,
+                allowRefresh = !forceAnonymous && tokenOverride.isNullOrBlank(),
+                forceAnonymous = forceAnonymous,
                 session = session,
             ) { refreshedToken, skipAuth ->
-                buildJsonRequest(method, url, bodyJson, ifMatch, effectiveIdem, refreshedToken ?: tokenOverride, skipAuth)
+                buildJsonRequest(method, url, bodyJson, ifMatch, effectiveIdem, if (skipAuth) null else (refreshedToken ?: tokenOverride), skipAuth)
             }
             when (outcome) {
                 is CallOutcome.Success -> {
@@ -455,16 +487,18 @@ class IgngHttpClient(
         requireAuth: Boolean = false,
         tokenOverride: String? = null,
         suppressAuthNotify: Boolean = false,
+        anonymous: Boolean = false,
     ): ApiResult<ConditionalJsonResponse<T>> = withContext(Dispatchers.IO) {
         val url = buildUrl(path, query)
-        val session = if (tokenOverride.isNullOrBlank()) tokenRefresher?.snapshot() else null
+        val forceAnonymous = anonymous && !requireAuth && tokenOverride.isNullOrBlank()
+        val session = if (forceAnonymous || !tokenOverride.isNullOrBlank()) null else tokenRefresher?.snapshot()
         val maxAttempts = 2
         var attempt = 0
         var lastError: ApiException? = null
 
         while (attempt < maxAttempts) {
             attempt++
-            val tokenBefore = tokenOverride?.takeIf { it.isNotBlank() } ?: tokenProvider()
+            val tokenBefore = if (forceAnonymous) null else (tokenOverride?.takeIf { it.isNotBlank() } ?: tokenProvider())
             if (requireAuth && tokenBefore.isNullOrBlank()) {
                 return@withContext ApiResult.Failure(
                     createApiException(401, "auth.token_missing", "请先登录 IGNG 账户"),
@@ -472,18 +506,19 @@ class IgngHttpClient(
             }
             val outcome = executeWithSessionHandling(
                 allowAnonymousFallback = !requireAuth && tokenOverride.isNullOrBlank(),
-                suppressAuthNotify = suppressAuthNotify || !tokenOverride.isNullOrBlank(),
-                allowRefresh = tokenOverride.isNullOrBlank(),
+                suppressAuthNotify = suppressAuthNotify || !tokenOverride.isNullOrBlank() || forceAnonymous,
+                allowRefresh = !forceAnonymous && tokenOverride.isNullOrBlank(),
+                forceAnonymous = forceAnonymous,
                 session = session,
             ) { refreshedToken, skipAuth ->
-                val effectiveIfNoneMatch = if (skipAuth && !tokenBefore.isNullOrBlank()) null else ifNoneMatch
+                val effectiveIfNoneMatch = if (!forceAnonymous && skipAuth && !tokenBefore.isNullOrBlank()) null else ifNoneMatch
                 buildJsonRequest(
                     method = "GET",
                     url = url,
                     body = null,
                     ifMatch = null,
                     idempotencyKey = null,
-                    tokenOverride = refreshedToken ?: tokenOverride,
+                    tokenOverride = if (skipAuth) null else (refreshedToken ?: tokenOverride),
                     skipAuth = skipAuth,
                     ifNoneMatch = effectiveIfNoneMatch,
                 )
@@ -715,8 +750,8 @@ class IgngHttpClient(
             .get()
             .build()
 
-        fun runBytes(req: Request): Pair<ByteArray?, CallOutcome.Failure?> = try {
-            okHttpClient.newCall(req).execute().use { response ->
+        suspend fun runBytes(req: Request): Pair<ByteArray?, CallOutcome.Failure?> = try {
+            awaitCall(okHttpClient.newCall(req)).use { response ->
                 if (!response.isSuccessful) {
                     val text = response.body?.string().orEmpty()
                     null to buildFailure(response, text)
@@ -829,14 +864,16 @@ class IgngHttpClient(
         allowAnonymousFallback: Boolean,
         suppressAuthNotify: Boolean,
         allowRefresh: Boolean = true,
-        session: RequestSession? = tokenRefresher?.snapshot(),
+        forceAnonymous: Boolean = false,
+        session: RequestSession? = if (forceAnonymous) null else tokenRefresher?.snapshot(),
         requestBuilder: (tokenOverride: String?, skipAuth: Boolean) -> Request,
     ): CallOutcome {
         fun request(override: String?, skipAuth: Boolean): Request = requestBuilder(override, skipAuth)
             .newBuilder().tag(RequestSession::class.java, session).build()
-        val initialSkipAuth = allowAnonymousFallback && hasInvalidatedSession()
+        val initialSkipAuth = forceAnonymous || (allowAnonymousFallback && hasInvalidatedSession())
         val first = executeCall(request(null, initialSkipAuth))
         if (first !is CallOutcome.Failure) return first
+        if (forceAnonymous) return first
         val err = first
         val refresher = tokenRefresher
         if (refresher != null && !refresher.isCurrent(session)) return err
@@ -969,8 +1006,27 @@ class IgngHttpClient(
         ) : CallOutcome
     }
 
-    private fun executeCall(request: Request): CallOutcome = try {
-        okHttpClient.newCall(request).execute().use { response ->
+    private suspend fun awaitCall(call: Call): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation {
+            runCatching { call.cancel() }
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) {
+                    cont.resume(response)
+                } else {
+                    response.close()
+                }
+            }
+        })
+    }
+
+    private suspend fun executeCall(request: Request): CallOutcome = try {
+        awaitCall(okHttpClient.newCall(request)).use { response ->
             val etag = response.header("ETag")?.trim()?.takeIf { it.isNotEmpty() }
             if (response.code == 304) {
                 CallOutcome.NotModified(etag)

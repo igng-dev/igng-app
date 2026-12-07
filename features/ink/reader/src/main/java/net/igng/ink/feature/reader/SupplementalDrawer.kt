@@ -184,6 +184,7 @@ internal fun SupplementalDrawerSheet(
                         items(characters, key = { "char_${it.id}" }) { character ->
                             CharacterCard(
                                 character = character,
+                                work = projectedWork,
                                 workId = workId,
                                 container = container,
                                 onOpenDiscussion = { onOpenCharacterDiscussion(character) },
@@ -196,6 +197,7 @@ internal fun SupplementalDrawerSheet(
                         items(lore, key = { "lore_${it.id}" }) { entry ->
                             LoreCard(
                                 entry = entry,
+                                work = projectedWork,
                                 workId = workId,
                                 container = container,
                                 onOpenImages = onOpenImageLightbox,
@@ -212,14 +214,17 @@ internal fun SupplementalDrawerSheet(
 @Composable
 private fun CharacterCard(
     character: InkCharacterDto,
+    work: InkWorkDetailDto?,
     workId: Int,
     container: InkAppContainer,
     onOpenDiscussion: () -> Unit,
     onOpenImages: (List<String>, Int, List<String>) -> Unit,
 ) {
     val colors = IgngTheme.colors
-    val portraitUrl = remember(character.mediaId, workId) {
-        character.mediaId?.takeIf { it.isNotBlank() }?.let { container.endpoints.workMediaUrl(workId, it) }
+    val portraitUrl = remember(character.mediaId, workId, work?.mediaDelivery, work?.mediaUrls) {
+        character.mediaId?.takeIf { it.isNotBlank() }?.let { id ->
+            work?.resolveMediaUrl(id, container.endpoints) ?: container.endpoints.workMediaUrl(workId, id)
+        }
     }
     val unlockedIllustrations = remember(character.illustrations) {
         character.illustrations.filter { !it.locked && !it.mediaId.isNullOrBlank() }
@@ -288,8 +293,12 @@ private fun CharacterCard(
 
         if (unlockedIllustrations.isNotEmpty()) {
             Spacer(Modifier.height(10.dp))
-            val urls = remember(unlockedIllustrations) {
-                unlockedIllustrations.mapNotNull { it.mediaId?.let { id -> container.endpoints.workMediaUrl(workId, id) } }
+            val urls = remember(unlockedIllustrations, work?.mediaDelivery, work?.mediaUrls) {
+                unlockedIllustrations.mapNotNull {
+                    it.mediaId?.let { id ->
+                        work?.resolveMediaUrl(id, container.endpoints) ?: container.endpoints.workMediaUrl(workId, id)
+                    }
+                }
             }
             val titles = remember(unlockedIllustrations) {
                 unlockedIllustrations.map { it.title?.ifBlank { it.caption } ?: character.name }
@@ -388,6 +397,7 @@ private fun CharacterCard(
 @Composable
 private fun LoreCard(
     entry: InkLoreEntryDto,
+    work: InkWorkDetailDto?,
     workId: Int,
     container: InkAppContainer,
     onOpenImages: (List<String>, Int, List<String>) -> Unit,
@@ -497,7 +507,11 @@ private fun LoreCard(
                             }
                             val unlockedIlls = content.illustrations.filter { !it.locked && !it.mediaId.isNullOrBlank() }
                             if (unlockedIlls.isNotEmpty()) {
-                                val urls = unlockedIlls.mapNotNull { it.mediaId?.let { id -> container.endpoints.workMediaUrl(workId, id) } }
+                                val urls = unlockedIlls.mapNotNull {
+                                    it.mediaId?.let { id ->
+                                        work?.resolveMediaUrl(id, container.endpoints) ?: container.endpoints.workMediaUrl(workId, id)
+                                    }
+                                }
                                 val titles = unlockedIlls.map { it.title ?: entry.name.orEmpty() }
                                 Spacer(Modifier.height(4.dp))
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -23,6 +23,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import net.igng.core.auth.AuthUiState
 import net.igng.core.auth.IgngSessionManager
 import net.igng.core.auth.SecureSessionStore
@@ -213,6 +215,7 @@ class InkAppContainer(
     private var mergedForUserId: Long? = null
     private val knownWorkVersions = ConcurrentHashMap<Int, Pair<Int, Int>>() // workId -> (editionVersion, nodeCount)
     private val knownWorkCoverUrls = ConcurrentHashMap<Int, String>()
+    private val prefetchedCoverAtMs = ConcurrentHashMap<String, Long>()
     private val restrictedCoverUrls: MutableSet<String> = Collections.synchronizedSet(HashSet())
 
     private fun publishBootstrap(stamp: String, data: InkBootstrapDto) {
@@ -646,10 +649,12 @@ class InkAppContainer(
     }
 
     /**
-     * Pre-warms up to 18 visible bookshelf covers into `coverImageLoader` memory/disk cache at
-     * thumbnail decode width so shelf & continue-reading render instantly on Frame 0.
+     * Pre-warms up to 8 visible bookshelf covers into `coverImageLoader` memory/disk cache at
+     * thumbnail decode width so shelf & continue-reading render instantly without flooding initial
+     * startup bandwidth. Repeated calls within [COVER_PREFETCH_COOLDOWN_MS] are deduplicated.
      */
     fun prefetchShelfCovers(library: InkLibraryDto) {
+        val now = System.currentTimeMillis()
         val urls = buildList {
             library.progress.firstOrNull { it.work.available }?.work?.coverUrl?.let { add(it) }
             library.favorites.asSequence()
@@ -659,15 +664,24 @@ class InkAppContainer(
         }
             .mapNotNull { endpoints.resolveMediaUrl(it) }
             .distinct()
-            .take(18)
+            .take(COVER_PREFETCH_MAX_BURST)
 
         urls.forEach { url ->
+            val lastEnqueued = prefetchedCoverAtMs[url]
+            if (lastEnqueued != null && now - lastEnqueued < COVER_PREFETCH_COOLDOWN_MS) {
+                return@forEach
+            }
+            prefetchedCoverAtMs[url] = now
             val req = ImageRequest.Builder(appContext)
                 .data(url)
                 .size(CoilSize(Dimension.Pixels(COVER_PREFETCH_WIDTH_PX), Dimension.Undefined))
                 .precision(Precision.INEXACT)
                 .build()
             coverImageLoader.enqueue(req)
+        }
+        if (prefetchedCoverAtMs.size > 128) {
+            val cutoff = now - COVER_PREFETCH_COOLDOWN_MS
+            prefetchedCoverAtMs.entries.removeIf { it.value < cutoff }
         }
     }
 
@@ -698,79 +712,90 @@ class InkAppContainer(
 
     suspend fun prefetchIdleTabs() {
         if (!swrCache.isPrefetchAllowed()) return
+        val limiter = Semaphore(permits = 2)
         coroutineScope {
             val novelsDeferred = async(Dispatchers.IO) {
-                swrCache.fetchConditional(
-                    key = InkCacheKeys.works("MANUSCRIPT", "updated", null, null, false),
-                    scope = IgngCacheScope.SESSION_AWARE,
-                    policy = InkCachePolicies.Explore,
-                    tags = setOf(InkCacheTags.EXPLORE),
-                    force = false,
-                    diskCodec = InkDiskCodecs.DEFAULT_NOVELS,
-                ) { etag ->
-                    discoverRepository.listWorksConditional(
-                        type = "MANUSCRIPT",
-                        sortBy = "updated",
-                        ifNoneMatch = etag,
-                    ).toConditionalFetchResult()
-                }.onSuccess { reconcileWorksSnapshot(it.works) }
+                limiter.withPermit {
+                    swrCache.fetchConditional(
+                        key = InkCacheKeys.works("MANUSCRIPT", "updated", null, null, false),
+                        scope = IgngCacheScope.SESSION_AWARE,
+                        policy = InkCachePolicies.Explore,
+                        tags = setOf(InkCacheTags.EXPLORE),
+                        force = false,
+                        diskCodec = InkDiskCodecs.DEFAULT_NOVELS,
+                    ) { etag ->
+                        discoverRepository.listWorksConditional(
+                            type = "MANUSCRIPT",
+                            sortBy = "updated",
+                            ifNoneMatch = etag,
+                        ).toConditionalFetchResult()
+                    }.onSuccess { reconcileWorksSnapshot(it.works) }
+                }
             }
             val comicsDeferred = async(Dispatchers.IO) {
-                swrCache.fetchConditional(
-                    key = InkCacheKeys.works("GALLERY", "updated", null, null, false),
-                    scope = IgngCacheScope.SESSION_AWARE,
-                    policy = InkCachePolicies.Explore,
-                    tags = setOf(InkCacheTags.EXPLORE),
-                    force = false,
-                    diskCodec = InkDiskCodecs.DEFAULT_COMICS,
-                ) { etag ->
-                    discoverRepository.listWorksConditional(
-                        type = "GALLERY",
-                        sortBy = "updated",
-                        ifNoneMatch = etag,
-                    ).toConditionalFetchResult()
-                }.onSuccess { reconcileWorksSnapshot(it.works) }
+                limiter.withPermit {
+                    swrCache.fetchConditional(
+                        key = InkCacheKeys.works("GALLERY", "updated", null, null, false),
+                        scope = IgngCacheScope.SESSION_AWARE,
+                        policy = InkCachePolicies.Explore,
+                        tags = setOf(InkCacheTags.EXPLORE),
+                        force = false,
+                        diskCodec = InkDiskCodecs.DEFAULT_COMICS,
+                    ) { etag ->
+                        discoverRepository.listWorksConditional(
+                            type = "GALLERY",
+                            sortBy = "updated",
+                            ifNoneMatch = etag,
+                        ).toConditionalFetchResult()
+                    }.onSuccess { reconcileWorksSnapshot(it.works) }
+                }
             }
             val recNovelsDeferred = async(Dispatchers.IO) {
-                swrCache.fetchConditional(
-                    key = InkCacheKeys.recommend("MANUSCRIPT"),
-                    scope = IgngCacheScope.SESSION_AWARE,
-                    policy = InkCachePolicies.Recommend,
-                    tags = setOf(InkCacheTags.RECOMMEND),
-                    force = false,
-                    diskCodec = InkDiskCodecs.RECOMMEND_NOVELS,
-                ) { etag ->
-                    discoverRepository.listRecommendedConditional(
-                        type = "MANUSCRIPT",
-                        ifNoneMatch = etag,
-                    ).toConditionalFetchResult()
+                limiter.withPermit {
+                    swrCache.fetchConditional(
+                        key = InkCacheKeys.recommend("MANUSCRIPT"),
+                        scope = IgngCacheScope.SESSION_AWARE,
+                        policy = InkCachePolicies.Recommend,
+                        tags = setOf(InkCacheTags.RECOMMEND),
+                        force = false,
+                        diskCodec = InkDiskCodecs.RECOMMEND_NOVELS,
+                    ) { etag ->
+                        discoverRepository.listRecommendedConditional(
+                            type = "MANUSCRIPT",
+                            ifNoneMatch = etag,
+                        ).toConditionalFetchResult()
+                    }
                 }
             }
             val recComicsDeferred = async(Dispatchers.IO) {
-                swrCache.fetchConditional(
-                    key = InkCacheKeys.recommend("GALLERY"),
-                    scope = IgngCacheScope.SESSION_AWARE,
-                    policy = InkCachePolicies.Recommend,
-                    tags = setOf(InkCacheTags.RECOMMEND),
-                    force = false,
-                    diskCodec = InkDiskCodecs.RECOMMEND_COMICS,
-                ) { etag ->
-                    discoverRepository.listRecommendedConditional(
-                        type = "GALLERY",
-                        ifNoneMatch = etag,
-                    ).toConditionalFetchResult()
+                limiter.withPermit {
+                    swrCache.fetchConditional(
+                        key = InkCacheKeys.recommend("GALLERY"),
+                        scope = IgngCacheScope.SESSION_AWARE,
+                        policy = InkCachePolicies.Recommend,
+                        tags = setOf(InkCacheTags.RECOMMEND),
+                        force = false,
+                        diskCodec = InkDiskCodecs.RECOMMEND_COMICS,
+                    ) { etag ->
+                        discoverRepository.listRecommendedConditional(
+                            type = "GALLERY",
+                            ifNoneMatch = etag,
+                        ).toConditionalFetchResult()
+                    }
                 }
             }
             val tagsDeferred = async(Dispatchers.IO) {
-                swrCache.fetchConditional(
-                    key = InkCacheKeys.TAGS,
-                    scope = IgngCacheScope.PUBLIC,
-                    policy = InkCachePolicies.Tags,
-                    tags = setOf(InkCacheTags.TAGS),
-                    force = false,
-                    diskCodec = InkDiskCodecs.TAGS,
-                ) { etag ->
-                    discoverRepository.listTagsConditional(ifNoneMatch = etag).toConditionalFetchResult()
+                limiter.withPermit {
+                    swrCache.fetchConditional(
+                        key = InkCacheKeys.TAGS,
+                        scope = IgngCacheScope.PUBLIC,
+                        policy = InkCachePolicies.Tags,
+                        tags = setOf(InkCacheTags.TAGS),
+                        force = false,
+                        diskCodec = InkDiskCodecs.TAGS,
+                    ) { etag ->
+                        discoverRepository.listTagsConditional(ifNoneMatch = etag).toConditionalFetchResult()
+                    }
                 }
             }
             novelsDeferred.await()
@@ -952,5 +977,7 @@ class InkAppContainer(
         const val COVER_CACHE_MAX_BYTES = 48L * 1024L * 1024L
         const val CONTENT_IMAGE_CACHE_MAX_BYTES = 256L * 1024L * 1024L
         const val COVER_PREFETCH_WIDTH_PX = 360
+        const val COVER_PREFETCH_MAX_BURST = 8
+        const val COVER_PREFETCH_COOLDOWN_MS = 60_000L
     }
 }

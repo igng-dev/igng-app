@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -235,6 +236,19 @@ internal class InkReaderSessionHolder(
     var initialized: Boolean = false
     var lastPausedAtMs: Long = 0L
     var lastSyncedUserId: Long? = null
+
+    /**
+     * Active during cold reader open (`work == null`) while `GET /reader-bundle` is fetching
+     * work metadata + initial chapter + bookmarks in one RTT, preventing duplicate `/nodes/{id}`
+     * flights from racing on first composition.
+     */
+    @Volatile
+    var initialBundleSignal: CompletableDeferred<Unit>? = if (work == null) CompletableDeferred() else null
+
+    fun finishInitialBundle() {
+        initialBundleSignal?.complete(Unit)
+        initialBundleSignal = null
+    }
 
     fun requestChapter(
         nodeId: String?,
