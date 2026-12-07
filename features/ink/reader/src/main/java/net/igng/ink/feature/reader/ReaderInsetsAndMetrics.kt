@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.sp
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkBookmarkDto
+import net.igng.ink.core.model.InkEssaySummaryDto
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkReaderFontId
 import net.igng.ink.core.model.InkReaderThemeId
@@ -290,11 +291,44 @@ internal class ReaderFrozenImageRegistry {
     }
 }
 
+internal sealed interface NovelPageKind {
+    data object Prose : NovelPageKind
+
+    data class ChapterEssays(
+        val chapterId: String,
+        val essays: List<InkEssaySummaryDto>,
+        val showBookEndFooter: Boolean = false,
+    ) : NovelPageKind
+
+    data class VolumeEssays(
+        val volumeId: String,
+        val volumeTitle: String?,
+        val essays: List<InkEssaySummaryDto>,
+        val showBookEndActions: Boolean = false,
+    ) : NovelPageKind
+
+    data class BookEssays(
+        val essays: List<InkEssaySummaryDto>,
+    ) : NovelPageKind
+}
+
 internal data class NovelPageSlice(
     val showChapterHeader: Boolean,
     val showChapterFooter: Boolean,
     val items: List<NovelPageItem>,
-)
+    val inlineChapterEssays: List<InkEssaySummaryDto> = emptyList(),
+    val kind: NovelPageKind = NovelPageKind.Prose,
+) {
+    val isSpecialEssayPage: Boolean get() = kind !is NovelPageKind.Prose
+
+    val specialPageKey: String?
+        get() = when (val k = kind) {
+            NovelPageKind.Prose -> null
+            is NovelPageKind.ChapterEssays -> "chapter_essays:${k.chapterId}"
+            is NovelPageKind.VolumeEssays -> "volume_essays:${k.volumeId}"
+            is NovelPageKind.BookEssays -> "book_essays"
+        }
+}
 
 internal sealed interface NovelPageItem {
     data class TextChunk(
@@ -325,10 +359,14 @@ internal sealed interface NovelPageItem {
 internal data class ReadingPageAnchor(
     val blockId: String,
     val charOffset: Int = 0,
+    val specialPageKey: String? = null,
 )
 
 internal fun extractPageAnchor(slice: NovelPageSlice?): ReadingPageAnchor? {
     if (slice == null) return null
+    slice.specialPageKey?.let { key ->
+        return ReadingPageAnchor(blockId = "", charOffset = 0, specialPageKey = key)
+    }
     for (item in slice.items) {
         when (item) {
             is NovelPageItem.TextChunk -> return ReadingPageAnchor(item.block.id, item.blockPlainStart)
@@ -345,7 +383,15 @@ internal fun resolvePageIndexForAnchor(
     fallbackPage: Int,
 ): Int {
     if (pages.isEmpty()) return 0
-    if (anchor == null || anchor.blockId.isBlank()) {
+    if (anchor == null) {
+        return fallbackPage.coerceIn(0, pages.lastIndex)
+    }
+    val specialKey = anchor.specialPageKey
+    if (!specialKey.isNullOrBlank()) {
+        val matched = pages.indexOfFirst { it.specialPageKey == specialKey }
+        return if (matched >= 0) matched else fallbackPage.coerceIn(0, pages.lastIndex)
+    }
+    if (anchor.blockId.isBlank()) {
         return fallbackPage.coerceIn(0, pages.lastIndex)
     }
     var firstMatchingBlockPage = -1
@@ -486,6 +532,21 @@ internal fun extractValidProgressFromSlice(
     return null to 0.0
 }
 
+internal fun extractLastValidChapterProgress(
+    nodeDetail: InkNodeDetailDto,
+    validUnitBlockIds: Set<String>,
+): Pair<String?, Double> {
+    if (validUnitBlockIds.isEmpty()) return null to 0.0
+    for (idx in nodeDetail.node.blocks.lastIndex downTo 0) {
+        val block = nodeDetail.node.blocks[idx]
+        val bid = block.id
+        if (bid.isNotBlank() && bid in validUnitBlockIds) {
+            return bid to if (block.type == "image") 0.0 else 0.999
+        }
+    }
+    return null to 0.0
+}
+
 @Immutable
 internal data class ReaderJumpAnchor(
     val nodeId: String,
@@ -505,6 +566,7 @@ internal data class CurrentBookmarkSnapshot(
     val pageIndex: Int? = null,
     val progressRatio: Double = 0.0,
     val excerpt: String = "",
+    val isSpecialPage: Boolean = false,
 )
 
 internal fun extractBlockExcerpt(block: InkBodyBlockDto?, charOffset: Int = 0, maxChars: Int = 54): String {
@@ -547,7 +609,7 @@ internal fun findBookmarksOnNovelPage(
     slice: NovelPageSlice?,
     chapterBookmarks: List<InkBookmarkDto>,
 ): List<InkBookmarkDto> {
-    if (slice == null || chapterBookmarks.isEmpty()) return emptyList()
+    if (slice == null || slice.isSpecialEssayPage || chapterBookmarks.isEmpty()) return emptyList()
     return chapterBookmarks.filter { bm ->
         val bid = bm.blockId?.takeIf { it.isNotBlank() }
         if (bid == null) {
@@ -754,6 +816,9 @@ internal fun paginateNovelBlocks(
     captionTextStyle: TextStyle,
     frozenImageDims: Map<String, Pair<Int, Int>?>,
     hasNextChapter: Boolean = nodeDetail.next != null,
+    essays: NovelChapterEssaysBundle = NovelChapterEssaysBundle.Empty,
+    essayTitleStyle: TextStyle = captionTextStyle,
+    essayExcerptStyle: TextStyle = captionTextStyle,
     checkCancelled: () -> Unit = {},
     onFirstPage: (NovelPageSlice) -> Unit = {},
 ): List<NovelPageSlice> {
@@ -776,11 +841,15 @@ internal fun paginateNovelBlocks(
 
     fun nextGapBefore(): Int = if (curItems.isEmpty() && !isFirstPage) 0 else paraGapPx
 
-    fun commitPage(withFooter: Boolean = false) {
+    fun commitPage(
+        withFooter: Boolean = false,
+        inlineEssays: List<InkEssaySummaryDto> = emptyList(),
+    ) {
         val slice = NovelPageSlice(
             showChapterHeader = isFirstPage,
             showChapterFooter = withFooter,
             items = curItems.toList(),
+            inlineChapterEssays = inlineEssays,
         )
         pages.add(slice)
         if (isFirstPage) onFirstPage(slice)
@@ -953,29 +1022,130 @@ internal fun paginateNovelBlocks(
         }
     }
 
-    val footerGap = if (curItems.isEmpty() && !isFirstPage) 0 else paraGapPx
-    if (hasNextChapter) {
-        // Intermediate chapters NEVER spawn an awkward trailing blank button page:
-        // render the subtle "— 本章完 —" + chapter discussion link inline if it fits on the
-        // final prose page, otherwise end cleanly on the last line and flip straight into next chapter.
-        val fitsEndMark = curHeight + footerGap + metrics.chapterEndMarkHeightPx <= maxHeightPx ||
-            (curItems.isEmpty() && pages.isEmpty())
-        if (curItems.isNotEmpty() || pages.isEmpty()) {
-            commitPage(withFooter = fitsEndMark)
-        }
+    val chapterEssaysHeightPx = if (essays.hasChapterEssays) {
+        measureInlineChapterEssaysHeightPx(
+            essays = essays.chapterEssays,
+            metrics = metrics,
+            textMeasurer = textMeasurer,
+            titleStyle = essayTitleStyle.copy(fontFamily = resolveReaderFontFamily(prefs.fontId)),
+            excerptStyle = essayExcerptStyle,
+            metaStyle = captionTextStyle,
+        )
     } else {
-        // Final chapter of the work shows a calm end-of-book section (discussion + work detail).
-        if (curHeight + footerGap + metrics.bookEndCardHeightPx <= maxHeightPx ||
-            (curItems.isEmpty() && pages.isEmpty())
-        ) {
-            commitPage(withFooter = true)
-        } else {
-            if (curItems.isNotEmpty()) commitPage(withFooter = false)
-            commitPage(withFooter = true)
-        }
+        0
     }
+
+    appendNovelChapterEndingSlices(
+        pages = pages,
+        curItems = curItems,
+        curHeight = curHeight,
+        isFirstPage = isFirstPage,
+        maxHeightPx = maxHeightPx,
+        paraGapPx = paraGapPx,
+        chapterEndMarkHeightPx = metrics.chapterEndMarkHeightPx,
+        bookEndCardHeightPx = metrics.bookEndCardHeightPx,
+        chapterEssaysHeightPx = chapterEssaysHeightPx,
+        chapterId = nodeDetail.node.id,
+        chapterParentId = nodeDetail.node.parentId,
+        hasNextChapter = hasNextChapter,
+        essays = essays,
+        commitProsePage = { withFooter, inlineEssays -> commitPage(withFooter, inlineEssays) },
+    )
 
     return pages.ifEmpty {
         listOf(NovelPageSlice(showChapterHeader = true, showChapterFooter = true, items = emptyList()).also(onFirstPage))
+    }
+}
+
+internal fun appendNovelChapterEndingSlices(
+    pages: MutableList<NovelPageSlice>,
+    curItems: List<NovelPageItem>,
+    curHeight: Int,
+    isFirstPage: Boolean,
+    maxHeightPx: Int,
+    paraGapPx: Int,
+    chapterEndMarkHeightPx: Int,
+    bookEndCardHeightPx: Int,
+    chapterEssaysHeightPx: Int,
+    chapterId: String,
+    chapterParentId: String?,
+    hasNextChapter: Boolean,
+    essays: NovelChapterEssaysBundle,
+    commitProsePage: (withFooter: Boolean, inlineEssays: List<InkEssaySummaryDto>) -> Unit,
+) {
+    val footerGap = if (curItems.isEmpty() && !isFirstPage) 0 else paraGapPx
+    val hasTrailingEssayPages = essays.hasTrailingEssayPages
+    val useBookEndOnProse = !hasNextChapter && !hasTrailingEssayPages
+    val chapterEssays = essays.chapterEssays
+
+    if (chapterEssays.isNotEmpty()) {
+        val baseFooterHeightPx = if (useBookEndOnProse) bookEndCardHeightPx else chapterEndMarkHeightPx
+        val neededHeightPx = baseFooterHeightPx + paraGapPx + chapterEssaysHeightPx
+        if (curHeight + footerGap + neededHeightPx <= maxHeightPx) {
+            commitProsePage(true, chapterEssays)
+        } else {
+            if (curItems.isNotEmpty() || pages.isEmpty()) {
+                commitProsePage(false, emptyList())
+            }
+            pages.add(
+                NovelPageSlice(
+                    showChapterHeader = false,
+                    showChapterFooter = false,
+                    items = emptyList(),
+                    kind = NovelPageKind.ChapterEssays(
+                        chapterId = chapterId,
+                        essays = chapterEssays,
+                        showBookEndFooter = useBookEndOnProse,
+                    ),
+                ),
+            )
+        }
+    } else if (useBookEndOnProse) {
+        // Final chapter of the work without trailing essay pages shows a calm end-of-book card.
+        if (curHeight + footerGap + bookEndCardHeightPx <= maxHeightPx ||
+            (curItems.isEmpty() && pages.isEmpty())
+        ) {
+            commitProsePage(true, emptyList())
+        } else {
+            if (curItems.isNotEmpty()) commitProsePage(false, emptyList())
+            commitProsePage(true, emptyList())
+        }
+    } else {
+        // Intermediate chapters (or final chapter followed by dedicated volume/book essay pages)
+        // never spawn an awkward trailing blank button page.
+        val fitsEndMark = curHeight + footerGap + chapterEndMarkHeightPx <= maxHeightPx ||
+            (curItems.isEmpty() && pages.isEmpty())
+        if (curItems.isNotEmpty() || pages.isEmpty()) {
+            commitProsePage(fitsEndMark, emptyList())
+        }
+    }
+
+    if (essays.hasVolumeEssays) {
+        pages.add(
+            NovelPageSlice(
+                showChapterHeader = false,
+                showChapterFooter = false,
+                items = emptyList(),
+                kind = NovelPageKind.VolumeEssays(
+                    volumeId = essays.volumeId ?: chapterParentId.orEmpty(),
+                    volumeTitle = essays.volumeTitle,
+                    essays = essays.volumeEssays,
+                    showBookEndActions = !hasNextChapter && !essays.hasBookEssays,
+                ),
+            ),
+        )
+    }
+
+    if (essays.hasBookEssays) {
+        pages.add(
+            NovelPageSlice(
+                showChapterHeader = false,
+                showChapterFooter = false,
+                items = emptyList(),
+                kind = NovelPageKind.BookEssays(
+                    essays = essays.bookEssays,
+                ),
+            ),
+        )
     }
 }

@@ -765,17 +765,29 @@ data class InkEssaySummaryDto(
     val id: Int = 0,
     @SerialName("work_id") val workId: Int = 0,
     val title: String = "",
+    val excerpt: String? = null,
     val summary: String? = null,
     val scope: String = "WORK",
     @SerialName("node_id") val nodeId: String? = null,
+    @SerialName("target_name") val targetName: String? = null,
+    val position: Int? = null,
+    val limited: Boolean = false,
+    val moderation: InkNodeReviewStatusDto? = null,
     val pinned: Boolean = false,
     @SerialName("published_at") val publishedAt: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
-)
+) {
+    val normalizedScope: String get() = scope.trim().uppercase()
+    val resolvedExcerpt: String?
+        get() = excerpt?.trim()?.takeIf { it.isNotEmpty() }
+            ?: summary?.trim()?.takeIf { it.isNotEmpty() }
+}
 
 @Serializable
 data class InkEssaysResponseDto(
     val essays: List<InkEssaySummaryDto> = emptyList(),
+    @SerialName("work_type") val workType: String? = null,
+    @SerialName("unit_label") val unitLabel: String? = null,
     @SerialName("next_cursor") val nextCursor: String? = null,
 )
 
@@ -786,12 +798,19 @@ data class InkEssayDetailDto(
     val title: String = "",
     val markdown: String = "",
     val content: String? = null,
+    val excerpt: String? = null,
     val scope: String = "WORK",
     @SerialName("node_id") val nodeId: String? = null,
+    @SerialName("target_name") val targetName: String? = null,
+    @SerialName("work_type") val workType: String? = null,
+    @SerialName("unit_label") val unitLabel: String? = null,
+    val limited: Boolean = false,
+    val moderation: InkNodeReviewStatusDto? = null,
     val pinned: Boolean = false,
     @SerialName("published_at") val publishedAt: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
 ) {
+    val normalizedScope: String get() = scope.trim().uppercase()
     val resolvedBody: String get() = markdown.ifBlank { content.orEmpty() }
 }
 

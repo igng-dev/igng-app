@@ -482,6 +482,9 @@ fun InkAppRoot(
                             onBack = { navController.popBackStack() },
                             onOpenWorkDetail = { workId -> navController.navigate(InkRoute.WorkDetail(workId)) },
                             onOpenEssays = { workId -> navController.navigate(InkRoute.Essays(workId)) },
+                            onOpenEssayDetail = { workId, essayId ->
+                                navController.navigate(InkRoute.EssayDetail(workId, essayId))
+                            },
                             onRequireLogin = { launchSso() },
                             onShowMessage = ::showToast,
                         )

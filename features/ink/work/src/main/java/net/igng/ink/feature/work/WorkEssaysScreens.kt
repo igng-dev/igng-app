@@ -30,6 +30,8 @@ import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.designsystem.IgngAmbientCanvas
 import net.igng.core.designsystem.IgngBadge
 import net.igng.core.designsystem.IgngBadgeTone
+import net.igng.core.designsystem.IgngButton
+import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngEmptyTile
 import net.igng.core.designsystem.IgngErrorTile
 import net.igng.core.designsystem.IgngImageLightbox
@@ -37,6 +39,7 @@ import net.igng.core.designsystem.IgngInteractiveTile
 import net.igng.core.designsystem.IgngLoadingCenter
 import net.igng.core.designsystem.IgngPullToRefreshBox
 import net.igng.core.designsystem.IgngTheme
+import net.igng.core.designsystem.IgngTile
 import net.igng.core.designsystem.IgngTopBar
 import net.igng.core.designsystem.rememberIgngPageContentPadding
 import net.igng.core.markdown.IgngMarkdownDocumentView
@@ -107,10 +110,24 @@ fun WorkEssaysListScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         items(essays, key = { it.id }) { essay ->
+                            val scopeCaption = InkFormatters.essayScopeCaption(
+                                scope = essay.normalizedScope,
+                                workType = state.data?.workType,
+                                unitLabel = state.data?.unitLabel,
+                                targetName = essay.targetName,
+                            )
                             IgngInteractiveTile(
                                 onClick = { onOpenEssay(essay.id) },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
+                                Text(
+                                    text = scopeCaption,
+                                    style = IgngTheme.type.meta,
+                                    color = colors.accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.height(4.dp))
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -127,11 +144,11 @@ fun WorkEssaysListScreen(
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
-                                val essaySummary = essay.summary
+                                val essaySummary = essay.resolvedExcerpt
                                 if (!essaySummary.isNullOrBlank()) {
                                     Spacer(Modifier.height(6.dp))
                                     Text(
-                                        text = essaySummary.trim(),
+                                        text = essaySummary,
                                         style = IgngTheme.type.caption,
                                         color = colors.textSecondary,
                                         maxLines = 3,
@@ -187,6 +204,7 @@ fun WorkEssayDetailScreen(
         }
     }
     var lightboxIndex by remember { mutableStateOf<Int?>(null) }
+    var acknowledgedLimited by remember(workId, essayId) { mutableStateOf(false) }
     val pagePadding = rememberIgngPageContentPadding(top = 12.dp)
 
     IgngAmbientCanvas {
@@ -212,6 +230,29 @@ fun WorkEssayDetailScreen(
                     state.error != null && essay == null -> Box(Modifier.padding(16.dp)) {
                         IgngErrorTile(message = state.error!!, onRetry = { handle.refresh() })
                     }
+                    essay != null && essay.limited && !acknowledgedLimited -> Box(Modifier.padding(16.dp)) {
+                        IgngTile(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "这篇随笔未通过公开审核",
+                                style = IgngTheme.type.sectionTitle,
+                                color = colors.textPrimary,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = essay.moderation?.reason?.takeIf { it.isNotBlank() }
+                                    ?: "内容可能包含违规或不宜内容，已从列表与搜索中隐藏。",
+                                style = IgngTheme.type.body,
+                                color = colors.textSecondary,
+                            )
+                            Spacer(Modifier.height(14.dp))
+                            IgngButton(
+                                text = "我已知晓，继续阅读",
+                                style = IgngButtonStyle.Primary,
+                                onClick = { acknowledgedLimited = true },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
                     essay != null && document != null -> Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -219,6 +260,15 @@ fun WorkEssayDetailScreen(
                             .padding(pagePadding),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
+                        IgngBadge(
+                            text = InkFormatters.essayScopeCaption(
+                                scope = essay.normalizedScope,
+                                workType = essay.workType,
+                                unitLabel = essay.unitLabel,
+                                targetName = essay.targetName,
+                            ),
+                            tone = IgngBadgeTone.Accent,
+                        )
                         Text(
                             text = essay.title.ifBlank { "作者随笔" },
                             style = IgngTheme.type.pageTitle,

@@ -146,6 +146,36 @@ object InkFormatters {
         else -> "正文"
     }
 
+    fun essayScopeLabel(
+        scope: String?,
+        workType: String? = "MANUSCRIPT",
+        unitLabel: String? = null,
+    ): String = when (scope?.trim()?.uppercase()) {
+        "WORK" -> if (workType == "GALLERY") "整部作品随笔" else "全书随笔"
+        "VOLUME" -> "卷随笔"
+        "CHAPTER" -> {
+            val unit = unitLabel?.trim()?.takeIf { it.isNotEmpty() }
+                ?: if (workType == "GALLERY") "话" else "章"
+            "${unit}随笔"
+        }
+        else -> "作者随笔"
+    }
+
+    fun essayScopeCaption(
+        scope: String?,
+        workType: String? = "MANUSCRIPT",
+        unitLabel: String? = null,
+        targetName: String? = null,
+    ): String {
+        val base = essayScopeLabel(scope, workType, unitLabel)
+        val target = targetName?.trim().orEmpty()
+        return if (target.isNotEmpty() && scope?.trim()?.uppercase() != "WORK") {
+            "$base · $target"
+        } else {
+            base
+        }
+    }
+
     fun displayNodeTitle(name: String, number: String? = null): String {
         val num = number?.trim().orEmpty()
         val cleanName = name.trim()

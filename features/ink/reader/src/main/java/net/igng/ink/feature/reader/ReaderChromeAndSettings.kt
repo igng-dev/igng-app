@@ -369,10 +369,12 @@ internal fun ReaderTopChrome(
                             text = { Text("作品详情页", style = IgngTheme.type.bodyMedium) },
                             onClick = { menuExpanded = false; onOpenWorkDetail() },
                         )
-                        DropdownMenuItem(
-                            text = { Text("作者随笔", style = IgngTheme.type.bodyMedium) },
-                            onClick = { menuExpanded = false; onOpenEssays() },
-                        )
+                        if (isGallery) {
+                            DropdownMenuItem(
+                                text = { Text("作者随笔", style = IgngTheme.type.bodyMedium) },
+                                onClick = { menuExpanded = false; onOpenEssays() },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("重新加载本章", style = IgngTheme.type.bodyMedium) },
                             onClick = { menuExpanded = false; onRefreshChapter() },
