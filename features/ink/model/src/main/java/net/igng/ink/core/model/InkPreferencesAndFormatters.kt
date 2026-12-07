@@ -91,6 +91,7 @@ data class InkAppPreferences(
     val hideStatusBarInReader: Boolean = false,
     val followSystemBrightness: Boolean = true,
     val customBrightness: Float = 0.55f,
+    val downloadWifiOnly: Boolean = true,
 ) {
     fun resolveReaderTheme(systemDark: Boolean): InkReaderThemeId = when (readerThemeMode) {
         InkReaderThemeMode.NIGHT -> InkReaderThemeId.NIGHT
@@ -279,5 +280,13 @@ object InkFormatters {
         bytes < 1024L -> "$bytes B"
         bytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f KiB", bytes / 1024.0)
         else -> String.format(java.util.Locale.US, "%.2f MiB", bytes / (1024.0 * 1024.0))
+    }
+
+    fun formatStorageSize(bytes: Long): String = when {
+        bytes <= 0L -> "0 B"
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
+        bytes < 1024L * 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        else -> String.format(java.util.Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
     }
 }

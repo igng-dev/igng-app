@@ -22,6 +22,7 @@ import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.SwapVert
@@ -93,6 +94,8 @@ fun InkTocSheet(
     currentNodeId: String? = null,
     bookmarks: List<InkBookmarkDto> = emptyList(),
     showBookmarksTab: Boolean = bookmarks.isNotEmpty(),
+    downloadedNodeIds: Set<String> = emptySet(),
+    isOffline: Boolean = false,
     onSelectChapter: (InkDirectoryNodeDto) -> Unit,
     onSelectBookmark: ((InkBookmarkDto) -> Unit)? = null,
     onDeleteBookmark: ((InkBookmarkDto) -> Unit)? = null,
@@ -321,6 +324,8 @@ fun InkTocSheet(
                                 node = item.node,
                                 indented = item.indented,
                                 isCurrent = isCurrent,
+                                isDownloaded = item.node.id in downloadedNodeIds,
+                                isOffline = isOffline,
                                 reviewLevel = review?.level,
                                 restrictedLabel = InkFormatters.restrictedNodeLabel(review, item.node),
                                 progress = progress,
@@ -497,6 +502,8 @@ private fun ChapterTocRow(
     node: InkDirectoryNodeDto,
     indented: Boolean,
     isCurrent: Boolean,
+    isDownloaded: Boolean = false,
+    isOffline: Boolean = false,
     reviewLevel: String?,
     restrictedLabel: String?,
     progress: InkChapterProgressDto?,
@@ -505,6 +512,7 @@ private fun ChapterTocRow(
     val colors = IgngTheme.colors
     val isBanned = reviewLevel == "BANNED"
     val isLimited = reviewLevel == "LIMITED"
+    val unavailableOffline = isOffline && !isDownloaded && !isCurrent
     val displayTitle = restrictedLabel ?: InkFormatters.displayNodeTitle(node)
     val category = node.publication?.category ?: "MAIN"
 
@@ -555,7 +563,7 @@ private fun ChapterTocRow(
                         fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
                     ),
                     color = when {
-                        isBanned -> colors.textMuted
+                        isBanned || unavailableOffline -> colors.textMuted
                         isCurrent -> colors.accent
                         progress?.completed == true -> colors.textSecondary
                         else -> colors.textPrimary
@@ -564,6 +572,15 @@ private fun ChapterTocRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+
+        if (isDownloaded && !isBanned) {
+            Icon(
+                imageVector = Icons.Rounded.DownloadDone,
+                contentDescription = "已下载",
+                tint = colors.success,
+                modifier = Modifier.size(15.dp),
+            )
         }
 
         when {

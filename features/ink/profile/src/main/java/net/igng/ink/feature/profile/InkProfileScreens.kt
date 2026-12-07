@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Create
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.PeopleOutline
@@ -74,6 +75,7 @@ import net.igng.core.designsystem.IgngSegmentedTabs
 import net.igng.core.designsystem.IgngSessionExpiredBanner
 import net.igng.core.designsystem.IgngSettingsActionRow
 import net.igng.core.designsystem.IgngSignInHeroCard
+import net.igng.core.designsystem.IgngSwitchRow
 import net.igng.core.designsystem.IgngTagChip
 import net.igng.core.designsystem.IgngTextField
 import net.igng.core.designsystem.IgngTheme
@@ -109,6 +111,7 @@ fun InkProfileCenterScreen(
     onSyncFamilyAccount: (FamilySharedAccountHint) -> Unit,
     onOpenStats: () -> Unit,
     onOpenHistory: () -> Unit,
+    onOpenDownloads: () -> Unit = {},
     onOpenFollowedAuthors: () -> Unit,
     onOpenAppeals: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -120,6 +123,17 @@ fun InkProfileCenterScreen(
     val familyAccounts by container.familyAccounts.collectAsState()
     val bootstrap by container.bootstrap.collectAsState()
     val updateSnapshot by container.appUpdateManager.snapshot.collectAsState()
+    val offlineCatalog by container.offlineStorage.catalog.collectAsState()
+    val downloadTasks by container.offlineDownloadManager.tasks.collectAsState()
+
+    val offlineCount = offlineCatalog.size
+    val offlineBytes = remember(offlineCatalog) { offlineCatalog.values.sumOf { it.totalBytes } }
+    val activeDownloadCount = remember(downloadTasks) { downloadTasks.values.count { it.isActive } }
+    val offlineRowValue = when {
+        activeDownloadCount > 0 -> "下载中 ($activeDownloadCount)"
+        offlineCount > 0 -> "$offlineCount 本 · ${InkFormatters.formatStorageSize(offlineBytes)}"
+        else -> null
+    }
 
     val sessionExpired = activeAccount != null && sessionAuthStatus.requiresReauth
     val authed = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
@@ -230,6 +244,13 @@ fun InkProfileCenterScreen(
                         item(key = "group_reading") {
                             IgngGroupedSection(title = "阅读与互动") {
                                 IgngListRow(
+                                    title = "离线下载",
+                                    icon = Icons.Outlined.DownloadForOffline,
+                                    value = offlineRowValue,
+                                    onClick = onOpenDownloads,
+                                    showDivider = true,
+                                )
+                                IgngListRow(
                                     title = "阅读历史",
                                     icon = Icons.Outlined.History,
                                     onClick = onOpenHistory,
@@ -316,6 +337,13 @@ fun InkProfileCenterScreen(
                     } else {
                         item(key = "guest_shortcuts") {
                             IgngGroupedSection(title = "阅读与规范") {
+                                IgngListRow(
+                                    title = "离线下载",
+                                    icon = Icons.Outlined.DownloadForOffline,
+                                    value = offlineRowValue,
+                                    onClick = onOpenDownloads,
+                                    showDivider = true,
+                                )
                                 IgngListRow(
                                     title = "本地阅读历史",
                                     icon = Icons.Outlined.History,
@@ -812,6 +840,7 @@ fun InkSettingsScreen(
     onBack: () -> Unit,
     onOpenLoginDevices: () -> Unit,
     onOpenDefaultReaderPrefs: () -> Unit,
+    onOpenDownloads: () -> Unit = {},
     onSignIn: () -> Unit,
     onAddAccount: () -> Unit,
     onSyncFamilyAccount: (FamilySharedAccountHint) -> Unit,
@@ -825,6 +854,8 @@ fun InkSettingsScreen(
     val familyAccounts by container.familyAccounts.collectAsState()
     val bootstrap by container.bootstrap.collectAsState()
     val updateSnapshot by container.appUpdateManager.snapshot.collectAsState()
+    val offlineCatalog by container.offlineStorage.catalog.collectAsState()
+    val offlineTotalBytes = remember(offlineCatalog) { offlineCatalog.values.sumOf { it.totalBytes } }
 
     val authed = activeAccount != null && !sessionAuthStatus.requiresReauth
     val devicesController = rememberIgngDevicesResource(
@@ -859,7 +890,7 @@ fun InkSettingsScreen(
         themeMode = prefs.themeMode,
         motionIntensity = prefs.motionIntensity,
         hapticsEnabled = prefs.hapticsEnabled,
-        cacheSubtitlePrefix = "书架封面、图漫章节与更新包",
+        cacheSubtitlePrefix = "书架封面、临时章节与更新包（不含离线下载）",
         updateSnapshot = updateSnapshot,
         onBack = onBack,
         onInitialSync = { container.syncFamilyAccountsAndAutoSignIn() },
@@ -927,6 +958,36 @@ fun InkSettingsScreen(
                         title = "默认阅读器排版与交互",
                         subtitle = "${prefs.readerThemeId.label} · ${prefs.fontSizeSp.toInt()}sp · ${prefs.novelFlipMode.label} / ${prefs.comicReadMode.label}",
                         onClick = onOpenDefaultReaderPrefs,
+                    )
+                }
+            }
+            item(key = "ink_offline_settings") {
+                IgngTile(modifier = Modifier.fillMaxWidth()) {
+                    IgngSectionHeader(
+                        title = "离线下载与存储",
+                        subtitle = "独立保存在本机私有空间，清除缓存或退出账号不会删除",
+                        prominent = true,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    IgngSwitchRow(
+                        title = "仅在 Wi-Fi 下下载",
+                        subtitle = "开启后在移动网络点击下载时会弹窗提示，避免误耗流量",
+                        checked = prefs.downloadWifiOnly,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                container.settingsRepository.updatePreferences { it.copy(downloadWifiOnly = enabled) }
+                            }
+                        },
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    IgngSettingsActionRow(
+                        title = "管理本机离线作品",
+                        subtitle = if (offlineCatalog.isNotEmpty()) {
+                            "已离线 ${offlineCatalog.size} 本 · 占用 ${InkFormatters.formatStorageSize(offlineTotalBytes)}"
+                        } else {
+                            "暂无已下载小说或漫画"
+                        },
+                        onClick = onOpenDownloads,
                     )
                 }
             }

@@ -117,6 +117,8 @@ def verify_app(app: str, apk_path: Path, dexdump_bin: str) -> None:
             f"{len(core_serializers)} core + {len(mc_serializers)} mc serializers preserved."
         )
     elif app == "ink":
+        assert_has_init(classes, "Landroidx/work/impl/WorkDatabase_Impl;")
+        assert_has_init(classes, "Lnet/igng/ink/core/data/InkOfflineDownloadWorker;")
         assert_has_init(classes, "Lnet/igng/ink/MainActivity;")
         assert_has_init(classes, "Lnet/igng/ink/InkApplication;")
         ink_serializers = [d for d in classes if d.startswith("Lnet/igng/ink/") and "$$serializer;" in d]
@@ -124,7 +126,7 @@ def verify_app(app: str, apk_path: Path, dexdump_bin: str) -> None:
             raise AssertionError("Ink kotlinx.serialization $$serializer classes were stripped by R8!")
         print(
             f"Release DEX check passed [ink] ({apk_path.name}, {dex_count} dex): "
-            f"MainActivity, InkApplication, "
+            f"WorkDatabase_Impl, InkOfflineDownloadWorker, MainActivity, InkApplication, "
             f"{len(core_serializers)} core + {len(ink_serializers)} ink serializers preserved."
         )
     else:

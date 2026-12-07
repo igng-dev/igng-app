@@ -9,3 +9,6 @@
 -keep class * extends androidx.room.RoomDatabase {
     void <init>();
 }
+-keep class net.igng.ink.core.data.InkOfflineDownloadWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}

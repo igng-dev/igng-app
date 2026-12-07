@@ -1,0 +1,93 @@
+package net.igng.ink.feature.reader
+
+import java.nio.file.Files
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.runBlocking
+import net.igng.core.data.IgngSwrCache
+import net.igng.core.network.ApiResult
+import net.igng.core.network.IgngClientConfig
+import net.igng.core.network.IgngHttpClient
+import net.igng.ink.core.data.InkOfflineStorage
+import net.igng.ink.core.data.InkWorkRepository
+import net.igng.ink.core.model.InkBodyBlockDto
+import net.igng.ink.core.model.InkDirectoryNodeDto
+import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkNodePayloadDto
+import net.igng.ink.core.model.InkSiteEndpoints
+import net.igng.ink.core.model.InkTextRunDto
+import net.igng.ink.core.model.InkWorkDetailDto
+import net.igng.ink.core.model.InkWorkMetadataDto
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ReaderOfflineLoadTest {
+
+    @Test
+    fun offlineDownloadedChapterLoadsWithoutNetworkAndMissingFailsFast() = runBlocking {
+        val root = Files.createTempDirectory("ink_reader_offline_test_").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val endpoints = InkSiteEndpoints()
+            val storage = InkOfflineStorage(rootDir = root, endpoints = endpoints)
+            val work = InkWorkDetailDto(
+                id = 77,
+                type = "MANUSCRIPT",
+                editionVersion = 1,
+                metadata = InkWorkMetadataDto(title = "无网测试小说"),
+                nodes = listOf(
+                    InkDirectoryNodeDto(id = "ch1", kind = "CHAPTER", name = "第一章", order = 1),
+                    InkDirectoryNodeDto(id = "ch2", kind = "CHAPTER", name = "第二章", order = 2),
+                ),
+                readingSequence = listOf("ch1", "ch2"),
+            )
+            val ch1 = InkNodeDetailDto(
+                editionVersion = 1,
+                node = InkNodePayloadDto(
+                    id = "ch1",
+                    kind = "CHAPTER",
+                    name = "第一章",
+                    blocks = listOf(
+                        InkBodyBlockDto(id = "b1", type = "text", runs = listOf(InkTextRunDto("离线正文"))),
+                    ),
+                ),
+            )
+            storage.saveWorkDetailSnapshot(work, downloadedByUserId = null, coverMediaId = null, supplementalMediaIds = emptyList())
+            storage.saveCompleteNode(77, ch1, "第一章", emptyList())
+
+            val http = IgngHttpClient(
+                config = IgngClientConfig(
+                    clientId = InkSiteEndpoints.CLIENT_ID,
+                    clientVersion = "3.22.0",
+                    userAgent = "Test",
+                    endpoints = endpoints,
+                ),
+                deviceIdProvider = { "test-device" },
+                tokenProvider = { null },
+            )
+            val swrCache = IgngSwrCache(cacheScope = scope)
+            val repo = InkWorkRepository(http = http, swrCache = swrCache, offlineStorage = storage)
+            val loader = ReaderChapterLoader(
+                workId = 77,
+                repository = repo,
+                scope = scope,
+                mayPrefetch = { true },
+                isNetworkConnected = { false },
+            )
+
+            // Downloaded chapter loads cleanly offline
+            val hit = loader.load("ch1")
+            assertTrue("Expected offline downloaded chapter to succeed", hit is ApiResult.Success)
+            assertEquals("离线正文", (hit as ApiResult.Success).data.node.blocks.first().plainText())
+
+            // Non-downloaded chapter fails immediately with clear offline message
+            val miss = loader.load("ch2")
+            assertTrue("Expected non-downloaded chapter to fail offline", miss is ApiResult.Failure)
+            assertEquals("reader.offline_not_downloaded", (miss as ApiResult.Failure).error.errorCode)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+}

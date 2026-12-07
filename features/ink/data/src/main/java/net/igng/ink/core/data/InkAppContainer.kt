@@ -43,7 +43,9 @@ import net.igng.core.network.IgngClientConfig
 import net.igng.core.network.IgngHttpClient
 import net.igng.core.network.SessionExpiredNotifier
 import net.igng.core.updater.AppUpdateManager
+import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkBootstrapDto
+import net.igng.ink.core.model.InkCreateBookmarkRequest
 import net.igng.ink.core.model.InkLibraryDto
 import net.igng.ink.core.model.InkLocalProgressMergeEntry
 import net.igng.ink.core.model.InkSiteEndpoints
@@ -103,9 +105,19 @@ class InkAppContainer(
         errorMessageMapper = InkErrorMapper::map,
     )
 
+    val offlineMediaIndex = InkOfflineMediaIndex()
+    val offlineStorage = InkOfflineStorage(
+        context = appContext,
+        endpoints = endpoints,
+        mediaIndex = offlineMediaIndex,
+    )
+    val networkInspector: InkNetworkInspector = AndroidInkNetworkInspector(appContext)
+    private val offlineMediaInterceptor = InkOfflineMediaInterceptor(offlineMediaIndex)
+
     /**
      * Dedicated 48 MB persistent cover cache stored in `filesDir` so heavy manga page reading never
      * LRU-evicts bookshelf & library covers, and OS cache trimming preserves cover thumbnails.
+     * Intercepts locally downloaded covers before hitting Coil disk cache or network.
      */
     val coverImageLoader: ImageLoader = IgngImageLoaderFactory.create(
         context = appContext,
@@ -114,11 +126,13 @@ class InkAppContainer(
         useFilesDir = true,
         maxDiskCacheBytes = COVER_CACHE_MAX_BYTES,
         memoryCachePercent = 0.08,
+        extraComponents = { add(offlineMediaInterceptor) },
     )
 
     /**
      * 256 MB content/comic image loader registered as Coil's singleton for chapter illustrations,
      * manga panels, avatars, and character portraits.
+     * Transparently serves downloaded offline files straight from `noBackupFilesDir`.
      */
     val imageLoader: ImageLoader = IgngImageLoaderFactory.create(
         context = appContext,
@@ -127,6 +141,7 @@ class InkAppContainer(
         useFilesDir = false,
         maxDiskCacheBytes = CONTENT_IMAGE_CACHE_MAX_BYTES,
         memoryCachePercent = 0.22,
+        extraComponents = { add(offlineMediaInterceptor) },
     )
 
     val settingsRepository = InkSettingsRepository(appContext)
@@ -165,7 +180,26 @@ class InkAppContainer(
 
     val discoverRepository = InkDiscoverRepository(httpClient, swrCache)
     val libraryRepository = InkLibraryRepository(httpClient, swrCache)
-    val workRepository = InkWorkRepository(httpClient, swrCache)
+    val workRepository = InkWorkRepository(httpClient, swrCache, offlineStorage)
+
+    val offlineDownloadManager: InkOfflineDownloadManager = InkOfflineDownloadManager(
+        storage = offlineStorage,
+        endpoints = endpoints,
+        remote = DefaultInkOfflineRemoteGateway(workRepository, httpClient.mediaOkHttpClient),
+        network = networkInspector,
+        wifiOnlyProvider = { settingsRepository.isDownloadWifiOnly() },
+        activeUserIdProvider = { activeAccount.value?.userId },
+        onRateLimited = { swrCache.recordRateLimited() },
+        scheduleBackgroundWorker = { requireUnmetered ->
+            val running = InkOfflineDownloadManager.currentActiveInstance()?.isQueueRunningNow() == true
+            InkOfflineDownloadWorker.enqueue(
+                context = appContext,
+                requireUnmetered = requireUnmetered,
+                replacePending = !running && !requireUnmetered,
+            )
+        },
+        appScope = appScope,
+    )
 
     private val sessionStamp = combine(activeAccount, sessionEpoch, sessionAuthStatus) { account, epoch, status ->
         IgngSwrCache.buildSessionStamp(account?.userId, epoch, status.name)
@@ -188,6 +222,7 @@ class InkAppContainer(
     }
 
     init {
+        InkOfflineDownloadManager.attachActiveInstance(offlineDownloadManager)
         syncSessionStampNow()
         sessionManager.bindFamilyHandoffIssuerWithOverride { req, tokenOverride ->
             accountRepository.requestFamilyHandoff(req, tokenOverride = tokenOverride)
@@ -228,8 +263,9 @@ class InkAppContainer(
     private suspend fun maybeMergeGuestHistoryOnLogin() {
         val uid = activeUserIdOrNull() ?: return
         if (mergedForUserId == uid) return
-        val synced = syncPendingLocalProgress(includeGuestHistory = true)
-        if (synced) {
+        val syncedProgress = syncPendingLocalProgress(includeGuestHistory = true)
+        val syncedBookmarks = syncPendingLocalBookmarks()
+        if (syncedProgress && syncedBookmarks) {
             mergedForUserId = uid
         }
     }
@@ -297,11 +333,156 @@ class InkAppContainer(
     }
 
     /**
+     * Offline-aware bookmark creation:
+     * - Guest: persists directly to local guest store.
+     * - Authenticated: attempts cloud creation; if offline or encountering a network/server
+     *   failure, stores locally under `u<userId>` (`localOnly = true`) and syncs automatically
+     *   once connectivity returns.
+     *
+     * @return `ApiResult.Success(true)` when saved to cloud, `ApiResult.Success(false)` when
+     * queued locally for later sync, or `ApiResult.Failure` on non-network validation/auth errors.
+     */
+    suspend fun createBookmark(
+        workId: Int,
+        request: InkCreateBookmarkRequest,
+    ): ApiResult<Boolean> {
+        val uid = activeUserIdOrNull()
+        if (uid == null) {
+            settingsRepository.saveLocalBookmark(
+                scopeKey = InkOfflineBookmarkLogic.scopeKeyForUser(null),
+                bookmark = InkBookmarkDto(
+                    workId = workId,
+                    nodeId = request.nodeId,
+                    blockId = request.blockId,
+                    charOffset = request.charOffset,
+                    pageId = request.pageId,
+                    pageIndex = request.pageIndex,
+                    progressRatio = request.progressRatio,
+                    chapterTitle = request.chapterTitle,
+                    excerpt = request.excerpt,
+                    localOnly = true,
+                ),
+            )
+            return ApiResult.Success(false)
+        }
+        val userScope = InkOfflineBookmarkLogic.scopeKeyForUser(uid)
+        if (networkInspector.isConnected()) {
+            when (val res = libraryRepository.createBookmark(workId, request)) {
+                is ApiResult.Success -> return ApiResult.Success(true)
+                is ApiResult.Failure -> {
+                    if (!res.error.isNetworkOrServer) return res
+                }
+            }
+        }
+        settingsRepository.saveLocalBookmark(
+            scopeKey = userScope,
+            bookmark = InkBookmarkDto(
+                workId = workId,
+                nodeId = request.nodeId,
+                blockId = request.blockId,
+                charOffset = request.charOffset,
+                pageId = request.pageId,
+                pageIndex = request.pageIndex,
+                progressRatio = request.progressRatio,
+                chapterTitle = request.chapterTitle,
+                excerpt = request.excerpt,
+                localOnly = true,
+            ),
+        )
+        return ApiResult.Success(false)
+    }
+
+    /**
+     * Offline-aware bookmark removal: removes local pending bookmarks immediately; queues cloud
+     * deletes locally when offline so they reconcile automatically on reconnect.
+     */
+    suspend fun deleteBookmark(
+        workId: Int,
+        bookmark: InkBookmarkDto,
+    ): ApiResult<Boolean> {
+        val uid = activeUserIdOrNull()
+        val scopeKey = InkOfflineBookmarkLogic.scopeKeyForUser(uid)
+        if (uid == null || bookmark.localOnly || bookmark.id <= 0L) {
+            settingsRepository.removeLocalBookmark(scopeKey, workId, bookmark.id)
+            if (uid != null && bookmark.localOnly) {
+                settingsRepository.removeLocalBookmark("guest", workId, bookmark.id)
+            }
+            return ApiResult.Success(true)
+        }
+        if (networkInspector.isConnected()) {
+            when (val res = libraryRepository.deleteBookmark(workId, bookmark.id)) {
+                is ApiResult.Success -> return ApiResult.Success(true)
+                is ApiResult.Failure -> {
+                    if (!res.error.isNetworkOrServer) return res
+                }
+            }
+        }
+        settingsRepository.addPendingBookmarkDelete(scopeKey, workId, bookmark.id)
+        return ApiResult.Success(false)
+    }
+
+    /**
+     * Reconciles queued offline bookmark creations & deletions for the active account.
+     */
+    suspend fun syncPendingLocalBookmarks(workIdFilter: Int? = null): Boolean {
+        val uid = activeUserIdOrNull() ?: return false
+        if (!networkInspector.isConnected()) return false
+        val scopeKey = InkOfflineBookmarkLogic.scopeKeyForUser(uid)
+        var allSucceeded = true
+
+        val pendingDeletes = settingsRepository.snapshotPendingBookmarkDeletes(scopeKey, workIdFilter)
+        for (del in pendingDeletes) {
+            when (val res = libraryRepository.deleteBookmark(del.workId, del.bookmarkId)) {
+                is ApiResult.Success -> {
+                    settingsRepository.removePendingBookmarkDelete(scopeKey, del.workId, del.bookmarkId)
+                }
+                is ApiResult.Failure -> {
+                    if (res.error.statusCode == 404) {
+                        settingsRepository.removePendingBookmarkDelete(scopeKey, del.workId, del.bookmarkId)
+                    } else {
+                        allSucceeded = false
+                    }
+                }
+            }
+        }
+
+        val pendingCreates = settingsRepository.snapshotLocalBookmarksForScope(scopeKey, workIdFilter)
+        for (bm in pendingCreates) {
+            val req = InkCreateBookmarkRequest(
+                nodeId = bm.nodeId,
+                blockId = bm.blockId,
+                charOffset = bm.charOffset,
+                pageId = bm.pageId,
+                pageIndex = bm.pageIndex,
+                progressRatio = bm.progressRatio,
+                chapterTitle = bm.chapterTitle,
+                excerpt = bm.excerpt,
+            )
+            when (val res = libraryRepository.createBookmark(bm.workId, req)) {
+                is ApiResult.Success -> {
+                    settingsRepository.removeLocalBookmark(scopeKey, bm.workId, bm.id)
+                }
+                is ApiResult.Failure -> {
+                    if (res.error.statusCode == 400 || res.error.statusCode == 404) {
+                        // Chapter/work no longer valid; avoid infinite retry loop
+                        settingsRepository.removeLocalBookmark(scopeKey, bm.workId, bm.id)
+                    } else {
+                        allSucceeded = false
+                    }
+                }
+            }
+        }
+
+        return allSucceeded
+    }
+
+    /**
      * Synchronously hydrates small core snapshots (bootstrap + bookshelf) before Frame 0 renders,
      * then hydrates secondary tabs and pre-warms visible shelf covers on IO.
      */
     fun warmCoreDiskCaches() {
         syncSessionStampNow()
+        offlineStorage.hydrateSync()
         val stamp = currentSessionStamp()
         val bootEntry = swrCache.hydrateFromDiskSync(
             key = InkCacheKeys.BOOTSTRAP,
@@ -319,6 +500,7 @@ class InkAppContainer(
             diskCodec = InkDiskCodecs.LIBRARY,
         )
         appScope.launch {
+            offlineStorage.warmIndexesAndSweepTempFiles()
             shelfEntry?.data?.let { lib ->
                 reconcileLibrarySnapshot(lib)
                 prefetchShelfCovers(lib)
@@ -451,6 +633,15 @@ class InkAppContainer(
                 swrCache.markStale(InkCacheTags.work(workId))
             }
             knownWorkVersions[workId] = current
+            if (offlineStorage.hasWork(workId)) {
+                appScope.launch {
+                    offlineStorage.recordObservedRemoteVersion(
+                        workId = workId,
+                        editionVersion = editionVersion,
+                        nodeCount = nodeCount,
+                    )
+                }
+            }
         }
     }
 
@@ -489,6 +680,7 @@ class InkAppContainer(
         val authed = activeAccount.value != null && sessionAuthStatus.value == SessionAuthStatus.ACTIVE
         if (!authed) return
         syncPendingLocalProgress()
+        syncPendingLocalBookmarks()
         swrCache.fetchConditional(
             key = InkCacheKeys.LIBRARY,
             scope = IgngCacheScope.USER_ONLY,
@@ -722,6 +914,12 @@ class InkAppContainer(
     )
 
     suspend fun cacheSizeBytes(): Long = cacheBreakdown().totalBytes
+
+    fun offlineStorageBytes(): Long = offlineStorage.totalStorageBytes()
+
+    fun isNetworkConnected(): Boolean = networkInspector.isConnected()
+
+    fun isMeteredNetwork(): Boolean = networkInspector.isMetered()
 
     suspend fun clearAllCaches() {
         settingsRepository.clearLocalCache()

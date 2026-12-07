@@ -2,6 +2,7 @@ package net.igng.core.data
 
 import android.content.Context
 import android.os.Build
+import coil3.ComponentRegistry
 import coil3.ImageLoader
 import coil3.disk.DiskCache
 import coil3.gif.AnimatedImageDecoder
@@ -20,6 +21,7 @@ import okio.Path.Companion.toOkioPath
  * - Enables GIF / animated WebP decoding on all API levels (minSdk 26+)
  * - Supports isolated disk caches (e.g. dedicated persistent cover cache in `filesDir` vs. large
  *   content cache in `cacheDir`) so Settings reports and clears every bucket accurately
+ * - Accepts optional domain-agnostic [extraComponents] registered ahead of network fetching
  */
 object IgngImageLoaderFactory {
     const val DEFAULT_DISK_CACHE_DIR_NAME = "igng_image_cache"
@@ -32,11 +34,13 @@ object IgngImageLoaderFactory {
         useFilesDir: Boolean = false,
         maxDiskCacheBytes: Long = DEFAULT_MAX_DISK_CACHE_BYTES,
         memoryCachePercent: Double = 0.22,
+        extraComponents: (ComponentRegistry.Builder.() -> Unit)? = null,
     ): ImageLoader {
         val appContext = context.applicationContext
         val diskDir = resolveDiskDir(appContext, diskCacheDirName, useFilesDir)
         return ImageLoader.Builder(appContext)
             .components {
+                extraComponents?.invoke(this)
                 add(OkHttpNetworkFetcherFactory(callFactory = { mediaOkHttpClient }))
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     add(AnimatedImageDecoder.Factory())

@@ -19,6 +19,7 @@ import net.igng.core.network.IgngJson
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkLocalReadRecord
+import net.igng.ink.core.model.InkPendingBookmarkDelete
 import java.io.File
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicLong
@@ -92,6 +93,36 @@ object InkLocalReadHistoryLogic {
     }
 }
 
+/**
+ * Pure offline bookmark merging helpers shared by [InkSettingsRepository], UI, and unit tests.
+ */
+object InkOfflineBookmarkLogic {
+    fun scopeKeyForUser(userId: Long?): String =
+        if (userId != null && userId > 0L) "u$userId" else "guest"
+
+    fun samePosition(a: InkBookmarkDto, b: InkBookmarkDto): Boolean =
+        a.nodeId == b.nodeId &&
+            a.blockId == b.blockId &&
+            a.charOffset == b.charOffset &&
+            a.pageId == b.pageId
+
+    fun mergeBookmarks(
+        cloud: List<InkBookmarkDto>,
+        pendingLocal: List<InkBookmarkDto>,
+        pendingDeleteIds: Set<Long>,
+    ): List<InkBookmarkDto> {
+        val visibleCloud = if (pendingDeleteIds.isEmpty()) {
+            cloud
+        } else {
+            cloud.filterNot { it.id in pendingDeleteIds }
+        }
+        val uniqueLocal = pendingLocal.filter { local ->
+            visibleCloud.none { samePosition(it, local) }
+        }
+        return uniqueLocal + visibleCloud
+    }
+}
+
 class InkSettingsRepository(
     private val context: Context,
 ) {
@@ -109,6 +140,7 @@ class InkSettingsRepository(
     private val keySpoilerWorks = stringPreferencesKey("spoiler_works_v1")
     private val keyLimitedConfirmed = stringPreferencesKey("limited_confirmed_v1")
     private val keyLocalBookmarks = stringPreferencesKey("local_bookmarks_v1")
+    private val keyPendingBookmarkDeletes = stringPreferencesKey("pending_bookmark_deletes_v1")
 
     private fun historyKey(userId: Long?): Preferences.Key<String> =
         if (userId != null && userId > 0L) {
@@ -260,11 +292,70 @@ class InkSettingsRepository(
     suspend fun snapshotLocalReadHistory(userId: Long? = null): List<InkLocalReadRecord> =
         localReadHistoryFlow(userId).first()
 
+    suspend fun isDownloadWifiOnly(): Boolean = preferences.first().downloadWifiOnly
+
     fun localBookmarksFlow(scopeKey: String, workId: Int): Flow<List<InkBookmarkDto>> =
         context.inkPrefsDataStore.data.map { store ->
             val map = decodeBookmarkMap(store[keyLocalBookmarks])
             map["$scopeKey:$workId"].orEmpty()
         }
+
+    suspend fun snapshotLocalBookmarksForScope(
+        scopeKey: String,
+        workIdFilter: Int? = null,
+    ): List<InkBookmarkDto> {
+        val store = context.inkPrefsDataStore.data.first()
+        val map = decodeBookmarkMap(store[keyLocalBookmarks])
+        val prefix = "$scopeKey:"
+        return buildList {
+            map.forEach { (bucket, list) ->
+                if (!bucket.startsWith(prefix)) return@forEach
+                val wid = bucket.removePrefix(prefix).toIntOrNull()
+                if (workIdFilter != null && wid != workIdFilter) return@forEach
+                addAll(list)
+            }
+        }
+    }
+
+    fun pendingBookmarkDeletesFlow(scopeKey: String, workId: Int): Flow<Set<Long>> =
+        context.inkPrefsDataStore.data.map { store ->
+            val map = decodePendingDeleteMap(store[keyPendingBookmarkDeletes])
+            map[scopeKey].orEmpty()
+                .asSequence()
+                .filter { it.workId == workId }
+                .map { it.bookmarkId }
+                .toSet()
+        }
+
+    suspend fun snapshotPendingBookmarkDeletes(
+        scopeKey: String,
+        workIdFilter: Int? = null,
+    ): List<InkPendingBookmarkDelete> {
+        val store = context.inkPrefsDataStore.data.first()
+        val list = decodePendingDeleteMap(store[keyPendingBookmarkDeletes])[scopeKey].orEmpty()
+        return if (workIdFilter == null) list else list.filter { it.workId == workIdFilter }
+    }
+
+    suspend fun addPendingBookmarkDelete(scopeKey: String, workId: Int, bookmarkId: Long) {
+        context.inkPrefsDataStore.edit { store ->
+            val map = decodePendingDeleteMap(store[keyPendingBookmarkDeletes]).toMutableMap()
+            val cur = map[scopeKey].orEmpty()
+            if (cur.none { it.workId == workId && it.bookmarkId == bookmarkId }) {
+                map[scopeKey] = cur + InkPendingBookmarkDelete(workId = workId, bookmarkId = bookmarkId)
+                store[keyPendingBookmarkDeletes] = encodePendingDeleteMap(map)
+            }
+        }
+    }
+
+    suspend fun removePendingBookmarkDelete(scopeKey: String, workId: Int, bookmarkId: Long) {
+        context.inkPrefsDataStore.edit { store ->
+            val map = decodePendingDeleteMap(store[keyPendingBookmarkDeletes]).toMutableMap()
+            val cur = map[scopeKey].orEmpty()
+            val next = cur.filterNot { it.workId == workId && it.bookmarkId == bookmarkId }
+            if (next.isEmpty()) map.remove(scopeKey) else map[scopeKey] = next
+            store[keyPendingBookmarkDeletes] = encodePendingDeleteMap(map)
+        }
+    }
 
     suspend fun saveLocalBookmark(scopeKey: String, bookmark: InkBookmarkDto): InkBookmarkDto {
         val nowIso = Instant.now().toString()
@@ -345,6 +436,22 @@ class InkSettingsRepository(
     private fun encodeBookmarkMap(map: Map<String, List<InkBookmarkDto>>): String =
         json.encodeToString(
             MapSerializer(String.serializer(), ListSerializer(InkBookmarkDto.serializer())),
+            map,
+        )
+
+    private fun decodePendingDeleteMap(raw: String?): Map<String, List<InkPendingBookmarkDelete>> =
+        raw?.let {
+            runCatching {
+                json.decodeFromString(
+                    MapSerializer(String.serializer(), ListSerializer(InkPendingBookmarkDelete.serializer())),
+                    it,
+                )
+            }.getOrNull()
+        }.orEmpty()
+
+    private fun encodePendingDeleteMap(map: Map<String, List<InkPendingBookmarkDelete>>): String =
+        json.encodeToString(
+            MapSerializer(String.serializer(), ListSerializer(InkPendingBookmarkDelete.serializer())),
             map,
         )
 }
