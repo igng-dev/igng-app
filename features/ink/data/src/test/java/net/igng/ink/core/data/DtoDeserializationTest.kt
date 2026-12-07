@@ -14,6 +14,7 @@ import net.igng.ink.core.model.InkLibraryStatsDto
 import net.igng.ink.core.model.InkMaterialRepoTreeDto
 import net.igng.ink.core.model.InkMyModerationDto
 import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkReaderBundleDto
 import net.igng.ink.core.model.InkRecommendResponseDto
 import net.igng.ink.core.model.InkTagsResponseDto
 import net.igng.ink.core.model.InkWorkDetailDto
@@ -92,6 +93,23 @@ class DtoDeserializationTest {
         assertEquals("PASSED", detail.reviews["ch_00000005"]?.level)
         assertEquals(45, detail.chapterProgress["ch_00000005"]?.maxCoverage)
         assertEquals(null, detail.nodes.first { it.id == "ch_00000001" }.chars)
+        val endpoints = net.igng.ink.core.model.InkSiteEndpoints()
+        assertEquals(
+            "https://img.igng.net/i/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp",
+            detail.resolveMediaUrl("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", endpoints),
+        )
+        assertEquals(
+            "https://www.igng.net/api/v1/ink/works/101/media/ffffffffffffffffffffffffffffffff",
+            detail.resolveMediaUrl("ffffffffffffffffffffffffffffffff", endpoints),
+        )
+
+        val bundle = json.decodeFromString(InkReaderBundleDto.serializer(), loadFixture("reader_bundle.json"))
+        assertEquals(101, bundle.work.id)
+        assertEquals("ch_00000005", bundle.resolvedNodeId)
+        assertEquals("ch_00000005", bundle.node?.node?.id)
+        assertEquals(2, bundle.node?.node?.blocks?.size)
+        assertEquals(1, bundle.bookmarks.size)
+        assertEquals(9001L, bundle.bookmarks[0].id)
 
         // Verify optional chars & image_count fields emitted by Ink v1 work detail API
         val enrichedNode = json.decodeFromString(
@@ -109,7 +127,6 @@ class DtoDeserializationTest {
         assertTrue(novel.mediaDelivery.isEmpty())
 
         // Verify optional media_delivery CDN direct resolution and fallback
-        val endpoints = net.igng.ink.core.model.InkSiteEndpoints()
         val withCdn = novel.copy(
             mediaDelivery = mapOf(
                 "ffffffffffffffffffffffffffffffff" to net.igng.ink.core.model.InkMediaDeliveryDto(

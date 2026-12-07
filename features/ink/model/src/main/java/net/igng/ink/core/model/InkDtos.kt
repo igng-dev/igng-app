@@ -97,6 +97,7 @@ data class InkMediaDeliveryDto(
     val mode: String = "",
     val url: String? = null,
     val cacheable: Boolean = false,
+    val transport: String? = null,
 )
 
 // -----------------------------------------------------------------------------
@@ -467,6 +468,8 @@ data class InkWorkDetailDto(
     @SerialName("revision_id") val revisionId: Int = 1,
     val metadata: InkWorkMetadataDto = InkWorkMetadataDto(),
     @SerialName("media_meta") val mediaMeta: Map<String, InkMediaMetaDto> = emptyMap(),
+    @SerialName("media_delivery") val mediaDelivery: Map<String, InkMediaDeliveryDto> = emptyMap(),
+    @SerialName("media_urls") val mediaUrls: Map<String, String> = emptyMap(),
     @SerialName("supplemental_position") val supplementalPosition: String? = null,
     @SerialName("ai_level") val aiLevel: String? = null,
     val nodes: List<InkDirectoryNodeDto> = emptyList(),
@@ -532,6 +535,18 @@ data class InkWorkDetailDto(
         val clean = rawNodeId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val matched = nodes.firstOrNull { it.id == clean } ?: return null
         return if (matched.kind == "IMAGE" && !matched.parentId.isNullOrBlank()) matched.id else null
+    }
+
+    /**
+     * Resolves a work-scoped media ID (character portrait, lore illustration, cover) via direct
+     * CDN / signed `media_delivery` or `media_urls` before falling back to the controlled proxy URL.
+     */
+    fun resolveMediaUrl(mediaId: String?, endpoints: InkSiteEndpoints): String? {
+        val clean = mediaId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val direct = mediaDelivery[clean]?.url?.takeIf { it.isNotBlank() }
+            ?: mediaUrls[clean]?.takeIf { it.isNotBlank() }
+        return direct?.let { endpoints.resolveMediaUrl(it, id) }
+            ?: endpoints.workMediaUrl(id, clean)
     }
 }
 
@@ -646,6 +661,14 @@ data class InkNodesBatchDto(
     @SerialName("media_meta") val mediaMeta: Map<String, InkMediaMetaDto> = emptyMap(),
     @SerialName("media_delivery") val mediaDelivery: Map<String, InkMediaDeliveryDto> = emptyMap(),
     @SerialName("media_urls") val mediaUrls: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class InkReaderBundleDto(
+    val work: InkWorkDetailDto = InkWorkDetailDto(),
+    val node: InkNodeDetailDto? = null,
+    @SerialName("resolved_node_id") val resolvedNodeId: String? = null,
+    val bookmarks: List<InkBookmarkDto> = emptyList(),
 )
 
 @Serializable

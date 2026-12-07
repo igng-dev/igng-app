@@ -111,6 +111,7 @@ import net.igng.ink.core.model.InkNovelFlipMode
 import net.igng.ink.core.model.InkReaderThemeId
 import net.igng.ink.core.model.InkReaderThemeMode
 import net.igng.ink.core.model.InkReadingPositionDto
+import net.igng.ink.core.model.InkWorkDetailDto
 
 /**
  * Hardware volume-key bridge provided by MainActivity so Reader can consume VolUp (-1) / VolDown (+1)
@@ -359,7 +360,7 @@ fun InkReaderScreen(
         policy = InkCachePolicies.Bookmarks,
         tags = setOf(InkCacheTags.BOOKMARKS, InkCacheTags.work(workId)),
         diskCodec = InkDiskCodecs.bookmarks(workId),
-        enabled = authed,
+        enabled = authed && work != null,
         slotKey = "ink_reader_bookmarks_$workId",
     ) { etag ->
         container.libraryRepository.listBookmarksConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
@@ -440,7 +441,7 @@ fun InkReaderScreen(
         policy = InkCachePolicies.Essays,
         tags = setOf(InkCacheTags.ESSAYS, InkCacheTags.work(workId)),
         diskCodec = InkDiskCodecs.essays(workId),
-        enabled = !isGallery,
+        enabled = work != null && !isGallery,
         slotKey = "ink_reader_essays_$workId",
     ) { etag ->
         container.workRepository.listEssaysConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
@@ -706,10 +707,52 @@ fun InkReaderScreen(
             }
         }
 
-        val detailRes = if (container.isNetworkConnected() || holder.work == null) {
-            withContext(Dispatchers.Default) { container.workRepository.getWorkDetailCached(workId) }
-        } else {
-            ApiResult.Success(holder.work!!)
+        val detailRes: ApiResult<InkWorkDetailDto> = try {
+            if (!container.isNetworkConnected() && holder.work != null) {
+                holder.finishInitialBundle()
+                ApiResult.Success(holder.work!!)
+            } else {
+                val cachedWork = holder.work ?: withContext(Dispatchers.Default) {
+                    container.swrCache.hydrateFromDisk(
+                        key = InkCacheKeys.workDetail(workId),
+                        scope = IgngCacheScope.SESSION_AWARE,
+                        tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
+                        diskCodec = InkDiskCodecs.workDetail(workId),
+                    )?.data
+                }
+                val requestedNodeId = holder.targetNodeId ?: initialNodeId
+                val nodeCached = requestedNodeId != null && withContext(Dispatchers.Default) {
+                    container.workRepository.hydrateNode(workId, requestedNodeId) != null
+                }
+                if (cachedWork == null && !nodeCached) {
+                    when (
+                        val bundleRes = withContext(Dispatchers.Default) {
+                            container.workRepository.getReaderBundle(
+                                workId = workId,
+                                nodeId = requestedNodeId,
+                                includeBookmarks = authed,
+                            )
+                        }
+                    ) {
+                        is ApiResult.Success -> ApiResult.Success(bundleRes.data.work)
+                        is ApiResult.Failure -> {
+                            if (bundleRes.error.statusCode == 404 && bundleRes.error.errorCode != "ink.work_not_found") {
+                                withContext(Dispatchers.Default) { container.workRepository.getWorkDetailCached(workId) }
+                            } else {
+                                ApiResult.Failure(bundleRes.error)
+                            }
+                        }
+                    }
+                } else {
+                    if (cachedWork != null && holder.work == null) {
+                        holder.work = cachedWork
+                    }
+                    holder.finishInitialBundle()
+                    withContext(Dispatchers.Default) { container.workRepository.getWorkDetailCached(workId) }
+                }
+            }
+        } finally {
+            holder.finishInitialBundle()
         }
         when (detailRes) {
             is ApiResult.Success -> {
@@ -822,6 +865,18 @@ fun InkReaderScreen(
                     val peek = if (request.direction < 0) holder.pagedPeekPrev else holder.pagedPeekNext
                     peek?.takeIf { it.chapter.node.id == targetId && canPreview(it.chapter) }
                 } else null
+                if (warm == null && !request.forceRefresh) {
+                    val pendingBundle = holder.initialBundleSignal
+                    if (pendingBundle != null && !pendingBundle.isCompleted) {
+                        val offlineHit = withContext(Dispatchers.Default) {
+                            container.workRepository.hydrateNode(workId, targetId) != null
+                        }
+                        if (!offlineHit) {
+                            withTimeoutOrNull(8_000L) { pendingBundle.await() }
+                            if (!holder.isLoading(request)) return@LaunchedEffect
+                        }
+                    }
+                }
                 val payload = warm?.chapter ?: when (val result = withTimeoutOrNull(12_000L) {
                     chapterLoader.load(targetId, forceRefresh = request.forceRefresh)
                 }) {
@@ -1999,8 +2054,8 @@ fun InkReaderScreen(
                     onClick = {
                         longPressedComicPage = null
                         val allUrls = target.episode.pages.mapNotNull { p ->
-                            p.url?.let { container.endpoints.resolveMediaUrl(it) }
-                                ?: container.endpoints.workMediaUrl(workId, p.mediaId)
+                            p.url?.takeIf { it.isNotBlank() }?.let { container.endpoints.resolveMediaUrl(it, workId) }
+                                ?: target.episode.resolveMediaUrl(workId, p.mediaId, container.endpoints)
                         }
                         val idx = allUrls.indexOf(target.url).coerceAtLeast(0)
                         lightboxPayload = LightboxPayload(

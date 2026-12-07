@@ -188,9 +188,9 @@ fun InkAppRoot(
             container.refreshBootstrapIfStale()
         }
 
-        // Cold-start idle prefetch for Novels, Comics & Tags tabs
+        // Cold-start idle prefetch for Novels, Comics & Tags tabs (delayed so shelf Frame 0 finishes first)
         LaunchedEffect(activeAccount?.userId, sessionEpoch) {
-            delay(750L)
+            delay(1_800L)
             container.prefetchIdleTabs()
         }
 

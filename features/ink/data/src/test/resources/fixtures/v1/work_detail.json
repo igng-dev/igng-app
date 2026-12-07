@@ -94,6 +94,30 @@
       "width": 600,
       "height": 800,
       "mime_type": "image/webp"
+    },
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": {
+      "width": 1200,
+      "height": 1600,
+      "mime_type": "image/webp"
+    }
+  },
+  "media_urls": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "https://img.igng.net/i/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp",
+    "dddddddddddddddddddddddddddddddd": "https://img.igng.net/i/dddddddddddddddddddddddddddddddd.webp",
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": "https://img.igng.net/i/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.webp"
+  },
+  "media_delivery": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "url": "https://img.igng.net/i/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp",
+      "cacheable": true
+    },
+    "dddddddddddddddddddddddddddddddd": {
+      "url": "https://img.igng.net/i/dddddddddddddddddddddddddddddddd.webp",
+      "cacheable": true
+    },
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": {
+      "url": "https://img.igng.net/i/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.webp",
+      "cacheable": true
     }
   },
   "supplemental_position": "ch_00000005",

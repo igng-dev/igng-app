@@ -192,7 +192,7 @@ fun WorkDetailScreen(
         policy = InkCachePolicies.Bookmarks,
         tags = setOf(InkCacheTags.BOOKMARKS, InkCacheTags.work(workId)),
         diskCodec = InkDiskCodecs.bookmarks(workId),
-        enabled = authed,
+        enabled = authed && work != null,
         slotKey = "ink_work_detail_bookmarks_$workId",
     ) { etag ->
         container.libraryRepository.listBookmarksConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
@@ -238,6 +238,7 @@ fun WorkDetailScreen(
         scope = IgngCacheScope.SESSION_AWARE,
         policy = InkCachePolicies.Comments,
         tags = setOf(InkCacheTags.COMMENTS, InkCacheTags.work(workId)),
+        enabled = work != null,
         slotKey = "ink_work_detail_reviews_$workId",
     ) {
         container.workRepository.listComments(

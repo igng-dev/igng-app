@@ -11,8 +11,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import net.igng.core.network.ApiException
 import net.igng.core.network.ApiResult
@@ -99,25 +101,35 @@ internal class ReaderChapterLoader(
 
 }
 
-/** At most one speculative image decode runs across the visible page and its neighboring chapter. */
+/**
+ * Bounded concurrent image prefetcher across the visible page and neighboring chapter.
+ * Uses [Semaphore] (3 slots) with a 5s per-image soft timeout so one slow comic panel never
+ * head-of-line blocks or prematurely aborts adjacent pages.
+ */
 internal class ReaderMediaPrefetch(private val context: Context, private val loader: ImageLoader) {
-    private val gate = Mutex()
+    private val slots = Semaphore(permits = 3)
 
     suspend fun warm(urls: List<String>, widthPx: Int) {
         if (widthPx <= 0) return
         val width = widthPx.coerceAtMost(1440)
-        gate.withLock {
-            for (url in urls.asSequence().filter { it.isNotBlank() }.distinct().take(3)) {
-                withTimeoutOrNull(1_500L) {
-                    loader.execute(
-                        ImageRequest.Builder(context)
-                            .data(url)
-                            .size(Size(Dimension.Pixels(width), Dimension.Undefined))
-                            .precision(Precision.INEXACT)
-                            .build(),
-                    )
+        val targets = urls.asSequence().filter { it.isNotBlank() }.distinct().take(4).toList()
+        if (targets.isEmpty()) return
+        coroutineScope {
+            targets.map { url ->
+                async {
+                    slots.withPermit {
+                        withTimeoutOrNull(5_000L) {
+                            loader.execute(
+                                ImageRequest.Builder(context)
+                                    .data(url)
+                                    .size(Size(Dimension.Pixels(width), Dimension.Undefined))
+                                    .precision(Precision.INEXACT)
+                                    .build(),
+                            )
+                        }
+                    }
                 }
-            }
+            }.awaitAll()
         }
     }
 }

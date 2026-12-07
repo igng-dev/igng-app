@@ -1,0 +1,221 @@
+{
+  "work": {
+    "id": 101,
+    "type": "MANUSCRIPT",
+    "visibility": "PUBLIC",
+    "is_owner": false,
+    "edition_version": 7,
+    "revision_id": 7,
+    "metadata": {
+      "title": "星海残卷",
+      "description": "在航道彻底崩塌之后的百年间，一名档案整理员发现了尚未熄灭的灯塔坐标。",
+      "cover_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "ai_level": "HUMAN",
+      "ai_declaration": "全文人工撰写，少量星图参考公开天文数据库。",
+      "license": "BY-NC-ND",
+      "license_note": "",
+      "material_repo": "https://github.com/igng-dev/sample-lore",
+      "completion": "SERIAL",
+      "tags": [
+        "科幻",
+        "群像"
+      ],
+      "gallery_format": null,
+      "characters": [],
+      "lore": []
+    },
+    "media_meta": {
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+        "width": 800,
+        "height": 1200,
+        "mime_type": "image/webp"
+      }
+    },
+    "media_urls": {
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "https://img.igng.net/i/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp"
+    },
+    "media_delivery": {
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+        "url": "https://img.igng.net/i/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp",
+        "cacheable": true
+      }
+    },
+    "supplemental_position": "ch_00000005",
+    "ai_level": "HUMAN",
+    "nodes": [
+      {
+        "id": "vol_00000001",
+        "space": "BODY",
+        "kind": "FOLDER",
+        "parent_id": null,
+        "name": "第一卷 沉船纪",
+        "order": 0
+      },
+      {
+        "id": "ch_00000001",
+        "space": "BODY",
+        "kind": "CHAPTER",
+        "parent_id": "vol_00000001",
+        "name": "尘封星图",
+        "order": 0,
+        "publication": {
+          "category": "MAIN",
+          "number": "第 1 章"
+        }
+      },
+      {
+        "id": "ch_00000005",
+        "space": "BODY",
+        "kind": "CHAPTER",
+        "parent_id": "vol_00000001",
+        "name": "熄灭的信标",
+        "order": 1,
+        "publication": {
+          "category": "MAIN",
+          "number": "第 5 章"
+        }
+      }
+    ],
+    "reviews": {
+      "ch_00000001": {
+        "level": "PASSED"
+      },
+      "ch_00000005": {
+        "level": "PASSED"
+      }
+    },
+    "moderation": {
+      "level": "NORMAL",
+      "reason": null
+    },
+    "reading_sequence": [
+      "ch_00000001",
+      "ch_00000005"
+    ],
+    "directory_sequence": [
+      "ch_00000001",
+      "ch_00000005"
+    ],
+    "rights": {
+      "license": "BY-NC-ND",
+      "note": "",
+      "agreement_version": "ink-license-2026-10",
+      "accepted_at": "2026-11-01T00:00:00Z"
+    },
+    "submitted_at": "2026-11-30T12:00:00Z",
+    "author": {
+      "id": 2048,
+      "username": "star_scribe",
+      "nickname": "星海记书人",
+      "avatar_url": "https://img.igng.net/i/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.webp"
+    },
+    "rating": {
+      "average": 4.8,
+      "count": 36
+    },
+    "stats": {
+      "total_readers": 420,
+      "weekly_readers": 88,
+      "shelf_count": 135
+    },
+    "chapter_progress": {},
+    "favorite": true,
+    "cover_url": "https://img.igng.net/i/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.webp",
+    "position": {
+      "node_id": "ch_00000005",
+      "block_id": "blk_002",
+      "offset": 0.35
+    },
+    "reading": {
+      "qualified": true,
+      "read": 420,
+      "total": 500,
+      "percent": 84,
+      "required_coverage": 250,
+      "required_seconds": 300,
+      "seconds": 600
+    }
+  },
+  "node": {
+    "edition_version": 7,
+    "revision_id": 7,
+    "node": {
+      "id": "ch_00000005",
+      "space": "BODY",
+      "kind": "CHAPTER",
+      "parent_id": "vol_00000001",
+      "name": "熄灭的信标",
+      "format_version": 2,
+      "publication": {
+        "category": "MAIN",
+        "number": "第 5 章"
+      },
+      "blocks": [
+        {
+          "id": "blk_001",
+          "type": "text",
+          "style": "heading",
+          "level": 2,
+          "runs": [
+            {
+              "text": "一、静默频率"
+            }
+          ]
+        },
+        {
+          "id": "blk_002",
+          "type": "text",
+          "runs": [
+            {
+              "text": "监测仪已经七年没有响过。"
+            }
+          ]
+        }
+      ]
+    },
+    "review": {
+      "level": "PASSED"
+    },
+    "units": [
+      {
+        "id": "u_blk_001",
+        "block_id": "blk_001",
+        "weight": 10
+      },
+      {
+        "id": "u_blk_002",
+        "block_id": "blk_002",
+        "weight": 30
+      }
+    ],
+    "comment_counts": {
+      "chapter": 8,
+      "blocks": {
+        "blk_002": 5
+      },
+      "images": {}
+    },
+    "media_meta": {},
+    "media_urls": {},
+    "media_delivery": {},
+    "previous": "ch_00000001",
+    "next": null
+  },
+  "resolved_node_id": "ch_00000005",
+  "bookmarks": [
+    {
+      "id": 9001,
+      "work_id": 101,
+      "node_id": "ch_00000005",
+      "block_id": "blk_002",
+      "char_offset": 12,
+      "page_id": null,
+      "page_index": null,
+      "progress_ratio": 0.35,
+      "chapter_title": "第 5 章 熄灭的信标",
+      "excerpt": "监测仪已经七年没有响过。",
+      "created_at": "2026-12-04T08:00:00Z",
+      "updated_at": "2026-12-04T08:00:00Z"
+    }
+  ]
+}
