@@ -37,6 +37,7 @@ internal data class InChapterMemoryAnchor(
     val scrollItemIndex: Int = 0,
     val scrollItemOffsetPx: Int = 0,
     val comicPageId: String? = null,
+    val specialPageKey: String? = null,
 )
 
 internal data class ReaderScrollAnchor(val rowKey: String, val offsetPx: Int)

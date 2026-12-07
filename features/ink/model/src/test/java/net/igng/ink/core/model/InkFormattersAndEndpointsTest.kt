@@ -34,6 +34,12 @@ class InkFormattersAndEndpointsTest {
         assertEquals("45 秒", InkFormatters.formatDuration(45))
         assertEquals("25 分钟", InkFormatters.formatDuration(1520))
         assertEquals("1 小时 20 分钟", InkFormatters.formatDuration(4800))
+        assertEquals("全书随笔", InkFormatters.essayScopeLabel("WORK", "MANUSCRIPT"))
+        assertEquals("卷随笔", InkFormatters.essayScopeLabel("VOLUME", "MANUSCRIPT"))
+        assertEquals("章随笔", InkFormatters.essayScopeLabel("CHAPTER", "MANUSCRIPT"))
+        assertEquals("话随笔", InkFormatters.essayScopeLabel("CHAPTER", "GALLERY"))
+        assertEquals("全书随笔", InkFormatters.essayScopeCaption("WORK", "MANUSCRIPT", targetName = "忽略目标"))
+        assertEquals("卷随笔 · 第一卷 沉船纪", InkFormatters.essayScopeCaption("VOLUME", "MANUSCRIPT", targetName = "第一卷 沉船纪"))
     }
 
     @Test

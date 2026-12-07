@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -101,6 +102,7 @@ import net.igng.ink.core.model.InkComicPageDto
 import net.igng.ink.core.model.InkComicReadMode
 import net.igng.ink.core.model.InkCreateBookmarkRequest
 import net.igng.ink.core.model.InkCreateReportRequest
+import net.igng.ink.core.model.InkEssaysResponseDto
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNovelFlipMode
@@ -220,6 +222,7 @@ fun InkReaderScreen(
     onBack: () -> Unit,
     onOpenWorkDetail: (Int) -> Unit,
     onOpenEssays: (Int) -> Unit,
+    onOpenEssayDetail: (workId: Int, essayId: Int) -> Unit = { _, _ -> },
     onRequireLogin: () -> Unit,
     @Suppress("UNUSED_PARAMETER")
     onShowMessage: (String) -> Unit,
@@ -404,6 +407,29 @@ fun InkReaderScreen(
         readableNodes.indexOfFirst { it.id == activeNodeId }.coerceAtLeast(0)
     }
     val isGallery = work?.isGallery == true || nodeDetail?.pages?.isNotEmpty() == true || nodeDetail?.node?.kind == "FOLDER"
+    val (essaysState, _) = rememberConditionalSwrResource<InkEssaysResponseDto>(
+        cache = container.swrCache,
+        cacheKey = InkCacheKeys.essays(workId),
+        scope = IgngCacheScope.SESSION_AWARE,
+        policy = InkCachePolicies.Essays,
+        tags = setOf(InkCacheTags.ESSAYS, InkCacheTags.work(workId)),
+        diskCodec = InkDiskCodecs.essays(workId),
+        enabled = !isGallery,
+        slotKey = "ink_reader_essays_$workId",
+    ) { etag ->
+        container.workRepository.listEssaysConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
+    }
+    val essaysIndex = remember(work, readableNodes, essaysState.data?.essays, isGallery) {
+        if (isGallery) {
+            NovelWorkEssaysIndex.Empty
+        } else {
+            NovelWorkEssaysIndex.build(
+                work = work,
+                readableNodes = readableNodes,
+                essays = essaysState.data?.essays.orEmpty(),
+            )
+        }
+    }
     val hasPrevChapter = remember(nodeDetail, readableNodes, currentIndex) {
         nodeDetail?.previous != null || (readableNodes.isNotEmpty() && currentIndex > 0)
     }
@@ -702,13 +728,21 @@ fun InkReaderScreen(
         return chapter.next != null || (index >= 0 && index < readable.lastIndex)
     }
 
-    fun preparedKey(chapter: InkNodeDetailDto, spec: NovelLayoutSpec) = NovelPageLayouts.key(
-        payload = chapter,
-        title = InkFormatters.displayNodeTitle(chapter.node),
-        layout = spec,
-        dimensions = frozenImageRegistry.freezeChapter(chapter),
-        hasNext = hasFollowingChapter(chapter),
-    )
+    fun preparedKey(chapter: InkNodeDetailDto, spec: NovelLayoutSpec): NovelPageLayouts.Key {
+        val hasNext = hasFollowingChapter(chapter)
+        return NovelPageLayouts.key(
+            payload = chapter,
+            title = InkFormatters.displayNodeTitle(chapter.node),
+            layout = spec,
+            dimensions = frozenImageRegistry.freezeChapter(chapter),
+            hasNext = hasNext,
+            essays = essaysIndex.resolveForChapter(
+                chapterNodeId = chapter.node.id,
+                chapterParentId = chapter.node.parentId,
+                hasNextChapter = hasNext,
+            ),
+        )
+    }
 
     // A paged turn owns one target and its completion signal from preparation to commit.
     LaunchedEffect(holder, loading?.request?.token, novelLayout, prefs.novelFlipMode, cacheSessionStamp) {
@@ -877,7 +911,7 @@ fun InkReaderScreen(
     var firstNextPage by remember(holder, visibleEpoch, novelLayout, cacheSessionStamp) {
         mutableStateOf<NovelChapterFirstPage?>(null)
     }
-    LaunchedEffect(holder, visibleEpoch, peekNextId, peekPrevId, novelLayout, peekEnabled, cacheSessionStamp) {
+    LaunchedEffect(holder, visibleEpoch, peekNextId, peekPrevId, novelLayout, peekEnabled, cacheSessionStamp, essaysIndex) {
         var neighborMedia = emptyList<String>()
         val current = nodeDetail ?: return@LaunchedEffect
         val spec = novelLayout ?: return@LaunchedEffect
@@ -1251,19 +1285,36 @@ fun InkReaderScreen(
     val layoutDirection = LocalLayoutDirection.current
     val fontResolver = LocalFontFamilyResolver.current
     val captionStyle = IgngTheme.type.meta
+    val essayTitleStyle = IgngTheme.type.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+    val essayExcerptStyle = IgngTheme.type.caption
     BoxWithConstraints(
         modifier = Modifier.fillMaxSize().background(stageBg),
     ) {
-        val spec = remember(maxWidth, maxHeight, safeInsets, prefs, readerTheme, density, layoutDirection, fontResolver, captionStyle, cacheSessionStamp) {
+        val spec = remember(
+            maxWidth,
+            maxHeight,
+            safeInsets,
+            prefs,
+            readerTheme,
+            density,
+            layoutDirection,
+            fontResolver,
+            captionStyle,
+            essayTitleStyle,
+            essayExcerptStyle,
+            cacheSessionStamp,
+        ) {
             NovelLayoutSpec(
-                computeReaderPageMetrics(maxWidth, maxHeight, safeInsets, prefs, density),
-                density,
-                layoutDirection,
-                fontResolver,
-                prefs.novelLayoutPreferences(),
-                readerTheme,
-                captionStyle,
-                cacheSessionStamp,
+                metrics = computeReaderPageMetrics(maxWidth, maxHeight, safeInsets, prefs, density),
+                density = density,
+                layoutDirection = layoutDirection,
+                fontResolver = fontResolver,
+                preferences = prefs.novelLayoutPreferences(),
+                theme = readerTheme,
+                captionStyle = captionStyle,
+                sessionStamp = cacheSessionStamp,
+                essayTitleStyle = essayTitleStyle,
+                essayExcerptStyle = essayExcerptStyle,
             )
         }
         SideEffect { novelLayout = spec }
@@ -1503,6 +1554,11 @@ fun InkReaderScreen(
                             chromeVisible = false
                             onOpenWorkDetail(workId)
                         },
+                        onOpenEssay = { essayId ->
+                            chromeVisible = false
+                            onOpenEssayDetail(workId, essayId)
+                        },
+                        essaysIndex = essaysIndex,
                         onOpenChapterComments = { chId, chTitle ->
                             discussionTarget = DiscussionTarget(
                                 targetType = "CHAPTER",
@@ -1589,6 +1645,10 @@ fun InkReaderScreen(
                 val nid = activeNodeId?.takeIf { it.isNotBlank() } ?: return@ReaderTopChrome
                 val snap = holder.currentBookmarkSnapshot?.takeIf { it.nodeId == nid }
                     ?: CurrentBookmarkSnapshot(nodeId = nid, excerpt = chapterTitle)
+                if (snap.isSpecialPage) {
+                    showReaderBanner("随笔页暂不支持添加书签", ReaderBannerTone.NEUTRAL)
+                    return@ReaderTopChrome
+                }
                 haptic(IgngHapticKind.Confirm)
                 scope.launch {
                     bookmarkBusy = true

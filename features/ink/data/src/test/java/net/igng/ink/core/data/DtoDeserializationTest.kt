@@ -162,6 +162,47 @@ class DtoDeserializationTest {
         val essays = json.decodeFromString(InkEssaysResponseDto.serializer(), loadFixture("essays.json"))
         assertEquals(1, essays.essays.size)
         assertTrue(essays.essays[0].pinned)
+        assertEquals("聊聊开篇视角选择与星图意象的由来。", essays.essays[0].resolvedExcerpt)
+
+        val liveEssaysPayload = """
+            {
+              "work_type": "MANUSCRIPT",
+              "unit_label": "章",
+              "essays": [
+                {
+                  "id": 401,
+                  "work_id": 101,
+                  "title": "全书创作谈",
+                  "excerpt": "记录全书的结构推演与人物弧线。",
+                  "scope": "WORK",
+                  "node_id": null,
+                  "target_name": null,
+                  "position": 0,
+                  "limited": false,
+                  "published_at": "2026-12-01T08:00:00Z"
+                },
+                {
+                  "id": 402,
+                  "work_id": 101,
+                  "title": "第一卷后记",
+                  "excerpt": "第一卷收束的一些想法。",
+                  "scope": "VOLUME",
+                  "node_id": "vol_00000001",
+                  "target_name": "第一卷 沉船纪",
+                  "position": 1,
+                  "limited": false,
+                  "published_at": "2026-12-02T08:00:00Z"
+                }
+              ]
+            }
+        """.trimIndent()
+        val liveEssays = json.decodeFromString(InkEssaysResponseDto.serializer(), liveEssaysPayload)
+        assertEquals("MANUSCRIPT", liveEssays.workType)
+        assertEquals("章", liveEssays.unitLabel)
+        assertEquals(2, liveEssays.essays.size)
+        assertEquals("记录全书的结构推演与人物弧线。", liveEssays.essays[0].resolvedExcerpt)
+        assertEquals("第一卷 沉船纪", liveEssays.essays[1].targetName)
+        assertEquals(1, liveEssays.essays[1].position)
 
         val repo = json.decodeFromString(InkMaterialRepoTreeDto.serializer(), loadFixture("material_repo_tree.json"))
         assertEquals("github", repo.repo.provider)

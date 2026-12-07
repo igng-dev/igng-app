@@ -29,6 +29,8 @@ internal data class PreparedNovelPages(
 ) {
     val layout: NovelLayoutSpec get() = key.presentation
     val hasNext: Boolean get() = key.hasNext
+    val hasTrailingEssayPages: Boolean get() = key.essays.hasTrailingEssayPages
+    val prosePageCount: Int get() = slices.count { !it.isSpecialEssayPage }.coerceAtLeast(1)
 }
 
 internal data class NovelChapterFirstPage(
@@ -59,12 +61,15 @@ internal data class NovelLayoutSpec(
     val theme: InkReaderThemeId,
     val captionStyle: TextStyle,
     val sessionStamp: String,
+    val essayTitleStyle: TextStyle = captionStyle,
+    val essayExcerptStyle: TextStyle = captionStyle,
 ) {
     suspend fun paginate(
         payload: InkNodeDetailDto,
         title: String,
         imageDimensions: Map<String, Pair<Int, Int>?>,
         hasNext: Boolean,
+        essays: NovelChapterEssaysBundle = NovelChapterEssaysBundle.Empty,
         onFirstPage: (NovelPageSlice) -> Unit,
     ): List<NovelPageSlice> = withContext(Dispatchers.Default) {
         Trace.beginSection("Ink:paginateNovel")
@@ -83,6 +88,9 @@ internal data class NovelLayoutSpec(
                 captionTextStyle = captionStyle,
                 frozenImageDims = imageDimensions,
                 hasNextChapter = hasNext,
+                essays = essays,
+                essayTitleStyle = essayTitleStyle,
+                essayExcerptStyle = essayExcerptStyle,
                 checkCancelled = { ensureActive() },
                 onFirstPage = onFirstPage,
             )
@@ -103,6 +111,7 @@ internal class NovelPageLayouts(private val scope: CoroutineScope) {
         val title: String,
         val commentCounts: Map<String, Int>,
         val dimensions: Map<String, Pair<Int, Int>?>,
+        val essays: NovelChapterEssaysBundle = NovelChapterEssaysBundle.Empty,
     )
 
     private class Layout(
@@ -128,7 +137,13 @@ internal class NovelPageLayouts(private val scope: CoroutineScope) {
             layout = if (cached == null) pending.getOrPut(key) {
                 val firstPage = CompletableDeferred<NovelPageSlice>()
                 val result = scope.async(start = CoroutineStart.LAZY) {
-                    val slices = key.presentation.paginate(payload, key.title, key.dimensions, key.hasNext) {
+                    val slices = key.presentation.paginate(
+                        payload = payload,
+                        title = key.title,
+                        imageDimensions = key.dimensions,
+                        hasNext = key.hasNext,
+                        essays = key.essays,
+                    ) {
                         firstPage.complete(it)
                     }
                     PreparedNovelPages(key, slices)
@@ -175,6 +190,7 @@ internal class NovelPageLayouts(private val scope: CoroutineScope) {
             layout: NovelLayoutSpec,
             dimensions: Map<String, Pair<Int, Int>?>,
             hasNext: Boolean,
+            essays: NovelChapterEssaysBundle = NovelChapterEssaysBundle.Empty,
         ): Key = Key(
             nodeId = payload.node.id,
             editionVersion = payload.editionVersion,
@@ -184,6 +200,7 @@ internal class NovelPageLayouts(private val scope: CoroutineScope) {
             title = title,
             commentCounts = if (layout.preferences.showParagraphComments) payload.commentCounts.blocks else emptyMap(),
             dimensions = dimensions,
+            essays = essays,
         )
     }
 }

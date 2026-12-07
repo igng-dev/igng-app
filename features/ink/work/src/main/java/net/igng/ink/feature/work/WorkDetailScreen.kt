@@ -170,7 +170,9 @@ fun WorkDetailScreen(
         .collectAsState(initial = emptyList())
     val bookmarks = if (authed) cloudBookmarksState.data?.bookmarks.orEmpty() else guestBookmarks
 
-    // Non-blocking SWR-backed secondary previews shared with WorkEssaysListScreen & InkDiscussionSheet
+    // Non-blocking SWR-backed secondary previews shared with WorkEssaysListScreen & InkDiscussionSheet.
+    // Novel essays live directly inside the novel reader (chapter/volume/book endings); only comics
+    // keep the detail-page essays entry until the comic reader renders essays inline.
     val (essaysState, essaysHandle) = rememberConditionalSwrResource<InkEssaysResponseDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.essays(workId),
@@ -178,6 +180,7 @@ fun WorkDetailScreen(
         policy = InkCachePolicies.Essays,
         tags = setOf(InkCacheTags.ESSAYS, InkCacheTags.work(workId)),
         diskCodec = InkDiskCodecs.essays(workId),
+        enabled = work?.isGallery == true,
         slotKey = "ink_work_detail_essays_$workId",
     ) { etag ->
         container.workRepository.listEssaysConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
@@ -315,7 +318,7 @@ fun WorkDetailScreen(
                                 container.syncPendingLocalProgress(workIdFilter = workId)
                             }
                             workHandle.refresh()
-                            essaysHandle.silentRefresh()
+                            if (work?.isGallery == true) essaysHandle.silentRefresh()
                             reviewsHandle.silentRefresh()
                             if (authed) cloudBookmarksHandle.silentRefresh()
                         }
@@ -443,8 +446,8 @@ fun WorkDetailScreen(
                                 )
                             }
 
-                            // 6. Conditional Author Essays Entry (hidden when empty)
-                            if (essays.isNotEmpty()) {
+                            // 6. Conditional Author Essays Entry (comics only; novels display essays inside reader)
+                            if (work.isGallery && essays.isNotEmpty()) {
                                 item(key = "essays_entry") {
                                     IgngInteractiveTile(
                                         onClick = { onOpenEssays(work.id) },

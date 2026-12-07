@@ -237,6 +237,15 @@ internal fun formatNovelPagedFooterProgress(
     }
 }
 
+internal fun formatNovelEssayFooterProgress(
+    snapshot: BookProgressSnapshot,
+    label: String,
+): String = if (snapshot.inSequence) {
+    "全书 ${snapshot.percentText} · $label"
+} else {
+    label
+}
+
 internal fun formatNovelScrollFooterProgress(
     snapshot: BookProgressSnapshot,
     chapterIndex: Int,

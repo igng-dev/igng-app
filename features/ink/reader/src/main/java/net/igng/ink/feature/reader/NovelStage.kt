@@ -96,6 +96,7 @@ import net.igng.core.model.MotionIntensity
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkBookmarkDto
+import net.igng.ink.core.model.InkEssaySummaryDto
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNovelFlipMode
@@ -110,9 +111,11 @@ private data class PageCanvasSpec(
     val slice: NovelPageSlice,
     val pageIndex: Int,
     val pageCount: Int?,
+    val prosePageCount: Int?,
     val chapterIndex: Int,
     val chapterTitle: String,
     val hasNextChapter: Boolean,
+    val hasTrailingEssayPages: Boolean,
 )
 
 private data class NovelScrollViewportSnapshot(
@@ -145,6 +148,22 @@ private sealed interface NovelScrollRow {
         override val chapter: InkNodeDetailDto,
         val chapterTitle: String,
         val hasNextChapter: Boolean,
+        val chapterEssays: List<InkEssaySummaryDto> = emptyList(),
+        val hasTrailingEssaySections: Boolean = false,
+    ) : NovelScrollRow
+
+    data class VolumeEssaysRow(
+        override val key: String,
+        override val chapter: InkNodeDetailDto,
+        val volumeTitle: String?,
+        val essays: List<InkEssaySummaryDto>,
+        val showBookEndWorkDetail: Boolean,
+    ) : NovelScrollRow
+
+    data class BookEssaysRow(
+        override val key: String,
+        override val chapter: InkNodeDetailDto,
+        val essays: List<InkEssaySummaryDto>,
     ) : NovelScrollRow
 }
 
@@ -209,6 +228,8 @@ internal fun NovelStage(
     onSaveScrollAnchor: (rowKey: String, offset: Int) -> Unit,
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
+    onOpenEssay: (essayId: Int) -> Unit = {},
+    essaysIndex: NovelWorkEssaysIndex = NovelWorkEssaysIndex.Empty,
     onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
     onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto) -> Unit,
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
@@ -269,6 +290,8 @@ internal fun NovelStage(
             onConsumeJumpAnchor = onConsumeJumpAnchor,
             onSaveMemoryAnchor = onSaveMemoryAnchor,
             onOpenWorkDetail = onOpenWorkDetail,
+            onOpenEssay = onOpenEssay,
+            essaysIndex = essaysIndex,
             onOpenChapterComments = onOpenChapterComments,
             onOpenBlockComments = onOpenBlockComments,
             onOpenSupplementalMatch = onOpenSupplementalMatch,
@@ -331,6 +354,8 @@ internal fun NovelStage(
                 onConsumeJumpAnchor = onConsumeJumpAnchor,
                 onSaveMemoryAnchor = onSaveMemoryAnchor,
                 onOpenWorkDetail = onOpenWorkDetail,
+                onOpenEssay = onOpenEssay,
+                essaysIndex = essaysIndex,
                 onOpenChapterComments = onOpenChapterComments,
                 onOpenBlockComments = onOpenBlockComments,
                 onOpenSupplementalMatch = onOpenSupplementalMatch,
@@ -384,6 +409,8 @@ private fun NovelScrollStage(
     onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
+    onOpenEssay: (essayId: Int) -> Unit,
+    essaysIndex: NovelWorkEssaysIndex,
     onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
     onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto) -> Unit,
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
@@ -405,7 +432,7 @@ private fun NovelScrollStage(
     val readableIds = remember(work?.nodes, work?.readingSequence) {
         work?.readableDirectoryNodes()?.map { it.id }.orEmpty()
     }
-    val rows = remember(effectiveChapters, readableIds, chapterIndex) {
+    val rows = remember(effectiveChapters, readableIds, chapterIndex, essaysIndex) {
         var globalOrder = 0
         buildList<NovelScrollRow> {
             effectiveChapters.forEach { ch ->
@@ -413,6 +440,11 @@ private fun NovelScrollStage(
                 val chTitle = InkFormatters.displayNodeTitle(ch.node)
                 val resolvedIdx = readableIds.indexOf(chId).takeIf { it >= 0 } ?: chapterIndex
                 val hasNext = ch.next != null || (resolvedIdx in readableIds.indices && resolvedIdx + 1 < readableIds.size)
+                val essaysBundle = essaysIndex.resolveForChapter(
+                    chapterNodeId = chId,
+                    chapterParentId = ch.node.parentId,
+                    hasNextChapter = hasNext,
+                )
                 add(
                     NovelScrollRow.HeaderRow(
                         key = "hdr_$chId",
@@ -437,8 +469,30 @@ private fun NovelScrollStage(
                         chapter = ch,
                         chapterTitle = chTitle,
                         hasNextChapter = hasNext,
+                        chapterEssays = essaysBundle.chapterEssays,
+                        hasTrailingEssaySections = essaysBundle.hasTrailingEssayPages,
                     ),
                 )
+                if (essaysBundle.hasVolumeEssays) {
+                    add(
+                        NovelScrollRow.VolumeEssaysRow(
+                            key = "vol_essays_${chId}_${essaysBundle.volumeId.orEmpty()}",
+                            chapter = ch,
+                            volumeTitle = essaysBundle.volumeTitle,
+                            essays = essaysBundle.volumeEssays,
+                            showBookEndWorkDetail = !hasNext && !essaysBundle.hasBookEssays,
+                        ),
+                    )
+                }
+                if (essaysBundle.hasBookEssays) {
+                    add(
+                        NovelScrollRow.BookEssaysRow(
+                            key = "book_essays_$chId",
+                            chapter = ch,
+                            essays = essaysBundle.bookEssays,
+                        ),
+                    )
+                }
             }
         }
     }
@@ -611,7 +665,10 @@ private fun NovelScrollStage(
                 val topChapterHasNext = topChapter.next != null ||
                     (topChapterIdx in readableIds.indices && topChapterIdx + 1 < readableIds.size)
                 val topChapterEndVisible = visibleRows.any {
-                    it is NovelScrollRow.ChapterEndRow && it.chapter.node.id == topChapterId
+                    (it is NovelScrollRow.ChapterEndRow ||
+                        it is NovelScrollRow.VolumeEssaysRow ||
+                        it is NovelScrollRow.BookEssaysRow) &&
+                        it.chapter.node.id == topChapterId
                 }
 
                 val validMap = unitsByChapterId[topChapterId].orEmpty()
@@ -643,7 +700,14 @@ private fun NovelScrollStage(
 
                 val firstValidBlock = visibleBlocksInChapter.firstOrNull { it.id in validMap }
                 val unitIds = visibleBlocksInChapter.mapNotNull { validMap[it.id] }.distinct()
-                latestOnVisibleProgress(topChapterId, firstValidBlock?.id, 0.0, unitIds)
+                val (progressBlockId, progressOffset) = if (firstValidBlock != null) {
+                    firstValidBlock.id to 0.0
+                } else if (atChapterEnd) {
+                    extractLastValidChapterProgress(topChapter, validMap.keys)
+                } else {
+                    null to 0.0
+                }
+                latestOnVisibleProgress(topChapterId, progressBlockId, progressOffset, unitIds)
                 latestOnSaveScrollAnchor(visibleRows.first().key, firstOffsetPx)
                 latestOnSaveAnchor(
                     streamRootId,
@@ -846,30 +910,106 @@ private fun NovelScrollStage(
                         }
 
                         is NovelScrollRow.ChapterEndRow -> {
-                            if (row.hasNextChapter) {
-                                ChapterEndMark(
-                                    chapterCommentCount = row.chapter.commentCounts.chapter,
-                                    mutedColor = mutedColor,
-                                    interactive = true,
-                                    onOpenChapterComments = {
-                                        onOpenChapterComments(row.chapter.node.id, row.chapterTitle)
-                                    },
-                                )
+                            if (row.hasNextChapter || row.hasTrailingEssaySections) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    ChapterEndMark(
+                                        chapterCommentCount = row.chapter.commentCounts.chapter,
+                                        mutedColor = mutedColor,
+                                        interactive = true,
+                                        onOpenChapterComments = {
+                                            onOpenChapterComments(row.chapter.node.id, row.chapterTitle)
+                                        },
+                                    )
+                                    if (row.chapterEssays.isNotEmpty()) {
+                                        ChapterEssaysInlineSection(
+                                            essays = row.chapterEssays,
+                                            prefs = prefs,
+                                            isDark = readerTheme.isDark,
+                                            inkColor = inkColor,
+                                            mutedColor = mutedColor,
+                                            surfaceColor = surfaceColor,
+                                            accentColor = accentColor,
+                                            interactive = true,
+                                            onOpenEssay = onOpenEssay,
+                                        )
+                                    }
+                                }
                             } else {
-                                BookEndFooter(
-                                    isCompleted = work?.metadata?.completion == "COMPLETED",
-                                    chapterCommentCount = row.chapter.commentCounts.chapter,
-                                    inkColor = inkColor,
-                                    mutedColor = mutedColor,
-                                    surfaceColor = surfaceColor,
-                                    accentColor = accentColor,
-                                    interactive = true,
-                                    onOpenChapterComments = {
-                                        onOpenChapterComments(row.chapter.node.id, row.chapterTitle)
-                                    },
-                                    onOpenWorkDetail = onOpenWorkDetail,
-                                )
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    if (row.chapterEssays.isNotEmpty()) {
+                                        ChapterEssaysInlineSection(
+                                            essays = row.chapterEssays,
+                                            prefs = prefs,
+                                            isDark = readerTheme.isDark,
+                                            inkColor = inkColor,
+                                            mutedColor = mutedColor,
+                                            surfaceColor = surfaceColor,
+                                            accentColor = accentColor,
+                                            interactive = true,
+                                            onOpenEssay = onOpenEssay,
+                                        )
+                                    }
+                                    BookEndFooter(
+                                        isCompleted = work?.metadata?.completion == "COMPLETED",
+                                        chapterCommentCount = row.chapter.commentCounts.chapter,
+                                        inkColor = inkColor,
+                                        mutedColor = mutedColor,
+                                        surfaceColor = surfaceColor,
+                                        accentColor = accentColor,
+                                        interactive = true,
+                                        onOpenChapterComments = {
+                                            onOpenChapterComments(row.chapter.node.id, row.chapterTitle)
+                                        },
+                                        onOpenWorkDetail = onOpenWorkDetail,
+                                    )
+                                }
                             }
+                        }
+
+                        is NovelScrollRow.VolumeEssaysRow -> {
+                            val isCompleted = work?.metadata?.completion == "COMPLETED"
+                            NovelScrollEssayInterlude(
+                                eyebrow = "卷末随笔",
+                                heading = row.volumeTitle?.takeIf { it.isNotBlank() } ?: "本卷随笔",
+                                subtitle = "本卷正文已结束 · 共 ${row.essays.size} 篇随笔，点击阅读全文",
+                                essays = row.essays,
+                                prefs = prefs,
+                                isDark = readerTheme.isDark,
+                                inkColor = inkColor,
+                                mutedColor = mutedColor,
+                                surfaceColor = surfaceColor,
+                                accentColor = accentColor,
+                                showBookEndWorkDetail = row.showBookEndWorkDetail,
+                                isCompleted = isCompleted,
+                                onOpenEssay = onOpenEssay,
+                                onOpenWorkDetail = onOpenWorkDetail,
+                            )
+                        }
+
+                        is NovelScrollRow.BookEssaysRow -> {
+                            val isCompleted = work?.metadata?.completion == "COMPLETED"
+                            NovelScrollEssayInterlude(
+                                eyebrow = if (isCompleted) "全书完 · 全书随笔" else "已读到最新一章 · 全书随笔",
+                                heading = "全书随笔",
+                                subtitle = "共 ${row.essays.size} 篇创作随笔，点击阅读全文",
+                                essays = row.essays,
+                                prefs = prefs,
+                                isDark = readerTheme.isDark,
+                                inkColor = inkColor,
+                                mutedColor = mutedColor,
+                                surfaceColor = surfaceColor,
+                                accentColor = accentColor,
+                                showBookEndWorkDetail = true,
+                                isCompleted = isCompleted,
+                                onOpenEssay = onOpenEssay,
+                                onOpenWorkDetail = onOpenWorkDetail,
+                            )
                         }
                     }
                 }
@@ -1039,6 +1179,8 @@ private fun NovelPagedStage(
     onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
+    onOpenEssay: (essayId: Int) -> Unit,
+    essaysIndex: NovelWorkEssaysIndex,
     onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
     onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto) -> Unit,
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
@@ -1056,6 +1198,8 @@ private fun NovelPagedStage(
     val scope = rememberCoroutineScope()
     val haptic = rememberIgngHaptics()
     val captionTextStyle = IgngTheme.type.meta
+    val essayTitleStyle = IgngTheme.type.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+    val essayExcerptStyle = IgngTheme.type.caption
 
     BoxWithConstraints(
         modifier = modifier
@@ -1082,12 +1226,34 @@ private fun NovelPagedStage(
         val frozenDims = remember(nodeDetail.node.id, nodeDetail.editionVersion, nodeDetail.revisionId) {
             frozenImageRegistry.freezeChapter(nodeDetail)
         }
+        val chapterEssaysBundle = remember(essaysIndex, nodeDetail.node.id, nodeDetail.node.parentId, hasNextChapter) {
+            essaysIndex.resolveForChapter(
+                chapterNodeId = nodeDetail.node.id,
+                chapterParentId = nodeDetail.node.parentId,
+                hasNextChapter = hasNextChapter,
+            )
+        }
 
         val layout = NovelLayoutSpec(
-            metrics, density, layoutDirection, fontResolver, prefs.novelLayoutPreferences(), readerTheme,
-            captionTextStyle, layoutSessionStamp,
+            metrics = metrics,
+            density = density,
+            layoutDirection = layoutDirection,
+            fontResolver = fontResolver,
+            preferences = prefs.novelLayoutPreferences(),
+            theme = readerTheme,
+            captionStyle = captionTextStyle,
+            sessionStamp = layoutSessionStamp,
+            essayTitleStyle = essayTitleStyle,
+            essayExcerptStyle = essayExcerptStyle,
         )
-        val layoutKey = NovelPageLayouts.key(nodeDetail, chapterTitle, layout, frozenDims, hasNextChapter)
+        val layoutKey = NovelPageLayouts.key(
+            payload = nodeDetail,
+            title = chapterTitle,
+            layout = layout,
+            dimensions = frozenDims,
+            hasNext = hasNextChapter,
+            essays = chapterEssaysBundle,
+        )
         val ready = committedPages?.takeIf { it.key == layoutKey }
         var paginationAttempt by remember(nodeDetail.node.id) { mutableIntStateOf(0) }
         var shown by remember(nodeDetail.node.id) { mutableStateOf(ready) }
@@ -1171,6 +1337,7 @@ private fun NovelPagedStage(
                 onConsumeJumpAnchor = onConsumeJumpAnchor,
                 onSaveMemoryAnchor = onSaveMemoryAnchor,
                 onOpenWorkDetail = onOpenWorkDetail,
+                onOpenEssay = onOpenEssay,
                 onOpenChapterComments = onOpenChapterComments,
                 onOpenBlockComments = onOpenBlockComments,
                 onOpenSupplementalMatch = onOpenSupplementalMatch,
@@ -1237,6 +1404,7 @@ private fun NovelPagedStageContent(
     onConsumeJumpAnchor: (nonce: Int) -> Unit,
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenWorkDetail: () -> Unit,
+    onOpenEssay: (essayId: Int) -> Unit,
     onOpenChapterComments: (chapterNodeId: String, chapterTitle: String) -> Unit,
     onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto) -> Unit,
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
@@ -1255,6 +1423,11 @@ private fun NovelPagedStageContent(
     val latestMotionIntensity by rememberUpdatedState(motionIntensity)
     val systemAnimationDisabled = rememberSystemReducedMotion()
 
+        val prosePageCount = remember(pages) {
+            pages.count { !it.isSpecialEssayPage }.coerceAtLeast(1)
+        }
+        val hasTrailingEssayPages = layoutKey.essays.hasTrailingEssayPages
+
         // Preserve exact reading sentence anchor across child navigation, layout prefs & comment updates
         val initialRestorePage = remember(nodeDetail.node.id, initialStartFromEnd) {
             when {
@@ -1267,10 +1440,14 @@ private fun NovelPagedStageContent(
                 pendingRestore != null && pendingRestore.episodeNodeId == nodeDetail.node.id ->
                     resolvePageIndexForRestore(pages, pendingRestore.blockId, pendingRestore.offset, fallbackPage = 0)
                 savedAnchor != null ->
-                    if (!savedAnchor.blockId.isNullOrBlank()) {
+                    if (!savedAnchor.specialPageKey.isNullOrBlank() || !savedAnchor.blockId.isNullOrBlank()) {
                         resolvePageIndexForAnchor(
                             pages = pages,
-                            anchor = ReadingPageAnchor(savedAnchor.blockId, savedAnchor.charOffset),
+                            anchor = ReadingPageAnchor(
+                                blockId = savedAnchor.blockId.orEmpty(),
+                                charOffset = savedAnchor.charOffset,
+                                specialPageKey = savedAnchor.specialPageKey,
+                            ),
                             fallbackPage = savedAnchor.pageIndex,
                         )
                     } else {
@@ -1287,8 +1464,14 @@ private fun NovelPagedStageContent(
                 pendingRestore != null && pendingRestore.episodeNodeId == nodeDetail.node.id ->
                     resolveRestoreAnchor(pages, pendingRestore.blockId, pendingRestore.offset)
                 else -> savedAnchor
-                    ?.takeIf { !it.blockId.isNullOrBlank() }
-                    ?.let { ReadingPageAnchor(it.blockId!!, it.charOffset) }
+                    ?.takeIf { !it.specialPageKey.isNullOrBlank() || !it.blockId.isNullOrBlank() }
+                    ?.let {
+                        ReadingPageAnchor(
+                            blockId = it.blockId.orEmpty(),
+                            charOffset = it.charOffset,
+                            specialPageKey = it.specialPageKey,
+                        )
+                    }
             }
             mutableStateOf(seed ?: extractPageAnchor(pages.getOrNull(initialRestorePage)))
         }
@@ -1327,21 +1510,37 @@ private fun NovelPagedStageContent(
         val safePage = resolvePageIndexForAnchor(pages, pageAnchor, currentPage)
         LaunchedEffect(nodeDetail.node.id, safePage, pages) {
             val slice = pages.getOrNull(safePage)
-            val (_, intraOffset) = extractValidProgressFromSlice(slice, unitByBlockId.keys)
+            val (_, intraOffset) = if (slice?.isSpecialEssayPage == true) {
+                extractLastValidChapterProgress(nodeDetail, unitByBlockId.keys)
+            } else {
+                extractValidProgressFromSlice(slice, unitByBlockId.keys)
+            }
             onSaveMemoryAnchor(
                 nodeDetail.node.id,
                 InChapterMemoryAnchor(
                     pageIndex = safePage,
-                    blockId = pageAnchor?.blockId,
+                    blockId = pageAnchor?.blockId?.takeIf { it.isNotBlank() },
                     charOffset = pageAnchor?.charOffset ?: 0,
                     offset = intraOffset,
+                    specialPageKey = pageAnchor?.specialPageKey,
                 ),
             )
         }
         LaunchedEffect(nodeDetail.node.id, safePage, pages, chapterBookmarks) {
             val slice = pages.getOrNull(safePage)
+            if (slice?.isSpecialEssayPage == true) {
+                onCurrentBookmarkState(
+                    CurrentBookmarkSnapshot(
+                        nodeId = nodeDetail.node.id,
+                        progressRatio = 1.0,
+                        isSpecialPage = true,
+                    ),
+                    emptyList(),
+                )
+                return@LaunchedEffect
+            }
             val anchor = extractPageAnchor(slice)
-            val ratio = (safePage + 1).toDouble() / pages.size.coerceAtLeast(1).toDouble()
+            val ratio = (safePage + 1).toDouble() / prosePageCount.coerceAtLeast(1).toDouble()
             val matched = findBookmarksOnNovelPage(
                 slice,
                 chapterBookmarks.filter { it.nodeId == nodeDetail.node.id },
@@ -1349,7 +1548,7 @@ private fun NovelPagedStageContent(
             onCurrentBookmarkState(
                 CurrentBookmarkSnapshot(
                     nodeId = nodeDetail.node.id,
-                    blockId = anchor?.blockId,
+                    blockId = anchor?.blockId?.takeIf { it.isNotBlank() },
                     charOffset = anchor?.charOffset ?: 0,
                     progressRatio = ratio.coerceIn(0.0, 1.0),
                     excerpt = extractPageExcerpt(slice),
@@ -1440,9 +1639,11 @@ private fun NovelPagedStageContent(
                 slice = pages[fromPage + 1],
                 pageIndex = fromPage + 1,
                 pageCount = pages.size,
+                prosePageCount = prosePageCount,
                 chapterIndex = chapterIndex,
                 chapterTitle = chapterTitle,
                 hasNextChapter = hasNextChapter,
+                hasTrailingEssayPages = hasTrailingEssayPages,
             )
             delta > 0 -> usablePeek(peekNext)?.let { peek ->
                 PageCanvasSpec(
@@ -1450,9 +1651,11 @@ private fun NovelPagedStageContent(
                     slice = peek.pages.slices.first(),
                     pageIndex = 0,
                     pageCount = peek.pages.slices.size,
+                    prosePageCount = peek.pages.prosePageCount,
                     chapterIndex = (chapterIndex + 1).coerceAtMost((totalChapters - 1).coerceAtLeast(0)),
                     chapterTitle = InkFormatters.displayNodeTitle(peek.chapter.node),
                     hasNextChapter = peek.pages.hasNext,
+                    hasTrailingEssayPages = peek.pages.hasTrailingEssayPages,
                 )
             } ?: firstNextPage?.takeIf { it.key.presentation == layout }?.let { first ->
                 PageCanvasSpec(
@@ -1460,9 +1663,11 @@ private fun NovelPagedStageContent(
                     slice = first.slice,
                     pageIndex = 0,
                     pageCount = null,
+                    prosePageCount = null,
                     chapterIndex = (chapterIndex + 1).coerceAtMost((totalChapters - 1).coerceAtLeast(0)),
                     chapterTitle = first.key.title,
                     hasNextChapter = first.key.hasNext,
+                    hasTrailingEssayPages = first.key.essays.hasTrailingEssayPages,
                 )
             }
             delta < 0 && fromPage - 1 >= 0 -> PageCanvasSpec(
@@ -1470,9 +1675,11 @@ private fun NovelPagedStageContent(
                 slice = pages[fromPage - 1],
                 pageIndex = fromPage - 1,
                 pageCount = pages.size,
+                prosePageCount = prosePageCount,
                 chapterIndex = chapterIndex,
                 chapterTitle = chapterTitle,
                 hasNextChapter = hasNextChapter,
+                hasTrailingEssayPages = hasTrailingEssayPages,
             )
             delta < 0 -> usablePeek(peekPrev)?.let { peek ->
                 PageCanvasSpec(
@@ -1480,9 +1687,11 @@ private fun NovelPagedStageContent(
                     slice = peek.pages.slices.last(),
                     pageIndex = peek.pages.slices.lastIndex,
                     pageCount = peek.pages.slices.size,
+                    prosePageCount = peek.pages.prosePageCount,
                     chapterIndex = (chapterIndex - 1).coerceAtLeast(0),
                     chapterTitle = InkFormatters.displayNodeTitle(peek.chapter.node),
                     hasNextChapter = peek.pages.hasNext,
+                    hasTrailingEssayPages = peek.pages.hasTrailingEssayPages,
                 )
             }
             else -> null
@@ -1952,9 +2161,11 @@ private fun NovelPagedStageContent(
                 slice = peek.pages.slices[index],
                 pageIndex = index,
                 pageCount = peek.pages.slices.size,
+                prosePageCount = peek.pages.prosePageCount,
                 chapterIndex = (chapterIndex + direction).coerceIn(0, (totalChapters - 1).coerceAtLeast(0)),
                 chapterTitle = InkFormatters.displayNodeTitle(peek.chapter.node),
                 hasNextChapter = peek.pages.hasNext,
+                hasTrailingEssayPages = peek.pages.hasTrailingEssayPages,
             )
         }
 
@@ -2050,6 +2261,11 @@ private fun NovelPagedStageContent(
         LaunchedEffect(nodeDetail.node.id, safePage, pages, unitByBlockId) {
             onPageViewport(safePage, pages.size)
             val slice = pages.getOrNull(safePage) ?: return@LaunchedEffect
+            if (slice.isSpecialEssayPage) {
+                val (lastValidBlockId, endOffset) = extractLastValidChapterProgress(nodeDetail, unitByBlockId.keys)
+                onVisibleProgress(nodeDetail.node.id, lastValidBlockId, endOffset, emptyList())
+                return@LaunchedEffect
+            }
             val pageBlocks = slice.items.mapNotNull { item ->
                 when (item) {
                     is NovelPageItem.TextChunk -> item.block
@@ -2140,9 +2356,11 @@ private fun NovelPagedStageContent(
             slice = pages[safePage],
             pageIndex = safePage,
             pageCount = pages.size,
+            prosePageCount = prosePageCount,
             chapterIndex = chapterIndex,
             chapterTitle = chapterTitle,
             hasNextChapter = hasNextChapter,
+            hasTrailingEssayPages = hasTrailingEssayPages,
         )
 
         Box(
@@ -2498,6 +2716,7 @@ private fun NovelPagedStageContent(
                         onOpenBlockComments = onOpenBlockComments,
                         onOpenImageLightbox = onOpenImageLightbox,
                         onOpenWorkDetail = onOpenWorkDetail,
+                        onOpenEssay = onOpenEssay,
                         modifier = underModifier,
                     )
                 }
@@ -2592,6 +2811,7 @@ private fun NovelPagedStageContent(
                     onOpenBlockComments = onOpenBlockComments,
                     onOpenImageLightbox = onOpenImageLightbox,
                     onOpenWorkDetail = onOpenWorkDetail,
+                    onOpenEssay = onOpenEssay,
                     modifier = topModifier,
                 )
 
@@ -2628,6 +2848,7 @@ private fun NovelPagedStageContent(
                         onOpenBlockComments = onOpenBlockComments,
                         onOpenImageLightbox = onOpenImageLightbox,
                         onOpenWorkDetail = onOpenWorkDetail,
+                        onOpenEssay = onOpenEssay,
                         modifier = prevOverlayMod,
                     )
                 }
@@ -2693,6 +2914,7 @@ private fun NovelPageCanvas(
     onOpenBlockComments: (chapterNodeId: String, chapterTitle: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
     onOpenWorkDetail: () -> Unit,
+    onOpenEssay: (essayId: Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val slice = spec.slice
@@ -2713,15 +2935,15 @@ private fun NovelPageCanvas(
                 bottom = metrics.bottomOuterPaddingDp,
             ),
     ) {
-        // Fixed-height minimal top running header (blank on page 0 so chapter title isn't duplicated,
-        // matching web `NovelStage.js` while keeping identical geometry on every page)
+        // Fixed-height minimal top running header (blank on page 0 and standalone essay pages so
+        // headings aren't duplicated while keeping identical geometry on every page)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(metrics.runningHeaderHeightDp),
             contentAlignment = Alignment.CenterStart,
         ) {
-            if (!slice.showChapterHeader) {
+            if (!slice.showChapterHeader && !slice.isSpecialEssayPage) {
                 Text(
                     text = spec.chapterTitle,
                     style = IgngTheme.type.meta,
@@ -2733,20 +2955,44 @@ private fun NovelPageCanvas(
         }
         Spacer(Modifier.height(metrics.runningHeaderGapDp))
 
-        // Page content driven by the exact same ReaderPageMetrics as paginateNovelBlocks
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            verticalArrangement = Arrangement.spacedBy(prefs.paragraphGapDp.dp),
-        ) {
-            if (slice.showChapterHeader) {
-                Text(
-                    text = spec.chapterTitle,
-                    style = chapterHeadingStyle(prefs, inkColor),
-                    modifier = Modifier.padding(top = 6.dp, bottom = 6.dp),
-                )
-            }
+        if (slice.isSpecialEssayPage) {
+            NovelStandaloneEssayPage(
+                kind = slice.kind,
+                chapterTitle = spec.chapterTitle,
+                chapterCommentCount = nodeDetail.commentCounts.chapter,
+                isCompleted = work?.metadata?.completion == "COMPLETED",
+                hasNextChapter = spec.hasNextChapter,
+                prefs = prefs,
+                isDark = readerTheme.isDark,
+                inkColor = inkColor,
+                mutedColor = mutedColor,
+                surfaceColor = surfaceColor,
+                accentColor = accentColor,
+                interactive = !isPeek,
+                onOpenEssay = onOpenEssay,
+                onOpenChapterComments = {
+                    onOpenChapterComments(nodeDetail.node.id, spec.chapterTitle)
+                },
+                onOpenWorkDetail = onOpenWorkDetail,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            )
+        } else {
+            // Page content driven by the exact same ReaderPageMetrics as paginateNovelBlocks
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                verticalArrangement = Arrangement.spacedBy(prefs.paragraphGapDp.dp),
+            ) {
+                if (slice.showChapterHeader) {
+                    Text(
+                        text = spec.chapterTitle,
+                        style = chapterHeadingStyle(prefs, inkColor),
+                        modifier = Modifier.padding(top = 6.dp, bottom = 6.dp),
+                    )
+                }
 
             slice.items.forEachIndexed { itemIdx, item ->
                 when (item) {
@@ -2876,7 +3122,7 @@ private fun NovelPageCanvas(
             }
 
             if (slice.showChapterFooter) {
-                if (spec.hasNextChapter) {
+                if (spec.hasNextChapter || spec.hasTrailingEssayPages) {
                     ChapterEndMark(
                         chapterCommentCount = nodeDetail.commentCounts.chapter,
                         mutedColor = mutedColor,
@@ -2885,7 +3131,33 @@ private fun NovelPageCanvas(
                             onOpenChapterComments(nodeDetail.node.id, spec.chapterTitle)
                         },
                     )
+                    if (slice.inlineChapterEssays.isNotEmpty()) {
+                        ChapterEssaysInlineSection(
+                            essays = slice.inlineChapterEssays,
+                            prefs = prefs,
+                            isDark = readerTheme.isDark,
+                            inkColor = inkColor,
+                            mutedColor = mutedColor,
+                            surfaceColor = surfaceColor,
+                            accentColor = accentColor,
+                            interactive = !isPeek,
+                            onOpenEssay = onOpenEssay,
+                        )
+                    }
                 } else {
+                    if (slice.inlineChapterEssays.isNotEmpty()) {
+                        ChapterEssaysInlineSection(
+                            essays = slice.inlineChapterEssays,
+                            prefs = prefs,
+                            isDark = readerTheme.isDark,
+                            inkColor = inkColor,
+                            mutedColor = mutedColor,
+                            surfaceColor = surfaceColor,
+                            accentColor = accentColor,
+                            interactive = !isPeek,
+                            onOpenEssay = onOpenEssay,
+                        )
+                    }
                     BookEndFooter(
                         isCompleted = work?.metadata?.completion == "COMPLETED",
                         chapterCommentCount = nodeDetail.commentCounts.chapter,
@@ -2901,6 +3173,7 @@ private fun NovelPageCanvas(
                     )
                 }
             }
+            }
         }
 
         Spacer(Modifier.height(metrics.runningFooterGapDp))
@@ -2910,21 +3183,56 @@ private fun NovelPageCanvas(
             nodeDetail.node.id,
             spec.chapterIndex,
             spec.pageIndex,
-            spec.pageCount,
+            spec.prosePageCount,
             spec.hasNextChapter,
+            slice.kind,
         ) {
-            val snapshot = bookProgressIndex.computePagedNovel(
-                nodeId = nodeDetail.node.id,
-                chapterIndex = spec.chapterIndex,
-                pageIndex = spec.pageIndex,
-                pageCount = spec.pageCount,
-                hasNextChapter = spec.hasNextChapter,
-            )
-            formatNovelPagedFooterProgress(
-                snapshot = snapshot,
-                pageIndex = spec.pageIndex,
-                pageCount = spec.pageCount,
-            )
+            when (slice.kind) {
+                NovelPageKind.Prose -> {
+                    val snapshot = bookProgressIndex.computePagedNovel(
+                        nodeId = nodeDetail.node.id,
+                        chapterIndex = spec.chapterIndex,
+                        pageIndex = spec.pageIndex,
+                        pageCount = spec.prosePageCount,
+                        hasNextChapter = spec.hasNextChapter,
+                    )
+                    formatNovelPagedFooterProgress(
+                        snapshot = snapshot,
+                        pageIndex = spec.pageIndex,
+                        pageCount = spec.prosePageCount,
+                    )
+                }
+                is NovelPageKind.ChapterEssays -> {
+                    val snapshot = bookProgressIndex.compute(
+                        nodeId = nodeDetail.node.id,
+                        chapterIndex = spec.chapterIndex,
+                        chapterRatio = 1.0,
+                        atEndOfChapter = true,
+                        hasNextChapter = spec.hasNextChapter,
+                    )
+                    formatNovelEssayFooterProgress(snapshot, "本章随笔")
+                }
+                is NovelPageKind.VolumeEssays -> {
+                    val snapshot = bookProgressIndex.compute(
+                        nodeId = nodeDetail.node.id,
+                        chapterIndex = spec.chapterIndex,
+                        chapterRatio = 1.0,
+                        atEndOfChapter = true,
+                        hasNextChapter = spec.hasNextChapter,
+                    )
+                    formatNovelEssayFooterProgress(snapshot, "本卷随笔")
+                }
+                is NovelPageKind.BookEssays -> {
+                    val snapshot = bookProgressIndex.compute(
+                        nodeId = nodeDetail.node.id,
+                        chapterIndex = spec.chapterIndex,
+                        chapterRatio = 1.0,
+                        atEndOfChapter = true,
+                        hasNextChapter = false,
+                    )
+                    formatNovelEssayFooterProgress(snapshot, "全书随笔")
+                }
+            }
         }
 
         // Isolated running footer so periodic clock/battery ticks never recompose the prose layer
