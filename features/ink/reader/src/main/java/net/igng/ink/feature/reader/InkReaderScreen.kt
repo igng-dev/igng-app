@@ -390,6 +390,16 @@ fun InkReaderScreen(
     val readableNodes = remember(work?.nodes, work?.readingSequence, work?.type) {
         holder.currentReadableNodes()
     }
+    val bookProgressIndex = remember(work?.nodes, readableNodes, work?.type) {
+        BookProgressIndex.fromNodes(
+            allNodes = work?.nodes.orEmpty(),
+            readableNodes = readableNodes,
+            isGallery = work?.isGallery == true,
+        )
+    }
+    // Hoist clock/battery status above stage switching and chapter keys so neither mode/chapter
+    // changes nor periodic ticks re-register BroadcastReceivers or recompose reading stages.
+    val statusClockState = rememberReaderStatusClockState()
     val currentIndex = remember(readableNodes, activeNodeId) {
         readableNodes.indexOfFirst { it.id == activeNodeId }.coerceAtLeast(0)
     }
@@ -1305,6 +1315,8 @@ fun InkReaderScreen(
                         mediaPrefetch = mediaPrefetch,
                         episodeIndex = currentIndex,
                         totalEpisodes = readableNodes.size,
+                        bookProgressIndex = bookProgressIndex,
+                        statusClockState = statusClockState,
                         initialStartFromEnd = holder.startFromEndNodeId == currentDetail.node.id,
                         pendingRestore = holder.pendingRestore,
                         savedAnchor = holder.getAnchor(currentDetail.node.id),
@@ -1424,6 +1436,8 @@ fun InkReaderScreen(
                         pageLayouts = holder.novelPageLayouts,
                         chapterIndex = currentIndex,
                         totalChapters = readableNodes.size,
+                        bookProgressIndex = bookProgressIndex,
+                        statusClockState = statusClockState,
                         initialStartFromEnd = holder.startFromEndNodeId == currentDetail.node.id,
                         pendingRestore = holder.pendingRestore,
                         savedAnchor = holder.getAnchor(currentDetail.node.id),
@@ -1655,6 +1669,7 @@ fun InkReaderScreen(
             isNight = readerTheme.isDark || isGallery,
             readableNodes = readableNodes,
             currentIndex = currentIndex,
+            bookProgressIndex = bookProgressIndex,
             canUndoJump = holder.undoJumpAnchor != null,
             onUndoJump = {
                 val target = holder.undoJumpAnchor ?: return@ReaderBottomChrome

@@ -1,17 +1,11 @@
 package net.igng.ink.feature.reader
 
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import android.os.BatteryManager
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,7 +37,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -83,16 +76,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngContentImage
@@ -114,9 +102,6 @@ import net.igng.ink.core.model.InkNovelFlipMode
 import net.igng.ink.core.model.InkReaderThemeId
 import net.igng.ink.core.model.InkSiteEndpoints
 import net.igng.ink.core.model.InkWorkDetailDto
-import java.time.LocalTime
-import java.time.format.DateTimeFormatter
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -128,6 +113,13 @@ private data class PageCanvasSpec(
     val chapterIndex: Int,
     val chapterTitle: String,
     val hasNextChapter: Boolean,
+)
+
+private data class NovelScrollViewportSnapshot(
+    val visibleKeys: List<String>,
+    val firstVisibleIndex: Int,
+    val firstVisibleOffsetPx: Int,
+    val canScrollForward: Boolean,
 )
 
 private sealed interface NovelScrollRow {
@@ -183,6 +175,8 @@ internal fun NovelStage(
     loadingNextScrollChapter: Boolean,
     chapterIndex: Int,
     totalChapters: Int,
+    bookProgressIndex: BookProgressIndex,
+    statusClockState: ReaderStatusClockState,
     initialStartFromEnd: Boolean,
     pendingRestore: PendingChapterRestore?,
     savedAnchor: InChapterMemoryAnchor?,
@@ -248,6 +242,8 @@ internal fun NovelStage(
             loadingNextScrollChapter = loadingNextScrollChapter,
             chapterIndex = chapterIndex,
             totalChapters = totalChapters,
+            bookProgressIndex = bookProgressIndex,
+            statusClockState = statusClockState,
             pendingRestore = pendingRestore,
             savedAnchor = savedAnchor,
             jumpAnchor = jumpAnchor,
@@ -284,9 +280,6 @@ internal fun NovelStage(
             modifier = modifier,
         )
     } else {
-        // Hoist clock/battery status above chapter key so page/chapter turns never re-register
-        // BroadcastReceivers or run main-thread Binder IPC; only NovelRunningFooter reads its state.
-        val statusClockState = rememberReaderStatusClockState()
         // A chapter commit replaces the pointer handlers and animation state as one unit.
         key(nodeDetail.node.id, streamEpoch) {
             NovelPagedStage(
@@ -298,6 +291,7 @@ internal fun NovelStage(
                 committedPages = preparedPages,
                 pageLayouts = pageLayouts,
                 mediaPrefetch = mediaPrefetch,
+                bookProgressIndex = bookProgressIndex,
                 statusClockState = statusClockState,
                 chapterTitle = chapterTitle,
                 chapterIndex = chapterIndex,
@@ -363,6 +357,8 @@ private fun NovelScrollStage(
     loadingNextScrollChapter: Boolean,
     chapterIndex: Int,
     totalChapters: Int,
+    bookProgressIndex: BookProgressIndex,
+    statusClockState: ReaderStatusClockState,
     pendingRestore: PendingChapterRestore?,
     savedAnchor: InChapterMemoryAnchor?,
     jumpAnchor: ReaderJumpAnchor?,
@@ -492,6 +488,15 @@ private fun NovelScrollStage(
         var activeBookmarkChapterId by remember { mutableStateOf(nodeDetail.node.id) }
         var activeBookmarkBlock by remember { mutableStateOf<InkBodyBlockDto?>(nodeDetail.node.blocks.firstOrNull()) }
         var activeBookmarkProgress by remember { mutableStateOf(0.0) }
+        var activeFooterChapterId by remember { mutableStateOf(nodeDetail.node.id) }
+        var activeFooterChapterIndex by remember { mutableIntStateOf(chapterIndex) }
+        var activeFooterHasNext by remember {
+            mutableStateOf(
+                nodeDetail.next != null || (totalChapters > 0 && chapterIndex < totalChapters - 1),
+            )
+        }
+        var activeFooterRatio by remember { mutableStateOf(0.0) }
+        var activeFooterAtEnd by remember { mutableStateOf(false) }
 
         val latestSelection by rememberUpdatedState(selectionRange)
         val latestChromeVisible by rememberUpdatedState(chromeVisible)
@@ -583,20 +588,30 @@ private fun NovelScrollStage(
         // Track active chapter, report server-valid block/unit coverage, persist pixel anchor & auto-append next chapter
         LaunchedEffect(listState, rows, effectiveChapters) {
             snapshotFlow {
-                Triple(
-                    listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String },
-                    listState.firstVisibleItemIndex,
-                    listState.firstVisibleItemScrollOffset,
+                NovelScrollViewportSnapshot(
+                    visibleKeys = listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String },
+                    firstVisibleIndex = listState.firstVisibleItemIndex,
+                    firstVisibleOffsetPx = listState.firstVisibleItemScrollOffset,
+                    canScrollForward = listState.canScrollForward,
                 )
-            }.collect { (keys, firstIdx, firstOffsetPx) ->
-                val visibleRows = keys.mapNotNull { rowsByKey[it]?.value }
+            }.collect { snap ->
+                val visibleRows = snap.visibleKeys.mapNotNull { rowsByKey[it]?.value }
                 if (visibleRows.isEmpty()) return@collect
+                val firstIdx = snap.firstVisibleIndex
+                val firstOffsetPx = snap.firstVisibleOffsetPx
 
                 val topChapter = visibleRows.first().chapter
                 val topChapterId = topChapter.node.id
                 if (topChapterId != lastReportedChapterId) {
                     lastReportedChapterId = topChapterId
                     latestActiveChapterChanged(topChapter)
+                }
+
+                val topChapterIdx = readableIds.indexOf(topChapterId).takeIf { it >= 0 } ?: chapterIndex
+                val topChapterHasNext = topChapter.next != null ||
+                    (topChapterIdx in readableIds.indices && topChapterIdx + 1 < readableIds.size)
+                val topChapterEndVisible = visibleRows.any {
+                    it is NovelScrollRow.ChapterEndRow && it.chapter.node.id == topChapterId
                 }
 
                 val validMap = unitsByChapterId[topChapterId].orEmpty()
@@ -607,15 +622,24 @@ private fun NovelScrollStage(
                 val firstVisibleBlock = visibleBlocksInChapter.firstOrNull() ?: topChapter.node.blocks.firstOrNull()
                 val lastVisibleBlockId = visibleBlocksInChapter.lastOrNull()?.id
                 val chBlocks = topChapter.node.blocks
-                val chProgress = if (chBlocks.isEmpty()) {
-                    1.0
-                } else {
-                    val lastPos = lastVisibleBlockId?.let { id -> chBlocks.indexOfFirst { it.id == id } } ?: 0
-                    ((lastPos.coerceAtLeast(0) + 1).toDouble() / chBlocks.size.toDouble()).coerceIn(0.0, 1.0)
+                val chProgress = when {
+                    topChapterEndVisible || chBlocks.isEmpty() -> 1.0
+                    lastVisibleBlockId == null -> 0.0
+                    else -> {
+                        val lastPos = chBlocks.indexOfFirst { it.id == lastVisibleBlockId }
+                        if (lastPos < 0) 0.0
+                        else ((lastPos + 1).toDouble() / chBlocks.size.toDouble()).coerceIn(0.0, 1.0)
+                    }
                 }
+                val atChapterEnd = topChapterEndVisible || (!snap.canScrollForward && !topChapterHasNext)
                 activeBookmarkChapterId = topChapterId
                 activeBookmarkBlock = firstVisibleBlock
                 activeBookmarkProgress = chProgress
+                activeFooterChapterId = topChapterId
+                activeFooterChapterIndex = topChapterIdx
+                activeFooterHasNext = topChapterHasNext
+                activeFooterRatio = if (atChapterEnd) 1.0 else chProgress
+                activeFooterAtEnd = atChapterEnd
 
                 val firstValidBlock = visibleBlocksInChapter.firstOrNull { it.id in validMap }
                 val unitIds = visibleBlocksInChapter.mapNotNull { validMap[it.id] }.distinct()
@@ -868,6 +892,63 @@ private fun NovelScrollStage(
                 }
             }
 
+            // Docked running footer matching paged mode geometry (Plan A: left book progress, right clock + battery icon)
+            val scrollFooterLabel = remember(
+                bookProgressIndex,
+                activeFooterChapterId,
+                activeFooterChapterIndex,
+                activeFooterRatio,
+                activeFooterAtEnd,
+                activeFooterHasNext,
+                totalChapters,
+            ) {
+                val snapshot = bookProgressIndex.compute(
+                    nodeId = activeFooterChapterId,
+                    chapterIndex = activeFooterChapterIndex,
+                    chapterRatio = activeFooterRatio,
+                    atEndOfChapter = activeFooterAtEnd,
+                    hasNextChapter = activeFooterHasNext,
+                )
+                formatNovelScrollFooterProgress(
+                    snapshot = snapshot,
+                    chapterIndex = activeFooterChapterIndex,
+                    totalChapters = totalChapters,
+                    chapterRatio = activeFooterRatio,
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, bgColor),
+                            ),
+                        ),
+                )
+                NovelRunningFooter(
+                    progressLabel = scrollFooterLabel,
+                    statusClockState = statusClockState,
+                    mutedColor = mutedColor,
+                    bgColor = bgColor,
+                    isDark = readerTheme.isDark,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(bgColor)
+                        .padding(
+                            start = safeInsets.start + prefs.horizontalMarginDp.dp,
+                            end = safeInsets.end + prefs.horizontalMarginDp.dp,
+                            bottom = safeInsets.bottom + 8.dp,
+                        )
+                        .height(22.dp),
+                )
+            }
+
             if (resolvedSelection != null) {
                 val selChapter = chapterByBlockId[resolvedSelection.targetBlock.id] ?: nodeDetail
                 val selChapterTitle = InkFormatters.displayNodeTitle(selChapter.node)
@@ -918,6 +999,7 @@ private fun NovelPagedStage(
     committedPages: PreparedNovelPages?,
     pageLayouts: NovelPageLayouts,
     mediaPrefetch: ReaderMediaPrefetch,
+    bookProgressIndex: BookProgressIndex,
     statusClockState: ReaderStatusClockState,
     chapterTitle: String,
     chapterIndex: Int,
@@ -1051,6 +1133,7 @@ private fun NovelPagedStage(
                 hasPrevChapter = hasPrevChapter,
                 hasNextChapter = hasNextChapter,
                 mediaPrefetch = mediaPrefetch,
+                bookProgressIndex = bookProgressIndex,
                 statusClockState = statusClockState,
                 chapterTitle = chapterTitle,
                 chapterIndex = chapterIndex,
@@ -1116,6 +1199,7 @@ private fun NovelPagedStageContent(
     hasPrevChapter: Boolean,
     hasNextChapter: Boolean,
     mediaPrefetch: ReaderMediaPrefetch,
+    bookProgressIndex: BookProgressIndex,
     statusClockState: ReaderStatusClockState,
     chapterTitle: String,
     chapterIndex: Int,
@@ -2396,7 +2480,7 @@ private fun NovelPagedStageContent(
                     NovelPageCanvas(
                         spec = activeSecondarySpec,
                         work = work,
-                        totalChapters = totalChapters,
+                        bookProgressIndex = bookProgressIndex,
                         workId = workId,
                         metrics = metrics,
                         prefs = displayedPreferences,
@@ -2490,7 +2574,7 @@ private fun NovelPagedStageContent(
                 NovelPageCanvas(
                     spec = currentSpec,
                     work = work,
-                    totalChapters = totalChapters,
+                    bookProgressIndex = bookProgressIndex,
                     workId = workId,
                     metrics = metrics,
                     prefs = displayedPreferences,
@@ -2526,7 +2610,7 @@ private fun NovelPagedStageContent(
                     NovelPageCanvas(
                         spec = activeSecondarySpec,
                         work = work,
-                        totalChapters = totalChapters,
+                        bookProgressIndex = bookProgressIndex,
                         workId = workId,
                         metrics = metrics,
                         prefs = displayedPreferences,
@@ -2591,7 +2675,7 @@ private fun NovelPagedStageContent(
 private fun NovelPageCanvas(
     spec: PageCanvasSpec,
     work: InkWorkDetailDto?,
-    totalChapters: Int,
+    bookProgressIndex: BookProgressIndex,
     workId: Int,
     metrics: ReaderPageMetrics,
     prefs: InkAppPreferences,
@@ -2821,14 +2905,35 @@ private fun NovelPageCanvas(
 
         Spacer(Modifier.height(metrics.runningFooterGapDp))
 
+        val footerProgressLabel = remember(
+            bookProgressIndex,
+            nodeDetail.node.id,
+            spec.chapterIndex,
+            spec.pageIndex,
+            spec.pageCount,
+            spec.hasNextChapter,
+        ) {
+            val snapshot = bookProgressIndex.computePagedNovel(
+                nodeId = nodeDetail.node.id,
+                chapterIndex = spec.chapterIndex,
+                pageIndex = spec.pageIndex,
+                pageCount = spec.pageCount,
+                hasNextChapter = spec.hasNextChapter,
+            )
+            formatNovelPagedFooterProgress(
+                snapshot = snapshot,
+                pageIndex = spec.pageIndex,
+                pageCount = spec.pageCount,
+            )
+        }
+
         // Isolated running footer so periodic clock/battery ticks never recompose the prose layer
         NovelRunningFooter(
+            progressLabel = footerProgressLabel,
             statusClockState = statusClockState,
-            pageIndex = spec.pageIndex,
-            pageCount = spec.pageCount,
-            chapterIndex = spec.chapterIndex,
-            totalChapters = totalChapters,
             mutedColor = mutedColor,
+            bgColor = bgColor,
+            isDark = readerTheme.isDark,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(metrics.runningFooterHeightDp),
@@ -2838,34 +2943,33 @@ private fun NovelPageCanvas(
 
 @Composable
 private fun NovelRunningFooter(
+    progressLabel: String,
     statusClockState: ReaderStatusClockState,
-    pageIndex: Int,
-    pageCount: Int?,
-    chapterIndex: Int,
-    totalChapters: Int,
     mutedColor: Color,
+    bgColor: Color,
+    isDark: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val clockText = statusClockState.clockText
-    val batteryLevel = statusClockState.batteryPercent
-
+    val textColor = mutedColor.copy(alpha = 0.78f)
     Row(
         modifier = modifier,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = buildString {
-                append(clockText)
-                if (batteryLevel != null) append("  $batteryLevel%")
-            },
+            text = progressLabel,
             style = IgngTheme.type.meta,
-            color = mutedColor.copy(alpha = 0.78f),
+            color = textColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
-        if (pageCount != null) Text(
-            text = "第 ${pageIndex + 1}/$pageCount 页 · ${chapterIndex + 1}/${totalChapters.coerceAtLeast(1)}章",
-            style = IgngTheme.type.meta,
-            color = mutedColor.copy(alpha = 0.78f),
+        ReaderClockBatteryRow(
+            statusClockState = statusClockState,
+            textColor = textColor,
+            mutedColor = mutedColor,
+            bgColor = bgColor,
+            isDark = isDark,
         )
     }
 }
@@ -3303,62 +3407,4 @@ private fun BookEndFooter(
             )
         }
     }
-}
-
-@Stable
-private class ReaderStatusClockState(
-    initialClockText: String,
-) {
-    var clockText by mutableStateOf(initialClockText)
-    var batteryPercent by mutableStateOf<Int?>(null)
-}
-
-@Composable
-private fun rememberReaderStatusClockState(): ReaderStatusClockState {
-    val appContext = LocalContext.current.applicationContext
-    val formatter = remember { DateTimeFormatter.ofPattern("HH:mm") }
-    val state = remember { ReaderStatusClockState(LocalTime.now().format(formatter)) }
-
-    LaunchedEffect(state) {
-        while (true) {
-            val now = LocalTime.now()
-            state.clockText = now.format(formatter)
-            val msIntoMinute = now.second * 1_000L + now.nano / 1_000_000L
-            delay((60_000L - msIntoMinute).coerceIn(1_000L, 60_000L))
-        }
-    }
-
-    LaunchedEffect(appContext, state) {
-        fun parseBattery(intent: Intent?): Int? {
-            val cur = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-            return if (cur >= 0 && scale > 0) ((cur * 100f) / scale).toInt().coerceIn(0, 100) else null
-        }
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context?, intent: Intent?) {
-                parseBattery(intent)?.let { state.batteryPercent = it }
-            }
-        }
-        val registered = AtomicBoolean(false)
-        try {
-            val sticky = withContext(Dispatchers.IO) {
-                ContextCompat.registerReceiver(
-                    appContext,
-                    receiver,
-                    IntentFilter(Intent.ACTION_BATTERY_CHANGED),
-                    ContextCompat.RECEIVER_NOT_EXPORTED,
-                ).also { registered.set(true) }
-            }
-            parseBattery(sticky)?.let { state.batteryPercent = it }
-            awaitCancellation()
-        } finally {
-            if (registered.getAndSet(false)) {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    runCatching { appContext.unregisterReceiver(receiver) }
-                }
-            }
-        }
-    }
-
-    return state
 }
