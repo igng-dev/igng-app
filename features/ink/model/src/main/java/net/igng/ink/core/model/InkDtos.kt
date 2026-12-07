@@ -361,6 +361,8 @@ data class InkDirectoryNodeDto(
     val name: String = "",
     val order: Int = 0,
     val publication: InkNodePublicationDto? = null,
+    val chars: Int? = null,
+    @SerialName("image_count") val imageCount: Int? = null,
 )
 
 @Serializable

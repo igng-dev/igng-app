@@ -491,7 +491,8 @@ class ReaderChapterDeviceTest {
                 compose.mainClock.advanceTimeBy(480)
                 assertTrue(first != before)
                 assertEquals(first, sampleReaderFrame())
-                compose.onNodeWithText("第 2/", substring = true).assertExists()
+                compose.onNodeWithText("全书 ", substring = true).assertExists()
+                compose.onNodeWithText("· 2/", substring = true).assertExists()
             } finally {
                 compose.mainClock.autoAdvance = true
             }

@@ -91,6 +91,15 @@ class DtoDeserializationTest {
         assertTrue(detail.metadata.lore[0].contents[1].locked)
         assertEquals("PASSED", detail.reviews["ch_00000005"]?.level)
         assertEquals(45, detail.chapterProgress["ch_00000005"]?.maxCoverage)
+        assertEquals(null, detail.nodes.first { it.id == "ch_00000001" }.chars)
+
+        // Verify optional chars & image_count fields emitted by Ink v1 work detail API
+        val enrichedNode = json.decodeFromString(
+            net.igng.ink.core.model.InkDirectoryNodeDto.serializer(),
+            """{"id":"ch_00000001","space":"BODY","kind":"CHAPTER","name":"尘封星图","order":0,"chars":3280,"image_count":2}""",
+        )
+        assertEquals(3280, enrichedNode.chars)
+        assertEquals(2, enrichedNode.imageCount)
 
         val novel = json.decodeFromString(InkNodeDetailDto.serializer(), loadFixture("novel_node.json"))
         assertEquals(2, novel.node.formatVersion)

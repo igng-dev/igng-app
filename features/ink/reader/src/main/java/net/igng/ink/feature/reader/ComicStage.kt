@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -63,6 +64,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.Flow
@@ -99,6 +101,13 @@ internal fun resolveComicPinchZoom(rawZoom: Float): Float =
 
 /** Whether [zoom] counts as zoomed-in for both the pager and the pinch/pan detector. */
 internal fun isComicZoomed(zoom: Float): Boolean = zoom > COMIC_ZOOMED_THRESHOLD
+
+private data class ComicStripViewportSnapshot(
+    val visibleKeys: List<String>,
+    val firstVisibleIndex: Int,
+    val firstVisibleOffsetPx: Int,
+    val canScrollForward: Boolean,
+)
 
 private sealed interface ComicStripRow {
     val key: String
@@ -144,6 +153,8 @@ internal fun ComicStage(
     loadingNextEpisode: Boolean,
     episodeIndex: Int,
     totalEpisodes: Int,
+    bookProgressIndex: BookProgressIndex,
+    statusClockState: ReaderStatusClockState,
     initialStartFromEnd: Boolean,
     pendingRestore: PendingChapterRestore?,
     savedAnchor: InChapterMemoryAnchor?,
@@ -184,6 +195,8 @@ internal fun ComicStage(
             loadingNextEpisode = loadingNextEpisode,
             episodeIndex = episodeIndex,
             totalEpisodes = totalEpisodes,
+            bookProgressIndex = bookProgressIndex,
+            statusClockState = statusClockState,
             pendingRestore = pendingRestore,
             savedAnchor = savedAnchor,
             chromeVisible = chromeVisible,
@@ -212,6 +225,10 @@ internal fun ComicStage(
             mediaPrefetch = mediaPrefetch,
             workId = workId,
             nodeDetail = nodeDetail,
+            episodeIndex = episodeIndex,
+            hasNextEpisode = nodeDetail.next != null || (totalEpisodes > 0 && episodeIndex < totalEpisodes - 1),
+            bookProgressIndex = bookProgressIndex,
+            statusClockState = statusClockState,
             initialStartFromEnd = initialStartFromEnd,
             pendingRestore = pendingRestore,
             savedAnchor = savedAnchor,
@@ -252,6 +269,8 @@ private fun ComicStripScrollStage(
     loadingNextEpisode: Boolean,
     episodeIndex: Int,
     totalEpisodes: Int,
+    bookProgressIndex: BookProgressIndex,
+    statusClockState: ReaderStatusClockState,
     pendingRestore: PendingChapterRestore?,
     savedAnchor: InChapterMemoryAnchor?,
     chromeVisible: Boolean,
@@ -347,6 +366,16 @@ private fun ComicStripScrollStage(
         var appliedJumpNonce by remember { mutableIntStateOf(0) }
         var activeBookmarkEpId by remember { mutableStateOf(nodeDetail.node.id) }
         var activeBookmarkPageIndex by remember { mutableIntStateOf(0) }
+        var activeFooterEpId by remember { mutableStateOf(nodeDetail.node.id) }
+        var activeFooterEpIndex by remember { mutableIntStateOf(episodeIndex) }
+        var activeFooterHasNext by remember {
+            mutableStateOf(
+                nodeDetail.next != null || (totalEpisodes > 0 && episodeIndex < totalEpisodes - 1),
+            )
+        }
+        var activeFooterPageIndex by remember { mutableIntStateOf(0) }
+        var activeFooterPageCount by remember { mutableIntStateOf(nodeDetail.pages.size) }
+        var activeFooterAtEnd by remember { mutableStateOf(false) }
 
         // Restore specific comic page from cloud/local position
         LaunchedEffect(pendingRestore?.token, rows) {
@@ -438,14 +467,17 @@ private fun ComicStripScrollStage(
         // Track visible panels, prefetch upcoming panels, persist pixel anchor & seamlessly append next episode
         LaunchedEffect(listState, rows, effectiveEpisodes) {
             snapshotFlow {
-                Triple(
-                    listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String },
-                    listState.firstVisibleItemIndex,
-                    listState.firstVisibleItemScrollOffset,
+                ComicStripViewportSnapshot(
+                    visibleKeys = listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String },
+                    firstVisibleIndex = listState.firstVisibleItemIndex,
+                    firstVisibleOffsetPx = listState.firstVisibleItemScrollOffset,
+                    canScrollForward = listState.canScrollForward,
                 )
-            }.collect { (keys, firstIdx, firstOffsetPx) ->
-                val visibleRows = keys.mapNotNull { rowsByKey[it]?.value }
+            }.collect { snap ->
+                val visibleRows = snap.visibleKeys.mapNotNull { rowsByKey[it]?.value }
                 if (visibleRows.isEmpty()) return@collect
+                val firstIdx = snap.firstVisibleIndex
+                val firstOffsetPx = snap.firstVisibleOffsetPx
 
                 val topEpisode = visibleRows.first().episode
                 val topEpId = topEpisode.node.id
@@ -454,14 +486,34 @@ private fun ComicStripScrollStage(
                     latestActiveEpChanged(topEpisode)
                 }
 
+                val topEpIdx = readableIds.indexOf(topEpId).takeIf { it >= 0 } ?: episodeIndex
+                val topEpHasNext = topEpisode.next != null ||
+                    (topEpIdx in readableIds.indices && topEpIdx + 1 < readableIds.size)
+                val topEpEndVisible = visibleRows.any {
+                    it is ComicStripRow.EpisodeEndRow && it.episode.node.id == topEpId
+                }
+
                 val visiblePagesInEp = visibleRows
                     .filterIsInstance<ComicStripRow.PageRow>()
                     .filter { it.episode.node.id == topEpId }
                 val firstPageRow = visiblePagesInEp.firstOrNull()
+                val lastPageRow = visiblePagesInEp.lastOrNull()
                 val firstPage = firstPageRow?.page
                     ?: topEpisode.pages.firstOrNull()
                 activeBookmarkEpId = topEpId
                 activeBookmarkPageIndex = firstPageRow?.pageIndexInEpisode ?: 0
+                val epPageCount = topEpisode.pages.size
+                val atEpisodeEnd = topEpEndVisible || (!snap.canScrollForward && !topEpHasNext)
+                activeFooterEpId = topEpId
+                activeFooterEpIndex = topEpIdx
+                activeFooterHasNext = topEpHasNext
+                activeFooterPageCount = epPageCount
+                activeFooterPageIndex = when {
+                    epPageCount <= 0 -> 0
+                    atEpisodeEnd -> epPageCount - 1
+                    else -> lastPageRow?.pageIndexInEpisode ?: 0
+                }
+                activeFooterAtEnd = atEpisodeEnd
                 val unitMap = unitsByEpisodeId[topEpId].orEmpty()
                 val unitIds = visiblePagesInEp.mapNotNull { unitMap[it.page.id] }.distinct()
                 latestOnVisibleProgress(
@@ -518,7 +570,7 @@ private fun ComicStripScrollStage(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 36.dp + navBottom),
+                contentPadding = PaddingValues(bottom = 44.dp + navBottom),
             ) {
                 items(
                     items = rows,
@@ -632,6 +684,37 @@ private fun ComicStripScrollStage(
                     }
                 }
             }
+
+            if (activeFooterPageCount > 0) {
+                val stripProgressLabel = remember(
+                    bookProgressIndex,
+                    activeFooterEpId,
+                    activeFooterEpIndex,
+                    activeFooterPageIndex,
+                    activeFooterPageCount,
+                    activeFooterHasNext,
+                    activeFooterAtEnd,
+                ) {
+                    val snapshot = bookProgressIndex.computeComicPage(
+                        episodeNodeId = activeFooterEpId,
+                        episodeIndex = activeFooterEpIndex,
+                        pageIndex = if (activeFooterAtEnd) activeFooterPageCount - 1 else activeFooterPageIndex,
+                        pageCount = activeFooterPageCount,
+                        hasNextEpisode = activeFooterHasNext,
+                    )
+                    formatComicFooterProgress(
+                        snapshot = snapshot,
+                        pageIndex = activeFooterPageIndex,
+                        pageCount = activeFooterPageCount,
+                        rtl = false,
+                    )
+                }
+                ComicBottomStatusPills(
+                    progressLabel = stripProgressLabel,
+                    statusClockState = statusClockState,
+                    navBottom = navBottom,
+                )
+            }
         }
     }
 }
@@ -642,6 +725,10 @@ private fun ComicSinglePageStage(
     mediaPrefetch: ReaderMediaPrefetch,
     workId: Int,
     nodeDetail: InkNodeDetailDto,
+    episodeIndex: Int,
+    hasNextEpisode: Boolean,
+    bookProgressIndex: BookProgressIndex,
+    statusClockState: ReaderStatusClockState,
     initialStartFromEnd: Boolean,
     pendingRestore: PendingChapterRestore?,
     savedAnchor: InChapterMemoryAnchor?,
@@ -988,24 +1075,79 @@ private fun ComicSinglePageStage(
                 }
             }
 
-            // Minimal bottom-left page indicator
+            // Bottom-left book & page progress pill + bottom-right clock & battery icon pill
             if (pages.isNotEmpty() && pagerState.currentPage in pages.indices) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(start = 12.dp, bottom = 10.dp + navBottom)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color.Black.copy(alpha = 0.55f))
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                val pageProgressLabel = remember(
+                    bookProgressIndex,
+                    nodeDetail.node.id,
+                    episodeIndex,
+                    pagerState.currentPage,
+                    pages.size,
+                    hasNextEpisode,
+                    rtl,
                 ) {
-                    Text(
-                        text = "${pagerState.currentPage + 1} / ${pages.size}" + if (rtl) " · 日漫" else "",
-                        style = IgngTheme.type.mono,
-                        color = Color.White.copy(alpha = 0.88f),
+                    val snapshot = bookProgressIndex.computeComicPage(
+                        episodeNodeId = nodeDetail.node.id,
+                        episodeIndex = episodeIndex,
+                        pageIndex = pagerState.currentPage,
+                        pageCount = pages.size,
+                        hasNextEpisode = hasNextEpisode,
+                    )
+                    formatComicFooterProgress(
+                        snapshot = snapshot,
+                        pageIndex = pagerState.currentPage,
+                        pageCount = pages.size,
+                        rtl = rtl,
                     )
                 }
+                ComicBottomStatusPills(
+                    progressLabel = pageProgressLabel,
+                    statusClockState = statusClockState,
+                    navBottom = navBottom,
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun BoxScope.ComicBottomStatusPills(
+    progressLabel: String,
+    statusClockState: ReaderStatusClockState,
+    navBottom: Dp,
+) {
+    val pillBg = Color.Black.copy(alpha = 0.55f)
+    val pillText = Color.White.copy(alpha = 0.88f)
+    Box(
+        modifier = Modifier
+            .align(Alignment.BottomStart)
+            .padding(start = 12.dp, bottom = 10.dp + navBottom)
+            .clip(RoundedCornerShape(999.dp))
+            .background(pillBg)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = progressLabel,
+            style = IgngTheme.type.meta,
+            color = pillText,
+            maxLines = 1,
+        )
+    }
+    Box(
+        modifier = Modifier
+            .align(Alignment.BottomEnd)
+            .padding(end = 12.dp, bottom = 10.dp + navBottom)
+            .clip(RoundedCornerShape(999.dp))
+            .background(pillBg)
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+    ) {
+        ReaderClockBatteryRow(
+            statusClockState = statusClockState,
+            textColor = pillText,
+            mutedColor = pillText,
+            bgColor = Color(0xFF14161A),
+            isDark = true,
+        )
     }
 }
 

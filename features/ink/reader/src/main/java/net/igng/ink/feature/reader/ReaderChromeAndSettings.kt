@@ -401,6 +401,7 @@ internal fun ReaderBottomChrome(
     isNight: Boolean,
     readableNodes: List<InkDirectoryNodeDto>,
     currentIndex: Int,
+    bookProgressIndex: BookProgressIndex = BookProgressIndex.Empty,
     canUndoJump: Boolean,
     onUndoJump: () -> Unit,
     onPrevChapter: () -> Unit,
@@ -455,8 +456,13 @@ internal fun ReaderBottomChrome(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        val previewBookPercent = bookProgressIndex.chapterStartPercentText(previewIdx)
                         Text(
-                            text = "${previewIdx + 1} / ${readableNodes.size}",
+                            text = if (previewBookPercent != null) {
+                                "${previewIdx + 1} / ${readableNodes.size} · 全书 $previewBookPercent"
+                            } else {
+                                "${previewIdx + 1} / ${readableNodes.size}"
+                            },
                             style = IgngTheme.type.mono,
                             color = accent,
                         )
