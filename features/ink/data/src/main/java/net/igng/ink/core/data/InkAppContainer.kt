@@ -75,6 +75,7 @@ class InkAppContainer(
     val appVersion: String = "3.14.0",
     val appVersionCode: Int = 31400,
     val appPackageName: String = context.applicationContext.packageName,
+    val networkInspector: InkNetworkInspector = AndroidInkNetworkInspector(context.applicationContext),
 ) {
     val appContext: Context = context.applicationContext
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -124,7 +125,6 @@ class InkAppContainer(
         endpoints = endpoints,
         mediaIndex = offlineMediaIndex,
     )
-    val networkInspector: InkNetworkInspector = AndroidInkNetworkInspector(appContext)
     private val offlineMediaInterceptor = InkOfflineMediaInterceptor(offlineMediaIndex)
 
     /**
@@ -255,7 +255,7 @@ class InkAppContainer(
     private fun registerNetworkReconnectSync() {
         runCatching {
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+            val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     appScope.launch {
                         if (activeUserIdOrNull() != null) {
@@ -264,7 +264,11 @@ class InkAppContainer(
                         }
                     }
                 }
-            })
+            }
+            cm.registerDefaultNetworkCallback(callback)
+            appScope.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion {
+                runCatching { cm.unregisterNetworkCallback(callback) }
+            }
         }
     }
 
