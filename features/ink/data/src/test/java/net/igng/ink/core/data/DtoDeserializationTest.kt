@@ -15,6 +15,11 @@ import net.igng.ink.core.model.InkMaterialRepoTreeDto
 import net.igng.ink.core.model.InkMyModerationDto
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkReaderBundleDto
+import net.igng.ink.core.model.InkReadingResolveResponseDto
+import net.igng.ink.core.model.InkReadingSseEventDto
+import net.igng.ink.core.model.InkReadingStateDto
+import net.igng.ink.core.model.InkReadingSyncBatchResponseDto
+import net.igng.ink.core.model.InkReadingSyncResponseDto
 import net.igng.ink.core.model.InkRecommendResponseDto
 import net.igng.ink.core.model.InkTagsResponseDto
 import net.igng.ink.core.model.InkWorkDetailDto
@@ -39,8 +44,8 @@ class DtoDeserializationTest {
     @Test
     fun deserializesBootstrapWorksRecommendTagsAndAuthors() {
         val bootstrap = json.decodeFromString(InkBootstrapDto.serializer(), loadFixture("bootstrap.json"))
-        assertEquals("1.23", bootstrap.apiVersion)
-        assertEquals("1.23.0", bootstrap.contractVersion)
+        assertEquals("1.28", bootstrap.apiVersion)
+        assertEquals("1.28.0", bootstrap.contractVersion)
         assertTrue(bootstrap.viewer.authenticated)
         assertEquals(3, bootstrap.viewer.followingAuthorsCount)
         assertEquals(2, bootstrap.viewer.shelfUpdatesCount)
@@ -77,6 +82,10 @@ class DtoDeserializationTest {
         assertEquals(5, lib.favorites[0].editionVersion)
         assertEquals(1, lib.progress.size)
         assertEquals(5, lib.progress[0].work.editionVersion)
+        assertEquals(12L, lib.progress[0].cursorSeq)
+        assertEquals(1, lib.progress[0].readingEpoch)
+        assertEquals("blk_002", lib.progress[0].activeLocator?.blockId)
+        assertEquals(42, lib.progress[0].activeLocator?.charOffset)
         assertEquals(1, lib.followingUpdates.size)
 
         val stats = json.decodeFromString(InkLibraryStatsDto.serializer(), loadFixture("library_stats.json"))
@@ -92,6 +101,12 @@ class DtoDeserializationTest {
         assertTrue(detail.metadata.lore[0].contents[1].locked)
         assertEquals("PASSED", detail.reviews["ch_00000005"]?.level)
         assertEquals(45, detail.chapterProgress["ch_00000005"]?.maxCoverage)
+        assertEquals(12L, detail.cursorSeq)
+        assertEquals(1, detail.readingEpoch)
+        assertEquals(42, detail.activeLocator?.charOffset)
+        assertEquals(1660, detail.reading?.onlineSeconds)
+        assertEquals(180, detail.reading?.offlineSeconds)
+        assertEquals(90, detail.reading?.minOnlineSeconds)
         assertEquals(null, detail.nodes.first { it.id == "ch_00000001" }.chars)
         val endpoints = net.igng.ink.core.model.InkSiteEndpoints()
         assertEquals(
@@ -259,5 +274,46 @@ class DtoDeserializationTest {
         assertTrue(InkErrorMapper.map(409, "ink.session_replaced", "").contains("其他设备"))
         assertTrue(InkErrorMapper.map(403, "ink.rating_ineligible", "").contains("门槛"))
         assertEquals("自定义消息", InkErrorMapper.map(404, "ink.work_not_found", "自定义消息"))
+    }
+
+    @Test
+    fun deserializesReadingProgressV2FixturesAndSseEvent() {
+        val state = json.decodeFromString(InkReadingStateDto.serializer(), loadFixture("reading_state.json"))
+        assertEquals(101, state.workId)
+        assertEquals(12L, state.cursorSeq)
+        assertEquals(1, state.readingEpoch)
+        assertEquals("blk_002", state.activeLocator?.blockId)
+        assertEquals(42, state.activeLocator?.charOffset)
+        assertEquals("第一次出现不属于任何人的回声。", state.activeLocator?.textQuote?.exact)
+        assertEquals("Pixel 9", state.lastDevice?.deviceName)
+        assertEquals(1, state.otherActiveDevices.size)
+        assertEquals(180, state.reading?.offlineSeconds)
+
+        val sync = json.decodeFromString(InkReadingSyncResponseDto.serializer(), loadFixture("reading_sync.json"))
+        assertEquals("AUTO_MERGED", sync.status)
+        assertEquals("REMOTE", sync.winner)
+        assertEquals(13L, sync.cursorSeq)
+        assertEquals("ch_00000005", sync.undoLocator?.nodeId)
+        assertEquals(120, sync.auditedOfflineSeconds)
+        assertEquals(listOf("char_lin"), sync.unlockedCharacters)
+
+        val batch = json.decodeFromString(InkReadingSyncBatchResponseDto.serializer(), loadFixture("reading_sync_batch.json"))
+        assertEquals(2, batch.results.size)
+        assertEquals("ACCEPTED", batch.results[0].status)
+        assertEquals("CONFLICT", batch.results[1].status)
+        assertEquals("DIVERGENT_INTENT", batch.results[1].conflict?.reason)
+        assertEquals("pg_00000009", batch.results[1].conflict?.remote?.pageId)
+
+        val resolved = json.decodeFromString(InkReadingResolveResponseDto.serializer(), loadFixture("reading_resolve.json"))
+        assertEquals("RESET_EPOCH", resolved.action)
+        assertEquals(2, resolved.readingEpoch)
+        assertEquals(15L, resolved.cursorSeq)
+
+        val sseJson = """{"type":"cursor_updated","work_id":101,"cursor_seq":16,"reading_epoch":2,"device_id":"dev_web","device_name":"Chrome","platform":"web","intent":"LINEAR_READ","active_locator":{"schema":2,"kind":"novel","node_id":"ch_00000002","block_id":"blk_001","char_offset":10,"block_fraction":0.05,"chapter_progress":0.1,"book_progress":0.15},"server_time_ms":1796700200000}"""
+        val sse = json.decodeFromString(InkReadingSseEventDto.serializer(), sseJson)
+        assertEquals(16L, sse.cursorSeq)
+        assertEquals(2, sse.readingEpoch)
+        assertEquals("Chrome", sse.deviceName)
+        assertEquals("ch_00000002", sse.activeLocator?.nodeId)
     }
 }

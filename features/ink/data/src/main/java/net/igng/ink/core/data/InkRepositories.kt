@@ -17,6 +17,7 @@ import net.igng.ink.core.model.InkAuthorPageDto
 import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkBookmarksResponseDto
 import net.igng.ink.core.model.InkBootstrapDto
+import net.igng.ink.core.model.InkCanonicalLocatorDto
 import net.igng.ink.core.model.InkCommentItemDto
 import net.igng.ink.core.model.InkCommentLikeRequest
 import net.igng.ink.core.model.InkCommentLikeResponseDto
@@ -50,6 +51,13 @@ import net.igng.ink.core.model.InkReadingHeartbeatRequest
 import net.igng.ink.core.model.InkReadingHeartbeatResponseDto
 import net.igng.ink.core.model.InkReadingOpenDto
 import net.igng.ink.core.model.InkReadingPositionDto
+import net.igng.ink.core.model.InkReadingResolveRequest
+import net.igng.ink.core.model.InkReadingResolveResponseDto
+import net.igng.ink.core.model.InkReadingStateDto
+import net.igng.ink.core.model.InkReadingSyncBatchRequest
+import net.igng.ink.core.model.InkReadingSyncBatchResponseDto
+import net.igng.ink.core.model.InkReadingSyncRequest
+import net.igng.ink.core.model.InkReadingSyncResponseDto
 import net.igng.ink.core.model.InkRecommendResponseDto
 import net.igng.ink.core.model.InkShelfWorkRefDto
 import net.igng.ink.core.model.InkSubmitRatingRequest
@@ -274,6 +282,21 @@ class InkLibraryRepository(
         return res
     }
 
+    suspend fun syncReadingProgressBatch(
+        request: InkReadingSyncBatchRequest,
+    ): ApiResult<InkReadingSyncBatchResponseDto> {
+        if (request.items.isEmpty()) return ApiResult.Success(InkReadingSyncBatchResponseDto())
+        val res: ApiResult<InkReadingSyncBatchResponseDto> = http.post(
+            path = "ink/reading/sync-batch",
+            body = request,
+            requireAuth = true,
+        )
+        if (res is ApiResult.Success) {
+            swrCache.markStale(InkCacheTags.LIBRARY, InkCacheTags.STATS)
+        }
+        return res
+    }
+
     suspend fun removeHistoryItem(workId: Int): ApiResult<Unit> {
         val res = http.deleteNoContent(
             path = "ink/library/history",
@@ -472,6 +495,10 @@ class InkLibraryRepository(
         positionNodeId: String = nodeId,
         blockId: String? = null,
         offset: Double = 0.0,
+        cursorSeq: Long? = null,
+        readingEpoch: Int? = null,
+        activeLocator: InkCanonicalLocatorDto? = null,
+        furthestLocator: InkCanonicalLocatorDto? = null,
         markWorkDetailStale: Boolean = true,
     ) {
         val canonicalPosNodeId = positionNodeId.ifBlank { nodeId }
@@ -519,6 +546,10 @@ class InkLibraryRepository(
                 seconds = (existingProgress?.seconds ?: 0) + secondsDelta.coerceAtLeast(0),
                 completedNodeCount = existingProgress?.completedNodeCount ?: 0,
                 isFinished = existingProgress?.isFinished ?: false,
+                cursorSeq = maxOf(existingProgress?.cursorSeq ?: 0L, cursorSeq ?: 0L),
+                readingEpoch = readingEpoch ?: existingProgress?.readingEpoch ?: 1,
+                activeLocator = activeLocator ?: existingProgress?.activeLocator,
+                furthestLocator = furthestLocator ?: existingProgress?.furthestLocator,
                 lastReadAt = nowIso,
                 updatedAt = nowIso,
             )
@@ -538,7 +569,12 @@ class InkLibraryRepository(
             scope = IgngCacheScope.SESSION_AWARE,
             diskCodec = InkDiskCodecs.workDetail(workId),
         ) { detail ->
+            val nextSeq = maxOf(detail.cursorSeq, cursorSeq ?: 0L)
             detail.copy(
+                cursorSeq = nextSeq,
+                readingEpoch = readingEpoch ?: detail.readingEpoch,
+                activeLocator = activeLocator ?: detail.activeLocator,
+                furthestLocator = furthestLocator ?: detail.furthestLocator,
                 position = InkReadingPositionDto(
                     nodeId = canonicalPosNodeId,
                     blockId = blockId,
@@ -901,6 +937,31 @@ class InkWorkRepository(
 
     suspend fun sendHeartbeat(workId: Int, request: InkReadingHeartbeatRequest): ApiResult<InkReadingHeartbeatResponseDto> =
         http.patch("ink/works/$workId/reading", body = request, requireAuth = true)
+
+    suspend fun getReadingState(
+        workId: Int,
+        minSeq: Long = 0L,
+        deviceId: String? = null,
+    ): ApiResult<InkReadingStateDto> = http.get(
+        path = "ink/works/$workId/reading/state",
+        query = buildMap {
+            if (minSeq > 0L) put("min_seq", minSeq.toString())
+            if (!deviceId.isNullOrBlank()) put("device_id", deviceId)
+        },
+        requireAuth = true,
+    )
+
+    suspend fun syncReadingProgress(
+        workId: Int,
+        request: InkReadingSyncRequest,
+    ): ApiResult<InkReadingSyncResponseDto> =
+        http.post("ink/works/$workId/reading/sync", body = request, requireAuth = true)
+
+    suspend fun resolveReadingConflict(
+        workId: Int,
+        request: InkReadingResolveRequest,
+    ): ApiResult<InkReadingResolveResponseDto> =
+        http.post("ink/works/$workId/reading/resolve", body = request, requireAuth = true)
 
     suspend fun sendTelemetry(workId: Int, request: InkTelemetryBatchRequest): ApiResult<InkOkResponseDto> =
         http.post("ink/works/$workId/telemetry", body = request, requireAuth = false)

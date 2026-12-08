@@ -1,0 +1,108 @@
+{
+  "server_time_ms": 1796700120000,
+  "results": [
+    {
+      "work_id": 101,
+      "edition_version": 7,
+      "server_time_ms": 1796700120000,
+      "status": "ACCEPTED",
+      "cursor_seq": 14,
+      "reading_epoch": 1,
+      "active_locator": {
+        "schema": 2,
+        "kind": "novel",
+        "node_id": "ch_00000006",
+        "block_id": "blk_005",
+        "char_offset": 0,
+        "block_fraction": 0.0,
+        "chapter_progress": 0.5,
+        "book_progress": 0.27
+      },
+      "furthest_locator": {
+        "schema": 2,
+        "kind": "novel",
+        "node_id": "ch_00000006",
+        "block_id": "blk_005",
+        "char_offset": 0,
+        "block_fraction": 0.0,
+        "chapter_progress": 0.5,
+        "book_progress": 0.27
+      },
+      "position": {
+        "node_id": "ch_00000006",
+        "block_id": "blk_005",
+        "offset": 0.0
+      },
+      "winner": "LOCAL",
+      "silent": true,
+      "keep_local_view": false,
+      "audited_offline_seconds": 90,
+      "replayed": false
+    },
+    {
+      "work_id": 202,
+      "edition_version": 3,
+      "server_time_ms": 1796700120000,
+      "status": "CONFLICT",
+      "cursor_seq": 8,
+      "reading_epoch": 1,
+      "active_locator": {
+        "schema": 2,
+        "kind": "comic",
+        "node_id": "pg_00000009",
+        "episode_id": "ep_00000003",
+        "page_id": "pg_00000009",
+        "page_index": 8,
+        "page_fraction": 0.4,
+        "chapter_progress": 0.84,
+        "book_progress": 0.62
+      },
+      "furthest_locator": {
+        "schema": 2,
+        "kind": "comic",
+        "node_id": "pg_00000009",
+        "episode_id": "ep_00000003",
+        "page_id": "pg_00000009",
+        "page_index": 8,
+        "page_fraction": 0.4,
+        "chapter_progress": 0.84,
+        "book_progress": 0.62
+      },
+      "winner": null,
+      "silent": false,
+      "keep_local_view": true,
+      "conflict": {
+        "reason": "DIVERGENT_INTENT",
+        "local": {
+          "schema": 2,
+          "kind": "comic",
+          "node_id": "pg_00000002",
+          "episode_id": "ep_00000001",
+          "page_id": "pg_00000002",
+          "page_index": 1,
+          "page_fraction": 0.2,
+          "chapter_progress": 0.15,
+          "book_progress": 0.08
+        },
+        "remote": {
+          "schema": 2,
+          "kind": "comic",
+          "node_id": "pg_00000009",
+          "episode_id": "ep_00000003",
+          "page_id": "pg_00000009",
+          "page_index": 8,
+          "page_fraction": 0.4,
+          "chapter_progress": 0.84,
+          "book_progress": 0.62
+        },
+        "remote_device_id": "dev_web_chrome",
+        "remote_device_name": "Chrome on macOS",
+        "remote_cursor_seq": 8,
+        "remote_epoch": 1,
+        "remote_updated_at": "2026-12-08T01:01:00Z"
+      },
+      "audited_offline_seconds": 60,
+      "replayed": false
+    }
+  ]
+}

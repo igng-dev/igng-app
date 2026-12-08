@@ -1,6 +1,8 @@
 package net.igng.ink.core.data
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import coil3.ImageLoader
 import coil3.request.ImageRequest
@@ -9,6 +11,7 @@ import coil3.size.Precision
 import coil3.size.Size as CoilSize
 import java.io.File
 import java.util.Collections
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,9 +50,13 @@ import net.igng.core.network.SessionExpiredNotifier
 import net.igng.core.updater.AppUpdateManager
 import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkBootstrapDto
+import net.igng.ink.core.model.InkChapterDeltaRequest
 import net.igng.ink.core.model.InkCreateBookmarkRequest
 import net.igng.ink.core.model.InkLibraryDto
 import net.igng.ink.core.model.InkLocalProgressMergeEntry
+import net.igng.ink.core.model.InkReadingSyncBatchItemRequest
+import net.igng.ink.core.model.InkReadingSyncBatchRequest
+import net.igng.ink.core.model.InkReadingSyncMetricsRequest
 import net.igng.ink.core.model.InkSiteEndpoints
 import net.igng.ink.core.model.InkWorkSummaryDto
 
@@ -108,6 +115,10 @@ class InkAppContainer(
     )
 
     val offlineMediaIndex = InkOfflineMediaIndex()
+    val clockCalibrator = InkClockCalibrator()
+    val readingEventStream = InkReadingEventStream(httpClient)
+    val deviceId: String get() = sessionStore.getOrCreateDeviceId()
+    val deviceDisplayName: String = InkClockCalibrator.friendlyDeviceName()
     val offlineStorage = InkOfflineStorage(
         context = appContext,
         endpoints = endpoints,
@@ -226,17 +237,39 @@ class InkAppContainer(
 
     init {
         InkOfflineDownloadManager.attachActiveInstance(offlineDownloadManager)
+        InkProgressSyncWorker.bindContainer(this)
         syncSessionStampNow()
         sessionManager.bindFamilyHandoffIssuerWithOverride { req, tokenOverride ->
             accountRepository.requestFamilyHandoff(req, tokenOverride = tokenOverride)
         }
         sessionManager.bindFamilyAppsRegistryFetcher { accountRepository.listFamilyApps() }
+        registerNetworkReconnectSync()
         appScope.launch {
             sessionStamp.collect {
                 syncSessionStampNow()
                 maybeMergeGuestHistoryOnLogin()
             }
         }
+    }
+
+    private fun registerNetworkReconnectSync() {
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    appScope.launch {
+                        if (activeUserIdOrNull() != null) {
+                            syncPendingLocalProgress()
+                            syncPendingLocalBookmarks()
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    fun scheduleBackgroundProgressSync() {
+        InkProgressSyncWorker.enqueue(appContext)
     }
 
     private suspend fun enrichSignedInAccount(base: SavedAccount): SavedAccount {
@@ -274,9 +307,10 @@ class InkAppContainer(
     }
 
     /**
-     * Uploads strictly un-synced offline local progress (and optionally migrates guest history
-     * once upon login) via server-side timestamp LWW (`/api/v1/ink/library/merge`).
-     * Never re-uploads already-synced records so other devices' newer progress is never clobbered.
+     * Uploads strictly un-synced offline local progress in chunks of 20 via the v2
+     * arbitration endpoint (`/api/v1/ink/reading/sync-batch`, falling back to legacy
+     * `/api/v1/ink/library/merge` on 404). Guest history is migrated once upon login.
+     * Any failed sync schedules a WorkManager retry once network connectivity stabilizes.
      */
     suspend fun syncPendingLocalProgress(
         workIdFilter: Int? = null,
@@ -289,17 +323,23 @@ class InkAppContainer(
             val guestRecords = settingsRepository.snapshotLocalReadHistory(userId = null)
                 .filter { !it.nodeId.isNullOrBlank() }
             if (guestRecords.isNotEmpty()) {
-                val guestPayload = guestRecords.map {
-                    InkLocalProgressMergeEntry(
-                        workId = it.workId,
-                        nodeId = it.nodeId,
-                        blockId = it.blockId,
-                        offset = it.offset,
-                        seconds = it.seconds,
-                        updatedAt = it.updatedAtMs,
-                    )
+                var guestAllOk = true
+                guestRecords.chunked(50).forEach { chunk ->
+                    val guestPayload = chunk.map {
+                        InkLocalProgressMergeEntry(
+                            workId = it.workId,
+                            nodeId = it.nodeId,
+                            blockId = it.blockId,
+                            offset = it.offset,
+                            seconds = it.seconds,
+                            updatedAt = it.updatedAtMs,
+                        )
+                    }
+                    if (libraryRepository.mergeLocalProgress(guestPayload) !is ApiResult.Success) {
+                        guestAllOk = false
+                    }
                 }
-                if (libraryRepository.mergeLocalProgress(guestPayload) is ApiResult.Success) {
+                if (guestAllOk) {
                     settingsRepository.clearLocalReadHistory(userId = null)
                 } else {
                     allSucceeded = false
@@ -314,22 +354,94 @@ class InkAppContainer(
                     (workIdFilter == null || it.workId == workIdFilter)
             }
         if (dirtyRecords.isNotEmpty()) {
-            val dirtyTimestamps = dirtyRecords.associate { it.workId to it.updatedAtMs }
-            val dirtyPayload = dirtyRecords.map {
-                InkLocalProgressMergeEntry(
-                    workId = it.workId,
-                    nodeId = it.nodeId,
-                    blockId = it.blockId,
-                    offset = it.offset,
-                    seconds = it.seconds,
-                    updatedAt = it.updatedAtMs,
-                )
+            val devId = deviceId
+            val devName = deviceDisplayName
+            val timing = clockCalibrator.currentTiming()
+            for (chunk in dirtyRecords.chunked(20)) {
+                val chunkTimestamps = chunk.associate { it.workId to it.updatedAtMs }
+                val batchItems = chunk.mapNotNull { rec ->
+                    val loc = rec.toCanonicalLocator() ?: return@mapNotNull null
+                    InkReadingSyncBatchItemRequest(
+                        workId = rec.workId,
+                        opId = rec.pendingOpId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString(),
+                        deviceId = devId,
+                        deviceName = devName,
+                        platform = "android",
+                        editionVersion = rec.editionVersion.coerceAtLeast(0),
+                        readingEpoch = rec.readingEpoch.coerceAtLeast(1),
+                        baseCursorSeq = rec.baseCursorSeq.coerceAtLeast(0L),
+                        mutationSeq = rec.mutationSeq.coerceAtLeast(1L),
+                        baseLocator = rec.baseLocator,
+                        localChanged = rec.localChanged,
+                        intent = rec.localIntent.ifBlank { "LINEAR_READ" },
+                        locator = loc,
+                        furthestLocator = rec.furthestLocator,
+                        metrics = InkReadingSyncMetricsRequest(
+                            activeMs = rec.localActiveMs.coerceAtLeast(0L),
+                            pageTurns = rec.localPageTurns.coerceAtLeast(0),
+                            offline = true,
+                        ),
+                        timing = timing,
+                        chapterDeltas = rec.chapterDeltas.map { d ->
+                            InkChapterDeltaRequest(
+                                nodeId = d.nodeId,
+                                maxCoverage = d.maxCoverage.coerceIn(0, 100),
+                                activeSeconds = d.activeSeconds.coerceAtLeast(0),
+                                completed = d.completed,
+                            )
+                        },
+                    )
+                }
+                if (batchItems.isEmpty()) continue
+                when (val res = libraryRepository.syncReadingProgressBatch(
+                    InkReadingSyncBatchRequest(
+                        deviceId = devId,
+                        deviceName = devName,
+                        platform = "android",
+                        items = batchItems,
+                    ),
+                )) {
+                    is ApiResult.Success -> {
+                        clockCalibrator.recordServerTime(res.data.serverTimeMs)
+                        res.data.results.forEach { itemRes ->
+                            val wid = itemRes.workId
+                            if (wid <= 0) return@forEach
+                            val ts = chunkTimestamps[wid] ?: return@forEach
+                            settingsRepository.applyServerSyncOutcome(
+                                workId = wid,
+                                syncedAtMs = ts,
+                                response = itemRes,
+                                userId = uid,
+                            )
+                        }
+                    }
+                    is ApiResult.Failure -> {
+                        if (res.error.statusCode == 404) {
+                            val legacyPayload = chunk.map {
+                                InkLocalProgressMergeEntry(
+                                    workId = it.workId,
+                                    nodeId = it.nodeId,
+                                    blockId = it.blockId,
+                                    offset = it.offset,
+                                    seconds = it.seconds,
+                                    updatedAt = it.updatedAtMs,
+                                )
+                            }
+                            if (libraryRepository.mergeLocalProgress(legacyPayload) is ApiResult.Success) {
+                                settingsRepository.markLocalReadRecordsSynced(chunkTimestamps, userId = uid)
+                            } else {
+                                allSucceeded = false
+                            }
+                        } else {
+                            allSucceeded = false
+                        }
+                    }
+                }
             }
-            if (libraryRepository.mergeLocalProgress(dirtyPayload) is ApiResult.Success) {
-                settingsRepository.markLocalReadRecordsSynced(dirtyTimestamps, userId = uid)
-            } else {
-                allSucceeded = false
-            }
+        }
+
+        if (!allSucceeded) {
+            scheduleBackgroundProgressSync()
         }
 
         return allSucceeded

@@ -102,9 +102,21 @@ import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNovelFlipMode
 import net.igng.ink.core.model.InkReaderThemeId
 import net.igng.ink.core.model.InkSiteEndpoints
+import net.igng.ink.core.model.InkTextQuoteDto
 import net.igng.ink.core.model.InkWorkDetailDto
 import kotlin.math.abs
 import kotlin.math.hypot
+
+internal data class NovelVisibleProgressReport(
+    val chapterNodeId: String,
+    val blockId: String?,
+    val offset: Double,
+    val charOffset: Int = 0,
+    val textQuote: InkTextQuoteDto? = null,
+    val chapterProgress: Double = 0.0,
+    val bookProgress: Double = 0.0,
+    val visibleUnitRanges: List<Triple<String, Double, Double>> = emptyList(),
+)
 
 private data class PageCanvasSpec(
     val nodeDetail: InkNodeDetailDto,
@@ -118,8 +130,16 @@ private data class PageCanvasSpec(
     val hasTrailingEssayPages: Boolean,
 )
 
+private data class NovelScrollVisibleItem(
+    val key: String,
+    val offsetPx: Int,
+    val sizePx: Int,
+)
+
 private data class NovelScrollViewportSnapshot(
-    val visibleKeys: List<String>,
+    val visibleItems: List<NovelScrollVisibleItem>,
+    val viewportStartPx: Int,
+    val viewportEndPx: Int,
     val firstVisibleIndex: Int,
     val firstVisibleOffsetPx: Int,
     val canScrollForward: Boolean,
@@ -235,7 +255,7 @@ internal fun NovelStage(
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
     onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
-    onVisibleProgress: (chapterNodeId: String, blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onVisibleProgress: (NovelVisibleProgressReport) -> Unit,
     onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit = { _, _ -> },
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -416,7 +436,7 @@ private fun NovelScrollStage(
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
     onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
-    onVisibleProgress: (chapterNodeId: String, blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onVisibleProgress: (NovelVisibleProgressReport) -> Unit,
     onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -557,21 +577,63 @@ private fun NovelScrollStage(
         val latestOnToggleChrome by rememberUpdatedState(onToggleChrome)
         val latestOnCloseChrome by rememberUpdatedState(onCloseChrome)
 
-        // Restore saved/cloud block position inside the active continuous scroll stream
+        // Restore saved/cloud block position inside the active continuous scroll stream (L1 -> L2 -> L3)
         LaunchedEffect(pendingRestore?.token, rows) {
             val req = pendingRestore ?: return@LaunchedEffect
+            val chapterBlockRows = rows.withIndex().filter { (_, r) ->
+                r is NovelScrollRow.BlockRow && r.chapter.node.id == req.episodeNodeId
+            }
             if (rows.none { it.chapter.node.id == req.episodeNodeId }) return@LaunchedEffect
-            val targetIdx = if (!req.blockId.isNullOrBlank()) {
-                rows.indexOfFirst {
-                    it is NovelScrollRow.BlockRow &&
-                        it.chapter.node.id == req.episodeNodeId &&
-                        it.block.id == req.blockId
-                }
+
+            // L1: exact blockId
+            var targetIdx = if (!req.blockId.isNullOrBlank()) {
+                chapterBlockRows.firstOrNull { (_, r) ->
+                    (r as NovelScrollRow.BlockRow).block.id == req.blockId
+                }?.index ?: -1
             } else {
-                rows.indexOfFirst { it.chapter.node.id == req.episodeNodeId }
+                -1
+            }
+            var subFraction = req.offset.coerceIn(0.0, 0.999)
+
+            // L2: textQuote self-healing after author edit
+            if (targetIdx < 0 && !req.textQuoteExact.isNullOrBlank() && chapterBlockRows.isNotEmpty()) {
+                val chapterBlocks = chapterBlockRows.map { (it.value as NovelScrollRow.BlockRow).block }
+                val hit = findBlockCharOffsetByQuote(chapterBlocks, req.textQuotePrefix, req.textQuoteExact)
+                if (hit != null) {
+                    val (matchedBid, matchedChar) = hit
+                    val matchedRow = chapterBlockRows.firstOrNull { (_, r) ->
+                        (r as NovelScrollRow.BlockRow).block.id == matchedBid
+                    }
+                    if (matchedRow != null) {
+                        targetIdx = matchedRow.index
+                        val len = (matchedRow.value as NovelScrollRow.BlockRow).block.plainText().length.coerceAtLeast(1)
+                        subFraction = (matchedChar.toDouble() / len.toDouble()).coerceIn(0.0, 0.999)
+                    }
+                }
+            }
+
+            // L3: chapterProgress ratio fallback
+            if (targetIdx < 0 && req.chapterProgress > 0.0 && chapterBlockRows.isNotEmpty()) {
+                val pick = ((chapterBlockRows.size - 1) * req.chapterProgress.coerceIn(0.0, 1.0))
+                    .toInt()
+                    .coerceIn(0, chapterBlockRows.lastIndex)
+                targetIdx = chapterBlockRows[pick].index
+                subFraction = 0.0
+            }
+
+            if (targetIdx < 0) {
+                targetIdx = rows.indexOfFirst { it.chapter.node.id == req.episodeNodeId }
             }
             if (targetIdx >= 0) {
-                listState.scrollToItem(targetIdx)
+                listState.scrollToItem(targetIdx, 0)
+                if (subFraction > 0.02) {
+                    withFrameNanos { }
+                    val itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetIdx }
+                    val px = ((itemInfo?.size ?: 0) * subFraction).toInt().coerceAtLeast(0)
+                    if (px > 0) {
+                        listState.scrollToItem(targetIdx, px)
+                    }
+                }
             }
             onConsumeRestore(req.episodeNodeId, req.token)
         }
@@ -639,22 +701,39 @@ private fun NovelScrollStage(
             }
         }
 
-        // Track active chapter, report server-valid block/unit coverage, persist pixel anchor & auto-append next chapter
+        // Track active chapter, focus-line intra-block anchor, per-unit visible ranges & auto-append next chapter
         LaunchedEffect(listState, rows, effectiveChapters) {
             snapshotFlow {
+                val layoutInfo = listState.layoutInfo
                 NovelScrollViewportSnapshot(
-                    visibleKeys = listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String },
+                    visibleItems = layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                        val k = info.key as? String ?: return@mapNotNull null
+                        NovelScrollVisibleItem(key = k, offsetPx = info.offset, sizePx = info.size)
+                    },
+                    viewportStartPx = layoutInfo.viewportStartOffset,
+                    viewportEndPx = layoutInfo.viewportEndOffset,
                     firstVisibleIndex = listState.firstVisibleItemIndex,
                     firstVisibleOffsetPx = listState.firstVisibleItemScrollOffset,
                     canScrollForward = listState.canScrollForward,
                 )
             }.collect { snap ->
-                val visibleRows = snap.visibleKeys.mapNotNull { rowsByKey[it]?.value }
-                if (visibleRows.isEmpty()) return@collect
+                val resolvedVisible = snap.visibleItems.mapNotNull { item ->
+                    val row = rowsByKey[item.key]?.value ?: return@mapNotNull null
+                    item to row
+                }
+                if (resolvedVisible.isEmpty()) return@collect
+                val visibleRows = resolvedVisible.map { it.second }
                 val firstIdx = snap.firstVisibleIndex
                 val firstOffsetPx = snap.firstVisibleOffsetPx
+                val vpStart = snap.viewportStartPx
+                val vpEnd = snap.viewportEndPx.coerceAtLeast(vpStart + 1)
+                val focusY = vpStart + ((vpEnd - vpStart) * 0.15f).toInt()
 
-                val topChapter = visibleRows.first().chapter
+                val focusRowPair = resolvedVisible.firstOrNull { (item, _) ->
+                    item.offsetPx <= focusY && (item.offsetPx + item.sizePx) > focusY
+                } ?: resolvedVisible.first()
+
+                val topChapter = focusRowPair.second.chapter
                 val topChapterId = topChapter.node.id
                 if (topChapterId != lastReportedChapterId) {
                     lastReportedChapterId = topChapterId
@@ -672,11 +751,18 @@ private fun NovelScrollStage(
                 }
 
                 val validMap = unitsByChapterId[topChapterId].orEmpty()
-                val visibleBlocksInChapter = visibleRows
-                    .filterIsInstance<NovelScrollRow.BlockRow>()
-                    .filter { it.chapter.node.id == topChapterId }
-                    .map { it.block }
-                val firstVisibleBlock = visibleBlocksInChapter.firstOrNull() ?: topChapter.node.blocks.firstOrNull()
+                val visibleBlockPairsInChapter = resolvedVisible.mapNotNull { (item, row) ->
+                    val br = row as? NovelScrollRow.BlockRow ?: return@mapNotNull null
+                    if (br.chapter.node.id != topChapterId) null else item to br.block
+                }
+                val visibleBlocksInChapter = visibleBlockPairsInChapter.map { it.second }
+                val focusBlockPair = visibleBlockPairsInChapter.firstOrNull { (item, blk) ->
+                    blk.id in validMap && item.offsetPx <= focusY && (item.offsetPx + item.sizePx) > focusY
+                } ?: visibleBlockPairsInChapter.firstOrNull { (_, blk) -> blk.id in validMap }
+
+                val firstVisibleBlock = focusBlockPair?.second
+                    ?: visibleBlocksInChapter.firstOrNull()
+                    ?: topChapter.node.blocks.firstOrNull()
                 val lastVisibleBlockId = visibleBlocksInChapter.lastOrNull()?.id
                 val chBlocks = topChapter.node.blocks
                 val chProgress = when {
@@ -689,38 +775,91 @@ private fun NovelScrollStage(
                     }
                 }
                 val atChapterEnd = topChapterEndVisible || (!snap.canScrollForward && !topChapterHasNext)
+                val effectiveChProgress = if (atChapterEnd) 1.0 else chProgress
                 activeBookmarkChapterId = topChapterId
                 activeBookmarkBlock = firstVisibleBlock
-                activeBookmarkProgress = chProgress
+                activeBookmarkProgress = effectiveChProgress
                 activeFooterChapterId = topChapterId
                 activeFooterChapterIndex = topChapterIdx
                 activeFooterHasNext = topChapterHasNext
-                activeFooterRatio = if (atChapterEnd) 1.0 else chProgress
+                activeFooterRatio = effectiveChProgress
                 activeFooterAtEnd = atChapterEnd
 
-                val firstValidBlock = visibleBlocksInChapter.firstOrNull { it.id in validMap }
-                val unitIds = visibleBlocksInChapter.mapNotNull { validMap[it.id] }.distinct()
-                val (progressBlockId, progressOffset) = if (firstValidBlock != null) {
-                    firstValidBlock.id to 0.0
-                } else if (atChapterEnd) {
-                    extractLastValidChapterProgress(topChapter, validMap.keys)
-                } else {
-                    null to 0.0
+                val unitRanges = visibleBlockPairsInChapter.mapNotNull { (item, blk) ->
+                    val uid = validMap[blk.id] ?: return@mapNotNull null
+                    val h = item.sizePx.coerceAtLeast(1).toDouble()
+                    val s = ((vpStart - item.offsetPx).toDouble() / h).coerceIn(0.0, 0.99)
+                    val e = ((vpEnd - item.offsetPx).toDouble() / h).coerceIn(s + 0.01, 1.0)
+                    Triple(uid, s, e)
                 }
-                latestOnVisibleProgress(topChapterId, progressBlockId, progressOffset, unitIds)
+
+                val progressBlockId: String?
+                val progressOffset: Double
+                val progressCharOffset: Int
+                val progressQuote: InkTextQuoteDto?
+                if (focusBlockPair != null) {
+                    val (item, blk) = focusBlockPair
+                    progressBlockId = blk.id
+                    val frac = if (item.sizePx > 0) {
+                        ((focusY - item.offsetPx).toDouble() / item.sizePx.toDouble()).coerceIn(0.0, 0.999)
+                    } else 0.0
+                    progressOffset = frac
+                    val plain = blk.plainText()
+                    progressCharOffset = (frac * plain.length.toDouble()).toInt().coerceIn(0, plain.length)
+                    progressQuote = extractTextQuote(plain, progressCharOffset)
+                } else if (atChapterEnd) {
+                    val (bid, off) = extractLastValidChapterProgress(topChapter, validMap.keys)
+                    progressBlockId = bid
+                    progressOffset = off
+                    val blk = bid?.let { id -> chBlocks.firstOrNull { it.id == id } }
+                    val plain = blk?.plainText().orEmpty()
+                    progressCharOffset = plain.length
+                    progressQuote = extractTextQuote(plain, (plain.length - 1).coerceAtLeast(0))
+                } else {
+                    progressBlockId = null
+                    progressOffset = 0.0
+                    progressCharOffset = 0
+                    progressQuote = null
+                }
+
+                val bookSnap = bookProgressIndex.compute(
+                    nodeId = topChapterId,
+                    chapterIndex = topChapterIdx,
+                    chapterRatio = effectiveChProgress,
+                    atEndOfChapter = atChapterEnd,
+                    hasNextChapter = topChapterHasNext,
+                )
+                latestOnVisibleProgress(
+                    NovelVisibleProgressReport(
+                        chapterNodeId = topChapterId,
+                        blockId = progressBlockId,
+                        offset = progressOffset,
+                        charOffset = progressCharOffset,
+                        textQuote = progressQuote,
+                        chapterProgress = effectiveChProgress,
+                        bookProgress = (bookSnap.percent / 100.0).coerceIn(0.0, 1.0),
+                        visibleUnitRanges = unitRanges,
+                    ),
+                )
                 latestOnSaveScrollAnchor(visibleRows.first().key, firstOffsetPx)
                 latestOnSaveAnchor(
                     streamRootId,
                     InChapterMemoryAnchor(
-                        blockId = firstValidBlock?.id,
+                        blockId = progressBlockId,
+                        charOffset = progressCharOffset,
+                        offset = progressOffset,
                         scrollItemIndex = firstIdx,
                         scrollItemOffsetPx = firstOffsetPx,
                     ),
                 )
-                if (topChapterId != streamRootId && firstValidBlock != null) {
+                if (topChapterId != streamRootId && progressBlockId != null) {
                     latestOnSaveAnchor(
                         topChapterId,
-                        InChapterMemoryAnchor(blockId = firstValidBlock.id),
+                        InChapterMemoryAnchor(
+                            blockId = progressBlockId,
+                            charOffset = progressCharOffset,
+                            offset = progressOffset,
+                        ),
                     )
                 }
 
@@ -1186,7 +1325,7 @@ private fun NovelPagedStage(
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
     onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
-    onVisibleProgress: (chapterNodeId: String, blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onVisibleProgress: (NovelVisibleProgressReport) -> Unit,
     onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -1410,7 +1549,7 @@ private fun NovelPagedStageContent(
     onOpenSupplementalMatch: (MatchedSupplementalTarget) -> Unit,
     onReportBlock: (chapterNodeId: String, block: InkBodyBlockDto) -> Unit,
     onOpenImageLightbox: (url: String, caption: String?) -> Unit,
-    onVisibleProgress: (chapterNodeId: String, blockId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onVisibleProgress: (NovelVisibleProgressReport) -> Unit,
     onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit,
     onShowMessage: (String) -> Unit,
 ) {
@@ -1438,7 +1577,16 @@ private fun NovelPagedStageContent(
                         fallbackPage = 0,
                     )
                 pendingRestore != null && pendingRestore.episodeNodeId == nodeDetail.node.id ->
-                    resolvePageIndexForRestore(pages, pendingRestore.blockId, pendingRestore.offset, fallbackPage = 0)
+                    resolvePageIndexForRestore(
+                        pages = pages,
+                        blockId = pendingRestore.blockId,
+                        offset = pendingRestore.offset,
+                        fallbackPage = 0,
+                        charOffset = pendingRestore.charOffset,
+                        textQuotePrefix = pendingRestore.textQuotePrefix,
+                        textQuoteExact = pendingRestore.textQuoteExact,
+                        chapterProgress = pendingRestore.chapterProgress,
+                    )
                 savedAnchor != null ->
                     if (!savedAnchor.specialPageKey.isNullOrBlank() || !savedAnchor.blockId.isNullOrBlank()) {
                         resolvePageIndexForAnchor(
@@ -1462,7 +1610,14 @@ private fun NovelPagedStageContent(
                 jumpAnchor != null && jumpAnchor.nodeId == nodeDetail.node.id ->
                     resolveJumpAnchor(pages, jumpAnchor.blockId, jumpAnchor.charOffset)
                 pendingRestore != null && pendingRestore.episodeNodeId == nodeDetail.node.id ->
-                    resolveRestoreAnchor(pages, pendingRestore.blockId, pendingRestore.offset)
+                    resolveRestoreAnchor(
+                        pages = pages,
+                        blockId = pendingRestore.blockId,
+                        offset = pendingRestore.offset,
+                        charOffset = pendingRestore.charOffset,
+                        textQuotePrefix = pendingRestore.textQuotePrefix,
+                        textQuoteExact = pendingRestore.textQuoteExact,
+                    )
                 else -> savedAnchor
                     ?.takeIf { !it.specialPageKey.isNullOrBlank() || !it.blockId.isNullOrBlank() }
                     ?.let {
@@ -1495,8 +1650,24 @@ private fun NovelPagedStageContent(
                     restore?.let { onConsumeRestore(nodeDetail.node.id, it.token) }
                 }
                 restore != null -> {
-                    val restoreAnchor = resolveRestoreAnchor(pages, restore.blockId, restore.offset)
-                    currentPage = resolvePageIndexForRestore(pages, restore.blockId, restore.offset, fallbackPage = currentPage)
+                    val restoreAnchor = resolveRestoreAnchor(
+                        pages = pages,
+                        blockId = restore.blockId,
+                        offset = restore.offset,
+                        charOffset = restore.charOffset,
+                        textQuotePrefix = restore.textQuotePrefix,
+                        textQuoteExact = restore.textQuoteExact,
+                    )
+                    currentPage = resolvePageIndexForRestore(
+                        pages = pages,
+                        blockId = restore.blockId,
+                        offset = restore.offset,
+                        fallbackPage = currentPage,
+                        charOffset = restore.charOffset,
+                        textQuotePrefix = restore.textQuotePrefix,
+                        textQuoteExact = restore.textQuoteExact,
+                        chapterProgress = restore.chapterProgress,
+                    )
                     pageAnchor = restoreAnchor ?: extractPageAnchor(pages.getOrNull(currentPage))
                     onConsumeRestore(nodeDetail.node.id, restore.token)
                 }
@@ -2261,21 +2432,61 @@ private fun NovelPagedStageContent(
         LaunchedEffect(nodeDetail.node.id, safePage, pages, unitByBlockId) {
             onPageViewport(safePage, pages.size)
             val slice = pages.getOrNull(safePage) ?: return@LaunchedEffect
+            val isAtEnd = safePage >= prosePageCount - 1
+            val chProg = ((safePage + 1).toDouble() / prosePageCount.coerceAtLeast(1).toDouble()).coerceIn(0.0, 1.0)
+            val bookSnap = bookProgressIndex.computePagedNovel(
+                nodeId = nodeDetail.node.id,
+                chapterIndex = chapterIndex,
+                pageIndex = if (slice.isSpecialEssayPage) prosePageCount - 1 else safePage.coerceAtMost(prosePageCount - 1),
+                pageCount = prosePageCount,
+                hasNextChapter = hasNextChapter,
+            )
+            val bookRatio = (bookSnap.percent / 100.0).coerceIn(0.0, 1.0)
             if (slice.isSpecialEssayPage) {
                 val (lastValidBlockId, endOffset) = extractLastValidChapterProgress(nodeDetail, unitByBlockId.keys)
-                onVisibleProgress(nodeDetail.node.id, lastValidBlockId, endOffset, emptyList())
+                onVisibleProgress(
+                    NovelVisibleProgressReport(
+                        chapterNodeId = nodeDetail.node.id,
+                        blockId = lastValidBlockId,
+                        offset = endOffset,
+                        chapterProgress = 1.0,
+                        bookProgress = bookRatio,
+                        visibleUnitRanges = emptyList(),
+                    ),
+                )
                 return@LaunchedEffect
             }
-            val pageBlocks = slice.items.mapNotNull { item ->
-                when (item) {
-                    is NovelPageItem.TextChunk -> item.block
-                    is NovelPageItem.ImageBlock -> item.block
-                    NovelPageItem.DividerBlock -> null
+            val unitRanges = buildList {
+                slice.items.forEach { item ->
+                    when (item) {
+                        is NovelPageItem.TextChunk -> {
+                            val uid = unitByBlockId[item.block.id] ?: return@forEach
+                            val totalChars = item.block.plainText().length.coerceAtLeast(1).toDouble()
+                            val s = (item.blockPlainStart.toDouble() / totalChars).coerceIn(0.0, 0.99)
+                            val e = (item.blockPlainEnd.toDouble() / totalChars).coerceIn(s + 0.01, 1.0)
+                            add(Triple(uid, s, e))
+                        }
+                        is NovelPageItem.ImageBlock -> {
+                            val uid = unitByBlockId[item.block.id] ?: return@forEach
+                            add(Triple(uid, 0.0, 1.0))
+                        }
+                        NovelPageItem.DividerBlock -> Unit
+                    }
                 }
             }
-            val unitIds = pageBlocks.mapNotNull { unitByBlockId[it.id] }.distinct()
-            val (validBlockId, intraOffset) = extractValidProgressFromSlice(slice, unitByBlockId.keys)
-            onVisibleProgress(nodeDetail.node.id, validBlockId, intraOffset, unitIds)
+            val detail = extractDetailedProgressFromSlice(slice, unitByBlockId.keys)
+            onVisibleProgress(
+                NovelVisibleProgressReport(
+                    chapterNodeId = nodeDetail.node.id,
+                    blockId = detail.blockId,
+                    offset = detail.intraBlockOffset,
+                    charOffset = detail.charOffset,
+                    textQuote = detail.textQuote,
+                    chapterProgress = if (isAtEnd) 1.0 else chProg,
+                    bookProgress = bookRatio,
+                    visibleUnitRanges = unitRanges,
+                ),
+            )
         }
 
         val invalidatedTurn = drawnTurnToken != null &&

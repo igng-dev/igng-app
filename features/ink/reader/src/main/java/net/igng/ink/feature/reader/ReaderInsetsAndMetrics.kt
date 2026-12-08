@@ -41,6 +41,7 @@ import net.igng.ink.core.model.InkEssaySummaryDto
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkReaderFontId
 import net.igng.ink.core.model.InkReaderThemeId
+import net.igng.ink.core.model.InkTextQuoteDto
 
 internal const val INLINE_COMMENT_BADGE_ID = "ink_inline_comment_badge"
 
@@ -445,49 +446,135 @@ internal fun resolveJumpAnchor(
     return if (found) ReadingPageAnchor(cleanBlock, charOffset.coerceAtLeast(0)) else null
 }
 
+/**
+ * Extracts a short sliding-window [InkTextQuoteDto] around [charOffset] in [plainText] for
+ * L2 self-healing restoration after author edits or paragraph splitting.
+ */
+internal fun extractTextQuote(plainText: String, charOffset: Int): InkTextQuoteDto? {
+    if (plainText.isBlank()) return null
+    val safePos = charOffset.coerceIn(0, (plainText.length - 1).coerceAtLeast(0))
+    val prefixStart = (safePos - 16).coerceAtLeast(0)
+    val exactEnd = (safePos + 32).coerceAtMost(plainText.length)
+    val prefix = plainText.substring(prefixStart, safePos)
+    val exact = plainText.substring(safePos, exactEnd)
+    if (exact.isBlank() && prefix.isBlank()) return null
+    return InkTextQuoteDto(prefix = prefix, exact = exact)
+}
+
+/**
+ * L2 self-healing search: locates the best `(blockId, charOffset)` across [blocks] matching
+ * a persisted `(prefix, exact)` text quote when the original `blockId` was modified or removed.
+ */
+internal fun findBlockCharOffsetByQuote(
+    blocks: List<InkBodyBlockDto>,
+    prefix: String?,
+    exact: String?,
+): Pair<String, Int>? {
+    val cleanExact = exact?.trim()?.takeIf { it.length >= 4 } ?: return null
+    val cleanPrefix = prefix.orEmpty()
+    val combined = if (cleanPrefix.isNotEmpty()) cleanPrefix + cleanExact else ""
+    var fallbackHit: Pair<String, Int>? = null
+    for (block in blocks) {
+        val bid = block.id
+        if (bid.isBlank() || block.type == "image" || block.type == "divider") continue
+        val text = block.plainText()
+        if (text.isEmpty()) continue
+        if (combined.isNotEmpty()) {
+            val idx = text.indexOf(combined)
+            if (idx >= 0) {
+                return bid to (idx + cleanPrefix.length).coerceIn(0, text.length)
+            }
+        }
+        if (fallbackHit == null) {
+            val idx = text.indexOf(cleanExact)
+            if (idx >= 0) {
+                fallbackHit = bid to idx
+            }
+        }
+    }
+    return fallbackHit
+}
+
 internal fun resolveRestoreAnchor(
     pages: List<NovelPageSlice>,
     blockId: String?,
     offset: Double,
+    charOffset: Int? = null,
+    textQuotePrefix: String? = null,
+    textQuoteExact: String? = null,
 ): ReadingPageAnchor? {
-    val cleanBlock = blockId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    var found = false
-    var totalBlockChars = 0
-    for (slice in pages) {
-        for (item in slice.items) {
-            when (item) {
-                is NovelPageItem.TextChunk -> if (item.block.id == cleanBlock) {
-                    found = true
-                    totalBlockChars = maxOf(totalBlockChars, item.blockPlainEnd)
+    val cleanBlock = blockId?.trim()?.takeIf { it.isNotEmpty() }
+    if (cleanBlock != null) {
+        var found = false
+        var totalBlockChars = 0
+        for (slice in pages) {
+            for (item in slice.items) {
+                when (item) {
+                    is NovelPageItem.TextChunk -> if (item.block.id == cleanBlock) {
+                        found = true
+                        totalBlockChars = maxOf(totalBlockChars, item.blockPlainEnd)
+                    }
+                    is NovelPageItem.ImageBlock -> if (item.block.id == cleanBlock) {
+                        found = true
+                    }
+                    NovelPageItem.DividerBlock -> Unit
                 }
-                is NovelPageItem.ImageBlock -> if (item.block.id == cleanBlock) {
-                    found = true
-                }
-                NovelPageItem.DividerBlock -> Unit
             }
         }
+        if (found) {
+            val resolvedChar = when {
+                charOffset != null && charOffset >= 0 ->
+                    if (totalBlockChars > 0) charOffset.coerceIn(0, totalBlockChars) else charOffset
+                totalBlockChars > 0 ->
+                    (offset.coerceIn(0.0, 0.999) * totalBlockChars.toDouble()).toInt()
+                else -> 0
+            }
+            return ReadingPageAnchor(cleanBlock, resolvedChar)
+        }
     }
-    if (!found) return null
-    val charOffset = if (totalBlockChars > 0) {
-        (offset.coerceIn(0.0, 0.999) * totalBlockChars.toDouble()).toInt()
-    } else {
-        0
+
+    // L2 self-healing: original blockId missing/deleted after author edit -> match textQuote
+    if (!textQuoteExact.isNullOrBlank()) {
+        val seen = HashSet<String>()
+        val uniqueBlocks = ArrayList<InkBodyBlockDto>()
+        for (slice in pages) {
+            for (item in slice.items) {
+                if (item is NovelPageItem.TextChunk && seen.add(item.block.id)) {
+                    uniqueBlocks.add(item.block)
+                }
+            }
+        }
+        findBlockCharOffsetByQuote(uniqueBlocks, textQuotePrefix, textQuoteExact)?.let { (bid, off) ->
+            return ReadingPageAnchor(bid, off)
+        }
     }
-    return ReadingPageAnchor(cleanBlock, charOffset)
+
+    return null
 }
 
 /**
- * Resolves a persisted cloud/local `(blockId, offset)` reading position to its exact page index.
- * Matches web `Reader.js` semantics where `offset` is the intra-block fraction `[0.0, 1.0)`.
+ * Resolves a persisted cloud/local reading anchor to its exact page index via 3-tier self-healing:
+ * L1 (`blockId + charOffset/offset`) -> L2 (`textQuote` sliding window) -> L3 (`chapterProgress`/ratio).
  */
 internal fun resolvePageIndexForRestore(
     pages: List<NovelPageSlice>,
     blockId: String?,
     offset: Double,
     fallbackPage: Int = 0,
+    charOffset: Int? = null,
+    textQuotePrefix: String? = null,
+    textQuoteExact: String? = null,
+    chapterProgress: Double = 0.0,
 ): Int {
     if (pages.isEmpty()) return 0
-    val anchor = resolveRestoreAnchor(pages, blockId, offset)
+    val anchor = resolveRestoreAnchor(
+        pages = pages,
+        blockId = blockId,
+        offset = offset,
+        charOffset = charOffset,
+        textQuotePrefix = textQuotePrefix,
+        textQuoteExact = textQuoteExact,
+    )
     if (anchor != null) {
         return resolvePageIndexForAnchor(
             pages = pages,
@@ -495,10 +582,57 @@ internal fun resolvePageIndexForRestore(
             fallbackPage = fallbackPage,
         )
     }
-    if (offset > 0.0 && pages.size > 1) {
-        return ((pages.size - 1) * offset.coerceIn(0.0, 1.0)).toInt().coerceIn(0, pages.lastIndex)
+    val ratio = when {
+        chapterProgress > 0.0 -> chapterProgress
+        offset > 0.0 -> offset
+        else -> 0.0
+    }
+    if (ratio > 0.0 && pages.size > 1) {
+        val proseLast = pages.indexOfLast { !it.isSpecialEssayPage }.coerceAtLeast(0)
+        return (proseLast * ratio.coerceIn(0.0, 1.0)).toInt().coerceIn(0, pages.lastIndex)
     }
     return fallbackPage.coerceIn(0, pages.lastIndex)
+}
+
+internal data class SliceProgressDetail(
+    val blockId: String?,
+    val intraBlockOffset: Double,
+    val charOffset: Int,
+    val textQuote: InkTextQuoteDto?,
+)
+
+internal fun extractDetailedProgressFromSlice(
+    slice: NovelPageSlice?,
+    validUnitBlockIds: Set<String>,
+): SliceProgressDetail {
+    if (slice == null) return SliceProgressDetail(null, 0.0, 0, null)
+    for (item in slice.items) {
+        when (item) {
+            is NovelPageItem.TextChunk -> {
+                val bid = item.block.id
+                if (bid.isNotBlank() && bid in validUnitBlockIds) {
+                    val plain = item.block.plainText()
+                    val totalChars = plain.length.coerceAtLeast(1)
+                    val charOff = item.blockPlainStart.coerceIn(0, totalChars)
+                    val fraction = (charOff.toDouble() / totalChars.toDouble()).coerceIn(0.0, 0.999)
+                    return SliceProgressDetail(
+                        blockId = bid,
+                        intraBlockOffset = fraction,
+                        charOffset = charOff,
+                        textQuote = extractTextQuote(plain, charOff),
+                    )
+                }
+            }
+            is NovelPageItem.ImageBlock -> {
+                val bid = item.block.id
+                if (bid.isNotBlank() && bid in validUnitBlockIds) {
+                    return SliceProgressDetail(bid, 0.0, 0, null)
+                }
+            }
+            NovelPageItem.DividerBlock -> Unit
+        }
+    }
+    return SliceProgressDetail(null, 0.0, 0, null)
 }
 
 /**
@@ -509,27 +643,8 @@ internal fun extractValidProgressFromSlice(
     slice: NovelPageSlice?,
     validUnitBlockIds: Set<String>,
 ): Pair<String?, Double> {
-    if (slice == null) return null to 0.0
-    for (item in slice.items) {
-        when (item) {
-            is NovelPageItem.TextChunk -> {
-                val bid = item.block.id
-                if (bid.isNotBlank() && bid in validUnitBlockIds) {
-                    val totalChars = item.block.plainText().length.coerceAtLeast(1)
-                    val fraction = (item.blockPlainStart.toDouble() / totalChars.toDouble()).coerceIn(0.0, 0.999)
-                    return bid to fraction
-                }
-            }
-            is NovelPageItem.ImageBlock -> {
-                val bid = item.block.id
-                if (bid.isNotBlank() && bid in validUnitBlockIds) {
-                    return bid to 0.0
-                }
-            }
-            NovelPageItem.DividerBlock -> Unit
-        }
-    }
-    return null to 0.0
+    val detail = extractDetailedProgressFromSlice(slice, validUnitBlockIds)
+    return detail.blockId to detail.intraBlockOffset
 }
 
 internal fun extractLastValidChapterProgress(

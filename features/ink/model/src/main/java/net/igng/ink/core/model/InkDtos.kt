@@ -257,6 +257,11 @@ data class InkLibraryProgressDto(
     val seconds: Int = 0,
     @SerialName("completed_node_count") val completedNodeCount: Int = 0,
     @SerialName("is_finished") val isFinished: Boolean = false,
+    @SerialName("is_caught_up") val isCaughtUp: Boolean = false,
+    @SerialName("cursor_seq") val cursorSeq: Long = 0L,
+    @SerialName("reading_epoch") val readingEpoch: Int = 1,
+    @SerialName("active_locator") val activeLocator: InkCanonicalLocatorDto? = null,
+    @SerialName("furthest_locator") val furthestLocator: InkCanonicalLocatorDto? = null,
     @SerialName("last_read_at") val lastReadAt: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
 ) {
@@ -404,6 +409,10 @@ data class InkReadingQualificationDto(
     @SerialName("required_coverage") val requiredCoverage: Double = 0.0,
     @SerialName("required_seconds") val requiredSeconds: Int = 30,
     val seconds: Int = 0,
+    @SerialName("online_seconds") val onlineSeconds: Int = 0,
+    @SerialName("offline_seconds") val offlineSeconds: Int = 0,
+    @SerialName("credited_offline_seconds") val creditedOfflineSeconds: Int = 0,
+    @SerialName("min_online_seconds") val minOnlineSeconds: Int = 0,
 )
 
 @Serializable
@@ -487,6 +496,11 @@ data class InkWorkDetailDto(
     @SerialName("cover_url") val coverUrl: String? = null,
     val position: InkReadingPositionDto? = null,
     val reading: InkReadingQualificationDto? = null,
+    @SerialName("cursor_seq") val cursorSeq: Long = 0L,
+    @SerialName("reading_epoch") val readingEpoch: Int = 1,
+    @SerialName("active_locator") val activeLocator: InkCanonicalLocatorDto? = null,
+    @SerialName("furthest_locator") val furthestLocator: InkCanonicalLocatorDto? = null,
+    @SerialName("is_caught_up") val isCaughtUp: Boolean = false,
 ) {
     val isGallery: Boolean get() = type == "GALLERY"
     val title: String get() = metadata.title.ifBlank { "未命名作品" }
@@ -675,7 +689,14 @@ data class InkReaderBundleDto(
 data class InkReadingOpenDto(
     val id: String = "",
     @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("edition_version") val editionVersion: Int? = null,
+    @SerialName("revision_id") val revisionId: Int? = null,
     val sequence: Int = 0,
+    @SerialName("server_time_ms") val serverTimeMs: Long? = null,
+    @SerialName("cursor_seq") val cursorSeq: Long = 0L,
+    @SerialName("reading_epoch") val readingEpoch: Int = 1,
+    @SerialName("active_locator") val activeLocator: InkCanonicalLocatorDto? = null,
+    @SerialName("furthest_locator") val furthestLocator: InkCanonicalLocatorDto? = null,
     val position: InkReadingPositionDto? = null,
     val reading: InkReadingQualificationDto? = null,
 ) {
@@ -686,7 +707,248 @@ data class InkReadingOpenDto(
 data class InkReadingHeartbeatResponseDto(
     val ok: Boolean = true,
     val duplicate: Boolean = false,
+    val sequence: Int = 0,
+    @SerialName("server_time_ms") val serverTimeMs: Long? = null,
+    @SerialName("cursor_seq") val cursorSeq: Long = 0L,
+    @SerialName("reading_epoch") val readingEpoch: Int = 1,
+    @SerialName("active_locator") val activeLocator: InkCanonicalLocatorDto? = null,
+    @SerialName("furthest_locator") val furthestLocator: InkCanonicalLocatorDto? = null,
     val reading: InkReadingQualificationDto? = null,
+)
+
+// -----------------------------------------------------------------------------
+// Reading Progress v2 (CanonicalLocator, Sync, Batch, Conflict & SSE)
+// -----------------------------------------------------------------------------
+
+@Serializable
+data class InkTextQuoteDto(
+    val prefix: String = "",
+    val exact: String = "",
+)
+
+@Serializable
+data class InkCanonicalLocatorDto(
+    val schema: Int = 2,
+    val kind: String = "novel",
+    @SerialName("node_id") val nodeId: String = "",
+    @SerialName("episode_id") val episodeId: String? = null,
+    @SerialName("page_id") val pageId: String? = null,
+    @SerialName("page_index") val pageIndex: Int? = null,
+    @SerialName("page_fraction") val pageFraction: Double? = null,
+    @SerialName("spread_end_page_id") val spreadEndPageId: String? = null,
+    @SerialName("block_id") val blockId: String? = null,
+    @SerialName("char_offset") val charOffset: Int? = null,
+    @SerialName("block_fraction") val blockFraction: Double? = null,
+    @SerialName("text_quote") val textQuote: InkTextQuoteDto? = null,
+    @SerialName("chapter_progress") val chapterProgress: Double = 0.0,
+    @SerialName("book_progress") val bookProgress: Double = 0.0,
+) {
+    val effectiveEpisodeId: String
+        get() = if (kind == "comic") {
+            episodeId?.takeIf { it.isNotBlank() } ?: nodeId
+        } else {
+            nodeId
+        }
+
+    val effectiveOffset: Double
+        get() = if (kind == "comic") {
+            (pageFraction ?: 0.0).coerceIn(0.0, 1.0)
+        } else {
+            (blockFraction ?: 0.0).coerceIn(0.0, 1.0)
+        }
+
+    fun toLegacyPosition(): InkReadingPositionDto = InkReadingPositionDto(
+        nodeId = if (kind == "comic") (pageId?.takeIf { it.isNotBlank() } ?: nodeId) else nodeId,
+        blockId = if (kind == "comic") null else blockId?.takeIf { it.isNotBlank() },
+        offset = effectiveOffset,
+    )
+}
+
+@Serializable
+data class InkDeviceSummaryDto(
+    @SerialName("device_id") val deviceId: String = "",
+    @SerialName("device_name") val deviceName: String = "",
+    val platform: String = "unknown",
+)
+
+@Serializable
+data class InkOtherActiveDeviceDto(
+    @SerialName("device_id") val deviceId: String = "",
+    @SerialName("device_name") val deviceName: String = "",
+    val platform: String = "unknown",
+    @SerialName("reading_epoch") val readingEpoch: Int = 1,
+    val intent: String = "LINEAR_READ",
+    val locator: InkCanonicalLocatorDto? = null,
+    @SerialName("calibrated_at") val calibratedAt: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
+)
+
+@Serializable
+data class InkReadingConflictDto(
+    val reason: String = "DIVERGENT_INTENT",
+    val local: InkCanonicalLocatorDto? = null,
+    val remote: InkCanonicalLocatorDto? = null,
+    @SerialName("remote_device_id") val remoteDeviceId: String? = null,
+    @SerialName("remote_device_name") val remoteDeviceName: String = "",
+    @SerialName("remote_cursor_seq") val remoteCursorSeq: Long = 0L,
+    @SerialName("remote_epoch") val remoteEpoch: Int = 1,
+    @SerialName("remote_updated_at") val remoteUpdatedAt: String? = null,
+)
+
+@Serializable
+data class InkReadingStateDto(
+    @SerialName("work_id") val workId: Int = 0,
+    @SerialName("edition_version") val editionVersion: Int = 0,
+    @SerialName("server_time_ms") val serverTimeMs: Long = 0L,
+    @SerialName("cursor_seq") val cursorSeq: Long = 0L,
+    @SerialName("reading_epoch") val readingEpoch: Int = 1,
+    @SerialName("active_locator") val activeLocator: InkCanonicalLocatorDto? = null,
+    @SerialName("furthest_locator") val furthestLocator: InkCanonicalLocatorDto? = null,
+    val position: InkReadingPositionDto? = null,
+    @SerialName("last_device") val lastDevice: InkDeviceSummaryDto? = null,
+    @SerialName("last_intent") val lastIntent: String = "LINEAR_READ",
+    @SerialName("last_read_at") val lastReadAt: String? = null,
+    @SerialName("history_cleared_at") val historyClearedAt: String? = null,
+    @SerialName("hidden_from_history") val hiddenFromHistory: Boolean = false,
+    @SerialName("other_active_devices") val otherActiveDevices: List<InkOtherActiveDeviceDto> = emptyList(),
+    val reading: InkReadingQualificationDto? = null,
+)
+
+@Serializable
+data class InkChapterDeltaRequest(
+    @SerialName("node_id") val nodeId: String,
+    @SerialName("max_coverage") val maxCoverage: Int = 0,
+    @SerialName("active_seconds") val activeSeconds: Int = 0,
+    val completed: Boolean = false,
+)
+
+@Serializable
+data class InkReadingSyncMetricsRequest(
+    @SerialName("active_ms") val activeMs: Long = 0L,
+    @SerialName("page_turns") val pageTurns: Int = 0,
+    val offline: Boolean = false,
+)
+
+@Serializable
+data class InkReadingSyncTimingRequest(
+    @SerialName("calibrated_at_ms") val calibratedAtMs: Long,
+    @SerialName("clock_confidence") val clockConfidence: String = "HIGH",
+)
+
+@Serializable
+data class InkReadingSyncRequest(
+    @SerialName("op_id") val opId: String? = null,
+    @SerialName("device_id") val deviceId: String? = null,
+    @SerialName("device_name") val deviceName: String? = null,
+    val platform: String = "android",
+    @SerialName("mutation_seq") val mutationSeq: Long = 0L,
+    @SerialName("edition_version") val editionVersion: Int = 0,
+    @SerialName("reading_epoch") val readingEpoch: Int = 1,
+    @SerialName("base_cursor_seq") val baseCursorSeq: Long = 0L,
+    @SerialName("base_locator") val baseLocator: InkCanonicalLocatorDto? = null,
+    @SerialName("local_changed") val localChanged: Boolean = true,
+    val intent: String = "LINEAR_READ",
+    val locator: InkCanonicalLocatorDto? = null,
+    @SerialName("furthest_locator") val furthestLocator: InkCanonicalLocatorDto? = null,
+    val metrics: InkReadingSyncMetricsRequest = InkReadingSyncMetricsRequest(),
+    val timing: InkReadingSyncTimingRequest? = null,
+    @SerialName("chapter_deltas") val chapterDeltas: List<InkChapterDeltaRequest> = emptyList(),
+)
+
+@Serializable
+data class InkReadingSyncBatchItemRequest(
+    @SerialName("work_id") val workId: Int,
+    @SerialName("op_id") val opId: String? = null,
+    @SerialName("device_id") val deviceId: String? = null,
+    @SerialName("device_name") val deviceName: String? = null,
+    val platform: String = "android",
+    @SerialName("mutation_seq") val mutationSeq: Long = 0L,
+    @SerialName("edition_version") val editionVersion: Int = 0,
+    @SerialName("reading_epoch") val readingEpoch: Int = 1,
+    @SerialName("base_cursor_seq") val baseCursorSeq: Long = 0L,
+    @SerialName("base_locator") val baseLocator: InkCanonicalLocatorDto? = null,
+    @SerialName("local_changed") val localChanged: Boolean = true,
+    val intent: String = "LINEAR_READ",
+    val locator: InkCanonicalLocatorDto? = null,
+    @SerialName("furthest_locator") val furthestLocator: InkCanonicalLocatorDto? = null,
+    val metrics: InkReadingSyncMetricsRequest = InkReadingSyncMetricsRequest(),
+    val timing: InkReadingSyncTimingRequest? = null,
+    @SerialName("chapter_deltas") val chapterDeltas: List<InkChapterDeltaRequest> = emptyList(),
+)
+
+@Serializable
+data class InkReadingSyncBatchRequest(
+    @SerialName("device_id") val deviceId: String? = null,
+    @SerialName("device_name") val deviceName: String? = null,
+    val platform: String = "android",
+    val items: List<InkReadingSyncBatchItemRequest> = emptyList(),
+)
+
+@Serializable
+data class InkReadingSyncResponseDto(
+    @SerialName("work_id") val workId: Int = 0,
+    @SerialName("edition_version") val editionVersion: Int = 0,
+    @SerialName("server_time_ms") val serverTimeMs: Long = 0L,
+    val status: String = "ACCEPTED",
+    @SerialName("cursor_seq") val cursorSeq: Long = 0L,
+    @SerialName("reading_epoch") val readingEpoch: Int = 1,
+    @SerialName("active_locator") val activeLocator: InkCanonicalLocatorDto? = null,
+    @SerialName("furthest_locator") val furthestLocator: InkCanonicalLocatorDto? = null,
+    val position: InkReadingPositionDto? = null,
+    @SerialName("last_device") val lastDevice: InkDeviceSummaryDto? = null,
+    val winner: String? = null,
+    val silent: Boolean = true,
+    @SerialName("keep_local_view") val keepLocalView: Boolean = false,
+    @SerialName("undo_locator") val undoLocator: InkCanonicalLocatorDto? = null,
+    val conflict: InkReadingConflictDto? = null,
+    @SerialName("audited_offline_seconds") val auditedOfflineSeconds: Int = 0,
+    @SerialName("unlocked_characters") val unlockedCharacters: List<String> = emptyList(),
+    val reading: InkReadingQualificationDto? = null,
+    val replayed: Boolean = false,
+    val error: String? = null,
+)
+
+@Serializable
+data class InkReadingSyncBatchResponseDto(
+    @SerialName("server_time_ms") val serverTimeMs: Long = 0L,
+    val results: List<InkReadingSyncResponseDto> = emptyList(),
+)
+
+@Serializable
+data class InkReadingResolveRequest(
+    val action: String,
+    @SerialName("device_id") val deviceId: String? = null,
+    @SerialName("device_name") val deviceName: String? = null,
+    val platform: String = "android",
+    @SerialName("ack_cursor_seq") val ackCursorSeq: Long? = null,
+    val locator: InkCanonicalLocatorDto? = null,
+)
+
+@Serializable
+data class InkReadingResolveResponseDto(
+    @SerialName("work_id") val workId: Int = 0,
+    val action: String = "",
+    @SerialName("server_time_ms") val serverTimeMs: Long = 0L,
+    @SerialName("cursor_seq") val cursorSeq: Long = 0L,
+    @SerialName("reading_epoch") val readingEpoch: Int = 1,
+    @SerialName("active_locator") val activeLocator: InkCanonicalLocatorDto? = null,
+    @SerialName("furthest_locator") val furthestLocator: InkCanonicalLocatorDto? = null,
+    val position: InkReadingPositionDto? = null,
+)
+
+@Serializable
+data class InkReadingSseEventDto(
+    val type: String = "cursor_updated",
+    @SerialName("work_id") val workId: Int = 0,
+    @SerialName("cursor_seq") val cursorSeq: Long = 0L,
+    @SerialName("reading_epoch") val readingEpoch: Int = 1,
+    @SerialName("device_id") val deviceId: String? = null,
+    @SerialName("device_name") val deviceName: String = "",
+    val platform: String = "unknown",
+    val intent: String = "LINEAR_READ",
+    @SerialName("active_locator") val activeLocator: InkCanonicalLocatorDto? = null,
+    @SerialName("furthest_locator") val furthestLocator: InkCanonicalLocatorDto? = null,
+    @SerialName("server_time_ms") val serverTimeMs: Long = 0L,
 )
 
 @Serializable
@@ -974,11 +1236,17 @@ data class InkVisibleRangeRequest(
 @Serializable
 data class InkReadingHeartbeatRequest(
     @SerialName("session_id") val sessionId: String,
+    @SerialName("edition_version") val editionVersion: Int? = null,
     val sequence: Int,
     val active: Boolean = true,
     @SerialName("active_seconds") val activeSeconds: Double,
+    @SerialName("lease_only") val leaseOnly: Boolean? = null,
+    @SerialName("device_id") val deviceId: String? = null,
+    @SerialName("device_name") val deviceName: String? = null,
+    val platform: String? = null,
     val visible: List<InkVisibleRangeRequest> = emptyList(),
     val position: InkReadingPositionDto? = null,
+    val locator: InkCanonicalLocatorDto? = null,
 )
 
 @Serializable

@@ -99,6 +99,7 @@ import net.igng.ink.core.data.InkOfflineBookmarkLogic
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkBookmarksResponseDto
+import net.igng.ink.core.model.InkCanonicalLocatorDto
 import net.igng.ink.core.model.InkCharacterDto
 import net.igng.ink.core.model.InkComicPageDto
 import net.igng.ink.core.model.InkComicReadMode
@@ -412,6 +413,11 @@ fun InkReaderScreen(
 
     val liveQualification by tracker.qualification.collectAsState()
     val remoteSyncEvent by tracker.remotePositionSync.collectAsState()
+    val syncUiEvent by tracker.syncUiEvent.collectAsState()
+    val syncStatusLabel by tracker.syncStatusLabel.collectAsState()
+    val liveReadingEpoch by tracker.readingEpochState.collectAsState()
+    var isReaderForegrounded by remember { mutableStateOf(true) }
+    var handledAutoNavSeq by remember(workId) { mutableStateOf(0L) }
     // Page-turn intents (hardware volume keys) travel through a small channel so presses landing
     // while the reading stage is being re-created are not silently dropped.
     val pageTurnChannel = remember { Channel<Int>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST) }
@@ -547,11 +553,34 @@ fun InkReaderScreen(
     fun currentModeString(): String =
         if (holder.work?.isGallery == true) latestPrefs.comicReadMode.id else latestPrefs.novelFlipMode.id
 
+    fun applyCloudLocator(
+        locator: InkCanonicalLocatorDto,
+        notifyToast: Boolean = false,
+    ) {
+        val resolved = holder.buildPositionFromLocator(locator) ?: return
+        val (targetEp, restore) = resolved
+        val previousEp = holder.nodeDetail?.node?.id
+        val chapterChanged = !previousEp.isNullOrBlank() && previousEp != targetEp
+        holder.requestChapter(targetEp, restore = restore)
+        if (notifyToast) {
+            val targetNodeTitle = holder.currentReadableNodes()
+                .firstOrNull { it.id == targetEp }
+                ?.let { InkFormatters.displayNodeTitle(it) }
+            val msg = if (chapterChanged && !targetNodeTitle.isNullOrBlank()) {
+                "已同步其他设备进度：$targetNodeTitle"
+            } else {
+                "已同步云端最新阅读位置"
+            }
+            showReaderBanner(msg, ReaderBannerTone.NEUTRAL)
+        }
+    }
+
     fun applyCloudPosition(
         serverPos: InkReadingPositionDto,
         notifyToast: Boolean,
+        activeLocator: InkCanonicalLocatorDto? = null,
     ) {
-        val resolved = holder.buildPositionFromServer(serverPos) ?: return
+        val resolved = holder.buildPositionFromServer(serverPos, activeLocator) ?: return
         val (targetEp, restore) = resolved
         val previousEp = holder.nodeDetail?.node?.id
         val chapterChanged = !previousEp.isNullOrBlank() && previousEp != targetEp
@@ -584,6 +613,7 @@ fun InkReaderScreen(
     }
     LaunchedEffect(volumeBridge) {
         volumeBridge?.events?.collect { dir ->
+            tracker.recordUserInteraction()
             pageTurnChannel.trySend(dir)
         }
     }
@@ -654,6 +684,7 @@ fun InkReaderScreen(
         val localRecord = container.settingsRepository
             .snapshotLocalReadHistory(userId = scopedUserId)
             .firstOrNull { it.workId == workId }
+        tracker.seedFromWorkAndLocal(holder.work, localRecord)
 
         // If entering in resume mode and we have a local/offline record before work loads, seed it immediately
         if (!explicitNode && !holder.hasUserNavigatedManually && localRecord != null) {
@@ -675,6 +706,11 @@ fun InkReaderScreen(
                     localPendingSync = localRecord.pendingSync,
                     authenticated = authed,
                     token = holder.nextRestoreToken(),
+                    localCharOffset = localRecord.charOffset,
+                    localPageIndex = localRecord.pageIndex,
+                    localTextQuotePrefix = localRecord.textQuotePrefix,
+                    localTextQuoteExact = localRecord.textQuoteExact,
+                    localChapterProgress = localRecord.chapterProgress,
                 )
                 if (!target.episodeNodeId.isNullOrBlank()) {
                     holder.requestChapter(target.episodeNodeId, restore = target.restore)
@@ -758,6 +794,7 @@ fun InkReaderScreen(
             is ApiResult.Success -> {
                 val loadedWork = detailRes.data
                 holder.work = loadedWork
+                tracker.seedFromWorkAndLocal(loadedWork, localRecord)
                 val curActive = holder.targetNodeId
                 if (curActive.isNullOrBlank()) {
                     val target = ReaderResumeResolver.resolveInitialTarget(
@@ -771,6 +808,11 @@ fun InkReaderScreen(
                         localPendingSync = localRecord?.pendingSync == true,
                         authenticated = authed,
                         token = holder.nextRestoreToken(),
+                        localCharOffset = localRecord?.charOffset,
+                        localPageIndex = localRecord?.pageIndex,
+                        localTextQuotePrefix = localRecord?.textQuotePrefix,
+                        localTextQuoteExact = localRecord?.textQuoteExact,
+                        localChapterProgress = localRecord?.chapterProgress ?: 0.0,
                     )
                     holder.requestChapter(target.episodeNodeId, restore = target.restore)
                 } else if (loadedWork.isGallery) {
@@ -798,21 +840,36 @@ fun InkReaderScreen(
             // Upload any dirty offline read & queued bookmarks for this work BEFORE opening session
             if (localRecord?.pendingSync == true) {
                 container.syncPendingLocalProgress(workIdFilter = workId)
+                // Re-read local record in case sync-batch produced a pending conflict for this work
+                container.settingsRepository
+                    .snapshotLocalReadHistory(userId = scopedUserId)
+                    .firstOrNull { it.workId == workId }
+                    ?.let { refreshedLocal -> tracker.seedFromWorkAndLocal(holder.work, refreshedLocal) }
             }
             container.syncPendingLocalBookmarks(workIdFilter = workId)
             val needFreshOpen = holder.lastSyncedUserId != scopedUserId || !holder.initialCloudSyncReady
+            val authState = tracker.fetchAuthoritativeReadingState(authenticated = true)
             val outcome = tracker.openSession(authenticated = true, forceReopen = needFreshOpen)
             holder.lastSyncedUserId = scopedUserId
 
-            val serverPos = outcome?.serverPosition
-            if (serverPos != null && !serverPos.nodeId.isNullOrBlank() && !explicitNode && !holder.hasUserNavigatedManually && needFreshOpen) {
+            val hasPendingConflict = tracker.syncUiEvent.value is ReaderSyncUiEvent.ConflictChoice
+            val serverLocator = authState?.activeLocator ?: outcome?.activeLocator
+            val serverPos = authState?.position ?: outcome?.serverPosition
+            if (!hasPendingConflict && (serverLocator != null || (serverPos != null && !serverPos.nodeId.isNullOrBlank())) &&
+                !explicitNode && !holder.hasUserNavigatedManually && needFreshOpen
+            ) {
                 val hasInMemoryAnchor = holder.targetNodeId?.let { holder.getAnchor(it) != null } == true
-                val resolvedTarget = holder.buildPositionFromServer(serverPos)
+                val resolvedTarget = serverLocator?.let { holder.buildPositionFromLocator(it) }
+                    ?: serverPos?.let { holder.buildPositionFromServer(it) }
                 val chapterDiffers = resolvedTarget != null &&
                     !holder.targetNodeId.isNullOrBlank() &&
                     resolvedTarget.first != holder.targetNodeId
                 if (chapterDiffers || !hasInMemoryAnchor) {
-                    applyCloudPosition(serverPos, notifyToast = chapterDiffers)
+                    if (serverLocator != null) {
+                        applyCloudLocator(serverLocator, notifyToast = chapterDiffers)
+                    } else if (serverPos != null) {
+                        applyCloudPosition(serverPos, notifyToast = chapterDiffers)
+                    }
                 }
             }
             holder.initialCloudSyncReady = true
@@ -1116,12 +1173,19 @@ fun InkReaderScreen(
         }
     }
 
-    // 4. Periodic active-reading ticker (1s tick, 15s server heartbeat) with live holder metadata
+    // 4. Periodic active-reading ticker (1s tick gated by 120s inactivity guard, 15s flush)
     LaunchedEffect(holder) {
         var counter = 0
         while (true) {
             delay(1000L)
-            if (!chromeVisible && !showTocSheet && !showSupplementalSheet && !showSettingsSheet && discussionTarget == null) {
+            if (isReaderForegrounded &&
+                !chromeVisible &&
+                !showTocSheet &&
+                !showSupplementalSheet &&
+                !showSettingsSheet &&
+                discussionTarget == null &&
+                tracker.isUserRecentlyActive()
+            ) {
                 tracker.tickActive(1.0)
             }
             counter++
@@ -1130,7 +1194,7 @@ fun InkReaderScreen(
                 tracker.flush(
                     authenticated = latestAuthed,
                     userId = latestScopedUserId,
-                    active = true,
+                    active = isReaderForegrounded && tracker.isUserRecentlyActive(),
                     readingMode = currentModeString(),
                     localMeta = holder.buildLocalMeta(),
                     allowServerWrite = holder.initialCloudSyncReady,
@@ -1139,11 +1203,25 @@ fun InkReaderScreen(
         }
     }
 
+    // 4b. Lightweight real-time cross-device SSE subscription while reader is foregrounded
+    LaunchedEffect(holder, workId, authed, scopedUserId, holder.initialCloudSyncReady, isReaderForegrounded) {
+        if (!authed || !holder.initialCloudSyncReady || !isReaderForegrounded) return@LaunchedEffect
+        container.readingEventStream.observeWork(
+            workId = workId,
+            deviceId = container.deviceId,
+            sinceSeqProvider = tracker::currentKnownServerCursorSeq,
+            onServerTime = container.clockCalibrator::recordServerTime,
+        ).collect { ev ->
+            tracker.handleSseEvent(ev, isGallery = holder.work?.isGallery == true)
+        }
+    }
+
     // 5. Lifecycle save (ON_PAUSE / ON_STOP / onDispose on appScope) + cross-device sync on ON_RESUME
     DisposableEffect(lifecycleOwner, holder) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    isReaderForegrounded = false
                     (holder.transition as? ReaderChapterTransition.Loading)?.request?.takeIf { it.turn != null }
                         ?.let { holder.cancelTransition(it.token) }
                     if (holder.lastPausedAtMs == 0L || event == Lifecycle.Event.ON_PAUSE) {
@@ -1159,18 +1237,25 @@ fun InkReaderScreen(
                     )
                 }
                 Lifecycle.Event.ON_RESUME -> {
+                    isReaderForegrounded = true
+                    tracker.recordUserInteraction()
                     val pausedAt = holder.lastPausedAtMs
                     val awayMs = if (pausedAt > 0L) System.currentTimeMillis() - pausedAt else 0L
                     holder.lastPausedAtMs = 0L
-                    if (latestAuthed && awayMs >= 8_000L) {
+                    if (latestAuthed && awayMs >= 5_000L) {
                         val resumeRevision = holder.navigationRevision
                         val resumeUserId = latestScopedUserId
                         scope.launch {
                             container.syncPendingLocalProgress(workIdFilter = workId)
+                            val authState = tracker.fetchAuthoritativeReadingState(authenticated = true)
                             val outcome = tracker.openSession(authenticated = true, forceReopen = true)
                             if (resumeRevision != holder.navigationRevision || resumeUserId != latestScopedUserId) return@launch
-                            val remotePos = outcome?.serverPosition ?: return@launch
-                            val resolved = holder.buildPositionFromServer(remotePos) ?: return@launch
+                            if (tracker.syncUiEvent.value is ReaderSyncUiEvent.ConflictChoice) return@launch
+                            val remoteLocator = authState?.activeLocator ?: outcome?.activeLocator
+                            val remotePos = authState?.position ?: outcome?.serverPosition ?: return@launch
+                            val resolved = remoteLocator?.let { holder.buildPositionFromLocator(it) }
+                                ?: holder.buildPositionFromServer(remotePos)
+                                ?: return@launch
                             val (remoteEp, remoteRestore) = resolved
                             val curEp = holder.targetNodeId
                             val curAnchor = curEp?.let { holder.getAnchor(it) }
@@ -1185,7 +1270,7 @@ fun InkReaderScreen(
                                 else -> false
                             }
                             if (remoteChanged) {
-                                applyCloudPosition(remotePos, notifyToast = true)
+                                applyCloudPosition(remotePos, notifyToast = true, activeLocator = remoteLocator)
                             }
                         }
                     }
@@ -1207,13 +1292,26 @@ fun InkReaderScreen(
         }
     }
 
-    // 6. Apply real cross-device divergence detected on 409 session_replaced
+    // 6. Apply real cross-device divergence detected on legacy 409 or v2 FastForwardWithUndo
     LaunchedEffect(remoteSyncEvent?.eventSeq) {
         val event = remoteSyncEvent ?: return@LaunchedEffect
         if (event.navigationRevision == holder.navigationRevision) {
             applyCloudPosition(event.position, notifyToast = true)
         }
         tracker.clearRemoteSyncEvent(event.eventSeq)
+    }
+
+    LaunchedEffect(syncUiEvent?.eventSeq) {
+        val ev = syncUiEvent ?: return@LaunchedEffect
+        if (ev is ReaderSyncUiEvent.FastForwardWithUndo) {
+            if (ev.shouldNavigate && handledAutoNavSeq != ev.eventSeq) {
+                handledAutoNavSeq = ev.eventSeq
+                applyCloudLocator(ev.targetLocator, notifyToast = false)
+            }
+            // Auto-dismiss undoable toast after 8s so it never clutters the reading canvas
+            delay(8_000L)
+            tracker.clearSyncUiEvent(ev.eventSeq)
+        }
     }
 
     fun captureUndoAnchor(): ReaderJumpAnchor? {
@@ -1237,6 +1335,7 @@ fun InkReaderScreen(
     ) {
         if (targetNodeId.isBlank()) return
         holder.markUserNavigation()
+        tracker.markNavigationIntent(if (recordUndo) "EXPLICIT_JUMP" else "LINEAR_READ")
         if (recordUndo) captureUndoAnchor()?.let { holder.undoJumpAnchor = it }
         holder.requestChapter(targetNodeId, fromEnd = fromEnd, jump = targetAnchor)
     }
@@ -1557,21 +1656,25 @@ fun InkReaderScreen(
                             haptic(IgngHapticKind.Confirm)
                             longPressedComicPage = LongPressedComicTarget(page = page, url = url, episode = ep)
                         },
-                        onVisibleProgress = progress@{ epId, epKind, pageId, offset, unitIds ->
+                        onVisibleProgress = progress@{ report ->
+                            val epId = report.episodeNodeId
                             if (holder.visibleEpoch != visibleEpoch || holder.nodeDetail?.node?.id != epId) return@progress
                             val normalized = ReadingHeartbeatProtocol.normalizeComicPosition(
                                 episodeNodeId = epId,
-                                pageId = pageId,
-                                episodeKind = epKind,
-                                offset = offset,
+                                pageId = report.pageId,
+                                episodeKind = report.episodeKind,
+                                offset = report.offset,
+                                pageIndex = report.pageIndex,
+                                chapterProgress = report.chapterProgress,
+                                bookProgress = report.bookProgress,
                             )
                             if (prefs.comicReadMode != InkComicReadMode.SCROLL) holder.clearScrollAnchor()
                             holder.recordVisiblePosition(normalized)
-                            unitIds.forEach { tracker.recordVisibleUnit(it) }
+                            report.visibleUnitRanges.forEach { (uid, s, e) -> tracker.recordVisibleUnit(uid, s, e) }
                             savedPosition.nodeId = epId
                             savedPosition.blockId = null
                             savedPosition.offset = normalized.offset
-                            savedPosition.comicPageId = pageId
+                            savedPosition.comicPageId = report.pageId
                         },
                         onCurrentBookmarkState = { snapshot, matched ->
                             if (holder.visibleEpoch == visibleEpoch && holder.nodeDetail?.node?.id == snapshot.nodeId) {
@@ -1704,17 +1807,23 @@ fun InkReaderScreen(
                                 titles = listOf(caption ?: chapterTitle),
                             )
                         },
-                        onVisibleProgress = progress@{ chId, validBlockId, intraOffset, unitIds ->
+                        onVisibleProgress = progress@{ report ->
+                            val chId = report.chapterNodeId
                             if (holder.visibleEpoch != visibleEpoch || holder.nodeDetail?.node?.id != chId) return@progress
+                            val validBlockId = report.blockId
                             val normalized = ReadingHeartbeatProtocol.normalizeNovelPosition(
                                 chapterNodeId = chId,
                                 blockId = validBlockId,
                                 validUnitBlockIds = validBlockId?.let(::setOf).orEmpty(),
-                                intraBlockOffset = intraOffset,
+                                intraBlockOffset = report.offset,
+                                charOffset = report.charOffset,
+                                textQuote = report.textQuote,
+                                chapterProgress = report.chapterProgress,
+                                bookProgress = report.bookProgress,
                             )
                             if (prefs.novelFlipMode != InkNovelFlipMode.SCROLL) holder.clearScrollAnchor()
                             holder.recordVisiblePosition(normalized)
-                            unitIds.forEach { tracker.recordVisibleUnit(it) }
+                            report.visibleUnitRanges.forEach { (uid, s, e) -> tracker.recordVisibleUnit(uid, s, e) }
                             savedPosition.nodeId = chId
                             savedPosition.blockId = normalized.blockId
                             savedPosition.offset = normalized.offset
@@ -1740,6 +1849,8 @@ fun InkReaderScreen(
             safeInsets = safeInsets,
             workTitle = work?.title.orEmpty(),
             chapterTitle = chapterTitle,
+            syncStatusLabel = if (authed) syncStatusLabel else "本机阅读",
+            readingEpoch = liveReadingEpoch,
             isBookmarked = matchedBookmarksAtPos.isNotEmpty(),
             bookmarkBusy = bookmarkBusy,
             isNight = readerTheme.isDark || isGallery,
@@ -1816,6 +1927,31 @@ fun InkReaderScreen(
             onRefreshChapter = {
                 chromeVisible = false
                 holder.requestChapter(activeNodeId, forceRefresh = true)
+            },
+            onResetReadingEpoch = {
+                chromeVisible = false
+                val firstId = readableNodes.firstOrNull()?.id ?: activeNodeId
+                if (firstId.isNullOrBlank()) return@ReaderTopChrome
+                scope.launch {
+                    if (authed) {
+                        val res = tracker.resetReadingEpoch(
+                            authenticated = true,
+                            userId = scopedUserId,
+                            firstNodeId = firstId,
+                            localMeta = holder.buildLocalMeta(nodeIdOverride = firstId),
+                            isGallery = isGallery,
+                        )
+                        if (res != null) {
+                            showReaderBanner("已开启第 ${res.readingEpoch} 周目重读", ReaderBannerTone.NEUTRAL)
+                        } else {
+                            showReaderBanner("已回到首章（联网后将同步新周目）", ReaderBannerTone.NEUTRAL)
+                        }
+                    } else {
+                        showReaderBanner("已回到首章", ReaderBannerTone.NEUTRAL)
+                    }
+                    holder.markUserNavigation()
+                    holder.requestChapter(firstId, restore = null)
+                }
             },
             onReportChapter = {
                 chromeVisible = false
@@ -1901,6 +2037,72 @@ fun InkReaderScreen(
                 chromeVisible = false
                 showSettingsSheet = true
             },
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
+
+        // Non-modal floating sync pill (conflict choices, undoable auto-merge, return-to-mainline)
+        ReaderSyncFloatingPill(
+            event = syncUiEvent,
+            safeInsets = safeInsets,
+            chromeVisible = chromeVisible,
+            isNight = readerTheme.isDark || isGallery,
+            onAdoptRemote = { ev ->
+                scope.launch {
+                    val res = tracker.resolveConflictAction(
+                        action = "ADOPT_REMOTE",
+                        authenticated = latestAuthed,
+                        userId = latestScopedUserId,
+                        targetLocator = ev.remoteLocator,
+                        ackCursorSeq = ev.ackCursorSeq,
+                        localMeta = holder.buildLocalMeta(),
+                        isGallery = isGallery,
+                    )
+                    val dest = res?.activeLocator ?: ev.remoteLocator
+                    if (dest != null) {
+                        applyCloudLocator(dest, notifyToast = false)
+                        showReaderBanner("已同步至「${ev.remoteDeviceName ?: "另一设备"}」进度", ReaderBannerTone.NEUTRAL)
+                    }
+                }
+            },
+            onKeepLocal = { ev ->
+                scope.launch {
+                    val res = tracker.resolveConflictAction(
+                        action = "KEEP_LOCAL",
+                        authenticated = latestAuthed,
+                        userId = latestScopedUserId,
+                        targetLocator = ev.localLocator,
+                        ackCursorSeq = ev.ackCursorSeq,
+                        localMeta = holder.buildLocalMeta(),
+                        isGallery = isGallery,
+                    )
+                    if (res != null) {
+                        showReaderBanner("已保留本机阅读进度", ReaderBannerTone.NEUTRAL)
+                    } else {
+                        tracker.clearSyncUiEvent(ev.eventSeq)
+                    }
+                }
+            },
+            onUndoAutoMerge = { ev ->
+                val undo = ev.undoLocator ?: return@ReaderSyncFloatingPill
+                scope.launch {
+                    tracker.resolveConflictAction(
+                        action = "KEEP_LOCAL",
+                        authenticated = latestAuthed,
+                        userId = latestScopedUserId,
+                        targetLocator = undo,
+                        localMeta = holder.buildLocalMeta(),
+                        isGallery = isGallery,
+                    )
+                    applyCloudLocator(undo, notifyToast = false)
+                    showReaderBanner("已撤销同步，回到原位置", ReaderBannerTone.NEUTRAL)
+                }
+            },
+            onReturnToMainline = { ev ->
+                tracker.clearSyncUiEvent(ev.eventSeq)
+                applyCloudLocator(ev.furthestLocator, notifyToast = false)
+                showReaderBanner("已返回主线阅读进度", ReaderBannerTone.NEUTRAL)
+            },
+            onDismiss = { seq -> tracker.clearSyncUiEvent(seq) },
             modifier = Modifier.align(Alignment.BottomCenter),
         )
 

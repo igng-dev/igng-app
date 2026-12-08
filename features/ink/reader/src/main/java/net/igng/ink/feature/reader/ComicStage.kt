@@ -46,6 +46,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -102,8 +103,27 @@ internal fun resolveComicPinchZoom(rawZoom: Float): Float =
 /** Whether [zoom] counts as zoomed-in for both the pager and the pinch/pan detector. */
 internal fun isComicZoomed(zoom: Float): Boolean = zoom > COMIC_ZOOMED_THRESHOLD
 
+internal data class ComicVisibleProgressReport(
+    val episodeNodeId: String,
+    val episodeKind: String,
+    val pageId: String?,
+    val pageIndex: Int?,
+    val offset: Double,
+    val chapterProgress: Double = 0.0,
+    val bookProgress: Double = 0.0,
+    val visibleUnitRanges: List<Triple<String, Double, Double>> = emptyList(),
+)
+
+private data class ComicStripVisibleItem(
+    val key: String,
+    val offsetPx: Int,
+    val sizePx: Int,
+)
+
 private data class ComicStripViewportSnapshot(
-    val visibleKeys: List<String>,
+    val visibleItems: List<ComicStripVisibleItem>,
+    val viewportStartPx: Int,
+    val viewportEndPx: Int,
     val firstVisibleIndex: Int,
     val firstVisibleOffsetPx: Int,
     val canScrollForward: Boolean,
@@ -177,7 +197,7 @@ internal fun ComicStage(
     onOpenEpisodeComments: (episodeNodeId: String, episodeTitle: String) -> Unit,
     onOpenImageComments: (InkComicPageDto, episodeTitle: String) -> Unit,
     onLongPressPage: (InkComicPageDto, String, InkNodeDetailDto) -> Unit,
-    onVisibleProgress: (episodeNodeId: String, episodeKind: String, pageId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onVisibleProgress: (ComicVisibleProgressReport) -> Unit,
     onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
@@ -289,7 +309,7 @@ private fun ComicStripScrollStage(
     onOpenEpisodeComments: (episodeNodeId: String, episodeTitle: String) -> Unit,
     onOpenImageComments: (InkComicPageDto, episodeTitle: String) -> Unit,
     onLongPressPage: (InkComicPageDto, String, InkNodeDetailDto) -> Unit,
-    onVisibleProgress: (episodeNodeId: String, episodeKind: String, pageId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onVisibleProgress: (ComicVisibleProgressReport) -> Unit,
     onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -377,21 +397,44 @@ private fun ComicStripScrollStage(
         var activeFooterPageCount by remember { mutableIntStateOf(nodeDetail.pages.size) }
         var activeFooterAtEnd by remember { mutableStateOf(false) }
 
-        // Restore specific comic page from cloud/local position
+        // Restore specific comic page + intra-page webtoon fraction from cloud/local position (L1 -> L2 -> L3)
         LaunchedEffect(pendingRestore?.token, rows) {
             val req = pendingRestore ?: return@LaunchedEffect
             if (rows.none { it.episode.node.id == req.episodeNodeId }) return@LaunchedEffect
-            val targetIdx = if (!req.comicPageId.isNullOrBlank()) {
-                rows.indexOfFirst {
-                    it is ComicStripRow.PageRow &&
-                        it.episode.node.id == req.episodeNodeId &&
-                        it.page.id == req.comicPageId
-                }
-            } else {
-                rows.indexOfFirst { it.episode.node.id == req.episodeNodeId }
+            val epPageRows = rows.withIndex().filter { (_, r) ->
+                r is ComicStripRow.PageRow && r.episode.node.id == req.episodeNodeId
+            }
+            // L1: exact pageId
+            var targetIdx = if (!req.comicPageId.isNullOrBlank()) {
+                epPageRows.firstOrNull { (_, r) -> (r as ComicStripRow.PageRow).page.id == req.comicPageId }?.index ?: -1
+            } else -1
+            // L2: pageIndex fallback
+            if (targetIdx < 0 && req.pageIndex != null) {
+                targetIdx = epPageRows.firstOrNull { (_, r) ->
+                    (r as ComicStripRow.PageRow).pageIndexInEpisode == req.pageIndex
+                }?.index ?: -1
+            }
+            // L3: chapterProgress ratio fallback
+            if (targetIdx < 0 && req.chapterProgress > 0.0 && epPageRows.isNotEmpty()) {
+                val pick = ((epPageRows.size - 1) * req.chapterProgress.coerceIn(0.0, 1.0))
+                    .toInt()
+                    .coerceIn(0, epPageRows.lastIndex)
+                targetIdx = epPageRows[pick].index
+            }
+            if (targetIdx < 0) {
+                targetIdx = rows.indexOfFirst { it.episode.node.id == req.episodeNodeId }
             }
             if (targetIdx >= 0) {
-                listState.scrollToItem(targetIdx)
+                listState.scrollToItem(targetIdx, 0)
+                val subFrac = req.offset.coerceIn(0.0, 0.98)
+                if (subFrac > 0.02) {
+                    withFrameNanos { }
+                    val itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetIdx }
+                    val px = ((itemInfo?.size ?: 0) * subFrac).toInt().coerceAtLeast(0)
+                    if (px > 0) {
+                        listState.scrollToItem(targetIdx, px)
+                    }
+                }
             }
             onConsumeRestore(req.episodeNodeId, req.token)
         }
@@ -464,22 +507,39 @@ private fun ComicStripScrollStage(
             )
         }
 
-        // Track visible panels, prefetch upcoming panels, persist pixel anchor & seamlessly append next episode
+        // Track visible panels, 25% focus-line webtoon pageFraction, exact unit ranges & append next episode
         LaunchedEffect(listState, rows, effectiveEpisodes) {
             snapshotFlow {
+                val layoutInfo = listState.layoutInfo
                 ComicStripViewportSnapshot(
-                    visibleKeys = listState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String },
+                    visibleItems = layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                        val k = info.key as? String ?: return@mapNotNull null
+                        ComicStripVisibleItem(key = k, offsetPx = info.offset, sizePx = info.size)
+                    },
+                    viewportStartPx = layoutInfo.viewportStartOffset,
+                    viewportEndPx = layoutInfo.viewportEndOffset,
                     firstVisibleIndex = listState.firstVisibleItemIndex,
                     firstVisibleOffsetPx = listState.firstVisibleItemScrollOffset,
                     canScrollForward = listState.canScrollForward,
                 )
             }.collect { snap ->
-                val visibleRows = snap.visibleKeys.mapNotNull { rowsByKey[it]?.value }
-                if (visibleRows.isEmpty()) return@collect
+                val resolvedVisible = snap.visibleItems.mapNotNull { item ->
+                    val row = rowsByKey[item.key]?.value ?: return@mapNotNull null
+                    item to row
+                }
+                if (resolvedVisible.isEmpty()) return@collect
+                val visibleRows = resolvedVisible.map { it.second }
                 val firstIdx = snap.firstVisibleIndex
                 val firstOffsetPx = snap.firstVisibleOffsetPx
+                val vpStart = snap.viewportStartPx
+                val vpEnd = snap.viewportEndPx.coerceAtLeast(vpStart + 1)
+                val focusY = vpStart + ((vpEnd - vpStart) * 0.25f).toInt()
 
-                val topEpisode = visibleRows.first().episode
+                val focusRowPair = resolvedVisible.firstOrNull { (item, _) ->
+                    item.offsetPx <= focusY && (item.offsetPx + item.sizePx) > focusY
+                } ?: resolvedVisible.first()
+
+                val topEpisode = focusRowPair.second.episode
                 val topEpId = topEpisode.node.id
                 if (topEpId != lastReportedEpisodeId) {
                     lastReportedEpisodeId = topEpId
@@ -493,17 +553,37 @@ private fun ComicStripScrollStage(
                     it is ComicStripRow.EpisodeEndRow && it.episode.node.id == topEpId
                 }
 
-                val visiblePagesInEp = visibleRows
-                    .filterIsInstance<ComicStripRow.PageRow>()
-                    .filter { it.episode.node.id == topEpId }
-                val firstPageRow = visiblePagesInEp.firstOrNull()
+                val visiblePagePairsInEp = resolvedVisible.mapNotNull { (item, row) ->
+                    val pr = row as? ComicStripRow.PageRow ?: return@mapNotNull null
+                    if (pr.episode.node.id != topEpId) null else item to pr
+                }
+                val visiblePagesInEp = visiblePagePairsInEp.map { it.second }
+                val focusPagePair = visiblePagePairsInEp.firstOrNull { (item, _) ->
+                    item.offsetPx <= focusY && (item.offsetPx + item.sizePx) > focusY
+                } ?: visiblePagePairsInEp.firstOrNull()
                 val lastPageRow = visiblePagesInEp.lastOrNull()
-                val firstPage = firstPageRow?.page
-                    ?: topEpisode.pages.firstOrNull()
-                activeBookmarkEpId = topEpId
-                activeBookmarkPageIndex = firstPageRow?.pageIndexInEpisode ?: 0
+                val focusPageRow = focusPagePair?.second
+                val focusPage = focusPageRow?.page ?: topEpisode.pages.firstOrNull()
                 val epPageCount = topEpisode.pages.size
                 val atEpisodeEnd = topEpEndVisible || (!snap.canScrollForward && !topEpHasNext)
+
+                val pageFraction = when {
+                    atEpisodeEnd -> 1.0
+                    focusPagePair != null && focusPagePair.first.sizePx > 0 -> {
+                        val (item, _) = focusPagePair
+                        ((focusY - item.offsetPx).toDouble() / item.sizePx.toDouble()).coerceIn(0.0, 0.999)
+                    }
+                    else -> 0.0
+                }
+                val focusPageIdx = focusPageRow?.pageIndexInEpisode
+                    ?: if (atEpisodeEnd && epPageCount > 0) epPageCount - 1 else 0
+                val chProgress = when {
+                    atEpisodeEnd || epPageCount <= 0 -> 1.0
+                    else -> ((focusPageIdx.toDouble() + pageFraction) / epPageCount.toDouble()).coerceIn(0.0, 1.0)
+                }
+
+                activeBookmarkEpId = topEpId
+                activeBookmarkPageIndex = focusPageIdx
                 activeFooterEpId = topEpId
                 activeFooterEpIndex = topEpIdx
                 activeFooterHasNext = topEpHasNext
@@ -511,31 +591,56 @@ private fun ComicStripScrollStage(
                 activeFooterPageIndex = when {
                     epPageCount <= 0 -> 0
                     atEpisodeEnd -> epPageCount - 1
-                    else -> lastPageRow?.pageIndexInEpisode ?: 0
+                    else -> lastPageRow?.pageIndexInEpisode ?: focusPageIdx
                 }
                 activeFooterAtEnd = atEpisodeEnd
+
                 val unitMap = unitsByEpisodeId[topEpId].orEmpty()
-                val unitIds = visiblePagesInEp.mapNotNull { unitMap[it.page.id] }.distinct()
+                val unitRanges = visiblePagePairsInEp.mapNotNull { (item, pr) ->
+                    val uid = unitMap[pr.page.id] ?: return@mapNotNull null
+                    val h = item.sizePx.coerceAtLeast(1).toDouble()
+                    val s = ((vpStart - item.offsetPx).toDouble() / h).coerceIn(0.0, 0.99)
+                    val e = ((vpEnd - item.offsetPx).toDouble() / h).coerceIn(s + 0.01, 1.0)
+                    Triple(uid, s, e)
+                }
+                val bookSnap = bookProgressIndex.compute(
+                    nodeId = topEpId,
+                    chapterIndex = topEpIdx,
+                    chapterRatio = chProgress,
+                    atEndOfChapter = atEpisodeEnd,
+                    hasNextChapter = topEpHasNext,
+                )
                 latestOnVisibleProgress(
-                    topEpId,
-                    topEpisode.node.kind,
-                    firstPage?.id,
-                    0.0,
-                    unitIds,
+                    ComicVisibleProgressReport(
+                        episodeNodeId = topEpId,
+                        episodeKind = topEpisode.node.kind,
+                        pageId = focusPage?.id,
+                        pageIndex = if (epPageCount > 0) focusPageIdx else null,
+                        offset = pageFraction,
+                        chapterProgress = chProgress,
+                        bookProgress = (bookSnap.percent / 100.0).coerceIn(0.0, 1.0),
+                        visibleUnitRanges = unitRanges,
+                    ),
                 )
                 latestOnSaveScrollAnchor(visibleRows.first().key, firstOffsetPx)
                 latestOnSaveAnchor(
                     streamRootId,
                     InChapterMemoryAnchor(
+                        pageIndex = focusPageIdx,
+                        offset = pageFraction,
                         scrollItemIndex = firstIdx,
                         scrollItemOffsetPx = firstOffsetPx,
-                        comicPageId = firstPage?.id,
+                        comicPageId = focusPage?.id,
                     ),
                 )
-                if (topEpId != streamRootId && firstPage != null) {
+                if (topEpId != streamRootId && focusPage != null) {
                     latestOnSaveAnchor(
                         topEpId,
-                        InChapterMemoryAnchor(comicPageId = firstPage.id),
+                        InChapterMemoryAnchor(
+                            pageIndex = focusPageIdx,
+                            offset = pageFraction,
+                            comicPageId = focusPage.id,
+                        ),
                     )
                 }
 
@@ -747,7 +852,7 @@ private fun ComicSinglePageStage(
     onSaveMemoryAnchor: (episodeNodeId: String, anchor: InChapterMemoryAnchor) -> Unit,
     onOpenImageComments: (InkComicPageDto, episodeTitle: String) -> Unit,
     onLongPressPage: (InkComicPageDto, String, InkNodeDetailDto) -> Unit,
-    onVisibleProgress: (episodeNodeId: String, episodeKind: String, pageId: String?, offset: Double, visibleUnitIds: List<String>) -> Unit,
+    onVisibleProgress: (ComicVisibleProgressReport) -> Unit,
     onCurrentBookmarkState: (CurrentBookmarkSnapshot, List<InkBookmarkDto>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -769,11 +874,19 @@ private fun ComicSinglePageStage(
     val bgColor = Color(0xFF0E1013)
     val totalSlides = pages.size.coerceAtLeast(1)
 
-    val initialPageIndex = remember(nodeDetail.node.id, pages.size, initialStartFromEnd) {
+        val initialPageIndex = remember(nodeDetail.node.id, pages.size, initialStartFromEnd) {
         val lastIdx = (pages.size - 1).coerceAtLeast(0)
         when {
-            pendingRestore != null && pendingRestore.episodeNodeId == nodeDetail.node.id && !pendingRestore.comicPageId.isNullOrBlank() ->
-                pages.indexOfFirst { it.id == pendingRestore.comicPageId }.takeIf { it >= 0 } ?: 0
+            pendingRestore != null && pendingRestore.episodeNodeId == nodeDetail.node.id -> {
+                val byId = pendingRestore.comicPageId?.takeIf { it.isNotBlank() }?.let { pid ->
+                    pages.indexOfFirst { it.id == pid }.takeIf { it >= 0 }
+                }
+                val byIdx = pendingRestore.pageIndex?.takeIf { it in pages.indices }
+                val byRatio = if (pendingRestore.chapterProgress > 0.0 && pages.size > 1) {
+                    (lastIdx * pendingRestore.chapterProgress.coerceIn(0.0, 1.0)).toInt().coerceIn(0, lastIdx)
+                } else null
+                byId ?: byIdx ?: byRatio ?: 0
+            }
             savedAnchor?.comicPageId != null ->
                 pages.indexOfFirst { it.id == savedAnchor.comicPageId }.takeIf { it >= 0 }
                     ?: savedAnchor.pageIndex.coerceIn(0, lastIdx)
@@ -819,13 +932,17 @@ private fun ComicSinglePageStage(
             }
         }
 
-        // Apply pending restore (e.g. cloud sync / comic page redirect)
+        // Apply pending restore (e.g. cloud sync / comic page redirect: L1 pageId -> L2 pageIndex -> L3 ratio)
         LaunchedEffect(pendingRestore?.token, nodeDetail.node.id, pages) {
             val req = pendingRestore ?: return@LaunchedEffect
             if (req.episodeNodeId != nodeDetail.node.id) return@LaunchedEffect
-            val targetIdx = req.comicPageId?.let { pid ->
+            val lastIdx = (pages.size - 1).coerceAtLeast(0)
+            val targetIdx = req.comicPageId?.takeIf { it.isNotBlank() }?.let { pid ->
                 pages.indexOfFirst { it.id == pid }.takeIf { it >= 0 }
-            }
+            } ?: req.pageIndex?.takeIf { it in pages.indices }
+                ?: if (req.chapterProgress > 0.0 && pages.size > 1) {
+                    (lastIdx * req.chapterProgress.coerceIn(0.0, 1.0)).toInt().coerceIn(0, lastIdx)
+                } else null
             if (targetIdx != null && targetIdx in pages.indices && targetIdx != pagerState.currentPage) {
                 pagerState.scrollToPage(targetIdx)
             }
@@ -857,8 +974,27 @@ private fun ComicSinglePageStage(
             val idx = pagerState.currentPage
             if (idx in pages.indices) {
                 val page = pages[idx]
-                val unitIds = listOfNotNull(unitByNodeId[page.id])
-                onVisibleProgress(nodeDetail.node.id, nodeDetail.node.kind, page.id, 0.0, unitIds)
+                val unitRanges = listOfNotNull(unitByNodeId[page.id]?.let { Triple(it, 0.0, 1.0) })
+                val chProg = ((idx + 1).toDouble() / pages.size.coerceAtLeast(1).toDouble()).coerceIn(0.0, 1.0)
+                val bookSnap = bookProgressIndex.computeComicPage(
+                    episodeNodeId = nodeDetail.node.id,
+                    episodeIndex = episodeIndex,
+                    pageIndex = idx,
+                    pageCount = pages.size,
+                    hasNextEpisode = hasNextEpisode,
+                )
+                onVisibleProgress(
+                    ComicVisibleProgressReport(
+                        episodeNodeId = nodeDetail.node.id,
+                        episodeKind = nodeDetail.node.kind,
+                        pageId = page.id,
+                        pageIndex = idx,
+                        offset = 0.0,
+                        chapterProgress = chProg,
+                        bookProgress = (bookSnap.percent / 100.0).coerceIn(0.0, 1.0),
+                        visibleUnitRanges = unitRanges,
+                    ),
+                )
                 onSaveMemoryAnchor(
                     nodeDetail.node.id,
                     InChapterMemoryAnchor(pageIndex = idx, comicPageId = page.id),

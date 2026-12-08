@@ -1,0 +1,74 @@
+{
+  "work_id": 101,
+  "edition_version": 7,
+  "server_time_ms": 1796700060000,
+  "status": "AUTO_MERGED",
+  "cursor_seq": 13,
+  "reading_epoch": 1,
+  "active_locator": {
+    "schema": 2,
+    "kind": "novel",
+    "node_id": "ch_00000006",
+    "block_id": "blk_001",
+    "char_offset": 12,
+    "block_fraction": 0.1,
+    "text_quote": {
+      "prefix": "星图室的门",
+      "exact": "在晨雾尚未散尽前悄然开启。"
+    },
+    "chapter_progress": 0.12,
+    "book_progress": 0.25
+  },
+  "furthest_locator": {
+    "schema": 2,
+    "kind": "novel",
+    "node_id": "ch_00000006",
+    "block_id": "blk_001",
+    "char_offset": 12,
+    "block_fraction": 0.1,
+    "chapter_progress": 0.12,
+    "book_progress": 0.25
+  },
+  "position": {
+    "node_id": "ch_00000006",
+    "block_id": "blk_001",
+    "offset": 0.1
+  },
+  "last_device": {
+    "device_id": "dev_web_chrome",
+    "device_name": "Chrome on macOS",
+    "platform": "web"
+  },
+  "winner": "REMOTE",
+  "silent": false,
+  "keep_local_view": false,
+  "undo_locator": {
+    "schema": 2,
+    "kind": "novel",
+    "node_id": "ch_00000005",
+    "block_id": "blk_002",
+    "char_offset": 42,
+    "block_fraction": 0.35,
+    "chapter_progress": 0.45,
+    "book_progress": 0.21
+  },
+  "conflict": null,
+  "audited_offline_seconds": 120,
+  "unlocked_characters": [
+    "char_lin"
+  ],
+  "reading": {
+    "qualified": true,
+    "read": 480,
+    "total": 1000,
+    "percent": 48,
+    "required_coverage": 100,
+    "required_seconds": 300,
+    "seconds": 1960,
+    "online_seconds": 1660,
+    "offline_seconds": 300,
+    "credited_offline_seconds": 210,
+    "min_online_seconds": 90
+  },
+  "replayed": false
+}
