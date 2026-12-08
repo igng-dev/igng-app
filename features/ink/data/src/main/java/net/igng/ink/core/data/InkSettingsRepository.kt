@@ -18,7 +18,11 @@ import kotlinx.serialization.builtins.serializer
 import net.igng.core.network.IgngJson
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBookmarkDto
+import net.igng.ink.core.model.InkCanonicalLocatorDto
+import net.igng.ink.core.model.InkLocalChapterDelta
 import net.igng.ink.core.model.InkLocalReadRecord
+import net.igng.ink.core.model.InkReadingConflictDto
+import net.igng.ink.core.model.InkReadingSyncResponseDto
 import net.igng.ink.core.model.InkPendingBookmarkDelete
 import java.io.File
 import java.time.Instant
@@ -57,6 +61,8 @@ object InkLocalReadHistoryLogic {
             sameNode -> prev?.blockId
             else -> null
         }
+        val mergedDeltas = mergeChapterDeltas(prev?.chapterDeltas.orEmpty(), record.chapterDeltas)
+        val mergedFurthest = pickFurthestLocator(prev?.furthestLocator, record.furthestLocator ?: record.toCanonicalLocator())
         val merged = InkLocalReadRecord(
             workId = record.workId,
             title = record.title.ifBlank { prev?.title ?: "作品 #${record.workId}" },
@@ -73,8 +79,123 @@ object InkLocalReadHistoryLogic {
             seconds = (prev?.seconds ?: 0) + secondsDelta.coerceAtLeast(0),
             updatedAtMs = nowMs,
             pendingSync = record.pendingSync,
+            editionVersion = if (record.editionVersion > 0) record.editionVersion else (prev?.editionVersion ?: 0),
+            readingEpoch = maxOf(record.readingEpoch, prev?.readingEpoch ?: 1),
+            baseCursorSeq = maxOf(record.baseCursorSeq, prev?.baseCursorSeq ?: 0L),
+            knownServerCursorSeq = maxOf(record.knownServerCursorSeq, prev?.knownServerCursorSeq ?: 0L),
+            mutationSeq = maxOf(record.mutationSeq, prev?.mutationSeq ?: 0L),
+            charOffset = if (record.charOffset > 0 || !sameNode) record.charOffset else (prev?.charOffset ?: 0),
+            pageIndex = record.pageIndex ?: (if (sameNode) prev?.pageIndex else null),
+            textQuotePrefix = record.textQuotePrefix ?: (if (sameNode) prev?.textQuotePrefix else null),
+            textQuoteExact = record.textQuoteExact ?: (if (sameNode) prev?.textQuoteExact else null),
+            chapterProgress = record.chapterProgress.coerceIn(0.0, 1.0),
+            bookProgress = record.bookProgress.coerceIn(0.0, 1.0),
+            baseLocator = record.baseLocator ?: prev?.baseLocator,
+            furthestLocator = mergedFurthest,
+            localChanged = record.localChanged || (prev?.localChanged == true && record.pendingSync),
+            localIntent = record.localIntent.ifBlank { prev?.localIntent ?: "LINEAR_READ" },
+            localActiveMs = (prev?.localActiveMs ?: 0L) + record.localActiveMs.coerceAtLeast(0L),
+            localPageTurns = (prev?.localPageTurns ?: 0) + record.localPageTurns.coerceAtLeast(0),
+            chapterDeltas = mergedDeltas,
+            pendingOpId = record.pendingOpId ?: prev?.pendingOpId,
+            conflictPending = record.conflictPending,
+            pendingConflict = if (record.conflictPending) (record.pendingConflict ?: prev?.pendingConflict) else null,
         )
         return (listOf(merged) + existing.filterNot { it.workId == record.workId }).take(maxEntries)
+    }
+
+    fun mergeChapterDeltas(
+        prev: List<InkLocalChapterDelta>,
+        incoming: List<InkLocalChapterDelta>,
+    ): List<InkLocalChapterDelta> {
+        if (incoming.isEmpty()) return prev
+        val byNode = LinkedHashMap<String, InkLocalChapterDelta>()
+        for (d in prev) {
+            if (d.nodeId.isNotBlank()) byNode[d.nodeId] = d
+        }
+        for (d in incoming) {
+            if (d.nodeId.isBlank()) continue
+            val cur = byNode[d.nodeId]
+            byNode[d.nodeId] = if (cur == null) {
+                d
+            } else {
+                InkLocalChapterDelta(
+                    nodeId = d.nodeId,
+                    maxCoverage = maxOf(cur.maxCoverage, d.maxCoverage),
+                    activeSeconds = (cur.activeSeconds + d.activeSeconds).coerceAtMost(3600),
+                    completed = cur.completed || d.completed,
+                )
+            }
+        }
+        return byNode.values.toList().takeLast(60)
+    }
+
+    private fun pickFurthestLocator(
+        a: InkCanonicalLocatorDto?,
+        b: InkCanonicalLocatorDto?,
+    ): InkCanonicalLocatorDto? = when {
+        a == null -> b
+        b == null -> a
+        b.bookProgress >= a.bookProgress -> b
+        else -> a
+    }
+
+    fun applySyncOutcome(
+        existing: List<InkLocalReadRecord>,
+        workId: Int,
+        syncedAtMs: Long,
+        response: InkReadingSyncResponseDto,
+    ): List<InkLocalReadRecord> = existing.map { item ->
+        if (item.workId != workId) return@map item
+        val nextKnown = maxOf(item.knownServerCursorSeq, response.cursorSeq)
+        when (response.status) {
+            "CONFLICT" -> item.copy(
+                knownServerCursorSeq = nextKnown,
+                pendingSync = false,
+                conflictPending = true,
+                pendingConflict = response.conflict,
+            )
+            "ACCEPTED", "FAST_FORWARD", "AUTO_MERGED", "HISTORY_CLEARED", "STALE_IGNORED" -> {
+                val newerLocalWrite = item.updatedAtMs > syncedAtMs
+                val adopted = response.activeLocator
+                if (newerLocalWrite) {
+                    item.copy(
+                        baseCursorSeq = maxOf(item.baseCursorSeq, response.cursorSeq),
+                        knownServerCursorSeq = nextKnown,
+                        readingEpoch = maxOf(item.readingEpoch, response.readingEpoch),
+                        furthestLocator = pickFurthestLocator(item.furthestLocator, response.furthestLocator),
+                    )
+                } else {
+                    item.copy(
+                        nodeId = adopted?.let {
+                            if (it.kind == "comic") (it.pageId ?: it.nodeId) else it.nodeId
+                        } ?: item.nodeId,
+                        episodeNodeId = adopted?.effectiveEpisodeId ?: item.episodeNodeId,
+                        blockId = if (adopted != null) adopted.blockId else item.blockId,
+                        charOffset = adopted?.charOffset ?: item.charOffset,
+                        pageIndex = adopted?.pageIndex ?: item.pageIndex,
+                        offset = adopted?.effectiveOffset ?: item.offset,
+                        chapterProgress = adopted?.chapterProgress ?: item.chapterProgress,
+                        bookProgress = adopted?.bookProgress ?: item.bookProgress,
+                        baseCursorSeq = response.cursorSeq,
+                        knownServerCursorSeq = nextKnown,
+                        readingEpoch = response.readingEpoch,
+                        baseLocator = adopted ?: item.baseLocator,
+                        furthestLocator = response.furthestLocator ?: item.furthestLocator,
+                        pendingSync = false,
+                        localChanged = false,
+                        localActiveMs = 0L,
+                        localPageTurns = 0,
+                        localIntent = "LINEAR_READ",
+                        chapterDeltas = emptyList(),
+                        pendingOpId = null,
+                        conflictPending = false,
+                        pendingConflict = null,
+                    )
+                }
+            }
+            else -> item
+        }
     }
 
     fun markSynced(
@@ -267,6 +388,60 @@ class InkSettingsRepository(
             val next = InkLocalReadHistoryLogic.markSynced(existing, syncedWorkTimestamps)
             if (next != existing) {
                 store[key] = json.encodeToString(ListSerializer(InkLocalReadRecord.serializer()), next)
+            }
+        }
+    }
+
+    suspend fun applyServerSyncOutcome(
+        workId: Int,
+        syncedAtMs: Long,
+        response: InkReadingSyncResponseDto,
+        userId: Long?,
+    ) {
+        progressWriteLock.withLock {
+            val key = historyKey(userId)
+            context.inkPrefsDataStore.edit { store ->
+                val existing = store[key]?.let { raw ->
+                    runCatching { json.decodeFromString(ListSerializer(InkLocalReadRecord.serializer()), raw) }.getOrNull()
+                }.orEmpty()
+                val next = InkLocalReadHistoryLogic.applySyncOutcome(existing, workId, syncedAtMs, response)
+                if (next != existing) {
+                    store[key] = json.encodeToString(ListSerializer(InkLocalReadRecord.serializer()), next)
+                }
+            }
+        }
+    }
+
+    suspend fun updateLocalSyncBaseline(
+        workId: Int,
+        userId: Long?,
+        cursorSeq: Long,
+        readingEpoch: Int,
+        activeLocator: InkCanonicalLocatorDto?,
+        furthestLocator: InkCanonicalLocatorDto?,
+        clearConflict: Boolean = false,
+    ) {
+        progressWriteLock.withLock {
+            val key = historyKey(userId)
+            context.inkPrefsDataStore.edit { store ->
+                val existing = store[key]?.let { raw ->
+                    runCatching { json.decodeFromString(ListSerializer(InkLocalReadRecord.serializer()), raw) }.getOrNull()
+                }.orEmpty()
+                val next = existing.map { item ->
+                    if (item.workId != workId) item
+                    else item.copy(
+                        baseCursorSeq = maxOf(item.baseCursorSeq, cursorSeq),
+                        knownServerCursorSeq = maxOf(item.knownServerCursorSeq, cursorSeq),
+                        readingEpoch = readingEpoch,
+                        baseLocator = activeLocator ?: item.baseLocator,
+                        furthestLocator = furthestLocator ?: item.furthestLocator,
+                        conflictPending = if (clearConflict) false else item.conflictPending,
+                        pendingConflict = if (clearConflict) null else item.pendingConflict,
+                    )
+                }
+                if (next != existing) {
+                    store[key] = json.encodeToString(ListSerializer(InkLocalReadRecord.serializer()), next)
+                }
             }
         }
     }

@@ -101,6 +101,14 @@ data class InkAppPreferences(
 }
 
 @Serializable
+data class InkLocalChapterDelta(
+    val nodeId: String,
+    val maxCoverage: Int = 0,
+    val activeSeconds: Int = 0,
+    val completed: Boolean = false,
+)
+
+@Serializable
 data class InkLocalReadRecord(
     val workId: Int,
     val title: String,
@@ -117,9 +125,65 @@ data class InkLocalReadRecord(
     val seconds: Int = 0,
     val updatedAtMs: Long = System.currentTimeMillis(),
     val pendingSync: Boolean = false,
+    // Progress v2 offline outbox & conflict metadata (backward-compatible defaults)
+    val editionVersion: Int = 0,
+    val readingEpoch: Int = 1,
+    val baseCursorSeq: Long = 0L,
+    val knownServerCursorSeq: Long = 0L,
+    val mutationSeq: Long = 0L,
+    val charOffset: Int = 0,
+    val pageIndex: Int? = null,
+    val textQuotePrefix: String? = null,
+    val textQuoteExact: String? = null,
+    val chapterProgress: Double = 0.0,
+    val bookProgress: Double = 0.0,
+    val baseLocator: InkCanonicalLocatorDto? = null,
+    val furthestLocator: InkCanonicalLocatorDto? = null,
+    val localChanged: Boolean = false,
+    val localIntent: String = "LINEAR_READ",
+    val localActiveMs: Long = 0L,
+    val localPageTurns: Int = 0,
+    val chapterDeltas: List<InkLocalChapterDelta> = emptyList(),
+    val pendingOpId: String? = null,
+    val conflictPending: Boolean = false,
+    val pendingConflict: InkReadingConflictDto? = null,
 ) {
     val effectiveEpisodeNodeId: String?
         get() = episodeNodeId?.takeIf { it.isNotBlank() } ?: nodeId?.takeIf { it.isNotBlank() }
+
+    fun toCanonicalLocator(): InkCanonicalLocatorDto? {
+        val nid = nodeId?.takeIf { it.isNotBlank() } ?: return null
+        val isComic = type == "GALLERY"
+        val ep = effectiveEpisodeNodeId ?: nid
+        return if (isComic) {
+            InkCanonicalLocatorDto(
+                schema = 2,
+                kind = "comic",
+                nodeId = nid,
+                episodeId = ep,
+                pageId = nid.takeIf { it != ep } ?: nid,
+                pageIndex = pageIndex,
+                pageFraction = offset.coerceIn(0.0, 1.0),
+                chapterProgress = chapterProgress.coerceIn(0.0, 1.0),
+                bookProgress = bookProgress.coerceIn(0.0, 1.0),
+            )
+        } else {
+            val quote = if (!textQuotePrefix.isNullOrBlank() || !textQuoteExact.isNullOrBlank()) {
+                InkTextQuoteDto(prefix = textQuotePrefix.orEmpty(), exact = textQuoteExact.orEmpty())
+            } else null
+            InkCanonicalLocatorDto(
+                schema = 2,
+                kind = "novel",
+                nodeId = nid,
+                blockId = blockId?.takeIf { it.isNotBlank() },
+                charOffset = charOffset.coerceAtLeast(0),
+                blockFraction = offset.coerceIn(0.0, 1.0),
+                textQuote = quote,
+                chapterProgress = chapterProgress.coerceIn(0.0, 1.0),
+                bookProgress = bookProgress.coerceIn(0.0, 1.0),
+            )
+        }
+    }
 }
 
 object InkFormatters {

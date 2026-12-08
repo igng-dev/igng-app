@@ -58,6 +58,7 @@ import net.igng.core.network.IgngJson
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkDiskCodecs
+import net.igng.ink.core.data.InkNetworkInspector
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkDirectoryNodeDto
@@ -159,6 +160,10 @@ class ReaderChapterDeviceTest {
         container = InkAppContainer(
             instrumentation.targetContext,
             endpoints = InkSiteEndpoints(apiBaseUrl = base, ssoBaseUrl = base, inkWebBaseUrl = base, bbsDashBaseUrl = base),
+            networkInspector = object : InkNetworkInspector {
+                override fun isConnected(): Boolean = true
+                override fun isMetered(): Boolean = false
+            },
         )
         runBlocking {
             originalPreferences = container.settingsRepository.preferences.first()

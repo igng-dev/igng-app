@@ -219,6 +219,32 @@
     "block_id": "blk_002",
     "offset": 0.35
   },
+  "cursor_seq": 12,
+  "reading_epoch": 1,
+  "active_locator": {
+    "schema": 2,
+    "kind": "novel",
+    "node_id": "ch_00000005",
+    "block_id": "blk_002",
+    "char_offset": 42,
+    "block_fraction": 0.35,
+    "text_quote": {
+      "prefix": "熄灭七年之后，",
+      "exact": "第一次出现不属于任何人的回声。"
+    },
+    "chapter_progress": 0.45,
+    "book_progress": 0.21
+  },
+  "furthest_locator": {
+    "schema": 2,
+    "kind": "novel",
+    "node_id": "ch_00000005",
+    "block_id": "blk_002",
+    "char_offset": 42,
+    "block_fraction": 0.35,
+    "chapter_progress": 0.45,
+    "book_progress": 0.21
+  },
   "reading": {
     "qualified": true,
     "read": 420,
@@ -226,6 +252,10 @@
     "percent": 42,
     "required_coverage": 100,
     "required_seconds": 300,
-    "seconds": 1840
+    "seconds": 1840,
+    "online_seconds": 1660,
+    "offline_seconds": 180,
+    "credited_offline_seconds": 180,
+    "min_online_seconds": 90
   }
 }

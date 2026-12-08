@@ -1,7 +1,16 @@
 package net.igng.ink.feature.reader
 
+import net.igng.ink.core.data.InkClockCalibrator
+import net.igng.ink.core.data.InkLocalReadHistoryLogic
+import net.igng.ink.core.model.InkBodyBlockDto
+import net.igng.ink.core.model.InkCanonicalLocatorDto
 import net.igng.ink.core.model.InkDirectoryNodeDto
+import net.igng.ink.core.model.InkLocalChapterDelta
+import net.igng.ink.core.model.InkLocalReadRecord
+import net.igng.ink.core.model.InkReadingConflictDto
 import net.igng.ink.core.model.InkReadingPositionDto
+import net.igng.ink.core.model.InkReadingSyncResponseDto
+import net.igng.ink.core.model.InkTextRunDto
 import net.igng.ink.core.model.InkWorkDetailDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -202,5 +211,111 @@ class ReaderProgressAndSyncTest {
         )
         assertEquals("ep_1", fresh.episodeNodeId)
         assertNull(fresh.restore)
+    }
+
+    @Test
+    fun clockCalibratorUsesMonotonicOffsetImmuneToWallClockDrift() {
+        var monoMs = 10_000L
+        var wallMs = 1_700_000_000_000L
+        val cal = InkClockCalibrator(monoClockMs = { monoMs }, wallClockMs = { wallMs })
+
+        // Before server sample -> LOW confidence
+        val initial = cal.currentTiming()
+        assertEquals("LOW", initial.clockConfidence)
+        assertEquals(wallMs, initial.calibratedAtMs)
+
+        // Anchor to server time, then jump wall clock backward by 2 hours while advancing monotonic clock by 45s
+        cal.recordServerTime(1_796_700_000_000L)
+        monoMs += 45_000L
+        wallMs -= 7_200_000L
+        val calibrated = cal.currentTiming()
+        assertEquals("HIGH", calibrated.clockConfidence)
+        assertEquals(1_796_700_045_000L, calibrated.calibratedAtMs)
+    }
+
+    @Test
+    fun textQuoteExtractionAndL2SelfHealingLocateMovedOrRenamedBlocks() {
+        val sentence = "熄灭七年之后，第一次出现不属于任何人的回声，沿着航道缓缓扩散。"
+        val quote = extractTextQuote(sentence, 7)
+        assertNotNull(quote)
+        assertTrue(quote!!.exact.startsWith("第一次出现"))
+        assertTrue(quote.prefix.endsWith("熄灭七年之后，"))
+
+        val prefixAdded = "前文补充——"
+        val editedBlocks = listOf(
+            InkBodyBlockDto(id = "blk_intro", type = "text", runs = listOf(InkTextRunDto("序章。"))),
+            InkBodyBlockDto(id = "blk_renamed", type = "text", runs = listOf(InkTextRunDto("$prefixAdded$sentence"))),
+        )
+        val healed = findBlockCharOffsetByQuote(editedBlocks, quote.prefix, quote.exact)
+        assertNotNull(healed)
+        assertEquals("blk_renamed", healed!!.first)
+        assertEquals(prefixAdded.length + 7, healed.second)
+    }
+
+    @Test
+    fun idleInactivityGuardStopsActiveCountingAfter120Seconds() {
+        assertTrue(ReadingHeartbeatProtocol.isUserActiveWithinWindow(100_000L, 160_000L))
+        assertTrue(ReadingHeartbeatProtocol.isUserActiveWithinWindow(100_000L, 220_000L))
+        assertFalse(ReadingHeartbeatProtocol.isUserActiveWithinWindow(100_000L, 220_001L))
+    }
+
+    @Test
+    fun localReadHistoryLogicMergesChapterDeltasAndAppliesSyncOutcomes() {
+        val base = InkLocalReadRecord(
+            workId = 101,
+            title = "星海残卷",
+            nodeId = "ch_1",
+            episodeNodeId = "ch_1",
+            pendingSync = true,
+            localActiveMs = 60_000L,
+            localPageTurns = 4,
+            chapterDeltas = listOf(InkLocalChapterDelta(nodeId = "ch_1", maxCoverage = 60, activeSeconds = 60, completed = false)),
+            updatedAtMs = 1000L,
+        )
+        val merged = InkLocalReadHistoryLogic.mergeRecord(
+            existing = listOf(base),
+            record = base.copy(
+                nodeId = "ch_1",
+                localActiveMs = 30_000L,
+                localPageTurns = 3,
+                chapterDeltas = listOf(InkLocalChapterDelta(nodeId = "ch_1", maxCoverage = 92, activeSeconds = 30, completed = true)),
+            ),
+            secondsDelta = 30,
+            nowMs = 2000L,
+        )
+        assertEquals(1, merged.size)
+        val rec = merged[0]
+        assertEquals(92, rec.chapterDeltas.first { it.nodeId == "ch_1" }.maxCoverage)
+        assertTrue(rec.chapterDeltas.first { it.nodeId == "ch_1" }.completed)
+
+        // CONFLICT marks conflictPending = true and stores pendingConflict
+        val conflictRes = InkReadingSyncResponseDto(
+            workId = 101,
+            status = "CONFLICT",
+            cursorSeq = 9L,
+            readingEpoch = 1,
+            conflict = InkReadingConflictDto(
+                reason = "DIVERGENT_INTENT",
+                remoteDeviceName = "Chrome",
+                remoteCursorSeq = 9L,
+            ),
+        )
+        val afterConflict = InkLocalReadHistoryLogic.applySyncOutcome(merged, 101, 2000L, conflictRes)
+        assertTrue(afterConflict[0].conflictPending)
+        assertEquals("Chrome", afterConflict[0].pendingConflict?.remoteDeviceName)
+
+        // ACCEPTED clears pendingSync, conflictPending, and offline deltas
+        val acceptedRes = InkReadingSyncResponseDto(
+            workId = 101,
+            status = "ACCEPTED",
+            cursorSeq = 10L,
+            readingEpoch = 1,
+            activeLocator = InkCanonicalLocatorDto(schema = 2, kind = "novel", nodeId = "ch_1", blockId = "b1", charOffset = 10),
+        )
+        val afterAccept = InkLocalReadHistoryLogic.applySyncOutcome(afterConflict, 101, 2000L, acceptedRes)
+        assertFalse(afterAccept[0].pendingSync)
+        assertFalse(afterAccept[0].conflictPending)
+        assertEquals(10L, afterAccept[0].knownServerCursorSeq)
+        assertTrue(afterAccept[0].chapterDeltas.isEmpty())
     }
 }

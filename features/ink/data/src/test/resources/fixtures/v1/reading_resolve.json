@@ -1,0 +1,32 @@
+{
+  "work_id": 101,
+  "action": "RESET_EPOCH",
+  "server_time_ms": 1796700180000,
+  "cursor_seq": 15,
+  "reading_epoch": 2,
+  "active_locator": {
+    "schema": 2,
+    "kind": "novel",
+    "node_id": "ch_00000001",
+    "block_id": "blk_001",
+    "char_offset": 0,
+    "block_fraction": 0.0,
+    "chapter_progress": 0.0,
+    "book_progress": 0.0
+  },
+  "furthest_locator": {
+    "schema": 2,
+    "kind": "novel",
+    "node_id": "ch_00000001",
+    "block_id": "blk_001",
+    "char_offset": 0,
+    "block_fraction": 0.0,
+    "chapter_progress": 0.0,
+    "book_progress": 0.0
+  },
+  "position": {
+    "node_id": "ch_00000001",
+    "block_id": "blk_001",
+    "offset": 0.0
+  }
+}

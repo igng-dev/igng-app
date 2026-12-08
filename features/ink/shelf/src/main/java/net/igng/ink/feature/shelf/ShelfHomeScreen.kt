@@ -687,10 +687,12 @@ fun ShelfHomeScreen(
                                     ) {
                                         rowItems.forEach { book ->
                                             val prog = progressByWorkId[book.id]
+                                            val localRec = localByWorkId[book.id]
                                             val selected = selectedIds.contains(book.id)
                                             ShelfGridBookCell(
                                                 book = book,
                                                 progress = prog,
+                                                hasSyncConflict = localRec?.conflictPending == true,
                                                 offlineSummary = offlineCatalog[book.id],
                                                 activeTask = downloadTasks[book.id],
                                                 endpoints = container.endpoints,
@@ -719,10 +721,12 @@ fun ShelfHomeScreen(
                             else -> {
                                 items(filteredFavorites, key = { "list_${it.id}" }) { book ->
                                     val prog = progressByWorkId[book.id]
+                                    val localRec = localByWorkId[book.id]
                                     val selected = selectedIds.contains(book.id)
                                     ShelfListBookRow(
                                         book = book,
                                         progress = prog,
+                                        hasSyncConflict = localRec?.conflictPending == true,
                                         offlineSummary = offlineCatalog[book.id],
                                         activeTask = downloadTasks[book.id],
                                         endpoints = container.endpoints,
@@ -1084,6 +1088,7 @@ private fun ContinueReadingCard(
 private fun ShelfGridBookCell(
     book: InkLibraryFavoriteDto,
     progress: InkLibraryProgressDto?,
+    hasSyncConflict: Boolean = false,
     offlineSummary: InkOfflineWorkSummary?,
     activeTask: InkDownloadTaskState?,
     endpoints: net.igng.ink.core.model.InkSiteEndpoints,
@@ -1184,6 +1189,7 @@ private fun ShelfGridBookCell(
         )
         val sub = when {
             !book.available -> lockedLabel ?: "不可访问"
+            hasSyncConflict -> "进度待合并"
             progress?.nodeIndex != null && progress.nodeTotal != null ->
                 "读至 ${progress.nodeIndex}/${progress.nodeTotal}$unit"
             book.hasUpdate -> "有新更新"
@@ -1193,7 +1199,11 @@ private fun ShelfGridBookCell(
         Text(
             text = sub,
             style = IgngTheme.type.meta,
-            color = if (book.hasUpdate && book.available) colors.danger else colors.textMuted,
+            color = when {
+                hasSyncConflict -> colors.warning
+                book.hasUpdate && book.available -> colors.danger
+                else -> colors.textMuted
+            },
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -1205,6 +1215,7 @@ private fun ShelfGridBookCell(
 private fun ShelfListBookRow(
     book: InkLibraryFavoriteDto,
     progress: InkLibraryProgressDto?,
+    hasSyncConflict: Boolean = false,
     offlineSummary: InkOfflineWorkSummary?,
     activeTask: InkDownloadTaskState?,
     endpoints: net.igng.ink.core.model.InkSiteEndpoints,
@@ -1254,6 +1265,7 @@ private fun ShelfListBookRow(
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 if (book.isGallery) IgngBadge("漫画", tone = IgngBadgeTone.Neutral)
+                if (hasSyncConflict) IgngBadge("进度待合并", tone = IgngBadgeTone.Accent)
                 if (activeTask != null && activeTask.isActive) {
                     IgngBadge("下载中", tone = IgngBadgeTone.Accent)
                 } else if (offlineSummary != null && offlineSummary.downloadedNodeCount > 0) {

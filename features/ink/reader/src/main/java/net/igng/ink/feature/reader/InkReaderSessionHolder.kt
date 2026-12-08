@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
+import net.igng.ink.core.model.InkCanonicalLocatorDto
 import net.igng.ink.core.model.InkDirectoryNodeDto
 import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkNodeDetailDto
@@ -26,6 +27,11 @@ internal data class PendingChapterRestore(
     val blockId: String? = null,
     val offset: Double = 0.0,
     val comicPageId: String? = null,
+    val charOffset: Int? = null,
+    val pageIndex: Int? = null,
+    val textQuotePrefix: String? = null,
+    val textQuoteExact: String? = null,
+    val chapterProgress: Double = 0.0,
     val token: Long = 0L,
 )
 
@@ -63,6 +69,11 @@ internal object ReaderResumeResolver {
         localPendingSync: Boolean,
         authenticated: Boolean,
         token: Long,
+        localCharOffset: Int? = null,
+        localPageIndex: Int? = null,
+        localTextQuotePrefix: String? = null,
+        localTextQuoteExact: String? = null,
+        localChapterProgress: Double = 0.0,
     ): InitialTarget {
         if (explicitNode && !routeNodeId.isNullOrBlank()) {
             val ep = work?.resolveEpisodeNodeId(routeNodeId) ?: routeNodeId
@@ -92,6 +103,43 @@ internal object ReaderResumeResolver {
                     blockId = if (work?.isGallery == true) null else localBlockId,
                     offset = localOffset.coerceIn(0.0, 1.0),
                     comicPageId = comicPage,
+                    charOffset = if (work?.isGallery == true) null else localCharOffset,
+                    pageIndex = if (work?.isGallery == true) localPageIndex else null,
+                    textQuotePrefix = if (work?.isGallery == true) null else localTextQuotePrefix,
+                    textQuoteExact = if (work?.isGallery == true) null else localTextQuoteExact,
+                    chapterProgress = localChapterProgress.coerceIn(0.0, 1.0),
+                    token = token,
+                ),
+            )
+        }
+
+        // Prefer v2 activeLocator when present on work detail
+        val activeLoc = work?.activeLocator?.takeIf { !it.nodeId.isNullOrBlank() || !it.episodeId.isNullOrBlank() }
+        if (activeLoc != null) {
+            val rawId = activeLoc.pageId?.takeIf { it.isNotBlank() }
+                ?: activeLoc.nodeId?.takeIf { it.isNotBlank() }
+                ?: activeLoc.episodeId!!
+            val ep = activeLoc.episodeId?.takeIf { it.isNotBlank() }
+                ?: work.resolveEpisodeNodeId(rawId)
+                ?: rawId
+            val comicPage = activeLoc.pageId?.takeIf { it.isNotBlank() }
+                ?: work.resolveComicPageId(rawId)
+                ?: if (work.isGallery && rawId != ep) rawId else null
+            val frac = (if (work.isGallery) activeLoc.pageFraction else activeLoc.blockFraction)
+                ?: work.position?.offset
+                ?: 0.0
+            return InitialTarget(
+                episodeNodeId = ep,
+                restore = PendingChapterRestore(
+                    episodeNodeId = ep,
+                    blockId = if (work.isGallery) null else (activeLoc.blockId ?: work.position?.blockId),
+                    offset = frac.coerceIn(0.0, 1.0),
+                    comicPageId = comicPage,
+                    charOffset = if (work.isGallery) null else activeLoc.charOffset,
+                    pageIndex = if (work.isGallery) activeLoc.pageIndex else null,
+                    textQuotePrefix = if (work.isGallery) null else activeLoc.textQuote?.prefix,
+                    textQuoteExact = if (work.isGallery) null else activeLoc.textQuote?.exact,
+                    chapterProgress = (activeLoc.chapterProgress ?: 0.0).coerceIn(0.0, 1.0),
                     token = token,
                 ),
             )
@@ -127,12 +175,18 @@ internal object ReaderResumeResolver {
                     episodeNodeId = ep,
                     comicPageId = comicPage,
                     offset = if (matchesLocal) localOffset else 0.0,
+                    pageIndex = if (matchesLocal) localPageIndex else null,
+                    chapterProgress = if (matchesLocal) localChapterProgress else 0.0,
                     token = token,
                 )
-                matchesLocal && (!localBlockId.isNullOrBlank() || localOffset > 0.0) -> PendingChapterRestore(
+                matchesLocal && (!localBlockId.isNullOrBlank() || localOffset > 0.0 || !localTextQuoteExact.isNullOrBlank()) -> PendingChapterRestore(
                     episodeNodeId = ep,
                     blockId = if (work?.isGallery == true) null else localBlockId,
                     offset = localOffset.coerceIn(0.0, 1.0),
+                    charOffset = if (work?.isGallery == true) null else localCharOffset,
+                    textQuotePrefix = if (work?.isGallery == true) null else localTextQuotePrefix,
+                    textQuoteExact = if (work?.isGallery == true) null else localTextQuoteExact,
+                    chapterProgress = localChapterProgress.coerceIn(0.0, 1.0),
                     token = token,
                 )
                 else -> null
@@ -154,6 +208,11 @@ internal object ReaderResumeResolver {
                     blockId = if (work?.isGallery == true) null else localBlockId,
                     offset = localOffset.coerceIn(0.0, 1.0),
                     comicPageId = comicPage,
+                    charOffset = if (work?.isGallery == true) null else localCharOffset,
+                    pageIndex = if (work?.isGallery == true) localPageIndex else null,
+                    textQuotePrefix = if (work?.isGallery == true) null else localTextQuotePrefix,
+                    textQuoteExact = if (work?.isGallery == true) null else localTextQuoteExact,
+                    chapterProgress = localChapterProgress.coerceIn(0.0, 1.0),
                     token = token,
                 ),
             )
@@ -513,7 +572,43 @@ internal class InkReaderSessionHolder(
         )
     }
 
-    fun buildPositionFromServer(serverPos: InkReadingPositionDto): Pair<String, PendingChapterRestore>? {
+    fun buildPositionFromLocator(locator: InkCanonicalLocatorDto): Pair<String, PendingChapterRestore>? {
+        val rawId = locator.pageId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: locator.nodeId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: locator.episodeId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return null
+        val w = work
+        val isGallery = w?.isGallery == true || locator.kind == "comic"
+        val ep = locator.episodeId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: w?.resolveEpisodeNodeId(rawId)
+            ?: rawId
+        val comicPage = if (isGallery) {
+            locator.pageId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: w?.resolveComicPageId(rawId)
+                ?: if (rawId != ep) rawId else null
+        } else null
+        val frac = (if (isGallery) locator.pageFraction else locator.blockFraction) ?: 0.0
+        return ep to PendingChapterRestore(
+            episodeNodeId = ep,
+            blockId = if (isGallery) null else locator.blockId?.takeIf { it.isNotBlank() },
+            offset = frac.coerceIn(0.0, 1.0),
+            comicPageId = comicPage,
+            charOffset = if (isGallery) null else locator.charOffset,
+            pageIndex = if (isGallery) locator.pageIndex else null,
+            textQuotePrefix = if (isGallery) null else locator.textQuote?.prefix,
+            textQuoteExact = if (isGallery) null else locator.textQuote?.exact,
+            chapterProgress = (locator.chapterProgress ?: 0.0).coerceIn(0.0, 1.0),
+            token = nextRestoreToken(),
+        )
+    }
+
+    fun buildPositionFromServer(
+        serverPos: InkReadingPositionDto,
+        activeLocator: InkCanonicalLocatorDto? = null,
+    ): Pair<String, PendingChapterRestore>? {
+        if (activeLocator != null) {
+            buildPositionFromLocator(activeLocator)?.let { return it }
+        }
         val rawId = serverPos.nodeId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val w = work
         val ep = w?.resolveEpisodeNodeId(rawId) ?: rawId

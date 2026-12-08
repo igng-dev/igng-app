@@ -257,6 +257,8 @@ internal fun ReaderTopChrome(
     safeInsets: ReaderSafeInsets,
     workTitle: String,
     chapterTitle: String,
+    syncStatusLabel: String = "",
+    readingEpoch: Int = 1,
     isBookmarked: Boolean,
     bookmarkBusy: Boolean = false,
     isNight: Boolean,
@@ -269,6 +271,7 @@ internal fun ReaderTopChrome(
     onOpenEssays: () -> Unit,
     onOpenDownload: () -> Unit = {},
     onRefreshChapter: () -> Unit,
+    onResetReadingEpoch: (() -> Unit)? = null,
     onReportChapter: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -317,9 +320,20 @@ internal fun ReaderTopChrome(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (chapterTitle.isNotBlank()) {
+                    if (chapterTitle.isNotBlank() || syncStatusLabel.isNotBlank()) {
+                        val subtitle = buildString {
+                            if (chapterTitle.isNotBlank()) append(chapterTitle)
+                            if (readingEpoch > 1) {
+                                if (isNotEmpty()) append(" · ")
+                                append("第${readingEpoch}周目")
+                            }
+                            if (syncStatusLabel.isNotBlank()) {
+                                if (isNotEmpty()) append(" · ")
+                                append(syncStatusLabel)
+                            }
+                        }
                         Text(
-                            text = chapterTitle,
+                            text = subtitle,
                             style = IgngTheme.type.meta,
                             color = muted,
                             maxLines = 1,
@@ -384,6 +398,12 @@ internal fun ReaderTopChrome(
                             text = { Text("重新加载本章", style = IgngTheme.type.bodyMedium) },
                             onClick = { menuExpanded = false; onRefreshChapter() },
                         )
+                        if (onResetReadingEpoch != null) {
+                            DropdownMenuItem(
+                                text = { Text("从头重读（开启新周目）", style = IgngTheme.type.bodyMedium) },
+                                onClick = { menuExpanded = false; onResetReadingEpoch() },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("举报本章内容", style = IgngTheme.type.bodyMedium) },
                             onClick = { menuExpanded = false; onReportChapter() },
@@ -392,6 +412,145 @@ internal fun ReaderTopChrome(
                 }
             }
             IgngHairlineDivider()
+        }
+    }
+}
+
+/**
+ * Non-modal floating sync pill anchored near the bottom of the reader for cross-device merge
+ * feedback (undoable auto-merge), conflict choices, or returning to mainline after lookup.
+ */
+@Composable
+internal fun ReaderSyncFloatingPill(
+    event: ReaderSyncUiEvent?,
+    safeInsets: ReaderSafeInsets,
+    chromeVisible: Boolean,
+    isNight: Boolean,
+    onAdoptRemote: (ReaderSyncUiEvent.ConflictChoice) -> Unit,
+    onKeepLocal: (ReaderSyncUiEvent.ConflictChoice) -> Unit,
+    onUndoAutoMerge: (ReaderSyncUiEvent.FastForwardWithUndo) -> Unit,
+    onReturnToMainline: (ReaderSyncUiEvent.MainlineHint) -> Unit,
+    onDismiss: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bottomPadding by animateDpAsState(
+        targetValue = safeInsets.bottom + if (chromeVisible) 136.dp else 20.dp,
+        animationSpec = tween(durationMillis = 160),
+        label = "readerSyncPillOffset",
+    )
+    val bgColor = if (isNight) Color(0xF01C212A) else Color(0xF7FFFFFF)
+    val borderColor = if (isNight) Color(0x40FFFFFF) else Color(0x22000000)
+    val textColor = if (isNight) Color(0xFFF3F6FA) else Color(0xFF1F2329)
+    val mutedColor = if (isNight) Color(0xFF9CA3AF) else Color(0xFF6B7280)
+    val accent = IgngTheme.colors.accent
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(bottom = bottomPadding, start = 16.dp, end = 16.dp),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        AnimatedVisibility(
+            visible = event != null,
+            enter = slideInVertically(animationSpec = tween(180)) { it / 2 } + fadeIn(animationSpec = tween(150)),
+            exit = slideOutVertically(animationSpec = tween(140)) { it / 2 } + fadeOut(animationSpec = tween(140)),
+        ) {
+            if (event != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(bgColor)
+                        .border(0.8.dp, borderColor, RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                        )
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val headline = when (event) {
+                        is ReaderSyncUiEvent.FastForwardWithUndo -> event.message
+                        is ReaderSyncUiEvent.ConflictChoice -> event.message
+                        is ReaderSyncUiEvent.MainlineHint -> event.message
+                    }
+                    Text(
+                        text = headline,
+                        style = IgngTheme.type.meta.copy(fontWeight = FontWeight.Medium),
+                        color = textColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        when (event) {
+                            is ReaderSyncUiEvent.ConflictChoice -> {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { onKeepLocal(event) }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    Text("以本机为准", style = IgngTheme.type.badge, color = mutedColor)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(accent.copy(alpha = 0.16f))
+                                        .clickable { onAdoptRemote(event) }
+                                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                                ) {
+                                    Text("跳转同步", style = IgngTheme.type.badge, color = accent)
+                                }
+                            }
+                            is ReaderSyncUiEvent.FastForwardWithUndo -> {
+                                if (event.undoLocator != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(accent.copy(alpha = 0.16f))
+                                            .clickable { onUndoAutoMerge(event) }
+                                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                                    ) {
+                                        Text("撤销", style = IgngTheme.type.badge, color = accent)
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { onDismiss(event.eventSeq) }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    Text("知道了", style = IgngTheme.type.badge, color = mutedColor)
+                                }
+                            }
+                            is ReaderSyncUiEvent.MainlineHint -> {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { onDismiss(event.eventSeq) }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    Text("留在本章", style = IgngTheme.type.badge, color = mutedColor)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(accent.copy(alpha = 0.16f))
+                                        .clickable { onReturnToMainline(event) }
+                                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                                ) {
+                                    Text("返回主线", style = IgngTheme.type.badge, color = accent)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
