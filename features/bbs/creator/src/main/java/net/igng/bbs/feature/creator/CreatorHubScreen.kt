@@ -27,6 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -93,6 +94,11 @@ fun CreatorHubScreen(
         container.creatorRepository.getOverview().toKotlinResult()
     }
 
+    var upcoming by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
+    androidx.compose.runtime.LaunchedEffect(overviewState.data) {
+        val plans = container.creatorRepository.listPosts(filter = "scheduled", pageSize = 1)
+        upcoming = (plans as? net.igng.core.network.ApiResult.Success)?.data?.data?.firstOrNull()?.let { it.title + " · " + planText(it.scheduledAt) }
+    }
     val overview = overviewState.data
 
     Column(
@@ -155,6 +161,12 @@ fun CreatorHubScreen(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         // Totals 2-column summary
+                        upcoming?.let { plan ->
+                            item(key = "scheduled") { IgngTile(onClick = onOpenPosts) {
+                                Text("定时计划", color = colors.accent)
+                                Text(plan, color = colors.textPrimary)
+                            } }
+                        }
                         item(key = "stats_row_1") {
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                                 IgngStatTile(

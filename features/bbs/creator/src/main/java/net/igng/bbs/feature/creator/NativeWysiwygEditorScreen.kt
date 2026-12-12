@@ -28,6 +28,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.verticalScroll
+import net.igng.bbs.core.data.ArticleAction
+import net.igng.bbs.core.model.CreatorPostDetailDto
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -156,6 +159,7 @@ fun NativeWysiwygEditorScreen(
     var summary by remember { mutableStateOf("") }
     var tagsInput by remember { mutableStateOf("") }
     var requestSummary by remember { mutableStateOf(false) }
+    var suggestedTags by remember { mutableStateOf<List<String>>(emptyList()) }
     var requestTags by remember { mutableStateOf(false) }
     val (myColumnsState, _) = rememberSwrResource<ListWrapperDto<ColumnSummaryDto>>(
         cache = container.swrCache,
@@ -177,6 +181,18 @@ fun NativeWysiwygEditorScreen(
     var recoverableDraft by remember { mutableStateOf<LocalEditorDraft?>(null) }
     var showAddBlockSheet by remember { mutableStateOf(false) }
     var convertTargetBlockId by remember { mutableStateOf<String?>(null) }
+    var settingsOnly by remember { mutableStateOf(false) }
+    var version by remember { mutableStateOf<Int?>(null) }
+    var owner by remember { mutableStateOf(postId == null) }
+    var canPublish by remember { mutableStateOf(postId == null) }
+    var planVersion by remember { mutableStateOf<Int?>(null) }
+    var schedule by remember { mutableStateOf(false) }
+    var time by remember { mutableStateOf(defaultTime()) }
+    var commentsEnabled by remember { mutableStateOf(true) }
+    var copyright by remember { mutableStateOf("") }
+    var cover by remember { mutableStateOf("") }
+    var selectingCover by remember { mutableStateOf(false) }
+    var cloud by remember { mutableStateOf<CreatorPostDetailDto?>(null) }
     var showPublishSheet by remember { mutableStateOf(false) }
     var pendingImageBlockId by remember { mutableStateOf<String?>(null) }
     var mediaUrlsMap by remember(postId) { mutableStateOf<Map<String, String>>(emptyMap()) }
@@ -201,6 +217,8 @@ fun NativeWysiwygEditorScreen(
 
     // Native Android Photo Picker for image block insertion/upload
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+        val forCover = selectingCover
+        selectingCover = false
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             uploadingImage = true
@@ -228,6 +246,11 @@ fun NativeWysiwygEditorScreen(
             val (bytes, mime, fileName) = bytesAndMeta
             when (val res = container.creatorRepository.uploadMedia(fileName, mime, bytes)) {
                 is ApiResult.Success -> {
+                    if (forCover) {
+                        cover = res.data.id
+                        uploadingImage = false
+                        return@launch
+                    }
                     val uploaded = res.data
                     val mdUrl = uploaded.markdownUrl.ifBlank { uploaded.url }
                     val hexId = uploaded.rawId.trim().lowercase().takeIf { it.length == 32 }
@@ -277,14 +300,24 @@ fun NativeWysiwygEditorScreen(
             when (val res = container.creatorRepository.getPostDetail(postId)) {
                 is ApiResult.Success -> {
                     val d = res.data
+                    version = d.workspaceVersion
+                    suggestedTags = d.suggestedTags
+                    owner = d.isOwner
+                    canPublish = d.canPublish
+                    planVersion = d.scheduleVersion
+                    schedule = d.scheduleVersion != null
+                    time = parsePlan(d.scheduledAt) ?: defaultTime()
+                    commentsEnabled = d.commentsEnabled
+                    copyright = (if(d.draft?.categoryId != null) d.draft?.copyright else d.copyright).orEmpty()
+                    cover = (if(d.draft?.categoryId != null) d.draft?.coverMediaId else d.coverMediaId).orEmpty()
                     val srcTitle = d.draft?.title ?: d.title
                     val srcContent = d.draft?.content ?: d.content
                     val srcFormat = d.draft?.format ?: d.format
                     title = srcTitle
                     format = srcFormat
                     summary = d.draft?.summary ?: d.summary.orEmpty()
-                    tagsInput = (d.draft?.tags?.takeIf { it.isNotEmpty() } ?: d.tags).joinToString(", ")
-                    selectedCategoryId = d.category?.id ?: selectedCategoryId
+                    tagsInput = (d.draft?.tags ?: d.tags).joinToString(", ")
+                    selectedCategoryId = d.draft?.categoryId ?: d.category?.id ?: selectedCategoryId
                     selectedColumnId = d.column?.id ?: selectedColumnId
                     visibility = d.visibility
                     mediaUrlsMap = d.mediaUrls
@@ -303,7 +336,7 @@ fun NativeWysiwygEditorScreen(
     }
 
     // Local auto-save every 2.5s after edits
-    LaunchedEffect(title, rawSource, summary, tagsInput, selectedCategoryId, selectedColumnId, visibility) {
+    LaunchedEffect(title, rawSource, summary, tagsInput, selectedCategoryId, selectedColumnId, visibility, cover, copyright, commentsEnabled) {
         if (loading) return@LaunchedEffect
         if (title.isBlank() && rawSource.isBlank()) return@LaunchedEffect
         delay(2500L)
@@ -311,6 +344,8 @@ fun NativeWysiwygEditorScreen(
         container.settingsRepository.saveEditorDraft(
             key = draftKey,
             draft = LocalEditorDraft(
+                workspaceVersion = version, commentsEnabled = commentsEnabled,
+                coverMediaId = cover, copyright = copyright,
                 postId = currentPostId,
                 title = title,
                 content = finalContent,
@@ -341,87 +376,83 @@ fun NativeWysiwygEditorScreen(
             return
         }
         val tags = parseTagsCsv(tagsInput)
-        val cleanSummary = summary.trim().ifBlank { null }
-
-        scope.launch {
-            busy = true
-            statusBanner = null
-            if (currentPostId == null) {
-                when (val res = container.creatorRepository.createPost(
-                    CreateCreatorPostRequest(
-                        categoryId = catId,
-                        title = cleanTitle,
-                        content = finalContent,
-                        summary = cleanSummary,
-                        tags = tags,
-                        format = format,
-                        visibility = visibility,
-                        columnId = selectedColumnId,
-                        saveAsDraft = saveAsDraft,
-                        requestSummary = requestSummary,
-                        requestTags = requestTags,
-                    ),
-                )) {
-                    is ApiResult.Success -> {
-                        currentPostId = res.data.id
-                        container.settingsRepository.clearEditorDraft(draftKey)
-                        showPublishSheet = false
-                        if (saveAsDraft) {
-                            statusBanner = "草稿已保存到云端"
-                        } else {
-                            onPublished(res.data.id)
-                        }
-                    }
-                    is ApiResult.Failure -> statusBanner = res.error.message
-                }
-            } else {
-                val pid = currentPostId!!
-                val upd = container.creatorRepository.updatePost(
-                    pid,
-                    UpdateCreatorPostRequest(
-                        title = cleanTitle,
-                        content = finalContent,
-                        summary = cleanSummary,
-                        tags = tags,
-                        format = format,
-                        categoryId = catId,
-                        columnId = selectedColumnId,
-                        visibility = visibility,
-                    ),
-                )
-                if (upd is ApiResult.Failure) {
-                    statusBanner = upd.error.message
-                    busy = false
-                    return@launch
-                }
-                if (saveAsDraft) {
-                    container.settingsRepository.clearEditorDraft(draftKey)
-                    showPublishSheet = false
-                    statusBanner = "更改已保存为草稿"
-                } else {
-                    when (val sub = container.creatorRepository.submitPost(
-                        pid,
-                        SubmitCreatorPostRequest(
-                            title = cleanTitle,
-                            content = finalContent,
-                            summary = cleanSummary,
-                            tags = tags,
-                            format = format,
-                            requestSummary = requestSummary,
-                            requestTags = requestTags,
-                        ),
-                    )) {
-                        is ApiResult.Success -> {
-                            container.settingsRepository.clearEditorDraft(draftKey)
-                            showPublishSheet = false
-                            onPublished(sub.data.postId)
-                        }
-                        is ApiResult.Failure -> statusBanner = sub.error.message
-                    }
-                }
-            }
-            busy = false
+        if (tags.size > 32 || tags.any { it.codePointCount(0,it.length)>64 }) {
+            statusBanner = "标签最多 32 个，每个不超过 64 个字符"
+            return
         }
+        if (busy || loading || uploadingImage || (currentPostId!=null && version==null)) return
+        if (!saveAsDraft && schedule && time.atZone(beijing).toInstant() <= java.time.Instant.now()) {
+            statusBanner = "请选择未来的北京时间"
+            return
+        }
+        busy = true
+        statusBanner = null
+        scope.launch {
+            try {
+                if (currentPostId == null) {
+                    when(val created = container.creatorRepository.createPost(CreateCreatorPostRequest(
+                        categoryId=catId,title=cleanTitle,content=finalContent,summary=summary.trim().ifBlank{null},
+                        tags=tags,format=format,visibility=visibility,columnId=selectedColumnId,saveAsDraft=true,
+                    ))) {
+                        is ApiResult.Success -> {
+                            currentPostId=created.data.id
+                            version=created.data.workspaceVersion
+                        }
+                        is ApiResult.Failure -> { statusBanner=created.error.message; return@launch }
+                    }
+                }
+                val pid = currentPostId ?: return@launch
+                when (val upd = container.creatorRepository.updatePost(pid, UpdateCreatorPostRequest(
+                    expectedVersion=version, title=cleanTitle,content=finalContent,summary=summary.trim(),
+                    tags=tags,format=format,categoryId=if(owner)catId else null,
+                    columnId=if(owner)selectedColumnId.orEmpty() else null, visibility=if(owner)visibility else null,
+                    coverMediaId=if(owner)cover else null, copyright=if(owner)copyright else null,
+                    commentsEnabled=if(owner)commentsEnabled else null,
+                ))) {
+                    is ApiResult.Success -> version=upd.data.workspaceVersion
+                    is ApiResult.Failure -> {
+                        statusBanner=upd.error.message
+                        if(upd.error.errorCode=="bbs.post_invalid_state" || upd.error.httpStatus==409){
+                            showPublishSheet=false
+                            val fresh=container.creatorRepository.getPostDetail(pid)
+                            if(fresh is ApiResult.Success) cloud=fresh.data
+                        }
+                        return@launch
+                    }
+                }
+                if (!saveAsDraft) {
+                    val request=ArticleAction(if(schedule)"schedule" else "submit",version ?: return@launch,
+                        replaceVersion=planVersion,scheduledAt=if(schedule)time.asUtc() else null,
+                        requestSummary=requestSummary,requestTags=requestTags)
+                    when(val sent=container.creatorRepository.articleAction(pid,request)){
+                        is ApiResult.Success -> {
+                            version=sent.data.workspaceVersion
+                            planVersion=sent.data.scheduleVersion
+                            statusBanner=if(schedule)"已安排定时发布 · "+planText(time.asUtc()) else "已提交审核"
+                            if(!schedule && sent.data.provisional)onPublished(pid)
+                        }
+                        is ApiResult.Failure -> {statusBanner="已保存草稿，提交失败："+sent.error.message;return@launch}
+                    }
+                } else statusBanner=if(planVersion==null)"草稿已保存到云端" else "草稿已保存，定时版本未改变"
+                container.settingsRepository.clearEditorDraft(draftKey)
+                showPublishSheet=false
+            } finally {busy=false}
+        }
+    }
+
+    cloud?.let { latest ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest={cloud=null},
+            title={Text("另一台设备已修改文章")},
+            text={Column(Modifier.verticalScroll(rememberScrollState())){
+                Text("云端 · "+(latest.draft?.title?:latest.title))
+                Text(latest.draft?.content?:latest.content)
+                Text("本地 · "+title)
+                Text(rawSource)
+            }},
+            confirmButton={IgngTagChip("保留本地，合并后再保存",onClick={version=latest.workspaceVersion;planVersion=latest.scheduleVersion;cloud=null})},
+            dismissButton={IgngTagChip("取消",onClick={cloud=null})},
+        )
     }
 
     Column(
@@ -443,6 +474,7 @@ fun NativeWysiwygEditorScreen(
                         Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = "重做", tint = if (history.canRedo) colors.textPrimary else colors.textMuted)
                     }
                 }
+                IgngTagChip("设置", onClick={settingsOnly=true;showPublishSheet=true})
                 IconButton(onClick = { saveOrPublish(saveAsDraft = true) }, enabled = !busy) {
                     Icon(Icons.Rounded.Save, contentDescription = "保存草稿", tint = colors.textPrimary)
                 }
@@ -450,7 +482,7 @@ fun NativeWysiwygEditorScreen(
                     text = if (busy) "提交中…" else "发布",
                     tone = IgngTone.ACCENT,
                     selected = true,
-                    onClick = { if (!busy) showPublishSheet = true },
+                    onClick = { if (!busy && canPublish) { settingsOnly=false;showPublishSheet = true } },
                 )
                 Spacer(Modifier.width(4.dp))
             },
@@ -486,6 +518,13 @@ fun NativeWysiwygEditorScreen(
                     tone = IgngTone.WARNING,
                     actionLabel = "恢复草稿",
                     onAction = {
+                        saved.workspaceVersion?.let { version = it }
+                        cover = saved.coverMediaId.orEmpty()
+                        commentsEnabled = saved.commentsEnabled
+                        copyright = saved.copyright
+                        selectedCategoryId = saved.categoryId ?: selectedCategoryId
+                        selectedColumnId = saved.columnId
+                        visibility = saved.visibility
                         title = saved.title
                         rawSource = saved.content
                         summary = saved.summary
@@ -796,6 +835,8 @@ fun NativeWysiwygEditorScreen(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                if (settingsOnly) {
+                if (owner) {
                 Text("所属分区", style = IgngTheme.type.caption.copy(fontWeight = FontWeight.Medium), color = colors.textSecondary)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     bootstrap?.categories.orEmpty().forEach { cat ->
@@ -828,23 +869,52 @@ fun NativeWysiwygEditorScreen(
                     }
                 }
 
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    Text("允许评论",color=colors.textPrimary,modifier=Modifier.weight(1f))
+                    Switch(checked=commentsEnabled,onCheckedChange={commentsEnabled=it})
+                }
+                OutlinedTextField(value=copyright,onValueChange={copyright=it.take(160)},label={Text("转载声明")},modifier=Modifier.fillMaxWidth())
+                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                    IgngTagChip(if(cover.isEmpty())"上传封面" else "更换封面",onClick={
+                        selectingCover=true
+                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    })
+                    if(cover.isNotEmpty())IgngTagChip("移除封面",onClick={cover=""})
+                }
+                Text("可见范围、评论和专栏在保存时立即生效。",color=colors.textSecondary)
+                }
                 OutlinedTextField(
                     value = tagsInput,
                     onValueChange = { tagsInput = it },
-                    label = { Text("标签（逗号分隔，最多 8 个）") },
+                    label = { Text("标签（逗号分隔，最多 32 个）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                ArticleSuggestions(suggestedTags, tagsInput) { tagsInput = it }
                 OutlinedTextField(
                     value = summary,
                     onValueChange = { summary = it },
-                    label = { Text("文章摘要（留空可由 AI 生成）") },
+                    label = { Text("文章摘要（建议可在文章设置中采用）") },
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
+                if(canPublish)IgngTagChip("下一步 · 发布确认",onClick={settingsOnly=false})
+                } else {
+                Text(if(planVersion!=null)"替换定时版本" else "发布确认",style=IgngTheme.type.subpageTitle,color=colors.textPrimary)
+                Text(title,color=colors.textPrimary)
+                Text(listOfNotNull(bootstrap?.categories?.find{it.id==selectedCategoryId}?.name,tagsInput).joinToString(" · "),color=colors.textSecondary)
+                IgngTagChip("文章设置",onClick={settingsOnly=true})
+                if(owner){
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                        IgngTagChip("立即送审",selected=!schedule,onClick={schedule=false})
+                        IgngTagChip("定时发布",selected=schedule,onClick={schedule=true})
+                    }
+                    if(schedule)PlanPicker(time){time=it}
+                    if(planVersion!=null)Text("确认后会替换原计划，普通保存不影响定时版本。",color=colors.warning)
+                }
                 net.igng.core.designsystem.IgngSwitchRow(
-                    title = "发布时请求 AI 生成摘要",
+                    title = "请求 AI 建议摘要",
                     checked = requestSummary,
                     onCheckedChange = { requestSummary = it },
                 )
@@ -854,6 +924,7 @@ fun NativeWysiwygEditorScreen(
                     onCheckedChange = { requestTags = it },
                 )
 
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     IgngSecondaryButton(
                         text = "存为草稿",
@@ -862,8 +933,8 @@ fun NativeWysiwygEditorScreen(
                         onClick = { saveOrPublish(saveAsDraft = true) },
                         modifier = Modifier.weight(1f),
                     )
-                    IgngPrimaryButton(
-                        text = if (busy) "提交中…" else "提交发布",
+                    if (!settingsOnly && canPublish) IgngPrimaryButton(
+                        text = if (busy) "提交中…" else if (schedule) "确认定时" else "提交发布",
                         icon = Icons.Rounded.Publish,
                         enabled = !busy,
                         loading = busy,
@@ -1213,4 +1284,3 @@ private fun parseTagsCsv(raw: String): List<String> =
         .map { it.trim().removePrefix("#") }
         .filter { it.isNotEmpty() }
         .distinct()
-        .take(8)

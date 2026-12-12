@@ -116,6 +116,11 @@ class DtoDeserializationTest {
 
         val creatorPost = json.decodeFromString(CreatorPostDetailDto.serializer(), readFixture("creator_post_detail.json"))
         assertTrue(creatorPost.title.isNotBlank())
+        assertEquals(6, creatorPost.workspaceVersion)
+        assertEquals("待发布版本", creatorPost.scheduled?.content)
+        assertEquals(listOf("设计"), creatorPost.suggestedTags)
+        assertEquals("ready", creatorPost.scheduleState)
+        assertEquals(3, creatorPost.scheduleVersion)
         assertTrue(creatorPost.mediaUrls.containsKey("0123456789abcdef0123456789abcdef"))
         assertEquals(1600, creatorPost.mediaMeta["0123456789abcdef0123456789abcdef"]?.width)
         assertEquals(900, creatorPost.mediaMeta["0123456789abcdef0123456789abcdef"]?.height)
