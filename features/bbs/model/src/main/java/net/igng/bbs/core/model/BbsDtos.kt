@@ -207,6 +207,7 @@ data class BbsBootstrapDto(
     @SerialName("report_reasons") val reportReasons: List<ReportReasonDto> = emptyList(),
     @SerialName("appeal_grounds") val appealGrounds: List<AppealGroundDto> = emptyList(),
     val viewer: BootstrapViewerDto = BootstrapViewerDto(),
+    @SerialName("article_scheduling_enabled") val articleSchedulingEnabled: Boolean = false,
 )
 
 @Serializable

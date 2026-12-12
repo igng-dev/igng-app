@@ -70,6 +70,9 @@ class DtoDeserializationTest {
         }
 
         val bootstrap = json.decodeFromString(BbsBootstrapDto.serializer(), readFixture("bootstrap.json"))
+        assertFalse(bootstrap.articleSchedulingEnabled)
+        assertFalse(json.decodeFromString(BbsBootstrapDto.serializer(), "{}").articleSchedulingEnabled)
+        assertTrue(json.decodeFromString(BbsBootstrapDto.serializer(), """{"article_scheduling_enabled":true}""").articleSchedulingEnabled)
         assertTrue(bootstrap.categories.isNotEmpty())
         assertTrue(bootstrap.reportReasons.isNotEmpty())
         assertTrue(bootstrap.appealGrounds.isNotEmpty())
