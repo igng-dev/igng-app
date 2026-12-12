@@ -188,6 +188,7 @@ fun CreatorPostsScreen(
         container.creatorRepository.listInvites().toKotlinResult()
     }
 
+    val schedulingEnabled = bootstrap?.articleSchedulingEnabled == true
     val posts = postsState.data?.data.orEmpty()
     val selected=posts.filter{it.id in checked}
     val displayed=posts.filter{filter!="scheduled"||!calendar||day==null||parsePlan(it.scheduledAt)?.toLocalDate()==day}
@@ -215,7 +216,7 @@ fun CreatorPostsScreen(
         )
         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(
-                listOf("all" to "全部", "scheduled" to "定时发布", "trash" to "回收站", "published" to "已发布", "draft" to "草稿", "pending" to "审核中", "rejected" to "未通过", "collab" to "参与协作"),
+                listOf("all" to "全部", "scheduled" to "定时发布", "trash" to "回收站", "published" to "已发布", "draft" to "草稿", "pending" to "审核中", "rejected" to "未通过", "collab" to "参与协作").filter { schedulingEnabled || it.first != "scheduled" },
                 key = { it.first },
             ) { (k, label) ->
                 IgngTagChip(text = label, selected = filter == k, onClick = { filter = k })
@@ -394,7 +395,7 @@ fun CreatorPostsScreen(
                     }})
                 }
                 if(p.isOwner){
-                    IgngTagChip(if(p.scheduleVersion!=null)"管理定时计划" else if(p.status==0)"定时更新" else "定时发布",onClick={open("plan",listOf(p))})
+                    if (schedulingEnabled) IgngTagChip(if(p.scheduleVersion!=null)"管理定时计划" else if(p.status==0)"定时更新" else "定时发布",onClick={open("plan",listOf(p))})
                     IgngTagChip("邀请协作",onClick={menu=null;inviteTargetPostId=p.id})
                     IgngTagChip("复制为新文章",onClick={open("copy",listOf(p))})
                     if(p.status==0)IgngTagChip("撤回为草稿",onClick={open("unpublish",listOf(p))})

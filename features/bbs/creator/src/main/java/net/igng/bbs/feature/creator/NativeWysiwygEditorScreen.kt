@@ -381,6 +381,10 @@ fun NativeWysiwygEditorScreen(
             return
         }
         if (busy || loading || uploadingImage || (currentPostId!=null && version==null)) return
+        if (!saveAsDraft && schedule && bootstrap?.articleSchedulingEnabled != true) {
+            statusBanner = "定时发布暂未开放，请先保存草稿"
+            return
+        }
         if (!saveAsDraft && schedule && time.atZone(beijing).toInstant() <= java.time.Instant.now()) {
             statusBanner = "请选择未来的北京时间"
             return
@@ -905,7 +909,7 @@ fun NativeWysiwygEditorScreen(
                 Text(title,color=colors.textPrimary)
                 Text(listOfNotNull(bootstrap?.categories?.find{it.id==selectedCategoryId}?.name,tagsInput).joinToString(" · "),color=colors.textSecondary)
                 IgngTagChip("文章设置",onClick={settingsOnly=true})
-                if(owner){
+                if(owner && bootstrap?.articleSchedulingEnabled == true){
                     Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
                         IgngTagChip("立即送审",selected=!schedule,onClick={schedule=false})
                         IgngTagChip("定时发布",selected=schedule,onClick={schedule=true})
