@@ -84,6 +84,7 @@ private class PostCommentsUiHolder {
 
 @Composable
 fun PostCommentsSection(
+    commentsEnabled: Boolean = true,
     container: BbsAppContainer,
     postId: String,
     refreshSignal: Int = 0,
@@ -210,7 +211,7 @@ fun PostCommentsSection(
 
         // Composer card
         IgngTile(padding = PaddingValues(14.dp)) {
-            if (activeAccount == null) {
+            if (!commentsEnabled) { Text("作者已关闭评论") } else if (activeAccount == null) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -350,10 +351,11 @@ fun PostCommentsSection(
         } else if (error != null) {
             IgngErrorTile(message = error, onRetry = { commentsHandle.refresh() })
         } else if (comments.isEmpty()) {
-            IgngEmptyTile(title = "还没有评论", subtitle = "欢迎发表第一条观点。")
+            IgngEmptyTile(title = "还没有评论", subtitle = if (commentsEnabled) "欢迎发表第一条观点。" else "评论已关闭")
         } else {
             comments.forEach { comment ->
                 CommentItemCard(
+                    commentsEnabled = commentsEnabled,
                     comment = comment,
                     isFoldedExpanded = expandedFolded[comment.id] == true,
                     onToggleFold = { expandedFolded[comment.id] = !(expandedFolded[comment.id] ?: false) },
@@ -400,6 +402,7 @@ fun PostCommentsSection(
 @Composable
 private fun CommentItemCard(
     comment: CommentDto,
+    commentsEnabled: Boolean,
     isFoldedExpanded: Boolean,
     onToggleFold: () -> Unit,
     onOpenUser: (String) -> Unit,
@@ -494,7 +497,7 @@ private fun CommentItemCard(
                     color = if (comment.isLiked) colors.accent else colors.textMuted,
                 )
             }
-            if (!isReply) {
+            if (commentsEnabled && !isReply) {
                 Row(
                     modifier = Modifier.clickable { onReply(comment) },
                     verticalAlignment = Alignment.CenterVertically,
@@ -504,7 +507,7 @@ private fun CommentItemCard(
                     Text("回复", style = IgngTheme.type.meta, color = colors.textMuted)
                 }
             }
-            if (comment.canReEdit) {
+            if (commentsEnabled && comment.canReEdit) {
                 Row(
                     modifier = Modifier.clickable { onReEdit(comment) },
                     verticalAlignment = Alignment.CenterVertically,
@@ -546,6 +549,7 @@ private fun CommentItemCard(
             ) {
                 comment.replies.forEach { reply ->
                     CommentItemCard(
+                    commentsEnabled = commentsEnabled,
                         comment = reply,
                         isFoldedExpanded = true,
                         onToggleFold = {},

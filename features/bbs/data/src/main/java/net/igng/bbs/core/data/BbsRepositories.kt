@@ -499,6 +499,18 @@ class CreatorRepository(
     private val http: IgngHttpClient,
     val swrCache: IgngSwrCache = IgngSwrCache(),
 ) {
+    suspend fun articleAction(postId: String, request: ArticleAction): ApiResult<net.igng.bbs.core.model.ArticleActionResult> {
+        val result = http.post<ArticleAction, net.igng.bbs.core.model.ArticleActionResult>("/bbs/creator/posts/$postId/actions", request)
+        if (result is ApiResult.Success) {
+            swrCache.markStale(BbsCacheTags.CREATOR, BbsCacheTags.HOME, BbsCacheTags.FEED, BbsCacheTags.POST_LISTS, BbsCacheTags.FAVORITES)
+            swrCache.markKeyStale(BbsCacheKeys.postDetail(postId))
+        }
+        return result
+    }
+
+    suspend fun version(postId: String, number: Int): ApiResult<ListWrapperDto<PostVersionDto>> =
+        http.get("/bbs/creator/posts/$postId/versions", mapOf("revision_no" to number.toString()), requireAuth = true)
+
     suspend fun getOverview(): ApiResult<CreatorOverviewDto> =
         http.get("/bbs/creator/overview", requireAuth = true)
 
@@ -507,9 +519,11 @@ class CreatorRepository(
         page: Int = 1,
         pageSize: Int = 20,
         query: String? = null,
+        tag: String? = null,
+        categoryId: String? = null,
     ): ApiResult<PaginatedResponseDto<PostSummaryDto>> = http.get(
         path = "/bbs/creator/posts",
-        query = mapOf("filter" to filter, "page" to page.toString(), "page_size" to pageSize.toString(), "q" to query),
+        query = mapOf("tag" to tag, "category_id" to categoryId, "filter" to filter, "page" to page.toString(), "page_size" to pageSize.toString(), "q" to query),
         requireAuth = true,
     )
 
@@ -525,7 +539,9 @@ class CreatorRepository(
         http.get("/bbs/creator/posts/$postId", requireAuth = true)
 
     suspend fun updatePost(postId: String, request: UpdateCreatorPostRequest): ApiResult<CreatorPostDetailDto> {
-        val res = http.patch<UpdateCreatorPostRequest, CreatorPostDetailDto>("/bbs/creator/posts/$postId", request)
+        val res = http.patch<UpdateCreatorPostRequest, CreatorPostDetailDto>(
+            "/bbs/creator/posts/$postId", request, ifMatch = request.expectedVersion?.toString(),
+        )
         if (res is ApiResult.Success) {
             swrCache.markStale(BbsCacheTags.CREATOR, BbsCacheTags.HOME, BbsCacheTags.FEED, BbsCacheTags.POST_LISTS)
             swrCache.markKeyStale(BbsCacheKeys.postDetail(postId))
@@ -563,10 +579,10 @@ class CreatorRepository(
     suspend fun listVersions(postId: String): ApiResult<ListWrapperDto<PostVersionDto>> =
         http.get("/bbs/creator/posts/$postId/versions", requireAuth = true)
 
-    suspend fun restoreVersion(postId: String, revisionNo: Int): ApiResult<CreatorPostDetailDto> {
+    suspend fun restoreVersion(postId: String, revisionNo: Int, expectedVersion: Int? = null): ApiResult<CreatorPostDetailDto> {
         val res = http.post<RestorePostVersionRequest, CreatorPostDetailDto>(
             "/bbs/creator/posts/$postId/versions",
-            RestorePostVersionRequest(revisionNo),
+            RestorePostVersionRequest(expectedVersion, revisionNo),
         )
         if (res is ApiResult.Success) {
             swrCache.markStale(BbsCacheTags.CREATOR)

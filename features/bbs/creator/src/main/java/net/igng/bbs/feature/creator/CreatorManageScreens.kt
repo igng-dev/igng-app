@@ -1,10 +1,15 @@
 package net.igng.bbs.feature.creator
 
 import android.net.Uri
+import androidx.compose.runtime.LaunchedEffect
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -121,16 +126,55 @@ fun CreatorPostsScreen(
     val scope = rememberCoroutineScope()
     val holder = rememberScreenHolder("bbs_creator_posts_ui") { CreatorPostsUiHolder() }
     var filter by holder.filterState
+    val context = LocalContext.current
+    val bootstrap by container.bootstrap.collectAsState()
+    var menu by remember { mutableStateOf<PostSummaryDto?>(null) }
+    var mode by remember { mutableStateOf("") }
+    var targets by remember { mutableStateOf<List<PostSummaryDto>>(emptyList()) }
+    var checked by remember(filter) { mutableStateOf(setOf<String>()) }
+    var search by rememberSaveable { mutableStateOf("") }
+    var tag by rememberSaveable { mutableStateOf("") }
+    var category by rememberSaveable { mutableStateOf<String?>(null) }
+    var showFilters by remember { mutableStateOf(false) }
+    var page by remember(filter,search,tag,category) { mutableStateOf(1) }
+
+    var calendar by remember { mutableStateOf(false) }
+    var day by remember(filter) { mutableStateOf<java.time.LocalDate?>(null) }
+    var comparison by remember { mutableStateOf<String?>(null) }
+    var undo by remember { mutableStateOf<PostSummaryDto?>(null) }
+    fun open(action:String,items:List<PostSummaryDto>) {
+        menu=null
+        mode=action
+        targets=items
+    }
+    var settled by remember { mutableStateOf(Pair("", "")) }
+    LaunchedEffect(search, tag) {
+        if (search.isNotBlank() || tag.isNotBlank()) kotlinx.coroutines.delay(350)
+        settled = Pair(search.trim(), tag.trim())
+    }
+    val queryKey = listOf(filter, category, settled.first, settled.second).joinToString("|") { Uri.encode(it.orEmpty()) }
+    LaunchedEffect(queryKey, calendar) { page = 1; checked = emptySet(); day = null }
+    LaunchedEffect(undo) { if (undo != null) { kotlinx.coroutines.delay(8000); undo = null } }
 
     val (postsState, postsHandle) = rememberSwrResource<PaginatedResponseDto<PostSummaryDto>>(
         cache = container.swrCache,
-        cacheKey = BbsCacheKeys.creatorPosts(filter),
+        cacheKey = BbsCacheKeys.creatorPosts(queryKey + ":" + page + ":" + calendar),
         scope = IgngCacheScope.USER_ONLY,
         policy = BbsCachePolicies.Standard,
         tags = setOf(BbsCacheTags.CREATOR),
         slotKey = "bbs_creator_posts_slot",
     ) {
-        container.creatorRepository.listPosts(filter = filter, pageSize = 30).toKotlinResult()
+        suspend fun fetchPage(index: Int) = container.creatorRepository.listPosts(
+            filter = filter, pageSize = 30, page = index, categoryId = category,
+            query = settled.first.ifBlank { null }, tag = settled.second.ifBlank { null },
+        ).toKotlinResult()
+        fetchPage(page).mapCatching { first ->
+            if (!calendar || filter != "scheduled") first else {
+                val rows = first.data.toMutableList()
+                for (index in 2..first.pagination.totalPages) rows.addAll(fetchPage(index).getOrThrow().data)
+                first.copy(data = rows.distinctBy { it.id })
+            }
+        }
     }
 
     val (invitesState, invitesHandle) = rememberSwrResource<CreatorInvitesDto>(
@@ -145,6 +189,9 @@ fun CreatorPostsScreen(
     }
 
     val posts = postsState.data?.data.orEmpty()
+    val selected=posts.filter{it.id in checked}
+    val displayed=posts.filter{filter!="scheduled"||!calendar||day==null||parsePlan(it.scheduledAt)?.toLocalDate()==day}
+
     val invites = invitesState.data
     var notice by remember { mutableStateOf<String?>(null) }
 
@@ -168,13 +215,36 @@ fun CreatorPostsScreen(
         )
         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             items(
-                listOf("all" to "全部", "published" to "已发布", "draft" to "草稿", "pending" to "审核中", "rejected" to "未通过", "collab" to "参与协作"),
+                listOf("all" to "全部", "scheduled" to "定时发布", "trash" to "回收站", "published" to "已发布", "draft" to "草稿", "pending" to "审核中", "rejected" to "未通过", "collab" to "参与协作"),
                 key = { it.first },
             ) { (k, label) ->
                 IgngTagChip(text = label, selected = filter == k, onClick = { filter = k })
             }
         }
-        Spacer(Modifier.height(8.dp))
+        LazyRow(contentPadding=PaddingValues(horizontal=16.dp,vertical=6.dp),horizontalArrangement=Arrangement.spacedBy(6.dp)){
+            item{IgngTagChip("筛选",selected=showFilters,onClick={showFilters=!showFilters})}
+            if(filter=="scheduled")item{IgngTagChip("日历",selected=calendar,onClick={calendar=!calendar})}
+            if(filter!="collab")item{IgngTagChip(if(checked.isEmpty())"全选" else "取消选择",onClick={
+                checked=if(checked.isEmpty())displayed.filter{it.isOwner}.map{it.id}.toSet() else emptySet()
+            })}
+            if(selected.isNotEmpty()){
+                if(filter=="trash")item{IgngTagChip("批量恢复",onClick={open("restore",selected)})}
+                else{
+                    item{IgngTagChip("批量设置",onClick={open("batch",selected)})}
+                    item{IgngTagChip("移入回收站",tone=IgngTone.DANGER,onClick={open("trash",selected)})}
+                }
+            }
+        }
+        if(showFilters){
+            Row(Modifier.padding(horizontal=16.dp)){
+                OutlinedTextField(search,{search=it},label={Text("标题")},singleLine=true,modifier=Modifier.weight(1f))
+                OutlinedTextField(tag,{tag=it},label={Text("标签")},singleLine=true,modifier=Modifier.weight(1f))
+            }
+            LazyRow(contentPadding=PaddingValues(12.dp)){
+                item {IgngTagChip("全部分类",selected=category==null,onClick={category=null})}
+                items(bootstrap?.categories.orEmpty()){c->IgngTagChip(c.name,selected=category==c.id,onClick={category=c.id})}
+            }
+        }
 
         IgngPullToRefreshBox(
             isRefreshing = postsState.isUserRefreshing,
@@ -223,11 +293,19 @@ fun CreatorPostsScreen(
                         }
                     }
 
+                    undo?.let { row -> item { IgngTagChip("撤销删除并恢复到草稿",onClick={open("restore",listOf(row));undo=null}) } }
+                    if(calendar && filter=="scheduled") item {
+                        Column { ArticleCalendar(posts.mapNotNull{parsePlan(it.scheduledAt)?.toLocalDate()},day){day=it} }
+                    }
                     if (posts.isEmpty()) {
                         item { IgngEmptyTile("该分类下暂无文章", "点击右上角即可开始写作。") }
                     } else {
-                        items(posts, key = { it.id }) { post ->
-                            IgngTile {
+                        items(displayed, key = { it.id }) { post ->
+                            fun toggle() { checked=if(post.id in checked) checked-post.id else checked+post.id }
+                            IgngTile(soft=post.id in checked,modifier=Modifier.combinedClickable(
+                                onLongClick={if(post.isOwner)toggle()},
+                                onClick={if(checked.isNotEmpty()&&post.isOwner) toggle() else if(filter!="trash")menu=post}
+                            )) {
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                     Text(post.title, style = IgngTheme.type.cardTitle, color = colors.textPrimary, modifier = Modifier.weight(1f))
                                     IgngBadge(
@@ -250,56 +328,77 @@ fun CreatorPostsScreen(
                                     Text("审核意见：$reason", style = IgngTheme.type.caption, color = colors.danger)
                                 }
                                 Spacer(Modifier.height(10.dp))
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    item { IgngTagChip("编辑", tone = IgngTone.ACCENT, onClick = { onEditPost(post.id) }) }
-                                    item { IgngTagChip("阅读", onClick = { onOpenPost(post.id) }) }
-                                    item {
-                                        IgngTagChip("数据", onClick = {
-                                            scope.launch {
-                                                when (val r = container.creatorRepository.getPostAnalytics(post.id, 30)) {
-                                                    is ApiResult.Success -> analyticsData = r.data
-                                                    is ApiResult.Failure -> notice = r.error.message
-                                                }
-                                            }
-                                        })
-                                    }
-                                    item {
-                                        IgngTagChip("历史版本", onClick = {
-                                            scope.launch {
-                                                when (val r = container.creatorRepository.listVersions(post.id)) {
-                                                    is ApiResult.Success -> { versionsPostId = post.id; versionsList = r.data.data }
-                                                    is ApiResult.Failure -> notice = r.error.message
-                                                }
-                                            }
-                                        })
-                                    }
-                                    item { IgngTagChip("邀请协作", onClick = { inviteTargetPostId = post.id }) }
-                                    if (post.moderationStatus == "pending") {
-                                        item {
-                                            IgngTagChip("撤回送审", tone = IgngTone.WARNING, onClick = {
-                                                scope.launch {
-                                                    when (val r = container.creatorRepository.withdrawSubmission(post.id)) {
-                                                        is ApiResult.Success -> { notice = "已撤回本次送审"; reloadSilently() }
-                                                        is ApiResult.Failure -> notice = r.error.message
-                                                    }
-                                                }
-                                            })
-                                        }
-                                    }
-                                    item {
-                                        IgngTagChip("删除", tone = IgngTone.DANGER, onClick = {
-                                            scope.launch {
-                                                when (val r = container.creatorRepository.deletePost(post.id)) {
-                                                    is ApiResult.Success -> { notice = "文章已删除"; reloadSilently() }
-                                                    is ApiResult.Failure -> notice = r.error.message
-                                                }
-                                            }
-                                        })
+                                post.scheduleState?.let { state ->
+                                    val label=mapOf("review" to "定时待审","ready" to "等待发布","missed" to "已错过","failed" to "发布失败","rejected" to "审核退回")[state].orEmpty()
+                                    Text(label+" "+planText(post.scheduledAt),color=colors.accent)
+                                }
+                                post.deletedAt?.let{Text("删除于 "+planText(it)+" · 保留 30 天",color=colors.textSecondary)}
+                                Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                                    if(checked.isNotEmpty()&&post.isOwner)IgngTagChip(if(post.id in checked)"已选中" else "选择",selected=post.id in checked,onClick={toggle()})
+                                    else if(filter=="trash"){
+                                        IgngTagChip("恢复到草稿",onClick={open("restore",listOf(post))})
+                                        IgngTagChip("永久删除",tone=IgngTone.DANGER,onClick={open("purge",listOf(post))})
+                                    }else{
+                                        if(post.canEdit)IgngTagChip("编辑",tone=IgngTone.ACCENT,onClick={onEditPost(post.id)})
+                                        if(post.isOwner)IgngTagChip("文章设置",onClick={open("settings",listOf(post))})
+                                        IgngTagChip("更多",onClick={menu=post})
                                     }
                                 }
                             }
                         }
                     }
+                    if (filter != "scheduled" || !calendar) item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (page > 1) IgngTagChip("上一页", onClick = { page--; checked = emptySet() })
+                            if (page < (postsState.data?.pagination?.totalPages ?: 1)) IgngTagChip("下一页", onClick = { page++; checked = emptySet() })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if(targets.isNotEmpty())ArticleActions(container,targets,mode,close={targets=emptyList()}){message->
+        if(mode=="trash"&&targets.size==1)undo=targets.first().copy(workspaceVersion=targets.first().workspaceVersion+1)
+        notice=message;targets=emptyList();checked=emptySet();scope.launch{reloadSilently()}
+    }
+    menu?.let { p ->
+        ModalBottomSheet(onDismissRequest={menu=null},containerColor=colors.tile){
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(18.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                Text(p.title,color=colors.textPrimary)
+                if(p.status==0){
+                    IgngTagChip("阅读原文",onClick={menu=null;onOpenPost(p.id)})
+                    p.webUrl?.let{url->IgngTagChip("复制链接",onClick={
+                        net.igng.core.designsystem.copyTextToClipboard(context,p.title,url)
+                        menu=null;notice="已复制链接"
+                    })}
+                }
+                if(p.canEdit){
+                    IgngTagChip("阅读数据",onClick={menu=null;scope.launch{
+                        when(val r=container.creatorRepository.getPostAnalytics(p.id,30)){
+                            is ApiResult.Success->analyticsData=r.data
+                            is ApiResult.Failure->notice=r.error.message
+                        }
+                    }})
+                    IgngTagChip("历史版本",onClick={menu=null;scope.launch{
+                        when(val r=container.creatorRepository.listVersions(p.id)){
+                            is ApiResult.Success->{versionsPostId=p.id;versionsList=r.data.data}
+                            is ApiResult.Failure->notice=r.error.message
+                        }
+                    }})
+                    if(p.moderationStatus=="pending"&&p.scheduleVersion==null)IgngTagChip("撤回送审",onClick={menu=null;scope.launch{
+                        when(val r=container.creatorRepository.withdrawSubmission(p.id)){
+                            is ApiResult.Success->{notice="已撤回";reloadSilently()}
+                            is ApiResult.Failure->notice=r.error.message
+                        }
+                    }})
+                }
+                if(p.isOwner){
+                    IgngTagChip(if(p.scheduleVersion!=null)"管理定时计划" else if(p.status==0)"定时更新" else "定时发布",onClick={open("plan",listOf(p))})
+                    IgngTagChip("邀请协作",onClick={menu=null;inviteTargetPostId=p.id})
+                    IgngTagChip("复制为新文章",onClick={open("copy",listOf(p))})
+                    if(p.status==0)IgngTagChip("撤回为草稿",onClick={open("unpublish",listOf(p))})
+                    IgngTagChip("移入回收站",tone=IgngTone.DANGER,onClick={open("trash",listOf(p))})
                 }
             }
         }
@@ -324,8 +423,9 @@ fun CreatorPostsScreen(
     }
 
     versionsPostId?.let { pid ->
-        ModalBottomSheet(onDismissRequest = { versionsPostId = null }, containerColor = colors.tile) {
-            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        ModalBottomSheet(onDismissRequest = { versionsPostId = null;comparison=null }, containerColor = colors.tile) {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                comparison?.let { Text(it,color=colors.textPrimary) }
                 Text("历史已发布版本（${versionsList.size}）", style = IgngTheme.type.subpageTitle, color = colors.textPrimary)
                 if (versionsList.isEmpty()) {
                     Text("这篇文章尚无历史发布快照。", style = IgngTheme.type.caption, color = colors.textSecondary)
@@ -337,10 +437,17 @@ fun CreatorPostsScreen(
                                     Text("v${rev.revisionNo} · ${rev.title}", style = IgngTheme.type.bodyMedium, color = colors.textPrimary)
                                     Text(BbsFormatters.fullDateTime(rev.publishedAt), style = IgngTheme.type.meta, color = colors.textMuted)
                                 }
+                                IgngTagChip("对比",onClick={scope.launch{
+                                    val historical=container.creatorRepository.version(pid,rev.revisionNo)
+                                    val current=container.creatorRepository.getPostDetail(pid)
+                                    comparison=if(historical is ApiResult.Success && current is ApiResult.Success){
+                                        "历史版 · "+rev.title+"\n"+historical.data.data.firstOrNull()?.content.orEmpty()+"\n当前草稿\n"+(current.data.draft?.content?:current.data.content)
+                                    }else "读取失败，请重试"
+                                }})
                                 IgngTagChip("恢复到草稿", tone = IgngTone.ACCENT, onClick = {
                                     scope.launch {
-                                        when (val r = container.creatorRepository.restoreVersion(pid, rev.revisionNo)) {
-                                            is ApiResult.Success -> { notice = "已恢复版本 v${rev.revisionNo} 到草稿"; versionsPostId = null }
+                                        when (val r = container.creatorRepository.restoreVersion(pid, rev.revisionNo,posts.find{it.id==pid}?.workspaceVersion)) {
+                                            is ApiResult.Success -> { notice = "已恢复版本 v${rev.revisionNo} 到草稿"; versionsPostId = null;comparison=null;reloadSilently() }
                                             is ApiResult.Failure -> notice = r.error.message
                                         }
                                     }

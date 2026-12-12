@@ -353,7 +353,7 @@ fun PostReaderScreen(
                                                         color = readerPrimary,
                                                     )
                                                     Text(
-                                                        text = "${BbsFormatters.relativeTime(d.createdAt)} · ${BbsFormatters.readingMinutesLabel(d.readingMinutes)} · ${BbsFormatters.compactCount(d.views)} 阅读",
+                                                        text = "${BbsFormatters.relativeTime(d.firstPublishedAt ?: d.createdAt)} · ${BbsFormatters.readingMinutesLabel(d.readingMinutes)} · ${BbsFormatters.compactCount(d.views)} 阅读",
                                                         style = IgngTheme.type.meta,
                                                         color = readerSecondary,
                                                     )
@@ -421,6 +421,8 @@ fun PostReaderScreen(
                                     // Item 1: Summary + Column card
                                     item(key = "post_context_cards") {
                                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            d.coverUrl?.let { net.igng.core.designsystem.IgngContentImage(container.endpoints.resolveMediaUrl(it), "文章封面", Modifier.fillMaxWidth()) }
+                                            d.copyright?.takeIf { it.isNotBlank() }?.let { Text(it, color = colors.textSecondary) }
                                             d.summary?.takeIf { it.isNotBlank() }?.let { summary ->
                                                 IgngTile(soft = true, padding = PaddingValues(14.dp)) {
                                                     Text("摘要", style = IgngTheme.type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
@@ -493,6 +495,7 @@ fun PostReaderScreen(
                                     // Threaded Comments Section
                                     item(key = "comments_section") {
                                         PostCommentsSection(
+                                            commentsEnabled = d.commentsEnabled,
                                             container = container,
                                             postId = d.id,
                                             refreshSignal = commentsRefreshSignal,

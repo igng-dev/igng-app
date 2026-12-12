@@ -74,6 +74,17 @@ data class SeriesBriefDto(
 
 @Serializable
 data class PostSummaryDto(
+    @SerialName("workspace_version") val workspaceVersion: Int = 0,
+    @SerialName("schedule_version") val scheduleVersion: Int? = null,
+    @SerialName("scheduled_at") val scheduledAt: String? = null,
+    @SerialName("schedule_state") val scheduleState: String? = null,
+    @SerialName("deleted_at") val deletedAt: String? = null,
+    @SerialName("cover_media_id") val coverMediaId: String? = null,
+    @SerialName("comments_enabled") val commentsEnabled: Boolean = true,
+    val copyright: String? = null,
+    @SerialName("is_owner") val isOwner: Boolean = false,
+    @SerialName("can_edit") val canEdit: Boolean = false,
+    @SerialName("first_published_at") val firstPublishedAt: String? = null,
     val id: String = "",
     @SerialName("numeric_id") val numericId: Int = 0,
     val title: String = "",
@@ -215,6 +226,7 @@ data class BbsHomeDto(
 
 @Serializable
 data class PostCollaboratorDto(
+    @SerialName("can_publish") val canPublish: Boolean = true,
     val id: String = "",
     @SerialName("numeric_id") val numericId: Int = 0,
     @SerialName("role_title") val roleTitle: String = "联合作者",
@@ -291,6 +303,10 @@ data class MediaMetaDto(
 
 @Serializable
 data class PostDetailDto(
+    @SerialName("first_published_at") val firstPublishedAt: String? = null,
+    @SerialName("comments_enabled") val commentsEnabled: Boolean = true,
+    @SerialName("cover_url") val coverUrl: String? = null,
+    val copyright: String? = null,
     val id: String = "",
     @SerialName("numeric_id") val numericId: Int = 0,
     val title: String = "",
@@ -693,6 +709,9 @@ data class CreatorOverviewDto(
 
 @Serializable
 data class PostDraftDto(
+    @SerialName("category_id") val categoryId: String? = null,
+    @SerialName("cover_media_id") val coverMediaId: String? = null,
+    val copyright: String? = null,
     val title: String = "",
     val content: String = "",
     val summary: String? = null,
@@ -724,7 +743,22 @@ data class CreatorInvitesDto(
 )
 
 @Serializable
+data class ScheduledArticleDto(val title: String, val content: String)
+
+@Serializable
 data class CreatorPostDetailDto(
+    val scheduled: ScheduledArticleDto? = null,
+    @SerialName("suggested_tags") val suggestedTags: List<String> = emptyList(),
+    @SerialName("suggested_summary") val suggestedSummary: String? = null,
+    @SerialName("workspace_version") val workspaceVersion: Int = 0,
+    @SerialName("schedule_version") val scheduleVersion: Int? = null,
+    @SerialName("scheduled_at") val scheduledAt: String? = null,
+    @SerialName("schedule_state") val scheduleState: String? = null,
+    @SerialName("deleted_at") val deletedAt: String? = null,
+    @SerialName("cover_media_id") val coverMediaId: String? = null,
+    @SerialName("comments_enabled") val commentsEnabled: Boolean = true,
+    val copyright: String? = null,
+    @SerialName("can_publish") val canPublish: Boolean = true,
     val id: String = "",
     @SerialName("numeric_id") val numericId: Int = 0,
     val title: String = "",
@@ -767,6 +801,7 @@ data class PostSubmitResponseDto(
 
 @Serializable
 data class PostVersionDto(
+    val content: String? = null,
     val id: String = "",
     @SerialName("numeric_id") val numericId: Int = 0,
     @SerialName("revision_no") val revisionNo: Int = 1,
@@ -1053,4 +1088,13 @@ data class LocalReadingHistoryEntry(
     val progressRatio: Float = 0f,
     val scrollIndex: Int = 0,
     val visitedAtEpochMs: Long = System.currentTimeMillis(),
+)
+
+@Serializable
+data class ArticleActionResult(
+    @SerialName("post_id") val postId: String,
+    @SerialName("workspace_version") val workspaceVersion: Int,
+    @SerialName("copy_id") val copyId: String? = null,
+    @SerialName("schedule_version") val scheduleVersion: Int? = null,
+    val provisional: Boolean = false,
 )

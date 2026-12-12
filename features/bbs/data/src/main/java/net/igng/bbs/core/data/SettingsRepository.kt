@@ -27,6 +27,10 @@ private val Context.bbsDataStore: DataStore<Preferences> by preferencesDataStore
 
 @Serializable
 data class LocalEditorDraft(
+    val workspaceVersion: Int? = null,
+    val coverMediaId: String? = null,
+    val commentsEnabled: Boolean = true,
+    val copyright: String = "",
     val postId: String? = null,
     val title: String = "",
     val content: String = "",

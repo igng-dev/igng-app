@@ -12,4 +12,5 @@ dependencies {
     implementation(project(":features:bbs:data"))
     implementation(project(":core:markdown"))
     implementation(libs.androidx.activity.compose)
+    testImplementation(libs.junit)
 }

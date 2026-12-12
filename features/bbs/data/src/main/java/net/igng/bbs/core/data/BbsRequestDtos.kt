@@ -109,6 +109,10 @@ data class CreateCreatorPostRequest(
 
 @Serializable
 data class UpdateCreatorPostRequest(
+    @SerialName("expected_version") val expectedVersion: Int? = null,
+    @SerialName("cover_media_id") val coverMediaId: String? = null,
+    @SerialName("comments_enabled") val commentsEnabled: Boolean? = null,
+    val copyright: String? = null,
     val title: String? = null,
     val content: String? = null,
     val summary: String? = null,
@@ -132,6 +136,7 @@ data class SubmitCreatorPostRequest(
 
 @Serializable
 data class RestorePostVersionRequest(
+    @SerialName("expected_version") val expectedVersion: Int? = null,
     @SerialName("revision_no") val revisionNo: Int,
 )
 
@@ -326,4 +331,30 @@ data class AdminUpdateColumnRequest(
     @SerialName("bio_status") val bioStatus: Int? = null,
     @SerialName("join_mode") val joinMode: String? = null,
     @SerialName("visitor_view_scope") val visitorViewScope: String? = null,
+)
+
+@Serializable
+data class ArticleAction(
+    val action: String,
+    @SerialName("expected_version") val expectedVersion: Int,
+    @SerialName("replace_version") val replaceVersion: Int? = null,
+    @SerialName("scheduled_at") val scheduledAt: String? = null,
+    @SerialName("category_id") val categoryId: String? = null,
+    @SerialName("column_id") val columnId: String? = null,
+    @SerialName("series_id") val seriesId: String? = null,
+    @SerialName("series_order") val seriesOrder: Int? = null,
+    @SerialName("remove_series") val removeSeries: Boolean? = null,
+    @SerialName("collaborator_id") val collaboratorId: String? = null,
+    @SerialName("can_publish") val canPublish: Boolean? = null,
+    @SerialName("comments_enabled") val commentsEnabled: Boolean? = null,
+    @SerialName("cover_media_id") val coverMediaId: String? = null,
+    val copyright: String? = null,
+    val title: String? = null,
+    val summary: String? = null,
+    val tags: List<String>? = null,
+    @SerialName("tag_mode") val tagMode: String? = null,
+    val visibility: String? = null,
+    val confirm: Boolean? = null,
+    @SerialName("request_summary") val requestSummary: Boolean? = null,
+    @SerialName("request_tags") val requestTags: Boolean? = null,
 )
