@@ -374,6 +374,15 @@ fun BbsAppRoot(
                             onOpenPost = { postId, openComments ->
                                 navController.navigate(BbsRoute.PostDetail(postId, openComments = openComments))
                             },
+                            onOpenComment = { postId, commentId ->
+                                navController.navigate(
+                                    BbsRoute.PostDetail(
+                                        postId = postId,
+                                        openComments = true,
+                                        targetCommentId = commentId,
+                                    ),
+                                )
+                            },
                             onRequireLogin = { launchSso() },
                         )
                     }
@@ -422,7 +431,8 @@ fun BbsAppRoot(
                         PostReaderScreen(
                             container = container,
                             postId = route.postId,
-                            initialOpenComments = route.openComments,
+                            initialOpenComments = route.openComments || !route.targetCommentId.isNullOrBlank(),
+                            targetCommentId = route.targetCommentId,
                             onBack = { navController.popBackStack() },
                             onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
                             onOpenColumn = { navController.navigate(BbsRoute.ColumnDetail(it)) },
@@ -488,6 +498,15 @@ fun BbsAppRoot(
                             container = container,
                             onBack = { navController.popBackStack() },
                             onOpenPost = { navController.navigate(BbsRoute.PostDetail(it, openComments = true)) },
+                            onOpenComment = { postId, commentId ->
+                                navController.navigate(
+                                    BbsRoute.PostDetail(
+                                        postId = postId,
+                                        openComments = true,
+                                        targetCommentId = commentId,
+                                    ),
+                                )
+                            },
                         )
                     }
 

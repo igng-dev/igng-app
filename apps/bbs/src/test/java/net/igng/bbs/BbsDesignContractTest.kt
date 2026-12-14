@@ -133,4 +133,28 @@ class BbsDesignContractTest {
             consumerRules.contains("TiptapEditorJsBridge"),
         )
     }
+
+    @Test
+    fun creatorCenterEnforcesNamingAndUnifiedInteractionControls() {
+        val root = repoRoot()
+        val hub = File(root, "features/bbs/creator/src/main/java/net/igng/bbs/feature/creator/CreatorHubScreen.kt").readText()
+        assertTrue("Creator hub must title posts entry as 文章管理", hub.contains("title = \"文章管理\""))
+        assertTrue("Creator hub must title series entry as 系列管理", hub.contains("title = \"系列管理\""))
+
+        val manage = File(root, "features/bbs/creator/src/main/java/net/igng/bbs/feature/creator/CreatorManageScreens.kt").readText()
+        assertTrue("CreatorPostsScreen must use 文章管理 top bar title", manage.contains("title = \"文章管理\""))
+        assertTrue("Collaborator invite must open dedicated user-search sheet", manage.contains("InviteCollaboratorSheet("))
+        assertFalse("CreatorManageScreens must not revert to raw M3 AlertDialog", manage.contains("AlertDialog("))
+
+        val series = File(root, "features/bbs/creator/src/main/java/net/igng/bbs/feature/creator/CreatorSeriesScreens.kt").readText()
+        assertTrue("CreatorSeriesScreen must use 系列管理 top bar title", series.contains("title = \"系列管理\""))
+        assertTrue("Series reorder sheet must support drag-to-reorder handles", series.contains("Icons.Rounded.DragHandle"))
+        assertTrue("Series delete must confirm via IgngConfirmDialog", series.contains("IgngConfirmDialog("))
+
+        val mediaComments = File(root, "features/bbs/creator/src/main/java/net/igng/bbs/feature/creator/CreatorMediaAndCommentsScreens.kt").readText()
+        assertTrue("CreatorCommentsScreen must use 评论管理 top bar title", mediaComments.contains("title = \"评论管理\""))
+        assertTrue("CreatorCommentsScreen must confirm deletion via IgngConfirmDialog", mediaComments.contains("IgngConfirmDialog("))
+        assertTrue("CreatorMediaScreen must use 媒体资产 top bar title", mediaComments.contains("title = \"媒体资产\""))
+        assertTrue("CreatorMediaScreen must support zoomable IgngImageLightbox", mediaComments.contains("IgngImageLightbox("))
+    }
 }

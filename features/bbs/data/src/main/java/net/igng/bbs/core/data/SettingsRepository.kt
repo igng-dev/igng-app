@@ -78,6 +78,8 @@ class SettingsRepository(context: Context) {
     suspend fun setCollapseSeriesInFeed(enabled: Boolean) = updatePreferences { it.copy(collapseSeriesInFeed = enabled) }
     suspend fun setBackgroundNotificationsEnabled(enabled: Boolean) =
         updatePreferences { it.copy(backgroundNotificationsEnabled = enabled) }
+    suspend fun setCreatorMediaGalleryView(gallery: Boolean) =
+        updatePreferences { it.copy(creatorMediaGalleryView = gallery) }
     suspend fun updateReaderPrefs(transform: (ReaderTypographyPrefs) -> ReaderTypographyPrefs) =
         updatePreferences { it.copy(reader = transform(it.reader)) }
 

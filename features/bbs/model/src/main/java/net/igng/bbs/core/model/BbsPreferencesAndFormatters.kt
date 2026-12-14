@@ -14,6 +14,7 @@ data class AppPreferences(
     val hapticsEnabled: Boolean = true,
     val collapseSeriesInFeed: Boolean = true,
     val backgroundNotificationsEnabled: Boolean = true,
+    val creatorMediaGalleryView: Boolean = true,
     val reader: ReaderTypographyPrefs = ReaderTypographyPrefs(),
 )
 

@@ -21,7 +21,11 @@ sealed interface BbsRoute {
     @Serializable data class Category(val slug: String, val title: String) : BbsRoute
     @Serializable data class Tag(val tag: String) : BbsRoute
     @Serializable data class ColumnDetail(val columnId: String) : BbsRoute
-    @Serializable data class PostDetail(val postId: String, val openComments: Boolean = false) : BbsRoute
+    @Serializable data class PostDetail(
+        val postId: String,
+        val openComments: Boolean = false,
+        val targetCommentId: String? = null,
+    ) : BbsRoute
     @Serializable data class UserProfile(val userId: String) : BbsRoute
 
     // Creator studio

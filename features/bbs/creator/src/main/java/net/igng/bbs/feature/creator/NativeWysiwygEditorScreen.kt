@@ -31,6 +31,7 @@ import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -85,8 +86,11 @@ import net.igng.core.data.rememberSwrResource
 import net.igng.core.data.toKotlinResult
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
+import net.igng.core.designsystem.IgngDetailSheet
 import net.igng.core.designsystem.IgngInfoBanner
 import net.igng.core.designsystem.IgngLoadingCenter
+import net.igng.core.designsystem.IgngPrimaryButton
+import net.igng.core.designsystem.IgngSecondaryButton
 import net.igng.core.designsystem.IgngStroke
 import net.igng.core.designsystem.IgngTagChip
 import net.igng.core.designsystem.IgngTheme
@@ -178,6 +182,7 @@ fun NativeWysiwygEditorScreen(
     // Modals & Sheets
     var showMoreSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showCoverLibraryPicker by remember { mutableStateOf(false) }
     var showPublishSheet by remember { mutableStateOf(false) }
     var showExitConfirm by remember { mutableStateOf(false) }
     var showLinkDialog by remember { mutableStateOf(false) }
@@ -1404,6 +1409,7 @@ fun NativeWysiwygEditorScreen(
             currentPostId = currentPostId,
             uploadingCover = uploadingCover,
             onPickCover = { coverPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+            onPickCoverFromLibrary = { showCoverLibraryPicker = true },
             onRemoveCover = { cover = "" },
             tagsInput = tagsInput,
             onTagsInputChange = { tagsInput = it },
@@ -1522,56 +1528,70 @@ fun NativeWysiwygEditorScreen(
         )
     }
 
+    if (showCoverLibraryPicker) {
+        CreatorMediaPickerSheet(
+            container = container,
+            selectedMediaId = cover,
+            onSelect = { file ->
+                cover = file.id
+                showCoverLibraryPicker = false
+                statusBanner = "已从媒体库选定封面"
+                statusBannerTone = IgngTone.ACCENT
+            },
+            onDismiss = { showCoverLibraryPicker = false },
+        )
+    }
+
     if (showExitConfirm) {
-        AlertDialog(
-            onDismissRequest = { showExitConfirm = false },
-            containerColor = colors.tile,
-            shape = IgngTheme.radii.lg,
-            title = { Text("有尚未保存到云端的改动", style = IgngTheme.type.sectionTitle, color = colors.textPrimary) },
-            text = {
-                Text(
-                    text = "可选择先保存草稿到云端再离开，或仅在本机暂存后返回。",
-                    style = IgngTheme.type.body,
-                    color = colors.textSecondary,
-                )
-            },
-            confirmButton = {
-                IgngButton(
-                    text = "保存云端草稿",
-                    compact = true,
-                    enabled = !busy,
-                    onClick = {
-                        showExitConfirm = false
-                        flushAndRun { t, c ->
-                            executeCloudSaveOrPublish(
-                                saveAsDraft = true,
-                                exitAfterSave = true,
-                                overrideTitle = t,
-                                overrideContent = c,
-                            )
-                        }
-                    },
-                )
-            },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    IgngButton(
-                        text = "取消",
-                        style = IgngButtonStyle.Secondary,
-                        compact = true,
-                        onClick = { showExitConfirm = false },
-                    )
-                    IgngButton(
-                        text = "直接离开",
-                        style = IgngButtonStyle.Ghost,
-                        compact = true,
+        IgngDetailSheet(
+            onDismiss = { showExitConfirm = false },
+            title = "有尚未保存到云端的改动",
+            subtitle = "可先保存草稿到云端再离开，或仅在本机暂存后返回",
+            scrollable = false,
+            footer = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    IgngPrimaryButton(
+                        text = "保存云端草稿并离开",
+                        icon = Icons.Rounded.Save,
+                        enabled = !busy,
+                        loading = busy,
                         onClick = {
                             showExitConfirm = false
-                            onBack()
+                            flushAndRun { t, c ->
+                                executeCloudSaveOrPublish(
+                                    saveAsDraft = true,
+                                    exitAfterSave = true,
+                                    overrideTitle = t,
+                                    overrideContent = c,
+                                )
+                            }
                         },
+                        modifier = Modifier.fillMaxWidth(),
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        IgngSecondaryButton(
+                            text = "继续编辑",
+                            onClick = { showExitConfirm = false },
+                            modifier = Modifier.weight(1f),
+                        )
+                        IgngButton(
+                            text = "直接离开",
+                            style = IgngButtonStyle.Danger,
+                            onClick = {
+                                showExitConfirm = false
+                                onBack()
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             },
-        )
+        ) {}
     }
 }

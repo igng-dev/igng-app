@@ -101,6 +101,7 @@ fun IgngImageLightbox(
     imageUrls: List<String>,
     initialIndex: Int = 0,
     titles: List<String?> = emptyList(),
+    bottomOverlay: (@Composable (pageIndex: Int) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     if (imageUrls.isEmpty()) return
@@ -394,7 +395,17 @@ fun IgngImageLightbox(
                     }
                 }
 
-                if (imageUrls.size > 1) {
+                if (bottomOverlay != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .graphicsLayer { alpha = chromeAlpha }
+                            .navigationBarsPadding(),
+                    ) {
+                        bottomOverlay(pagerState.currentPage)
+                    }
+                } else if (imageUrls.size > 1) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
