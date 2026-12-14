@@ -104,6 +104,7 @@ fun PostReaderScreen(
     container: BbsAppContainer,
     postId: String,
     initialOpenComments: Boolean = false,
+    targetCommentId: String? = null,
     onBack: () -> Unit,
     onOpenPost: (String) -> Unit,
     onOpenColumn: (String) -> Unit,
@@ -152,10 +153,11 @@ fun PostReaderScreen(
     var lightboxIndex by remember { mutableStateOf<Int?>(null) }
     var feedbackBanner by remember { mutableStateOf<String?>(null) }
 
-    // Auto-open comments sheet once when arriving from reply/mention inbox notifications
-    LaunchedEffect(initialOpenComments, detail?.id, detail?.restrictedWarning, acknowledgedRestriction) {
+    // Auto-open comments sheet once when arriving from reply/mention inbox notifications or creator comment jump
+    LaunchedEffect(initialOpenComments, targetCommentId, detail?.id, detail?.restrictedWarning, acknowledgedRestriction) {
         val current = detail ?: return@LaunchedEffect
-        if (initialOpenComments && !holder.autoOpenedComments && (!current.restrictedWarning || acknowledgedRestriction)) {
+        val shouldOpen = initialOpenComments || !targetCommentId.isNullOrBlank()
+        if (shouldOpen && !holder.autoOpenedComments && (!current.restrictedWarning || acknowledgedRestriction)) {
             holder.autoOpenedComments = true
             showCommentsSheet = true
         }
@@ -602,6 +604,7 @@ fun PostReaderScreen(
                 totalCommentCount = detail.commentCount,
                 container = container,
                 postId = detail.id,
+                targetCommentId = targetCommentId,
                 externalNotice = commentsExternalNotice,
                 onConsumeExternalNotice = { commentsExternalNotice = null },
                 onDismiss = { showCommentsSheet = false },

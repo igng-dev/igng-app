@@ -11,4 +11,5 @@ dependencies {
     implementation(project(":features:bbs:common"))
     implementation(project(":features:bbs:data"))
     implementation(project(":core:markdown"))
+    testImplementation(libs.junit)
 }

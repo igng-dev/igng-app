@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -1410,6 +1411,7 @@ fun IgngDetailSheet(
     subtitle: String? = null,
     scrollable: Boolean = false,
     sheetGesturesEnabled: Boolean = true,
+    footer: (@Composable ColumnScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = IgngTheme.colors
@@ -1422,7 +1424,19 @@ fun IgngDetailSheet(
                 Spacer(Modifier.height(4.dp))
                 Text(text = subtitle, style = IgngTheme.type.caption, color = colors.textSecondary)
             }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
+        }
+    }
+    val footerSection: @Composable ColumnScope.() -> Unit = {
+        if (footer != null) {
+            IgngHairlineDivider()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.tile)
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                content = footer,
+            )
         }
     }
     ModalBottomSheet(
@@ -1436,18 +1450,44 @@ fun IgngDetailSheet(
         shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
     ) {
         val scrollMod = if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier
-        val contentModifier = Modifier.fillMaxWidth().navigationBarsPadding()
+        val rootModifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding()
         if (sheetGesturesEnabled) {
-            Column(
-                contentModifier.then(scrollMod).padding(horizontal = 20.dp).padding(bottom = 24.dp),
-            ) {
-                heading()
-                content()
+            if (footer == null) {
+                Column(
+                    rootModifier.then(scrollMod).padding(horizontal = 20.dp).padding(bottom = 24.dp),
+                ) {
+                    heading()
+                    content()
+                }
+            } else {
+                Column(rootModifier) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        content = heading,
+                    )
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .then(scrollMod)
+                            .padding(horizontal = 20.dp)
+                            .padding(bottom = 16.dp),
+                        content = content,
+                    )
+                    footerSection()
+                }
             }
         } else {
-            Column(contentModifier.fillMaxHeight(0.94f).padding(horizontal = 20.dp)) {
+            Column(rootModifier.fillMaxHeight(0.94f)) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 20.dp, end = 12.dp, top = 12.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
                     Column(Modifier.weight(1f), content = heading)
@@ -1460,7 +1500,16 @@ fun IgngDetailSheet(
                         Icon(Icons.Rounded.Close, contentDescription = "关闭")
                     }
                 }
-                Column(Modifier.fillMaxWidth().then(scrollMod).padding(bottom = 24.dp), content = content)
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .then(scrollMod)
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = if (footer == null) 24.dp else 16.dp),
+                    content = content,
+                )
+                footerSection()
             }
         }
     }
@@ -1474,30 +1523,50 @@ fun IgngConfirmDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
     danger: Boolean = false,
+    cancelLabel: String = "取消",
+    confirmEnabled: Boolean = true,
+    loading: Boolean = false,
+    extraContent: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val colors = IgngTheme.colors
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!loading) onDismiss() },
         containerColor = colors.tile,
         shape = IgngTheme.radii.lg,
         title = { Text(title, style = IgngTheme.type.sectionTitle, color = colors.textPrimary) },
-        text = { Text(message, style = IgngTheme.type.body, color = colors.textSecondary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (message.isNotBlank()) {
+                    Text(message, style = IgngTheme.type.body, color = colors.textSecondary)
+                }
+                extraContent?.invoke(this)
+            }
+        },
         confirmButton = {
-            IgngButton(
-                text = confirmLabel,
-                onClick = onConfirm,
-                style = if (danger) IgngButtonStyle.Danger else IgngButtonStyle.Primary,
-                compact = true,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                IgngButton(
+                    text = cancelLabel,
+                    onClick = onDismiss,
+                    style = IgngButtonStyle.Secondary,
+                    enabled = !loading,
+                    compact = false,
+                    modifier = Modifier.weight(1f),
+                )
+                IgngButton(
+                    text = confirmLabel,
+                    onClick = onConfirm,
+                    style = if (danger) IgngButtonStyle.Danger else IgngButtonStyle.Primary,
+                    enabled = confirmEnabled && !loading,
+                    loading = loading,
+                    compact = false,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         },
-        dismissButton = {
-            IgngButton(
-                text = "取消",
-                onClick = onDismiss,
-                style = IgngButtonStyle.Secondary,
-                compact = true,
-            )
-        },
+        dismissButton = null,
     )
 }
 

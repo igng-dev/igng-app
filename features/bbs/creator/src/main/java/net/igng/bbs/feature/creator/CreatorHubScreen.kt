@@ -129,7 +129,7 @@ fun CreatorHubScreen(
                     subtitle = if (requiresReauth) {
                         "当前登录会话已失效，重新通过 IGNG SSO 授权即可恢复草稿编辑、专栏管理与阅读趋势统计。"
                     } else {
-                        "使用原生所见即所得块级编辑器撰写长文、管理专栏与系列合集、查看 30 天阅读趋势与审核申诉状态。"
+                        "使用原生所见即所得块级编辑器撰写长文、管理专栏与系列管理、查看 30 天阅读趋势与审核申诉状态。"
                     },
                     actionLabel = if (requiresReauth) "重新授权登录" else "登录 IGNG 账户",
                     onAction = onRequireLogin,
@@ -253,8 +253,8 @@ fun CreatorHubScreen(
                         item(key = "quick_grid") {
                             IgngGroupedSection(title = "创作管理工具") {
                                 IgngListRow(
-                                    title = "文章与草稿",
-                                    subtitle = "版本 · 协作 · 数据",
+                                    title = "文章管理",
+                                    subtitle = "草稿 · 协作 · 定时 · 回收站",
                                     icon = Icons.AutoMirrored.Outlined.Article,
                                     onClick = onOpenPosts,
                                     showDivider = true,
@@ -267,8 +267,8 @@ fun CreatorHubScreen(
                                     showDivider = true,
                                 )
                                 IgngListRow(
-                                    title = "系列合集",
-                                    subtitle = "章节编排 · 趋势",
+                                    title = "系列管理",
+                                    subtitle = "章节编排 · 拖动排序 · 趋势",
                                     icon = Icons.Outlined.AutoStories,
                                     onClick = onOpenSeries,
                                     showDivider = true,

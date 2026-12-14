@@ -1,6 +1,7 @@
 package net.igng.bbs.feature.post
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -28,6 +29,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -93,6 +96,7 @@ import net.igng.core.designsystem.IgngBadge
 import net.igng.core.designsystem.IgngBadgeTone
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
+import net.igng.core.designsystem.IgngConfirmDialog
 import net.igng.core.designsystem.IgngEmptyTile
 import net.igng.core.designsystem.IgngErrorTile
 import net.igng.core.designsystem.IgngFoldedCoreGlyph
@@ -111,6 +115,12 @@ import net.igng.core.designsystem.rememberIgngHaptics
 import net.igng.core.network.ApiResult
 
 private const val COMMENTS_PAGE_SIZE = 30
+private const val TARGET_COMMENT_MAX_SCAN_PAGES = 6
+
+internal fun findCommentRootIndex(comments: List<CommentDto>, targetCommentId: String): Int =
+    comments.indexOfFirst { root ->
+        root.id == targetCommentId || root.replies.any { reply -> reply.id == targetCommentId }
+    }
 
 private class PostCommentsUiHolder {
     val sortByState = mutableStateOf("oldest")
@@ -126,6 +136,8 @@ private class PostCommentsUiHolder {
     var loadedPage by mutableIntStateOf(1)
     var extraTotalPages by mutableIntStateOf(1)
     var loadingMore by mutableStateOf(false)
+    var handledTargetCommentId by mutableStateOf<String?>(null)
+    var triedNewestFallbackForTargetId by mutableStateOf<String?>(null)
 
     fun resetPagination(sortKey: String) {
         extraSortKey = sortKey
@@ -235,6 +247,7 @@ fun PostCommentsSheet(
     totalCommentCount: Int,
     container: BbsAppContainer,
     postId: String,
+    targetCommentId: String? = null,
     externalNotice: String? = null,
     onConsumeExternalNotice: () -> Unit = {},
     onDismiss: () -> Unit,
@@ -305,6 +318,10 @@ fun PostCommentsSheet(
 
     var sending by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var locatingTarget by remember(postId, targetCommentId) { mutableStateOf(false) }
+    var highlightedCommentId by remember(postId) { mutableStateOf<String?>(null) }
+    var deletePendingComment by remember { mutableStateOf<CommentDto?>(null) }
+    var deletingComment by remember { mutableStateOf(false) }
 
     // Surface external feedback (e.g., report submission result) directly inside the open sheet
     LaunchedEffect(externalNotice) {
@@ -394,6 +411,104 @@ fun PostCommentsSheet(
         when (val res = container.postRepository.searchUsers(mentionQuery.trim(), 8)) {
             is ApiResult.Success -> mentionCandidates = res.data.data
             is ApiResult.Failure -> Unit
+        }
+    }
+
+    // Locate target comment across pages once per post visit, unfold & highlight in view
+    LaunchedEffect(targetCommentId, commentsState.data, sortBy) {
+        val targetId = targetCommentId?.trim()?.takeIf { it.isNotEmpty() } ?: return@LaunchedEffect
+        val page1Payload = commentsState.data ?: return@LaunchedEffect
+        if (holder.handledTargetCommentId == targetId) return@LaunchedEffect
+
+        val currentSort = sortBy
+        locatingTarget = true
+        try {
+            var working = comments
+            var foundIdx = findCommentRootIndex(working, targetId)
+            val currentTotalPages = totalPages.coerceAtLeast(page1Payload.pagination.totalPages.coerceAtLeast(1))
+
+            if (foundIdx < 0 && currentTotalPages > 1) {
+                val maxAutoPage = minOf(currentTotalPages, TARGET_COMMENT_MAX_SCAN_PAGES)
+                val appended = if (holder.extraSortKey == currentSort) holder.extraComments.toMutableList() else mutableListOf()
+                val seen = HashSet<String>(page1Comments.size + appended.size)
+                page1Comments.forEach { seen.add(it.id) }
+                appended.forEach { seen.add(it.id) }
+                var latestLoadedPage = if (holder.extraSortKey == currentSort) holder.loadedPage.coerceAtLeast(1) else 1
+
+                for (nextPage in (latestLoadedPage + 1)..maxAutoPage) {
+                    val res = container.postRepository.listComments(
+                        postId = postId,
+                        page = nextPage,
+                        pageSize = COMMENTS_PAGE_SIZE,
+                        sortBy = currentSort,
+                    )
+                    if (res is ApiResult.Success) {
+                        latestLoadedPage = nextPage
+                        res.data.data.forEach { item ->
+                            if (seen.add(item.id)) appended.add(item)
+                        }
+                        if (sortBy == currentSort) {
+                            holder.extraSortKey = currentSort
+                            holder.extraComments = appended.toList()
+                            holder.loadedPage = nextPage
+                            holder.extraTotalPages = res.data.pagination.totalPages.coerceAtLeast(1)
+                        }
+                        val merged = page1Comments + appended
+                        foundIdx = findCommentRootIndex(merged, targetId)
+                        if (foundIdx >= 0) {
+                            working = merged
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+
+            // Mega-thread fallback (>180 root comments): check newest page 1 once
+            if (
+                foundIdx < 0 &&
+                currentTotalPages > TARGET_COMMENT_MAX_SCAN_PAGES &&
+                currentSort != "newest" &&
+                holder.triedNewestFallbackForTargetId != targetId
+            ) {
+                holder.triedNewestFallbackForTargetId = targetId
+                val newestRes = container.postRepository.listComments(
+                    postId = postId,
+                    page = 1,
+                    pageSize = COMMENTS_PAGE_SIZE,
+                    sortBy = "newest",
+                )
+                if (newestRes is ApiResult.Success && findCommentRootIndex(newestRes.data.data, targetId) >= 0) {
+                    holder.resetPagination("newest")
+                    sortBy = "newest"
+                    return@LaunchedEffect
+                }
+            }
+
+            holder.handledTargetCommentId = targetId
+            if (foundIdx >= 0) {
+                val rootComment = working[foundIdx]
+                if (rootComment.folded) {
+                    expandedFolded[rootComment.id] = true
+                }
+                delay(90L)
+                // Item index 0 in LazyColumn is "comments_banners"
+                commentsListState.animateScrollToItem(foundIdx + 1)
+                highlightedCommentId = targetId
+                scope.launch {
+                    delay(2600L)
+                    if (highlightedCommentId == targetId) {
+                        highlightedCommentId = null
+                    }
+                }
+            } else {
+                delay(80L)
+                commentsListState.animateScrollToItem(0)
+                notice = "未找到目标评论，可能已被删除或暂不可见"
+            }
+        } finally {
+            locatingTarget = false
         }
     }
 
@@ -507,6 +622,15 @@ fun PostCommentsSheet(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
+                                    if (locatingTarget) {
+                                        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                                            IgngInfoBanner(
+                                                title = "定位评论中",
+                                                message = "正在查找目标评论位置…",
+                                                tone = IgngTone.ACCENT,
+                                            )
+                                        }
+                                    }
                                     AnimatedVisibility(
                                         visible = hasNewComments,
                                         enter = expandVertically(IgngMotion.standardSpring(intensity)) +
@@ -555,6 +679,7 @@ fun PostCommentsSheet(
                                     CommentThreadRow(
                                         commentsEnabled = commentsEnabled,
                                         comment = comment,
+                                        highlightedCommentId = highlightedCommentId,
                                         isFoldedExpanded = expandedFolded[comment.id] == true,
                                         showDivider = idx < comments.lastIndex,
                                         onToggleFold = {
@@ -617,16 +742,7 @@ fun PostCommentsSheet(
                                         },
                                         onDelete = { target ->
                                             haptic(IgngHapticKind.Warning)
-                                            scope.launch {
-                                                when (val r = container.postRepository.deleteComment(target.id)) {
-                                                    is ApiResult.Success -> {
-                                                        notice = "评论已删除"
-                                                        container.postRepository.adjustCachedCommentCount(postId, -1)
-                                                        reloadComments()
-                                                    }
-                                                    is ApiResult.Failure -> notice = r.error.message
-                                                }
-                                            }
+                                            deletePendingComment = target
                                         },
                                         onReport = { cmtId ->
                                             if (activeAccount == null) {
@@ -739,6 +855,64 @@ fun PostCommentsSheet(
                 },
             )
         }
+    }
+
+    deletePendingComment?.let { target ->
+        IgngConfirmDialog(
+            title = "删除这条评论？",
+            message = "删除后无法恢复，相关回复也可能不再展示。",
+            confirmLabel = "确认删除",
+            danger = true,
+            loading = deletingComment,
+            extraContent = {
+                IgngTile(
+                    soft = true,
+                    padding = PaddingValues(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = target.author?.displayName ?: "匿名用户",
+                        style = IgngTheme.type.caption.copy(fontWeight = FontWeight.Medium),
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = target.content,
+                        style = IgngTheme.type.body,
+                        color = colors.textPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
+            onConfirm = {
+                if (deletingComment) return@IgngConfirmDialog
+                deletingComment = true
+                scope.launch {
+                    when (val r = container.postRepository.deleteComment(target.id)) {
+                        is ApiResult.Success -> {
+                            if (replyTarget?.id == target.id) replyTarget = null
+                            if (reEditTarget?.id == target.id) {
+                                reEditTarget = null
+                                draftText = ""
+                            }
+                            deletePendingComment = null
+                            notice = "评论已删除"
+                            container.postRepository.adjustCachedCommentCount(postId, -1)
+                            reloadComments()
+                        }
+                        is ApiResult.Failure -> {
+                            deletePendingComment = null
+                            notice = r.error.message
+                        }
+                    }
+                    deletingComment = false
+                }
+            },
+            onDismiss = { if (!deletingComment) deletePendingComment = null },
+        )
     }
 }
 
@@ -1034,6 +1208,7 @@ private fun CommentsComposerDock(
 private fun CommentThreadRow(
     comment: CommentDto,
     commentsEnabled: Boolean,
+    highlightedCommentId: String?,
     isFoldedExpanded: Boolean,
     showDivider: Boolean,
     onToggleFold: () -> Unit,
@@ -1049,11 +1224,12 @@ private fun CommentThreadRow(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
         ) {
             CommentContentBlock(
                 comment = comment,
                 commentsEnabled = commentsEnabled,
+                highlightedCommentId = highlightedCommentId,
                 isFoldedExpanded = isFoldedExpanded,
                 isReply = false,
                 onToggleFold = onToggleFold,
@@ -1066,19 +1242,20 @@ private fun CommentThreadRow(
             )
 
             if (comment.replies.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(4.dp))
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 34.dp)
+                        .padding(start = 42.dp, end = 8.dp, bottom = 6.dp)
                         .clip(RoundedCornerShape(IgngRadius.inner))
                         .background(colors.tileSoft)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
                 ) {
                     comment.replies.forEachIndexed { rIdx, reply ->
                         CommentContentBlock(
                             comment = reply,
                             commentsEnabled = commentsEnabled,
+                            highlightedCommentId = highlightedCommentId,
                             isFoldedExpanded = true,
                             isReply = true,
                             onToggleFold = {},
@@ -1090,9 +1267,9 @@ private fun CommentThreadRow(
                             onReport = onReport,
                         )
                         if (rIdx < comment.replies.lastIndex) {
-                            Spacer(Modifier.height(8.dp))
-                            IgngHairlineDivider()
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(4.dp))
+                            IgngHairlineDivider(startIndent = 6.dp, endIndent = 6.dp)
+                            Spacer(Modifier.height(4.dp))
                         }
                     }
                 }
@@ -1108,6 +1285,7 @@ private fun CommentThreadRow(
 private fun CommentContentBlock(
     comment: CommentDto,
     commentsEnabled: Boolean,
+    highlightedCommentId: String?,
     isFoldedExpanded: Boolean,
     isReply: Boolean,
     onToggleFold: () -> Unit,
@@ -1119,163 +1297,205 @@ private fun CommentContentBlock(
     onReport: (String) -> Unit,
 ) {
     val colors = IgngTheme.colors
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        IgngAvatar(
-            avatarUrl = comment.author?.avatarUrl,
-            displayName = comment.author?.displayName ?: "用户",
-            size = if (isReply) 20.dp else 26.dp,
-            onClick = comment.author?.id?.let { uid -> { onOpenUser(uid) } },
-        )
-        Text(
-            text = comment.author?.displayName ?: "匿名用户",
-            style = IgngTheme.type.caption.copy(fontWeight = FontWeight.Medium),
-            color = colors.textPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier
-                .let { mod ->
-                    val uid = comment.author?.id
-                    if (uid != null) mod.clickable { onOpenUser(uid) } else mod
-                },
-        )
-        Text(
-            text = BbsFormatters.relativeTime(comment.createdAt),
-            style = IgngTheme.type.meta,
-            color = colors.textMuted,
-            maxLines = 1,
-        )
-        Spacer(Modifier.weight(1f))
-        if (comment.status == 2) {
-            IgngBadge(text = "审核中", tone = IgngBadgeTone.Warning)
-        } else if (comment.status == 1) {
-            IgngBadge(text = "未通过", tone = IgngBadgeTone.Danger)
+    val intensity = IgngTheme.motionIntensity
+    val isHighlighted = highlightedCommentId == comment.id
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+
+    LaunchedEffect(isHighlighted) {
+        if (isHighlighted) {
+            delay(200L)
+            runCatching { bringIntoViewRequester.bringIntoView() }
         }
     }
 
-    Spacer(Modifier.height(6.dp))
+    val highlightBg by animateColorAsState(
+        targetValue = if (isHighlighted) colors.accentSoft else Color.Transparent,
+        animationSpec = IgngMotion.normalTween(intensity),
+        label = "commentHighlightBg",
+    )
+    val highlightBorder by animateColorAsState(
+        targetValue = if (isHighlighted) colors.accent else Color.Transparent,
+        animationSpec = IgngMotion.normalTween(intensity),
+        label = "commentHighlightBorder",
+    )
+    val highlightShape = RoundedCornerShape(if (isReply) IgngRadius.control else IgngRadius.inner)
 
-    val contentStartIndent = if (isReply) 0.dp else 34.dp
-    Column(modifier = Modifier.padding(start = contentStartIndent)) {
-        if (comment.folded && !isFoldedExpanded) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(IgngRadius.control))
-                    .background(colors.tileSoft)
-                    .clickable(onClick = onToggleFold)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("该评论已被社区规则折叠", style = IgngTheme.type.caption, color = colors.textMuted)
-                Text("展开查看", style = IgngTheme.type.meta.copy(fontWeight = FontWeight.Medium), color = colors.accent)
-            }
-        } else {
-            Text(
-                text = comment.content,
-                style = IgngTheme.type.body,
-                color = colors.textPrimary,
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .bringIntoViewRequester(bringIntoViewRequester)
+            .clip(highlightShape)
+            .background(highlightBg, highlightShape)
+            .then(
+                if (highlightBorder.alpha > 0.01f) {
+                    Modifier.border(IgngStroke.focus, highlightBorder, highlightShape)
+                } else {
+                    Modifier
+                },
             )
-            comment.moderation?.summary?.takeIf { it.isNotBlank() }?.let { modSummary ->
-                Spacer(Modifier.height(4.dp))
-                Text("审核提示：$modSummary", style = IgngTheme.type.caption, color = colors.warning)
+            .padding(
+                horizontal = if (isReply) 6.dp else 8.dp,
+                vertical = if (isReply) 4.dp else 6.dp,
+            ),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            IgngAvatar(
+                avatarUrl = comment.author?.avatarUrl,
+                displayName = comment.author?.displayName ?: "用户",
+                size = if (isReply) 20.dp else 26.dp,
+                onClick = comment.author?.id?.let { uid -> { onOpenUser(uid) } },
+            )
+            Text(
+                text = comment.author?.displayName ?: "匿名用户",
+                style = IgngTheme.type.caption.copy(fontWeight = FontWeight.Medium),
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .let { mod ->
+                        val uid = comment.author?.id
+                        if (uid != null) mod.clickable { onOpenUser(uid) } else mod
+                    },
+            )
+            Text(
+                text = BbsFormatters.relativeTime(comment.createdAt),
+                style = IgngTheme.type.meta,
+                color = colors.textMuted,
+                maxLines = 1,
+            )
+            Spacer(Modifier.weight(1f))
+            if (comment.status == 2) {
+                IgngBadge(text = "审核中", tone = IgngBadgeTone.Warning)
+            } else if (comment.status == 1) {
+                IgngBadge(text = "未通过", tone = IgngBadgeTone.Danger)
             }
         }
 
         Spacer(Modifier.height(6.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { onLike(comment) }
-                    .padding(horizontal = 4.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Icon(
-                    imageVector = if (comment.isLiked) Icons.Rounded.ThumbUp else Icons.Rounded.ThumbUpOffAlt,
-                    contentDescription = "点赞",
-                    tint = if (comment.isLiked) colors.accent else colors.textMuted,
-                    modifier = Modifier.size(15.dp),
-                )
-                Text(
-                    text = BbsFormatters.compactCount(comment.likeCount),
-                    style = IgngTheme.type.meta,
-                    color = if (comment.isLiked) colors.accent else colors.textMuted,
-                )
-            }
-            if (commentsEnabled && !isReply) {
+
+        val contentStartIndent = if (isReply) 0.dp else 34.dp
+        Column(modifier = Modifier.padding(start = contentStartIndent)) {
+            if (comment.folded && !isFoldedExpanded) {
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { onReply(comment) }
-                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(IgngRadius.control))
+                        .background(colors.tileSoft)
+                        .clickable(onClick = onToggleFold)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Reply,
-                        contentDescription = "回复",
-                        tint = colors.textMuted,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Text("回复", style = IgngTheme.type.meta, color = colors.textMuted)
-                }
-            }
-            if (commentsEnabled && comment.canReEdit) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { onReEdit(comment) }
-                        .padding(horizontal = 4.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Edit,
-                        contentDescription = "修改重提",
-                        tint = colors.warning,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Text("修改重提", style = IgngTheme.type.meta, color = colors.warning)
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            if (comment.canDelete) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { onDelete(comment) }
-                        .padding(4.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "删除",
-                        tint = colors.danger,
-                        modifier = Modifier.size(17.dp),
-                    )
+                    Text("该评论已被社区规则折叠", style = IgngTheme.type.caption, color = colors.textMuted)
+                    Text("展开查看", style = IgngTheme.type.meta.copy(fontWeight = FontWeight.Medium), color = colors.accent)
                 }
             } else {
-                Box(
+                Text(
+                    text = comment.content,
+                    style = IgngTheme.type.body,
+                    color = colors.textPrimary,
+                )
+                comment.moderation?.summary?.takeIf { it.isNotBlank() }?.let { modSummary ->
+                    Spacer(Modifier.height(4.dp))
+                    Text("审核提示：$modSummary", style = IgngTheme.type.caption, color = colors.warning)
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable { onReport(comment.id) }
-                        .padding(4.dp),
+                        .clickable { onLike(comment) }
+                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Flag,
-                        contentDescription = "举报",
-                        tint = colors.textMuted,
+                        imageVector = if (comment.isLiked) Icons.Rounded.ThumbUp else Icons.Rounded.ThumbUpOffAlt,
+                        contentDescription = "点赞",
+                        tint = if (comment.isLiked) colors.accent else colors.textMuted,
                         modifier = Modifier.size(15.dp),
                     )
+                    Text(
+                        text = BbsFormatters.compactCount(comment.likeCount),
+                        style = IgngTheme.type.meta,
+                        color = if (comment.isLiked) colors.accent else colors.textMuted,
+                    )
+                }
+                if (commentsEnabled && !isReply) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onReply(comment) }
+                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Reply,
+                            contentDescription = "回复",
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text("回复", style = IgngTheme.type.meta, color = colors.textMuted)
+                    }
+                }
+                if (commentsEnabled && comment.canReEdit) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onReEdit(comment) }
+                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = "修改重提",
+                            tint = colors.warning,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text("修改重提", style = IgngTheme.type.meta, color = colors.warning)
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                if (comment.canDelete) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onDelete(comment) }
+                            .padding(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "删除",
+                            tint = colors.danger,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onReport(comment.id) }
+                            .padding(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Flag,
+                            contentDescription = "举报",
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
                 }
             }
         }

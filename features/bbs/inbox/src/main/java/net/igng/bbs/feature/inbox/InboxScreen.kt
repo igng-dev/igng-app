@@ -89,6 +89,7 @@ fun InboxScreen(
     container: BbsAppContainer,
     onBack: () -> Unit,
     onOpenPost: (postId: String, openComments: Boolean) -> Unit,
+    onOpenComment: (postId: String, commentId: String) -> Unit = { postId, _ -> onOpenPost(postId, true) },
     onRequireLogin: () -> Unit,
 ) {
     val colors = IgngTheme.colors
@@ -257,10 +258,13 @@ fun InboxScreen(
                                         }
                                         val targetPostId = item.postId
                                         if (!targetPostId.isNullOrBlank()) {
-                                            val openComments = !item.commentId.isNullOrBlank() ||
-                                                item.kind == "reply" ||
-                                                item.kind == "mention"
-                                            onOpenPost(targetPostId, openComments)
+                                            val targetCommentId = item.commentId?.takeIf { it.isNotBlank() }
+                                            if (targetCommentId != null) {
+                                                onOpenComment(targetPostId, targetCommentId)
+                                            } else {
+                                                val openComments = item.kind == "reply" || item.kind == "mention"
+                                                onOpenPost(targetPostId, openComments)
+                                            }
                                         } else {
                                             detailItem = item
                                         }
