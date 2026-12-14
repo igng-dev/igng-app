@@ -38,7 +38,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -96,6 +95,7 @@ import net.igng.core.network.ApiResult
 private class PostReaderUiHolder {
     val acknowledgedRestrictionState = mutableStateOf(false)
     var viewRecorded by mutableStateOf(false)
+    var autoOpenedComments by mutableStateOf(false)
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -103,6 +103,7 @@ private class PostReaderUiHolder {
 fun PostReaderScreen(
     container: BbsAppContainer,
     postId: String,
+    initialOpenComments: Boolean = false,
     onBack: () -> Unit,
     onOpenPost: (String) -> Unit,
     onOpenColumn: (String) -> Unit,
@@ -142,13 +143,23 @@ fun PostReaderScreen(
     val favorited = detail?.viewerState?.isFavorited ?: false
     val followingAuthor = detail?.viewerState?.isFollowingAuthor ?: false
 
-    var commentsRefreshSignal by remember { mutableIntStateOf(0) }
+    var showCommentsSheet by remember { mutableStateOf(false) }
+    var commentsExternalNotice by remember { mutableStateOf<String?>(null) }
     var showTocSheet by remember { mutableStateOf(false) }
     var showTypoSheet by remember { mutableStateOf(false) }
     var showReportDialog by remember { mutableStateOf(false) }
     var reportTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var lightboxIndex by remember { mutableStateOf<Int?>(null) }
     var feedbackBanner by remember { mutableStateOf<String?>(null) }
+
+    // Auto-open comments sheet once when arriving from reply/mention inbox notifications
+    LaunchedEffect(initialOpenComments, detail?.id, detail?.restrictedWarning, acknowledgedRestriction) {
+        val current = detail ?: return@LaunchedEffect
+        if (initialOpenComments && !holder.autoOpenedComments && (!current.restrictedWarning || acknowledgedRestriction)) {
+            holder.autoOpenedComments = true
+            showCommentsSheet = true
+        }
+    }
 
     // Record view once per reader visit after brief dwell (never re-fires on predictive back)
     LaunchedEffect(detail?.id) {
@@ -176,14 +187,12 @@ fun PostReaderScreen(
 
     val listState = rememberLazyListState()
     val headerItemsCount = 2 // meta header + optional summary/column
-    val totalBlocks = document?.blocks?.size ?: 0
-    val commentsAnchorIndex = headerItemsCount + totalBlocks + 1
 
     val readingProgress by rememberIgngReadingProgress(listState)
 
     val barVisibility = rememberIgngScrollBarVisibility(hideThreshold = 32.dp, showThreshold = 20.dp)
-    LaunchedEffect(listState.firstVisibleItemIndex) {
-        if (listState.firstVisibleItemIndex <= 1) {
+    LaunchedEffect(listState.firstVisibleItemIndex, listState.canScrollForward) {
+        if (listState.firstVisibleItemIndex <= 1 || !listState.canScrollForward) {
             barVisibility.forceShow()
         }
     }
@@ -293,7 +302,7 @@ fun PostReaderScreen(
                                 isRevalidating = detailState.isRevalidating,
                                 onRefresh = {
                                     detailHandle.refresh()
-                                    commentsRefreshSignal++
+                                    container.swrCache.markStale(BbsCacheTags.COMMENTS)
                                 },
                                 modifier = Modifier.weight(1f),
                             ) {
@@ -492,23 +501,12 @@ fun PostReaderScreen(
                                         }
                                     }
 
-                                    // Threaded Comments Section
-                                    item(key = "comments_section") {
-                                        PostCommentsSection(
+                                    // Lightweight end-of-article entry strip opening the modal comments sheet
+                                    item(key = "comments_entry") {
+                                        PostCommentsEntryStrip(
                                             commentsEnabled = d.commentsEnabled,
-                                            container = container,
-                                            postId = d.id,
-                                            refreshSignal = commentsRefreshSignal,
-                                            onOpenUser = onOpenUser,
-                                            onReportComment = { cmtId ->
-                                                if (activeAccount == null) {
-                                                    onRequireLogin()
-                                                } else {
-                                                    reportTarget = "comment" to cmtId
-                                                    showReportDialog = true
-                                                }
-                                            },
-                                            onRequireLogin = onRequireLogin,
+                                            commentCount = d.commentCount,
+                                            onClick = { showCommentsSheet = true },
                                         )
                                     }
                                     }
@@ -581,9 +579,7 @@ fun PostReaderScreen(
                         }
                     },
                     onComment = {
-                        scope.launch {
-                            listState.animateScrollToItem(commentsAnchorIndex.coerceAtMost(listState.layoutInfo.totalItemsCount.coerceAtLeast(1) - 1))
-                        }
+                        showCommentsSheet = true
                     },
                     onShare = {
                         val url = detail.webUrl ?: container.endpoints.postWebUrl(detail.numericId)
@@ -597,6 +593,30 @@ fun PostReaderScreen(
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
+        }
+
+        // Modal Comments Sheet inherits active reader canvas tone (Default / Warm Paper / Ink Dark)
+        if (showCommentsSheet && detail != null && (!detail.restrictedWarning || acknowledgedRestriction)) {
+            PostCommentsSheet(
+                commentsEnabled = detail.commentsEnabled,
+                totalCommentCount = detail.commentCount,
+                container = container,
+                postId = detail.id,
+                externalNotice = commentsExternalNotice,
+                onConsumeExternalNotice = { commentsExternalNotice = null },
+                onDismiss = { showCommentsSheet = false },
+                onOpenUser = onOpenUser,
+                onReportComment = { cmtId ->
+                    if (activeAccount == null) {
+                        showCommentsSheet = false
+                        onRequireLogin()
+                    } else {
+                        reportTarget = "comment" to cmtId
+                        showReportDialog = true
+                    }
+                },
+                onRequireLogin = onRequireLogin,
+            )
         }
     }
 
@@ -688,8 +708,21 @@ fun PostReaderScreen(
                                 ),
                             )
                         ) {
-                            is ApiResult.Success -> feedbackBanner = "举报已受理，感谢你协助维护社区秩序。"
-                            is ApiResult.Failure -> feedbackBanner = r.error.message
+                            is ApiResult.Success -> {
+                                val msg = "举报已受理，感谢你协助维护社区秩序。"
+                                if (tType == "comment" && showCommentsSheet) {
+                                    commentsExternalNotice = msg
+                                } else {
+                                    feedbackBanner = msg
+                                }
+                            }
+                            is ApiResult.Failure -> {
+                                if (tType == "comment" && showCommentsSheet) {
+                                    commentsExternalNotice = r.error.message
+                                } else {
+                                    feedbackBanner = r.error.message
+                                }
+                            }
                         }
                     }
                 }) { Text("提交举报") }

@@ -88,7 +88,7 @@ private class InboxUiHolder {
 fun InboxScreen(
     container: BbsAppContainer,
     onBack: () -> Unit,
-    onOpenPost: (String) -> Unit,
+    onOpenPost: (postId: String, openComments: Boolean) -> Unit,
     onRequireLogin: () -> Unit,
 ) {
     val colors = IgngTheme.colors
@@ -257,7 +257,10 @@ fun InboxScreen(
                                         }
                                         val targetPostId = item.postId
                                         if (!targetPostId.isNullOrBlank()) {
-                                            onOpenPost(targetPostId)
+                                            val openComments = !item.commentId.isNullOrBlank() ||
+                                                item.kind == "reply" ||
+                                                item.kind == "mention"
+                                            onOpenPost(targetPostId, openComments)
                                         } else {
                                             detailItem = item
                                         }

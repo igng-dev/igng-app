@@ -63,6 +63,7 @@ import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngEmptyTile
 import net.igng.core.designsystem.IgngErrorTile
+import net.igng.core.designsystem.IgngGroupedListItem
 import net.igng.core.designsystem.IgngGroupedSection
 import net.igng.core.designsystem.IgngHairlineDivider
 import net.igng.core.designsystem.IgngLoadingCenter
@@ -74,6 +75,7 @@ import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTile
 import net.igng.core.designsystem.IgngTone
 import net.igng.core.designsystem.IgngTopBar
+import net.igng.core.designsystem.igngGroupedPosition
 import net.igng.core.designsystem.rememberIgngPageContentPadding
 import net.igng.core.network.ApiResult
 
@@ -267,20 +269,23 @@ private fun FilteredPostListScreen(
                 else -> {
                     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                     LazyColumn(
-                        contentPadding = PaddingValues(top = 0.dp, bottom = navBottom + 24.dp),
+                        contentPadding = PaddingValues(top = 10.dp, bottom = navBottom + 24.dp),
                     ) {
-                        item(key = "top_rule") { IgngHairlineDivider() }
                         itemsIndexed(posts, key = { _, p -> p.id }) { idx, post ->
-                            BbsPostRow(
-                                post = post,
-                                onClick = { onOpenPost(post.id) },
-                                onAuthorClick = post.author?.id?.let { uid -> { onOpenUser(uid) } },
-                                onTagClick = onOpenTag,
-                                showCategory = categorySlug == null,
-                                showDivider = idx < posts.lastIndex,
-                            )
+                            IgngGroupedListItem(
+                                position = igngGroupedPosition(idx, posts.size),
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            ) {
+                                BbsPostRow(
+                                    post = post,
+                                    onClick = { onOpenPost(post.id) },
+                                    onAuthorClick = post.author?.id?.let { uid -> { onOpenUser(uid) } },
+                                    onTagClick = onOpenTag,
+                                    showCategory = categorySlug == null,
+                                    showDivider = idx < posts.lastIndex,
+                                )
+                            }
                         }
-                        item(key = "bottom_rule") { IgngHairlineDivider() }
                         if (page < totalPages) {
                             item(key = "load_more") {
                                 Box(

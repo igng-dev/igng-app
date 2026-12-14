@@ -371,7 +371,9 @@ fun BbsAppRoot(
                         InboxScreen(
                             container = container,
                             onBack = { navController.popBackStack() },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
+                            onOpenPost = { postId, openComments ->
+                                navController.navigate(BbsRoute.PostDetail(postId, openComments = openComments))
+                            },
                             onRequireLogin = { launchSso() },
                         )
                     }
@@ -420,6 +422,7 @@ fun BbsAppRoot(
                         PostReaderScreen(
                             container = container,
                             postId = route.postId,
+                            initialOpenComments = route.openComments,
                             onBack = { navController.popBackStack() },
                             onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
                             onOpenColumn = { navController.navigate(BbsRoute.ColumnDetail(it)) },
@@ -484,7 +487,7 @@ fun BbsAppRoot(
                         CreatorCommentsScreen(
                             container = container,
                             onBack = { navController.popBackStack() },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
+                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it, openComments = true)) },
                         )
                     }
 

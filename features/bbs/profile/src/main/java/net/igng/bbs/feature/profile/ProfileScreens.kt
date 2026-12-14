@@ -66,6 +66,7 @@ import net.igng.core.designsystem.IgngConfirmDialog
 import net.igng.core.designsystem.IgngEmptyTile
 import net.igng.core.designsystem.IgngErrorTile
 import net.igng.core.designsystem.IgngFamilySsoBanner
+import net.igng.core.designsystem.IgngGroupedListItem
 import net.igng.core.designsystem.IgngGroupedSection
 import net.igng.core.designsystem.IgngHairlineDivider
 import net.igng.core.designsystem.IgngInfoBanner
@@ -83,6 +84,7 @@ import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTile
 import net.igng.core.designsystem.IgngTone
 import net.igng.core.designsystem.IgngTopBar
+import net.igng.core.designsystem.igngGroupedPosition
 import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.network.ApiResult
 
@@ -434,22 +436,27 @@ fun UserProfileScreen(
                             0 -> if (p.posts.isEmpty()) {
                                 item { Box(Modifier.padding(horizontal = 16.dp)) { IgngEmptyTile("暂无公开文章", "这位作者还没有发布公开的 BBS 文章。") } }
                             } else {
-                                item(key = "posts_top") { IgngHairlineDivider() }
                                 itemsIndexed(p.posts, key = { _, it -> it.id }) { idx, post ->
-                                    BbsPostRow(
-                                        post = post,
-                                        onClick = { onOpenPost(post.id) },
-                                        showDivider = idx < p.posts.lastIndex,
-                                    )
+                                    IgngGroupedListItem(
+                                        position = igngGroupedPosition(idx, p.posts.size),
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                    ) {
+                                        BbsPostRow(
+                                            post = post,
+                                            onClick = { onOpenPost(post.id) },
+                                            showDivider = idx < p.posts.lastIndex,
+                                        )
+                                    }
                                 }
-                                item(key = "posts_bottom") { IgngHairlineDivider() }
                             }
                             1 -> if (p.collaboratedPosts.isEmpty()) {
                                 item { Box(Modifier.padding(horizontal = 16.dp)) { IgngEmptyTile("暂无协作文章", "暂无公开的协作署名记录。") } }
                             } else {
-                                item(key = "collab_top") { IgngHairlineDivider() }
                                 itemsIndexed(p.collaboratedPosts, key = { _, it -> "${it.post.id}_${it.roleTitle}" }) { idx, item ->
-                                    Column(modifier = Modifier.fillMaxWidth().background(colors.tile)) {
+                                    IgngGroupedListItem(
+                                        position = igngGroupedPosition(idx, p.collaboratedPosts.size),
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                    ) {
                                         Box(modifier = Modifier.padding(start = 16.dp, top = 12.dp)) {
                                             IgngBadge("署名角色：${item.roleTitle}", tone = IgngBadgeTone.Accent)
                                         }
@@ -460,7 +467,6 @@ fun UserProfileScreen(
                                         )
                                     }
                                 }
-                                item(key = "collab_bottom") { IgngHairlineDivider() }
                             }
                             else -> if (p.recentActivities.isEmpty()) {
                                 item { Box(Modifier.padding(horizontal = 16.dp)) { IgngEmptyTile("近 7 天暂无动态", "近期没有新的发布、评论或点赞互动。") } }
@@ -535,17 +541,20 @@ fun FavoritesScreen(
                 else -> {
                     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                     LazyColumn(
-                        contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp + navBottom),
+                        contentPadding = PaddingValues(top = 10.dp, bottom = 24.dp + navBottom),
                     ) {
-                        item(key = "fav_top") { IgngHairlineDivider() }
                         itemsIndexed(items, key = { _, it -> it.post.id }) { idx, fav ->
-                            BbsPostRow(
-                                post = fav.post,
-                                onClick = { onOpenPost(fav.post.id) },
-                                showDivider = idx < items.lastIndex,
-                            )
+                            IgngGroupedListItem(
+                                position = igngGroupedPosition(idx, items.size),
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            ) {
+                                BbsPostRow(
+                                    post = fav.post,
+                                    onClick = { onOpenPost(fav.post.id) },
+                                    showDivider = idx < items.lastIndex,
+                                )
+                            }
                         }
-                        item(key = "fav_bottom") { IgngHairlineDivider() }
                     }
                 }
             }

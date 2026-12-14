@@ -83,13 +83,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import kotlin.math.min
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -305,6 +313,158 @@ fun IgngListRow(
             )
         }
     }
+}
+
+/**
+ * Position of an item within a virtualized inset-grouped list container ([IgngGroupedListItem]).
+ */
+enum class IgngGroupedPosition {
+    SINGLE,
+    FIRST,
+    MIDDLE,
+    LAST,
+}
+
+fun igngGroupedPosition(index: Int, totalCount: Int): IgngGroupedPosition = when {
+    totalCount <= 1 -> IgngGroupedPosition.SINGLE
+    index <= 0 -> IgngGroupedPosition.FIRST
+    index >= totalCount - 1 -> IgngGroupedPosition.LAST
+    else -> IgngGroupedPosition.MIDDLE
+}
+
+fun igngGroupedShape(
+    position: IgngGroupedPosition,
+    cornerRadius: Dp = IgngRadius.card,
+): Shape = when (position) {
+    IgngGroupedPosition.SINGLE -> RoundedCornerShape(cornerRadius)
+    IgngGroupedPosition.FIRST -> RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius)
+    IgngGroupedPosition.MIDDLE -> RectangleShape
+    IgngGroupedPosition.LAST -> RoundedCornerShape(bottomStart = cornerRadius, bottomEnd = cornerRadius)
+}
+
+/**
+ * Virtualization-friendly counterpart to [IgngGroupedSection] for paginated lazy feeds.
+ * Clips each row to [position]-appropriate corners and draws only outer perimeter hairline strokes
+ * so adjacent rows visually fuse into a single rounded panel without seam overlap or losing lazy recycling.
+ */
+@Composable
+fun IgngGroupedListItem(
+    position: IgngGroupedPosition,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = IgngRadius.card,
+    containerColor: Color = IgngTheme.colors.tile,
+    borderColor: Color = IgngTheme.colors.line,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val shape = remember(position, cornerRadius) { igngGroupedShape(position, cornerRadius) }
+    val strokeWidth = IgngStroke.hairline
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(containerColor)
+            .drawWithCache {
+                val w = size.width
+                val h = size.height
+                val strokePx = strokeWidth.toPx()
+                val valid = w > strokePx && h > strokePx
+                val half = strokePx * 0.5f
+                val maxR = if (valid) {
+                    min(
+                        (w - strokePx) * 0.5f,
+                        if (position == IgngGroupedPosition.SINGLE) (h - strokePx) * 0.5f else h - half,
+                    ).coerceAtLeast(0f)
+                } else {
+                    0f
+                }
+                val r = (cornerRadius.toPx() - half).coerceIn(0f, maxR)
+                val stroke = Stroke(width = strokePx)
+                val outlinePath = if (!valid) {
+                    null
+                } else {
+                    when (position) {
+                        IgngGroupedPosition.FIRST -> Path().apply {
+                            moveTo(half, h)
+                            lineTo(half, half + r)
+                            if (r > 0f) {
+                                arcTo(
+                                    rect = Rect(half, half, half + 2f * r, half + 2f * r),
+                                    startAngleDegrees = 180f,
+                                    sweepAngleDegrees = 90f,
+                                    forceMoveTo = false,
+                                )
+                            }
+                            lineTo(w - half - r, half)
+                            if (r > 0f) {
+                                arcTo(
+                                    rect = Rect(w - half - 2f * r, half, w - half, half + 2f * r),
+                                    startAngleDegrees = 270f,
+                                    sweepAngleDegrees = 90f,
+                                    forceMoveTo = false,
+                                )
+                            }
+                            lineTo(w - half, h)
+                        }
+                        IgngGroupedPosition.LAST -> Path().apply {
+                            moveTo(half, 0f)
+                            lineTo(half, h - half - r)
+                            if (r > 0f) {
+                                arcTo(
+                                    rect = Rect(half, h - half - 2f * r, half + 2f * r, h - half),
+                                    startAngleDegrees = 180f,
+                                    sweepAngleDegrees = -90f,
+                                    forceMoveTo = false,
+                                )
+                            }
+                            lineTo(w - half - r, h - half)
+                            if (r > 0f) {
+                                arcTo(
+                                    rect = Rect(w - half - 2f * r, h - half - 2f * r, w - half, h - half),
+                                    startAngleDegrees = 90f,
+                                    sweepAngleDegrees = -90f,
+                                    forceMoveTo = false,
+                                )
+                            }
+                            lineTo(w - half, 0f)
+                        }
+                        else -> null
+                    }
+                }
+
+                onDrawWithContent {
+                    drawContent()
+                    if (!valid) return@onDrawWithContent
+                    when (position) {
+                        IgngGroupedPosition.SINGLE -> drawRoundRect(
+                            color = borderColor,
+                            topLeft = Offset(half, half),
+                            size = Size(w - strokePx, h - strokePx),
+                            cornerRadius = CornerRadius(r, r),
+                            style = stroke,
+                        )
+                        IgngGroupedPosition.FIRST, IgngGroupedPosition.LAST -> {
+                            outlinePath?.let { drawPath(path = it, color = borderColor, style = stroke) }
+                        }
+                        IgngGroupedPosition.MIDDLE -> {
+                            drawLine(
+                                color = borderColor,
+                                start = Offset(half, 0f),
+                                end = Offset(half, h),
+                                strokeWidth = strokePx,
+                            )
+                            drawLine(
+                                color = borderColor,
+                                start = Offset(w - half, 0f),
+                                end = Offset(w - half, h),
+                                strokeWidth = strokePx,
+                            )
+                        }
+                    }
+                }
+            },
+        content = content,
+    )
 }
 
 /**
