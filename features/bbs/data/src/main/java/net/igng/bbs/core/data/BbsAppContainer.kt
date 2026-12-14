@@ -89,6 +89,7 @@ class BbsAppContainer(
     )
 
     val settingsRepository = SettingsRepository(appContext)
+    val reading = ReadingRepository(appContext, httpClient, activeAccount, settingsRepository, appScope)
     val swrDiskCache = IgngLocalJsonCache(appContext, "igngbbs_swr_v2_cache", useCacheDir = true)
     val swrCache = IgngSwrCache(diskCache = swrDiskCache, cacheScope = appScope)
     val accountRepository = IgngAccountRepository(httpClient)

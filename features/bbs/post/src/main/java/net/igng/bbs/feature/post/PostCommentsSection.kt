@@ -274,9 +274,14 @@ fun PostCommentsSheet(
     var reEditTarget by holder.reEditTargetState
     var selectedMentionIds by holder.selectedMentionIdsState
 
+    // Before v1.30 the API rejects target_id. Keep the existing page-by-page
+    // locator for older servers and for targets missing from the first page.
+    val bootstrap by container.bootstrap.collectAsState()
+    val contractMinor = bootstrap?.contractVersion?.split('.')?.getOrNull(1)?.toIntOrNull() ?: 0
+    val requestedTarget = targetCommentId?.trim()?.takeIf { it.isNotEmpty() && contractMinor >= 30 }
     val (commentsState, commentsHandle) = rememberSwrResource<CommentsListResponseDto>(
         cache = container.swrCache,
-        cacheKey = BbsCacheKeys.postComments(postId, sortBy),
+        cacheKey = BbsCacheKeys.postComments(postId, sortBy) + (requestedTarget?.let { ":$it" } ?: ""),
         scope = IgngCacheScope.SESSION_AWARE,
         policy = BbsCachePolicies.Realtime,
         tags = setOf(BbsCacheTags.COMMENTS),
@@ -286,6 +291,7 @@ fun PostCommentsSheet(
             postId = postId,
             page = 1,
             pageSize = COMMENTS_PAGE_SIZE,
+            targetId = requestedTarget,
             sortBy = sortBy,
         ).toKotlinResult()
     }

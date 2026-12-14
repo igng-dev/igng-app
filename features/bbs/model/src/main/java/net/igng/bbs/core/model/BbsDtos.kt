@@ -304,6 +304,8 @@ data class MediaMetaDto(
 
 @Serializable
 data class PostDetailDto(
+    @SerialName("reading_state") val readingState: ReadingState? = null,
+    @SerialName("reading_progress") val readingProgress: ReadingProgress? = null,
     @SerialName("first_published_at") val firstPublishedAt: String? = null,
     @SerialName("comments_enabled") val commentsEnabled: Boolean = true,
     @SerialName("cover_url") val coverUrl: String? = null,
@@ -1089,6 +1091,13 @@ data class LocalReadingHistoryEntry(
     val progressRatio: Float = 0f,
     val scrollIndex: Int = 0,
     val visitedAtEpochMs: Long = System.currentTimeMillis(),
+    val anchor: String? = null,
+    val revision: Int = 0,
+    val postVersion: Int = 0,
+    val completed: Boolean = false,
+    val maxPercent: Int = 0,
+    val series: String? = null,
+    val nextPost: SeriesChapterDto? = null,
 )
 
 @Serializable

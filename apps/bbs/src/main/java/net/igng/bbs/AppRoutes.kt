@@ -25,6 +25,8 @@ sealed interface BbsRoute {
         val postId: String,
         val openComments: Boolean = false,
         val targetCommentId: String? = null,
+        val resume: Boolean = false,
+        val fromStart: Boolean = false,
     ) : BbsRoute
     @Serializable data class UserProfile(val userId: String) : BbsRoute
 
@@ -65,13 +67,14 @@ object AppRoutes {
                     "search" -> BbsRoute.Search
                     "editor" -> BbsRoute.CreatorEditor()
                     "inbox" -> BbsRoute.Inbox
+                    "history" -> BbsRoute.History
                     "rules" -> BbsRoute.Rules
                     else -> null
                 }
             }
             if (host == "post" && segments.isNotEmpty()) {
                 val id = segments.first().toIntOrNull()?.let { BbsV1Id.post(it) } ?: segments.first()
-                return BbsRoute.PostDetail(id)
+                return BbsRoute.PostDetail(id, targetCommentId = uri.getQueryParameter("comment"))
             }
             return null
         }
@@ -82,9 +85,14 @@ object AppRoutes {
             return when (first) {
                 "post" -> second?.let { raw ->
                     val normalized = raw.toIntOrNull()?.let { BbsV1Id.post(it) } ?: raw
-                    val openComments = uri.fragment?.startsWith("comment", ignoreCase = true) == true
-                    BbsRoute.PostDetail(normalized, openComments = openComments)
+                    val target = uri.fragment?.removePrefix("comment-")?.toIntOrNull()?.let { "cmt_$it" }
+                        ?: uri.getQueryParameter("comment")
+                    val openComments = target != null || uri.fragment?.startsWith("comment", ignoreCase = true) == true
+                    BbsRoute.PostDetail(normalized, openComments = openComments,
+                        resume = !openComments && uri.getQueryParameter("resume") == "1",
+                        fromStart = uri.getQueryParameter("start") == "1", targetCommentId = target)
                 }
+                "history" -> BbsRoute.History
                 "user" -> second?.let { BbsRoute.UserProfile(it) }
                 "columns" -> if (second != null) BbsRoute.ColumnDetail(second) else BbsRoute.Columns
                 "tags" -> second?.let { BbsRoute.Tag(it) }

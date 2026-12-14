@@ -1,6 +1,8 @@
 package net.igng.bbs.core.data
 
 import kotlinx.serialization.builtins.ListSerializer
+import net.igng.bbs.core.model.ReadingPage
+import net.igng.bbs.core.model.ReadingReceipt
 import net.igng.bbs.core.model.AdminReviewItemDto
 import net.igng.bbs.core.model.BbsBootstrapDto
 import net.igng.bbs.core.model.BbsHomeDto
@@ -44,6 +46,8 @@ class DtoDeserializationTest {
     @Test
     fun allSixteenGoldenFixturesDeserializeCleanlyWithoutInkLeakage() {
         val fixtureFiles = listOf(
+            "reading_history.json",
+            "reading_sync.json",
             "bootstrap.json",
             "home.json",
             "posts_list.json",
@@ -76,7 +80,7 @@ class DtoDeserializationTest {
         assertTrue(bootstrap.categories.isNotEmpty())
         assertTrue(bootstrap.reportReasons.isNotEmpty())
         assertTrue(bootstrap.appealGrounds.isNotEmpty())
-        assertEquals("1.20.0", bootstrap.contractVersion)
+        assertEquals("1.30.0", bootstrap.contractVersion)
 
         val home = json.decodeFromString(BbsHomeDto.serializer(), readFixture("home.json"))
         assertTrue(home.recommendations.isNotEmpty())
@@ -91,6 +95,12 @@ class DtoDeserializationTest {
         assertTrue(posts.data.isNotEmpty())
 
         val postDetail = json.decodeFromString(PostDetailDto.serializer(), readFixture("post_detail.json"))
+        assertEquals(42, postDetail.readingProgress?.percent)
+        val history = json.decodeFromString(ReadingPage.serializer(), readFixture("reading_history.json"))
+        val receipt = json.decodeFromString(ReadingReceipt.serializer(), readFixture("reading_sync.json"))
+        assertEquals(history.epoch, postDetail.readingState?.epoch)
+        assertEquals(42, receipt.items.single().progress?.percent)
+        assertEquals("post_2048", history.items.single().local()?.postId)
         assertTrue(postDetail.title.isNotBlank())
         assertTrue(postDetail.content.isNotBlank())
         val sampleMeta = postDetail.mediaMeta["0123456789abcdef0123456789abcdef"]

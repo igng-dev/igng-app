@@ -59,7 +59,6 @@ import net.igng.bbs.core.data.BbsCacheTags
 import net.igng.bbs.core.data.CreateReportRequest
 import net.igng.bbs.core.model.AppPreferences
 import net.igng.bbs.core.model.BbsFormatters
-import net.igng.bbs.core.model.LocalReadingHistoryEntry
 import net.igng.bbs.core.model.PostDetailDto
 import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.rememberScreenHolder
@@ -85,7 +84,6 @@ import net.igng.core.designsystem.IgngTopBar
 import net.igng.core.designsystem.IgngTopRefreshBar
 import net.igng.core.designsystem.ProvideIgngReaderSurface
 import net.igng.core.designsystem.readerSurfaceColors
-import net.igng.core.designsystem.rememberIgngReadingProgress
 import net.igng.core.designsystem.rememberIgngScrollBarVisibility
 import net.igng.core.markdown.IgngMarkdownBlockView
 import net.igng.core.markdown.MarkdownBlock
@@ -105,6 +103,9 @@ fun PostReaderScreen(
     postId: String,
     initialOpenComments: Boolean = false,
     targetCommentId: String? = null,
+    resume: Boolean,
+    fromStart: Boolean,
+    onNextPost: (String) -> Unit,
     onBack: () -> Unit,
     onOpenPost: (String) -> Unit,
     onOpenColumn: (String) -> Unit,
@@ -138,6 +139,9 @@ fun PostReaderScreen(
         container.postRepository.getPostDetail(postId).toKotlinResult()
     }
 
+    LaunchedEffect(postId, readingUserId) {
+        if (readingUserId != null && detailState.data != null) detailHandle.silentRefresh()
+    }
     val detail = detailState.data
     val liked = detail?.viewerState?.isLiked ?: false
     val likeCount = detail?.likeCount ?: 0
@@ -190,32 +194,11 @@ fun PostReaderScreen(
     val listState = rememberLazyListState()
     val headerItemsCount = 2 // meta header + optional summary/column
 
-    val readingProgress by rememberIgngReadingProgress(listState)
-
     val barVisibility = rememberIgngScrollBarVisibility(hideThreshold = 32.dp, showThreshold = 20.dp)
     LaunchedEffect(listState.firstVisibleItemIndex, listState.canScrollForward) {
         if (listState.firstVisibleItemIndex <= 1 || !listState.canScrollForward) {
             barVisibility.forceShow()
         }
-    }
-
-    // Save local reading history with debounce to prevent frame drops during active scrolling
-    LaunchedEffect(detail?.id, listState.firstVisibleItemIndex) {
-        val d = detail ?: return@LaunchedEffect
-        delay(500L)
-        if (container.activeAccount.value?.userId != readingUserId) return@LaunchedEffect
-        container.settingsRepository.recordReadingProgress(
-            readingUserId,
-            LocalReadingHistoryEntry(
-                postId = d.id,
-                numericId = d.numericId,
-                title = d.title,
-                authorName = d.author?.displayName ?: "匿名用户",
-                categoryName = d.category?.let { BbsFormatters.categoryDisplayName(it) },
-                progressRatio = readingProgress,
-                scrollIndex = listState.firstVisibleItemIndex,
-            ),
-        )
     }
 
     val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -494,7 +477,7 @@ fun PostReaderScreen(
                                                     ser.nextPost?.let { next ->
                                                         IgngPrimaryButton(
                                                             text = "下一篇",
-                                                            onClick = { onOpenPost(next.id) },
+                                                            onClick = { onNextPost(next.id) },
                                                             modifier = Modifier.weight(1f),
                                                         )
                                                     }
@@ -503,7 +486,7 @@ fun PostReaderScreen(
                                         }
                                     }
 
-                                    // Lightweight end-of-article entry strip opening the modal comments sheet
+                                    // Keep the discussion outside the indexed article blocks.
                                     item(key = "comments_entry") {
                                         PostCommentsEntryStrip(
                                             commentsEnabled = d.commentsEnabled,
@@ -513,6 +496,13 @@ fun PostReaderScreen(
                                     }
                                     }
 
+                                    if (activeAccount?.userId == readingUserId && document != null) {
+                                        ReadingTracker(container, readingUserId, d, document, listState,
+                                            headerItemsCount, resume, fromStart,
+                                            articleVisible = !showCommentsSheet, openedForComments = initialOpenComments,
+                                            modifier = Modifier.align(Alignment.BottomCenter)
+                                                .padding(bottom = navBottomPadding + 86.dp))
+                                    }
                                     IgngLazyColumnScrollbar(
                                         listState = listState,
                                         thumbColor = readerSecondary,
