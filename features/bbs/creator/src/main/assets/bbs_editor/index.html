@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <title>IGNG BBS Editor</title>
+    <link rel="stylesheet" href="https://bbs-editor.local/editor.css" />
+  </head>
+  <body>
+    <main id="editor-root" class="editor-shell">
+      <div class="title-wrap">
+        <textarea
+          id="doc-title"
+          class="doc-title"
+          rows="1"
+          maxlength="500"
+          placeholder="输入文章标题…"
+          aria-label="文章标题"
+          autocomplete="off"
+          autocapitalize="sentences"
+        ></textarea>
+        <div id="title-counter" class="title-counter" hidden></div>
+      </div>
+
+      <button id="meta-strip" class="meta-strip" type="button" hidden>
+        <span id="meta-strip-text" class="meta-strip-text"></span>
+        <span class="meta-strip-chevron" aria-hidden="true">›</span>
+      </button>
+
+      <div class="doc-divider" aria-hidden="true"></div>
+
+      <div id="editor-mount" class="editor-mount"></div>
+      <div id="canvas-tail" class="canvas-tail" aria-hidden="true"></div>
+    </main>
+
+    <script src="https://bbs-editor.local/editor.js"></script>
+  </body>
+</html>

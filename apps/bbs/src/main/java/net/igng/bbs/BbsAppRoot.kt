@@ -75,6 +75,7 @@ import net.igng.core.designsystem.IgngAuthOverlayHost
 import net.igng.core.designsystem.IgngBrowserLauncher
 import net.igng.core.designsystem.IgngDockHost
 import net.igng.core.designsystem.IgngNavTabItem
+import net.igng.core.designsystem.IgngPredictiveBackProfile
 import net.igng.core.designsystem.IgngPredictiveNavHost
 import net.igng.core.designsystem.IgngPullRefreshStyle
 import net.igng.core.designsystem.IgngTheme
@@ -441,7 +442,9 @@ fun BbsAppRoot(
                         )
                     }
 
-                    igngComposable<BbsRoute.CreatorEditor> { entry ->
+                    igngComposable<BbsRoute.CreatorEditor>(
+                        predictiveBackProfile = IgngPredictiveBackProfile.SurfaceSlide,
+                    ) { entry ->
                         val route = entry.toRoute<BbsRoute.CreatorEditor>()
                         NativeWysiwygEditorScreen(
                             container = container,
