@@ -21,7 +21,7 @@ sealed interface BbsRoute {
     @Serializable data class Category(val slug: String, val title: String) : BbsRoute
     @Serializable data class Tag(val tag: String) : BbsRoute
     @Serializable data class ColumnDetail(val columnId: String) : BbsRoute
-    @Serializable data class PostDetail(val postId: String) : BbsRoute
+    @Serializable data class PostDetail(val postId: String, val openComments: Boolean = false) : BbsRoute
     @Serializable data class UserProfile(val userId: String) : BbsRoute
 
     // Creator studio
@@ -78,7 +78,8 @@ object AppRoutes {
             return when (first) {
                 "post" -> second?.let { raw ->
                     val normalized = raw.toIntOrNull()?.let { BbsV1Id.post(it) } ?: raw
-                    BbsRoute.PostDetail(normalized)
+                    val openComments = uri.fragment?.startsWith("comment", ignoreCase = true) == true
+                    BbsRoute.PostDetail(normalized, openComments = openComments)
                 }
                 "user" -> second?.let { BbsRoute.UserProfile(it) }
                 "columns" -> if (second != null) BbsRoute.ColumnDetail(second) else BbsRoute.Columns

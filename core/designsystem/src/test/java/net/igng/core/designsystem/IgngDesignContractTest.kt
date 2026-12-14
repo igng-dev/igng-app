@@ -1,9 +1,11 @@
 package net.igng.core.designsystem
 
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import net.igng.core.model.ReaderCanvasTone
@@ -35,6 +37,31 @@ class IgngDesignContractTest {
         assertTrue("Hero radius must be restrained (<= 20dp)", IgngRadius.hero <= 20.dp)
         assertTrue("Badge radius must be crisp square-rounded (<= 8dp)", IgngRadius.badge <= 8.dp)
         assertTrue("Control radius must sit between badge and card", IgngRadius.control > IgngRadius.badge && IgngRadius.control < IgngRadius.card)
+    }
+
+    @Test
+    fun groupedListItemPositionsAndShapesMatchQuietCraftCards() {
+        assertEquals(IgngGroupedPosition.SINGLE, igngGroupedPosition(0, 1))
+        assertEquals(IgngGroupedPosition.SINGLE, igngGroupedPosition(0, 0))
+
+        assertEquals(IgngGroupedPosition.FIRST, igngGroupedPosition(0, 2))
+        assertEquals(IgngGroupedPosition.LAST, igngGroupedPosition(1, 2))
+
+        assertEquals(IgngGroupedPosition.FIRST, igngGroupedPosition(0, 4))
+        assertEquals(IgngGroupedPosition.MIDDLE, igngGroupedPosition(1, 4))
+        assertEquals(IgngGroupedPosition.MIDDLE, igngGroupedPosition(2, 4))
+        assertEquals(IgngGroupedPosition.LAST, igngGroupedPosition(3, 4))
+
+        assertEquals(RoundedCornerShape(IgngRadius.card), igngGroupedShape(IgngGroupedPosition.SINGLE))
+        assertEquals(
+            RoundedCornerShape(topStart = IgngRadius.card, topEnd = IgngRadius.card),
+            igngGroupedShape(IgngGroupedPosition.FIRST),
+        )
+        assertEquals(RectangleShape, igngGroupedShape(IgngGroupedPosition.MIDDLE))
+        assertEquals(
+            RoundedCornerShape(bottomStart = IgngRadius.card, bottomEnd = IgngRadius.card),
+            igngGroupedShape(IgngGroupedPosition.LAST),
+        )
     }
 
     @Test

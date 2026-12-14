@@ -5,6 +5,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -69,6 +70,7 @@ import net.igng.core.data.toKotlinResult
 import net.igng.core.designsystem.IgngEmptyTile
 import net.igng.core.designsystem.IgngErrorTile
 import net.igng.core.designsystem.IgngFoldedCoreGlyph
+import net.igng.core.designsystem.IgngGroupedListItem
 import net.igng.core.designsystem.IgngHairlineDivider
 import net.igng.core.designsystem.IgngHapticKind
 import net.igng.core.designsystem.IgngLoadingCenter
@@ -76,8 +78,10 @@ import net.igng.core.designsystem.IgngMotion
 import net.igng.core.designsystem.IgngPullToRefreshBox
 import net.igng.core.designsystem.IgngRadius
 import net.igng.core.designsystem.IgngSectionHeader
+import net.igng.core.designsystem.IgngStroke
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTopBar
+import net.igng.core.designsystem.igngGroupedPosition
 import net.igng.core.designsystem.rememberIgngHaptics
 import net.igng.core.network.ApiResult
 
@@ -383,45 +387,33 @@ fun FeedHomeScreen(
                         }
                     }
 
-                    // Editorial Feed Header (matches Web `.bbs-feed-head` directly atop the row stream)
+                    // Quiet Craft Section Header + Sort Toggle aligned with upper sections
                     item(key = "feed_header") {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(colors.tile),
+                        Box(
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
                         ) {
-                            IgngHairlineDivider()
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    text = selectedCategory?.let { BbsFormatters.categoryDisplayName(it) }
-                                        ?: if (sort == "hot") "最热文章" else "最新发布",
-                                    style = IgngTheme.type.sectionLabel,
-                                    color = colors.textSecondary,
-                                )
-                                FeedSortToggle(
-                                    sort = sort,
-                                    onSelect = { next ->
-                                        if (sort != next) {
-                                            haptic(IgngHapticKind.Tick)
-                                            sort = next
-                                            scope.launch { listState.scrollToItem(0) }
-                                        }
-                                    },
-                                )
-                            }
-                            IgngHairlineDivider()
+                            IgngSectionHeader(
+                                title = selectedCategory?.let { BbsFormatters.categoryDisplayName(it) }
+                                    ?: if (sort == "hot") "最热文章" else "最新发布",
+                                trailing = {
+                                    FeedSortToggle(
+                                        sort = sort,
+                                        onSelect = { next ->
+                                            if (sort != next) {
+                                                haptic(IgngHapticKind.Tick)
+                                                sort = next
+                                                scope.launch { listState.scrollToItem(0) }
+                                            }
+                                        },
+                                    )
+                                },
+                            )
                         }
                     }
 
                     if (posts.isEmpty()) {
                         item(key = "empty_feed") {
-                            Box(modifier = Modifier.padding(16.dp)) {
+                            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                                 IgngEmptyTile(
                                     title = "这里还没有文章",
                                     subtitle = "换个分类看看，或者去创作中心发布第一篇内容。",
@@ -433,18 +425,20 @@ fun FeedHomeScreen(
                             items = posts,
                             key = { _, post -> "post_${post.id}" },
                         ) { index, post ->
-                            BbsPostRow(
-                                post = post,
-                                onClick = { onOpenPost(post.id) },
-                                onAuthorClick = post.author?.id?.let { uid -> { onOpenUser(uid) } },
-                                onTagClick = onOpenTag,
-                                showCategory = selectedCategory == null,
-                                showSeriesBadge = selectedCategory != null,
-                                showDivider = index < posts.lastIndex,
-                            )
-                        }
-                        item(key = "feed_bottom_rule") {
-                            IgngHairlineDivider()
+                            IgngGroupedListItem(
+                                position = igngGroupedPosition(index, posts.size),
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            ) {
+                                BbsPostRow(
+                                    post = post,
+                                    onClick = { onOpenPost(post.id) },
+                                    onAuthorClick = post.author?.id?.let { uid -> { onOpenUser(uid) } },
+                                    onTagClick = onOpenTag,
+                                    showCategory = selectedCategory == null,
+                                    showSeriesBadge = selectedCategory != null,
+                                    showDivider = index < posts.lastIndex,
+                                )
+                            }
                         }
                     }
 
@@ -491,10 +485,13 @@ private fun FeedSortToggle(
     onSelect: (String) -> Unit,
 ) {
     val colors = IgngTheme.colors
+    val trackShape = RoundedCornerShape(8.dp)
+    val thumbShape = RoundedCornerShape(6.dp)
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(trackShape)
             .background(colors.tileSoft)
+            .border(IgngStroke.hairline, colors.line, trackShape)
             .padding(2.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -503,8 +500,11 @@ private fun FeedSortToggle(
             val picked = sort == key
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(thumbShape)
                     .background(if (picked) colors.tile else androidx.compose.ui.graphics.Color.Transparent)
+                    .then(
+                        if (picked) Modifier.border(IgngStroke.hairline, colors.line, thumbShape) else Modifier,
+                    )
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,

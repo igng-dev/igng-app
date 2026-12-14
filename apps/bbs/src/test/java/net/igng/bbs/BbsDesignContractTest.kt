@@ -62,13 +62,30 @@ class BbsDesignContractTest {
 
         val feedHome = File(root, "features/bbs/feed/src/main/java/net/igng/bbs/feature/feed/FeedHomeScreen.kt").readText()
         assertTrue("BBS home feed must render editorial hairline BbsPostRow", feedHome.contains("BbsPostRow("))
+        assertTrue("BBS home feed must wrap post rows in rounded IgngGroupedListItem", feedHome.contains("IgngGroupedListItem("))
         assertFalse("BBS home feed should not regress to per-post BbsPostRowCard", feedHome.contains("BbsPostRowCard("))
+
+        val filteredFeed = File(root, "features/bbs/feed/src/main/java/net/igng/bbs/feature/feed/CategoryTagSearchRulesScreens.kt").readText()
+        assertTrue("BBS filtered category/tag feed must wrap post rows in rounded IgngGroupedListItem", filteredFeed.contains("IgngGroupedListItem("))
 
         val profile = File(root, "features/bbs/profile/src/main/java/net/igng/bbs/feature/profile/ProfileScreens.kt").readText()
         assertTrue("BBS profile must use unified IgngProfileTopBar", profile.contains("IgngProfileTopBar("))
         assertTrue("BBS profile must use unified IgngProfileHeaderCard", profile.contains("IgngProfileHeaderCard("))
         assertTrue("BBS profile must group menu items with IgngGroupedSection", profile.contains("IgngGroupedSection"))
+        assertTrue("BBS profile article lists must use rounded IgngGroupedListItem", profile.contains("IgngGroupedListItem("))
         assertTrue("BBS profile must use monochrome IgngListRow entries", profile.contains("IgngListRow"))
+
+        val postReader = File(root, "features/bbs/post/src/main/java/net/igng/bbs/feature/post/PostReaderScreen.kt").readText()
+        assertTrue("BBS post reader must present comments via modal PostCommentsSheet", postReader.contains("PostCommentsSheet("))
+        assertTrue("BBS post reader must provide lightweight PostCommentsEntryStrip at article end", postReader.contains("PostCommentsEntryStrip("))
+        assertFalse("BBS post reader must not inline PostCommentsSection into article LazyColumn", postReader.contains("PostCommentsSection("))
+        assertFalse("BBS post reader must not scroll article LazyColumn to commentsAnchorIndex", postReader.contains("commentsAnchorIndex"))
+
+        val routes = File(root, "apps/bbs/src/main/java/net/igng/bbs/AppRoutes.kt").readText()
+        assertTrue("BBS PostDetail route must support openComments deep-link flag", routes.contains("val openComments: Boolean = false"))
+
+        val inbox = File(root, "features/bbs/inbox/src/main/java/net/igng/bbs/feature/inbox/InboxScreen.kt").readText()
+        assertTrue("BBS inbox must route reply/mention notifications with openComments", inbox.contains("openComments"))
 
         val searchScreens = listOf(
             "features/bbs/column/src/main/java/net/igng/bbs/feature/column/ColumnScreens.kt",
