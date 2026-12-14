@@ -96,5 +96,24 @@ class BbsDesignContractTest {
 
         val appRoot = File(root, "apps/bbs/src/main/java/net/igng/bbs/BbsAppRoot.kt").readText()
         assertTrue("BBS NavHost must register BbsRoute.LoginDevices", appRoot.contains("igngComposable<BbsRoute.LoginDevices>"))
+        assertTrue(
+            "BBS CreatorEditor must use IgngPredictiveBackProfile.SurfaceSlide for WebView stability",
+            appRoot.contains("igngComposable<BbsRoute.CreatorEditor>(\n                        predictiveBackProfile = IgngPredictiveBackProfile.SurfaceSlide"),
+        )
+    }
+
+    @Test
+    fun bbsEditorBundlesOfflineTiptapAssetsAndKeepRules() {
+        val root = repoRoot()
+        val assetsDir = File(root, "features/bbs/creator/src/main/assets/bbs_editor")
+        assertTrue("Offline editor index.html must exist", File(assetsDir, "index.html").isFile)
+        assertTrue("Offline editor editor.css must exist", File(assetsDir, "editor.css").isFile)
+        assertTrue("Offline editor editor.js must exist", File(assetsDir, "editor.js").isFile)
+
+        val consumerRules = File(root, "features/bbs/creator/consumer-rules.pro").readText()
+        assertTrue(
+            "Creator consumer proguard rules must keep TiptapEditorJsBridge @JavascriptInterface methods",
+            consumerRules.contains("TiptapEditorJsBridge"),
+        )
     }
 }
