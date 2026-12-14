@@ -1,4 +1,19 @@
 {
+  "reading_state": {
+    "account_id": "usr_1024",
+    "epoch": 2,
+    "paused": false,
+    "revision": 3,
+    "post_version": 1
+  },
+  "reading_progress": {
+    "last_percent": 42,
+    "max_percent": 55,
+    "revision": 3,
+    "post_version": 1,
+    "completed": false,
+    "last_read_at": "2026-11-22T12:00:00Z"
+  },
   "id": "post_2048",
   "numeric_id": 2048,
   "title": "IGNG Bento 2.0 移动端动效设计实践",

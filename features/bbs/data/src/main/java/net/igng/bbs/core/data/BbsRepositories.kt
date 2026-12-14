@@ -316,6 +316,7 @@ class PostRepository(
         pageSize: Int = 20,
         sortBy: String = "oldest",
         afterId: String? = null,
+        targetId: String? = null,
     ): ApiResult<CommentsListResponseDto> = http.get(
         path = "/bbs/posts/$postId/comments",
         query = mapOf(
@@ -323,6 +324,7 @@ class PostRepository(
             "page_size" to pageSize.toString(),
             "sort_by" to sortBy,
             "after_id" to afterId,
+            "target_id" to targetId,
         ),
     )
 

@@ -108,6 +108,8 @@ private class FeedHomeUiHolder {
 fun FeedHomeScreen(
     container: BbsAppContainer,
     onOpenPost: (String) -> Unit,
+    onResumePost: (String) -> Unit,
+    onHistory: () -> Unit,
     onOpenCategory: (String, String) -> Unit,
     onOpenTag: (String) -> Unit,
     onOpenUser: (String) -> Unit,
@@ -124,9 +126,9 @@ fun FeedHomeScreen(
     val userId = account?.userId
     val history = key(userId) {
         val entries by remember(container, userId) {
-            container.settingsRepository.readingHistory(userId)
-        }.collectAsState(initial = emptyList())
-        entries
+            container.reading.cache(userId)
+        }.collectAsState(initial = net.igng.bbs.core.data.ReadingCache())
+        entries.entries
     }
 
     val holder = rememberScreenHolder("bbs_feed_home_ui") { FeedHomeUiHolder() }
@@ -252,7 +254,7 @@ fun FeedHomeScreen(
         home?.recommendations.orEmpty().filter { it.post.series == null }
     }
     val unreadCount = bootstrap?.viewer?.unread?.total ?: 0
-    val continueEntry = history.firstOrNull()
+    val continueEntry = history.firstOrNull { !it.completed && it.progressRatio > 0 }
 
     Column(
         modifier = Modifier
@@ -357,10 +359,11 @@ fun FeedHomeScreen(
                     // Slim Continue Reading Strip
                     if (continueEntry != null) {
                         item(key = "continue_reading") {
-                            Box(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
+                            Column(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
+                                IgngSectionHeader(title = "最近阅读", actionLabel = "全部记录", onAction = onHistory)
                                 BbsContinueReadingCard(
                                     entry = continueEntry,
-                                    onResume = { onOpenPost(continueEntry.postId) },
+                                    onResume = { onResumePost(continueEntry.postId) },
                                 )
                             }
                         }

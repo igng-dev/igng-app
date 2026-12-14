@@ -42,7 +42,9 @@ class NotificationSyncWorker(
                         title = newest.title.ifBlank { "IGNG BBS 新消息" },
                         body = newest.content.ifBlank { "你有 ${res.data.unread.total} 条未读社区消息" },
                         deepLinkUri = if (!newest.postId.isNullOrBlank()) {
-                            Uri.parse("igngbbs://post/${newest.postId}")
+                            Uri.parse("igngbbs://post/${newest.postId}").buildUpon().apply {
+                                newest.commentId?.let { appendQueryParameter("comment", it) }
+                            }.build()
                         } else {
                             Uri.parse("igngbbs://open/inbox")
                         },

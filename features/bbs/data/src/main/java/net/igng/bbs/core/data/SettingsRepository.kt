@@ -100,6 +100,16 @@ class SettingsRepository(context: Context) {
         }
     }
 
+    suspend fun removeReadingHistory(userId: Long?, ids: Set<String>) {
+        val key = readingHistoryKey(userId)
+        val serializer = ListSerializer(LocalReadingHistoryEntry.serializer())
+        appContext.bbsDataStore.edit { prefs ->
+            val raw = prefs[key] ?: return@edit
+            val entries = json.decodeFromString(serializer, raw).filterNot { it.postId in ids }
+            prefs[key] = json.encodeToString(serializer, entries)
+        }
+    }
+
     suspend fun clearReadingHistory(userId: Long?) {
         appContext.bbsDataStore.edit { it.remove(readingHistoryKey(userId)) }
     }

@@ -30,7 +30,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,7 +41,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlinx.coroutines.launch
-import net.igng.bbs.common.BbsContinueReadingCard
 import net.igng.bbs.common.BbsPostRow
 import net.igng.bbs.core.data.BbsAppContainer
 import net.igng.bbs.core.data.BbsCacheKeys
@@ -62,7 +60,6 @@ import net.igng.core.designsystem.IgngAmbientCanvas
 import net.igng.core.designsystem.IgngAvatar
 import net.igng.core.designsystem.IgngBadge
 import net.igng.core.designsystem.IgngBadgeTone
-import net.igng.core.designsystem.IgngConfirmDialog
 import net.igng.core.designsystem.IgngEmptyTile
 import net.igng.core.designsystem.IgngErrorTile
 import net.igng.core.designsystem.IgngFamilySsoBanner
@@ -661,63 +658,5 @@ fun FollowingScreen(
                 }
             }
         }
-    }
-}
-
-@Composable
-fun ReadingHistoryScreen(
-    container: BbsAppContainer,
-    onBack: () -> Unit,
-    onOpenPost: (String) -> Unit,
-) {
-    val colors = IgngTheme.colors
-    val scope = rememberCoroutineScope()
-    val account by container.activeAccount.collectAsState()
-    val userId = account?.userId
-    val history = key(userId) {
-        val entries by remember(container, userId) {
-            container.settingsRepository.readingHistory(userId)
-        }.collectAsState(initial = emptyList())
-        entries
-    }
-    var confirmClear by remember(userId) { mutableStateOf(false) }
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-
-    Column(modifier = Modifier.fillMaxSize().background(colors.canvas).statusBarsPadding()) {
-        IgngTopBar(
-            title = "阅读记录",
-            onBack = onBack,
-            actions = {
-                if (history.isNotEmpty()) {
-                    IgngTagChip("清空记录", tone = IgngTone.DANGER, onClick = { confirmClear = true })
-                }
-            },
-        )
-        if (history.isEmpty()) {
-            Box(Modifier.padding(16.dp)) { IgngEmptyTile("暂无阅读记录", "你浏览过的文章进度会自动保存在本机，方便下次继续阅读。") }
-        } else {
-            LazyColumn(
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp + navBottom),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                itemsIndexed(history, key = { _, it -> it.postId }) { _, entry ->
-                    BbsContinueReadingCard(entry = entry, onResume = { onOpenPost(entry.postId) })
-                }
-            }
-        }
-    }
-
-    if (confirmClear) {
-        IgngConfirmDialog(
-            title = "清空本地阅读记录",
-            message = "将清除当前用户在本机的阅读历史与断点进度，不会影响你的云端收藏。",
-            confirmLabel = "清空记录",
-            danger = true,
-            onDismiss = { confirmClear = false },
-            onConfirm = {
-                confirmClear = false
-                scope.launch { container.settingsRepository.clearReadingHistory(userId) }
-            },
-        )
     }
 }

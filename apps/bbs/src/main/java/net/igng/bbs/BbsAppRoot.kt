@@ -162,12 +162,14 @@ fun BbsAppRoot(
         // Initial hydration + bootstrap refresh whenever session changes
         LaunchedEffect(activeAccount?.userId, sessionEpoch) {
             container.syncSessionStampNow()
+            container.reading.refresh()
             container.hydrateCachedBootstrap()
             container.refreshBootstrap(force = true)
         }
 
         // Silent foreground resume refresh after returning from >= 30s background
         LaunchedAppForegroundResumeEffect(minBackgroundMs = 30_000L) {
+            container.reading.refresh()
             container.refreshBootstrapIfStale()
         }
 
@@ -291,6 +293,8 @@ fun BbsAppRoot(
                 ) {
                     igngComposable<BbsRoute.Feed> {
                         FeedHomeScreen(
+                            onResumePost = { navController.navigate(BbsRoute.PostDetail(it, resume = true)) },
+                            onHistory = { navController.navigate(BbsRoute.History) },
                             container = container,
                             onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
                             onOpenCategory = { slug, title -> navController.navigate(BbsRoute.Category(slug, title)) },
@@ -429,6 +433,9 @@ fun BbsAppRoot(
                     igngComposable<BbsRoute.PostDetail> { entry ->
                         val route = entry.toRoute<BbsRoute.PostDetail>()
                         PostReaderScreen(
+                            onNextPost = { navController.navigate(BbsRoute.PostDetail(it, resume = true)) },
+                            resume = route.resume,
+                            fromStart = route.fromStart,
                             container = container,
                             postId = route.postId,
                             initialOpenComments = route.openComments || !route.targetCommentId.isNullOrBlank(),
@@ -538,7 +545,8 @@ fun BbsAppRoot(
                         ReadingHistoryScreen(
                             container = container,
                             onBack = { navController.popBackStack() },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
+                            onLogin = { launchSso() },
+                            onOpenPost = { id, resume -> navController.navigate(BbsRoute.PostDetail(id, resume = resume, fromStart = !resume)) },
                         )
                     }
 

@@ -258,7 +258,7 @@ fun InboxScreen(
                                         }
                                         val targetPostId = item.postId
                                         if (!targetPostId.isNullOrBlank()) {
-                                            val targetCommentId = item.commentId?.takeIf { it.isNotBlank() }
+                                            val targetCommentId = item.commentId?.trim()?.takeIf { it.isNotEmpty() }
                                             if (targetCommentId != null) {
                                                 onOpenComment(targetPostId, targetCommentId)
                                             } else {
