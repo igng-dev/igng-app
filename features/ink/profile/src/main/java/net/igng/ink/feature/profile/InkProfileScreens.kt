@@ -114,6 +114,7 @@ fun InkProfileCenterScreen(
     onOpenDownloads: () -> Unit = {},
     onOpenFollowedAuthors: () -> Unit,
     onOpenAppeals: () -> Unit,
+    onOpenCreator: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val colors = IgngTheme.colors
@@ -288,11 +289,7 @@ fun InkProfileCenterScreen(
                                         )
                                     },
                                     showChevron = false,
-                                    onClick = {
-                                        val url = bootstrap?.urls?.bbsDashUrl?.takeIf { it.isNotBlank() }
-                                            ?: container.endpoints.bbsDashBaseUrl
-                                        IgngBrowserLauncher.openExternalUrl(context, url, colors.isDark)
-                                    },
+                                    onClick = onOpenCreator,
                                 )
                             }
                         }

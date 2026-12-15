@@ -77,6 +77,7 @@ include(
     ":features:ink:work",
     ":features:ink:reader",
     ":features:ink:profile",
+    ":features:ink:creator",
 )
 
 // Independent Android application shells

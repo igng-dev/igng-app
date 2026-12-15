@@ -66,6 +66,7 @@ import net.igng.ink.feature.explore.InkSearchScreen
 import net.igng.ink.feature.profile.FollowedAuthorsScreen
 import net.igng.ink.feature.profile.InkLoginDevicesScreen
 import net.igng.ink.feature.profile.InkProfileCenterScreen
+import net.igng.ink.feature.creator.InkCreatorScreen
 import net.igng.ink.feature.profile.InkSettingsScreen
 import net.igng.ink.feature.profile.MyAppealsScreen
 import net.igng.ink.feature.reader.InkReaderScreen
@@ -349,9 +350,12 @@ fun InkAppRoot(
                             onOpenDownloads = { navController.navigate(InkRoute.Downloads) },
                             onOpenFollowedAuthors = { navController.navigate(InkRoute.FollowedAuthors) },
                             onOpenAppeals = { navController.navigate(InkRoute.Appeals) },
+                            onOpenCreator = { navController.navigate(InkRoute.Creator) },
                             onOpenSettings = { navController.navigate(InkRoute.AppSettings) },
                         )
                     }
+
+                    igngComposable<InkRoute.Creator> { InkCreatorScreen(container = container, onBack = { navController.popBackStack() }) }
 
                     // Search
                     igngComposable<InkRoute.Search> { entry ->

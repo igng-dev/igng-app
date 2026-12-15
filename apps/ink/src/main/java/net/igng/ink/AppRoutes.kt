@@ -10,6 +10,7 @@ sealed interface InkRoute {
     @Serializable data class Novels(val initialTag: String? = null) : InkRoute
     @Serializable data class Comics(val initialTag: String? = null) : InkRoute
     @Serializable data object Profile : InkRoute
+    @Serializable data object Creator : InkRoute
 
     // Secondary Discovery & Library Flows
     @Serializable data class Search(val initialType: String? = null) : InkRoute

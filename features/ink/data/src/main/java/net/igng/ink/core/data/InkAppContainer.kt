@@ -100,6 +100,8 @@ class InkAppContainer(
     val authEvents: SharedFlow<String> get() = sessionManager.authEvents
     val initialFamilySyncDone: StateFlow<Boolean> get() = sessionManager.initialFamilySyncDone
 
+    val creatorRepository get() = activeAccount.value?.let { InkCreatorRepository(httpClient, it.userId) }
+
     val httpClient = IgngHttpClient(
         config = IgngClientConfig(
             clientId = InkSiteEndpoints.CLIENT_ID,
