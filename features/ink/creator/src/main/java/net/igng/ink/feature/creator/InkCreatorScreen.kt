@@ -70,15 +70,17 @@ fun InkCreatorScreen(container: InkAppContainer, onBack: () -> Unit) {
 internal fun CreatorWorkspace(studio: Studio, onBack: () -> Unit, login: () -> Unit) {
     var previousWork by rememberSaveable { mutableIntStateOf(0) }
     var previousNode by rememberSaveable { mutableStateOf("") }
+    var initialized by remember { mutableStateOf(false) }
     LaunchedEffect(studio) {
         if (previousWork == 0) studio.home() else studio.perform {
             open(previousWork)
             if (previousNode.isNotEmpty()) edit(previousNode)
         }
+        initialized = true
     }
     with(studio) {
         SideEffect {
-            if (!busy && (work != 0 || works.isNotEmpty())) {
+            if (initialized && !busy) {
                 previousWork = work
                 previousNode = editor?.id.orEmpty()
             }
@@ -116,11 +118,22 @@ internal fun CreatorWorkspace(studio: Studio, onBack: () -> Unit, login: () -> U
                     if (notice.contains("登录")) Action("登录", click = login)
                     Action("关闭") { notice = "" }
                 }
+                if (busy && panel in listOf(Panel.EDIT, Panel.PROFILE, Panel.NOTES) && editor?.syncing != true) {
+                    androidx.compose.ui.window.Dialog(onDismissRequest = {}) {
+                        Surface(shape = IgngTheme.radii.lg) {
+                            Row(Modifier.padding(22.dp), verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(Modifier.size(24.dp))
+                                Spacer(Modifier.width(16.dp))
+                                Heading("处理中…")
+                            }
+                        }
+                    }
+                }
                 key(panel, work) {
                     when (panel) {
                         Panel.HOME -> Books()
                         Panel.BOOK -> Directory()
-                        Panel.EDIT -> editor?.let { Editor(it) }
+                        Panel.EDIT -> editor?.let { key(it.id) { Editor(it) } }
                         Panel.PROFILE -> Profile()
                         Panel.NOTES -> Essays()
                         Panel.SUBMIT -> Submit()

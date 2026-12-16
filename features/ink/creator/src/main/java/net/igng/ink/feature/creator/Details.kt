@@ -37,11 +37,93 @@ internal fun String.parts() = split(',', '，', '、', '\n').map { it.trim() }.f
     if (width > 0) Hint("上传时居中裁剪至 $width × $height")
 }
 
+// Keep at most one pending write per form. Navigation flushes the latest snapshot.
+private class FormBackup(private val studio: Studio, private val key: String) {
+    private var pending: Job? = null
+    private var latest: Obj? = null
+    suspend fun read() = studio.shelf.read(key)?.takeIf { it.isNotEmpty() }
+
+    fun edit(data: Obj) {
+        latest = data
+        pending?.cancel()
+        pending = studio.scope.launch {
+            delay(220)
+            flush()
+        }
+    }
+
+    suspend fun flush() {
+        val data = latest ?: return
+        try {
+            studio.shelf.put(key, data)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            studio.notice = "草稿写入失败，请检查存储空间"
+        }
+    }
+
+    suspend fun clear() {
+        latest = null
+        pending?.cancelAndJoin()
+        studio.shelf.put(key, obj())
+    }
+}
+
+@Composable private fun Studio.formBackup(key: String): FormBackup {
+    val backup = remember(key) { FormBackup(this, key) }
+    DisposableEffect(key) {
+        onDispose { scope.launch(NonCancellable) { backup.flush() } }
+    }
+    return backup
+}
+
 @Composable internal fun Studio.Profile() {
     val original = book.sub("metadata")
     var meta by remember { mutableStateOf(original) }
     var tags by rememberSaveable { mutableStateOf(original.strings("tags").joinToString("，")) }
     var sources by rememberSaveable { mutableStateOf(original.rows("sourceWorks").joinToString("，") { it.name }) }
+    val backup = formBackup("profile_$work")
+    var ready by remember { mutableStateOf(false) }
+    var pending by remember { mutableStateOf<Obj?>(null) }
+    LaunchedEffect(Unit) {
+        perform {
+            pending = backup.read()
+            ready = true
+        }
+    }
+    if (!ready) return
+    pending?.let { record ->
+        val old = record.sub("base")
+        val saved = record.sub("meta")
+        val changes = saved.filter { (k, v) -> v != old[k] }
+        val conflicts = changes.keys.filter { old[it] != original[it] && original[it] != saved[it] }
+        AlertDialog(onDismissRequest = { panel = Panel.BOOK }, title = { Heading("发现未保存的作品资料") },
+            text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+                Hint("恢复会把本机的修改载入表单，仍需手动保存。")
+                Heading(saved.str("title"))
+                Hint(saved.str("description"))
+                conflicts.forEach { field ->
+                    Hint("云端 " + field + " · " + original[field].toString().take(240))
+                    Hint("本机 " + field + " · " + saved[field].toString().take(240))
+                }
+            } }, confirmButton = { Action("恢复修改") {
+                meta = Obj(original + changes)
+                tags = meta.strings("tags").joinToString("，")
+                sources = meta.rows("sourceWorks").joinToString("，") { it.name }
+                pending = null
+            } }, dismissButton = { Action("放弃本机修改") { perform { backup.clear(); pending = null } } })
+        return
+    }
+    val originalTags = original.strings("tags")
+    val originalSources = original.rows("sourceWorks")
+    val edits = meta.let { if (tags.parts() == originalTags) it else it.change("tags" to tags.parts()) }.let { data ->
+        if (sources.parts() == originalSources.map { it.name }) data else data.change(
+            "sourceWorks" to sources.parts().map { name -> originalSources.find { it.name == name } ?: obj("name" to name) })
+    }
+    LaunchedEffect(edits) {
+        if (edits != original) backup.edit(obj("base" to original, "meta" to edits)) else backup.clear()
+    }
     @Composable fun field(key: String, label: String, lines: Int = 1) {
         IgngTextField(meta.str(key), { meta = meta.change(key to it) }, label, singleLine = lines == 1, minLines = lines)
     }
@@ -97,9 +179,8 @@ internal fun String.parts() = split(',', '，', '、', '\n').map { it.trim() }.f
         }
         IgngButton("保存资料", {
             perform {
-                val edits = meta.change("tags" to tags.parts(),
-                    "sourceWorks" to sources.parts().map { name -> original.rows("sourceWorks").find { it.name == name } ?: obj("name" to name) })
                 save(metadata = Obj(edits.filter { (k, v) -> v != original[k] }))
+                backup.clear()
             }
         }, Modifier.fillMaxWidth(), enabled = !busy && meta.str("title").isNotBlank())
     }
@@ -167,16 +248,44 @@ internal fun Obj.units() = rows("nodes").filter { it.kind == if (gallery) "FOLDE
     var essays by remember { mutableStateOf(emptyList<Obj>()) }
     var draft by remember { mutableStateOf<Obj?>(null) }
     var deleting by remember { mutableStateOf(false) }
+    val backup = formBackup("essay_$work")
+    var pending by remember { mutableStateOf<Obj?>(null) }
+    var discard by remember { mutableStateOf(false) }
     suspend fun reload() { essays = query("essays").rows("essays") }
-    LaunchedEffect(Unit) { perform { reload() } }
+    LaunchedEffect(Unit) { perform { pending = backup.read(); reload() } }
+    LaunchedEffect(draft) { draft?.let { if (it !in essays) backup.edit(it) else backup.clear() } }
+    if (discard) Confirm("放弃这份随笔草稿？", "仅清除尚未同步的本机修改。", { discard = false }) {
+        perform { backup.clear(); draft = null; pending = null }
+    }
     Form {
         val note = draft
         if (note == null) {
+            pending?.let { saved ->
+                Heading("本机未保存的随笔")
+                Hint(saved.str("title") + " · " + saved.str("markdown").take(120))
+                val cloud = essays.find { it.id == saved.id }
+                val conflict = saved.id.isNotBlank() && cloud?.num("version") != saved.num("version")
+                if (conflict) Hint("云端随笔已变化。恢复时将另存为新随笔。")
+                Strip {
+                    Action("恢复", !busy, true) {
+                        draft = if (conflict) Obj(saved - "id" - "version") else saved
+                        pending = null
+                    }
+                    Action("放弃") { discard = true }
+                }
+                return@Form
+            }
             Action("写随笔", !busy, true) { draft = obj("scope" to "WORK") }
             essays.forEach { essay ->
                 IgngInteractiveTile({ draft = essay }, Modifier.fillMaxWidth()) {
                     Heading(essay.str("title").ifBlank { "未命名随笔" })
                     Hint(essay.str("targetName").ifBlank { "全书" } + " · " + essay.str("excerpt").take(60))
+                    if (essay.str("status") in listOf("PUBLISHED", "LIMITED", "HIDDEN")) {
+                        val hidden = essay.str("status") == "HIDDEN"
+                        Action(if (hidden) "恢复展示" else "隐藏随笔", !busy) {
+                            perform { send(if (hidden) "essayShow" else "essayHide", id = essay.id); reload() }
+                        }
+                    }
                 }
             }
         } else {
@@ -194,17 +303,20 @@ internal fun Obj.units() = rows("nodes").filter { it.kind == if (gallery) "FOLDE
             Strip {
                 Action("保存草稿", !busy, true) {
                     perform {
-                        send(if (note.id.isEmpty()) "essaySave" else "essayEdit", note, note.id.ifEmpty { null })
+                        val fields = Obj(note.filterKeys { it in setOf("scope", "nodeId", "title", "markdown", "version", "position") })
+                        send(if (note.id.isEmpty()) "essaySave" else "essayEdit", fields, note.id.ifEmpty { null })
+                        backup.clear()
                         draft = null
                         reload()
                     }
                 }
-                Action("取消", !busy) { draft = null }
+                Action("取消", !busy) { if (note in essays) draft = null else discard = true }
                 if (note.id.isNotEmpty()) Action("删除", !busy) { deleting = true }
             }
             if (deleting) Confirm("删除随笔？", "这篇随笔将从作品中移除。", { deleting = false }) {
                 perform {
                     send("essayRemove", obj("version" to note.num("version")), note.id)
+                    backup.clear()
                     draft = null
                     reload()
                 }

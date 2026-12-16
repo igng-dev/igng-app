@@ -126,20 +126,28 @@ internal class Studio(
         panel = Panel.HOME
         book = obj()
         folder = ""
-        val cache = search.isBlank() && filter == "ALL" && !more
+        val cache = search.isBlank() && filter == "ALL"
         if (!more) {
             cursor = ""
-            works = if (cache) shelf.read("works")?.rows("works").orEmpty() else emptyList()
+            works = emptyList()
         }
         try {
             val page = query("works", null, "q" to search.ifBlank { null }, "status" to filter,
                 "cursor" to cursor.takeIf { more })
-            works = ((if (more) works else emptyList()) + page.rows("works")).distinctBy { it.id }
+            val items = ((if (more) works else emptyList()) + page.rows("works")).distinctBy { it.id }
+            // Publish the list after the final suspension so the first tap can navigate.
+            if (cache) {
+                try { shelf.put("works", obj("works" to items)) }
+                catch (_: java.io.IOException) { notice = "无法缓存作品列表" }
+            }
             cursor = page.str("nextCursor")
             offline = false
-            if (cache || (more && search.isBlank() && filter == "ALL")) shelf.put("works", obj("works" to works))
+            works = items
         } catch (e: ApiException) {
-            offline = true
+            if (cache && !more && e.statusCode !in 400..499) {
+                works = shelf.read("works")?.rows("works").orEmpty()
+                offline = true
+            }
             throw e
         }
     }

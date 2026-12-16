@@ -58,4 +58,18 @@ class CreatorTest {
     fun deletedEpisodeNeverReceivesStagedPages() {
         pendingPages(obj(), obj("parent" to "episode"))
     }
+
+    @Test fun splitKeepsMarksAndRenumbersFollowingSiblings() {
+        val first = paragraph("清晨落雨").format(1, 4, "bold", true)
+        val node = obj("id" to "chapter", "blocks" to listOf(first), "order" to 0, "name" to "晨")
+        val next = obj("id" to "next", "order" to 1)
+        val changes = splitChapter(node, listOf(node, next), 0, 2, "second")
+        assertEquals("清晨", changes.first().rows("blocks").single().text())
+        assertEquals("true", changes.first().str("checkpoint"))
+        val tail = changes[1].rows("blocks").single()
+        assertEquals("落雨", tail.text())
+        assertNotEquals(first.id, tail.id)
+        assertEquals("true", tail.rows("runs").single().sub("marks").str("bold"))
+        assertEquals(2, changes.last().num("order"))
+    }
 }

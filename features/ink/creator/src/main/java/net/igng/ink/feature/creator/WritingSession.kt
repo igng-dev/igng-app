@@ -198,6 +198,26 @@ internal class WritingSession(private val studio: Studio, val id: String) {
         } finally { syncing = false }
     }
 
+    suspend fun split(at: Int, offset: Int) {
+        val snapshot = node
+        close()
+        check(!dirty && remote == null && node === snapshot) { "请先同步当前章节，再拆章" }
+        val fresh = studio.repo.query("draft", work).result()
+        val siblings = fresh.children(snapshot.str("parentId"))
+        check(fresh.num("bodyFormatVersion") == 2 && siblings.find { it.id == id }?.num("version") == base) {
+            "章节位置或内容已变化，请刷新后重试"
+        }
+        check(snapshot === node) { "拆章前内容发生变化，请重新选择" }
+        val newId = uuid()
+        val changes = splitChapter(snapshot, siblings, at, offset, newId)
+        studio.repo.command("save", work, input = obj("changes" to changes, "bodyFormatVersion" to 2,
+            "version" to fresh.num("version"))).result()
+        studio.editor = null
+        studio.panel = Panel.BOOK
+        studio.open(work)
+        studio.edit(newId)
+    }
+
     suspend fun close() {
         timer?.cancel()
         pending?.cancel()
@@ -205,4 +225,29 @@ internal class WritingSession(private val studio: Studio, val id: String) {
         sync()
         persist()
     }
+}
+
+internal fun splitChapter(node: Obj, siblings: List<Obj>, at: Int, offset: Int, newId: String): List<Obj> {
+    val blocks = node.rows("blocks")
+    val current = blocks.getOrNull(at) ?: error("请先在正文中选择拆分位置")
+    val text = current.text()
+    check(current.str("type") == "text" && offset in 0..text.length) { "请选择文字段落" }
+    val left = blocks.take(at) + if (offset > 0) listOf(current.withRuns(current.slice(0, offset))) else emptyList()
+    val right = if (offset < text.length) {
+        val rest = current.withRuns(current.slice(offset, text.length))
+        listOf(if (offset > 0) rest.change("id" to uuid()) else rest) + blocks.drop(at + 1)
+    } else blocks.drop(at + 1)
+    val index = siblings.indexOfFirst { it.id == node.id }
+    check(index >= 0 && left.isNotEmpty() && right.isNotEmpty()) { "请在章节中间拆分" }
+    val name = node.name.take(197).trimEnd { it.isHighSurrogate() } + "（下）"
+    val order = siblings[index].num("order") + 1
+    val created = obj("id" to newId, "kind" to "CHAPTER", "space" to "BODY",
+        "name" to name, "parentId" to node["parentId"], "order" to order, "blocks" to right, "formatVersion" to 2)
+    val checkpoint = obj("id" to node.id, "blocks" to left, "formatVersion" to 2, "checkpoint" to true)
+    var last = order
+    val moved = siblings.drop(index + 1).mapNotNull { item ->
+        last = maxOf(item.num("order"), last + 1)
+        if (last == item.num("order")) null else obj("id" to item.id, "order" to last)
+    }
+    return listOf(checkpoint, created) + moved
 }

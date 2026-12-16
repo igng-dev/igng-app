@@ -106,6 +106,7 @@ internal fun Obj.summary(): String = listOf(name, str("summary"), str("authorNot
     var focus by remember { mutableStateOf<Pair<String, Int>?>(null) }
     var preview by rememberSaveable { mutableStateOf(false) }
     var size by rememberSaveable { mutableIntStateOf(18) }
+    var splitting by remember { mutableStateOf(false) }
     var details by remember { mutableStateOf(false) }
     var find by remember { mutableStateOf(false) }
     var styles by remember { mutableStateOf(false) }
@@ -143,6 +144,9 @@ internal fun Obj.summary(): String = listOf(name, str("summary"), str("authorNot
             setBlocks(latest.take(index + 1) + imageBlock + paragraph() + latest.drop(index + 1))
         }
     }
+    if (splitting) Confirm("从光标处拆成两章？", "后面的内容将移入新章节，原稿会保存在历史版本中。", { splitting = false }) {
+        perform { session.split(active, caret.min) }
+    }
     if (details) AlertDialog(onDismissRequest = { details = false }, title = { Heading("章节信息") },
         text = { Column(Modifier.verticalScroll(rememberScrollState())) { UnitDetails(session) } },
         confirmButton = { Action("完成") { details = false } })
@@ -177,6 +181,7 @@ internal fun Obj.summary(): String = listOf(name, str("summary"), str("authorNot
             Action("章节信息") { details = true }
             Action("字号 $size") { size = if (size >= 24) 16 else size + 2 }
             Action("查找") { find = true }
+            Action("拆章", !busy && !preview && session.remote == null) { splitting = true }
             Action("冲突备份") {
                 perform {
                     val backup = shelf.read("backup_" + session.key)?.sub("node") ?: error("暂无冲突备份")
