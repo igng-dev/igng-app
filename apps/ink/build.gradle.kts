@@ -39,6 +39,7 @@ dependencies {
     implementation(project(":features:ink:work"))
     implementation(project(":features:ink:reader"))
     implementation(project(":features:ink:profile"))
+    implementation(project(":features:ink:creator"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)

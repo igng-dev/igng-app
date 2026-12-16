@@ -114,6 +114,7 @@ fun InkProfileCenterScreen(
     onOpenDownloads: () -> Unit = {},
     onOpenFollowedAuthors: () -> Unit,
     onOpenAppeals: () -> Unit,
+    onOpenCreator: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val colors = IgngTheme.colors
@@ -277,22 +278,9 @@ fun InkProfileCenterScreen(
                                     showDivider = true,
                                 )
                                 IgngListRow(
-                                    title = "前往创作中心",
+                                    title = "创作中心",
                                     icon = Icons.Outlined.Create,
-                                    trailing = {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                            contentDescription = "外部打开",
-                                            tint = colors.textMuted,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    },
-                                    showChevron = false,
-                                    onClick = {
-                                        val url = bootstrap?.urls?.bbsDashUrl?.takeIf { it.isNotBlank() }
-                                            ?: container.endpoints.bbsDashBaseUrl
-                                        IgngBrowserLauncher.openExternalUrl(context, url, colors.isDark)
-                                    },
+                                    onClick = onOpenCreator,
                                 )
                             }
                         }
