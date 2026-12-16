@@ -1,9 +1,7 @@
 package net.igng.ink.core.data
 
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.put
 import net.igng.core.network.ApiResult
 import net.igng.core.network.IgngHttpClient
@@ -21,19 +19,20 @@ class InkCreatorRepository(private val http: IgngHttpClient, private val ownerId
         }, requireAuth = true)
     suspend fun saveNode(workId: Int, nodeId: String, version: Int, node: JsonObject): ApiResult<JsonObject> =
         command("edit", workId, nodeId, buildJsonObject { put("baseVersion", version); put("bodyFormatVersion", 2); put("node", node) })
-    suspend fun submit(workId: Int, version: Int, nodeIds: List<String>): ApiResult<JsonObject> =
-        command("submit", workId, input = buildJsonObject {
-            put("version", version); put("nodeIds", buildJsonArray { nodeIds.forEach { add(JsonPrimitive(it)) } }); put("metadata", true)
-            put("rightsAccepted", true); put("idempotencyKey", java.util.UUID.randomUUID().toString())
-        })
-
-    suspend fun uploadImage(fileName: String, mimeType: String, bytes: ByteArray): ApiResult<JsonObject> =
+    suspend fun uploadImage(fileName: String, mimeType: String, bytes: ByteArray, key: String = java.util.UUID.randomUUID().toString(), fields: Map<String, String> = emptyMap()): ApiResult<JsonObject> =
         http.uploadMultipart(
             path = "ink/creator/upload",
             fieldName = "file",
             fileName = fileName,
             mimeType = mimeType,
             bytes = bytes,
-            extraFields = mapOf("owner" to owner),
+            extraFields = fields + ("owner" to owner), idempotencyKey = key,
         )
+    suspend fun file(op: String, workId: Int, id: String): ByteArray = http.getBytes(
+        http.buildUrl("ink/creator/file", mapOf("op" to op, "owner" to owner, "work" to workId.toString(), "id" to id)),
+    )
+    suspend fun download(workId: Int, id: String, target: java.io.File) = http.downloadToFile(
+        http.buildUrl("ink/creator/file", mapOf("op" to "export", "owner" to owner, "work" to workId.toString(), "id" to id)),
+        target,
+    )
 }

@@ -7,9 +7,9 @@ import coil3.SingletonImageLoader
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.model.InkSiteEndpoints
 
-class InkApplication : Application(), SingletonImageLoader.Factory {
+class InkApplication : Application(), SingletonImageLoader.Factory, net.igng.ink.feature.creator.CreatorHost {
 
-    lateinit var container: InkAppContainer
+    override lateinit var container: InkAppContainer
         private set
 
     override fun onCreate() {

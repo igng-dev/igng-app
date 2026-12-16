@@ -1,5 +1,6 @@
 package net.igng.ink.core.data
 
+import kotlinx.serialization.json.*
 import net.igng.core.model.CoreFamilyAppsResponseDto
 import net.igng.core.model.CoreFamilyHandoffResponse
 import net.igng.core.network.IgngJson
@@ -31,6 +32,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DtoDeserializationTest {
+    @Test
+    fun creatorChapterHasIndependentVersionAndRichText() {
+        val response = json.parseToJsonElement(loadFixture("creator_node.json")).jsonObject.getValue("result").jsonObject
+        assertEquals(4, response.getValue("version").jsonPrimitive.int)
+        assertEquals(2, response.getValue("bodyFormatVersion").jsonPrimitive.int)
+        val block = response.getValue("node").jsonObject.getValue("blocks").jsonArray.single().jsonObject
+        val run = block.getValue("runs").jsonArray.single().jsonObject
+        assertEquals("海风吹过。", run.getValue("text").jsonPrimitive.content)
+        assertTrue(run.getValue("marks").jsonObject.getValue("bold").jsonPrimitive.boolean)
+    }
 
     private val json = IgngJson.instance
 

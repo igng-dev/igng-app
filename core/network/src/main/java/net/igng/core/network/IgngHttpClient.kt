@@ -384,12 +384,12 @@ class IgngHttpClient(
         targetFile: File,
         allowAnonymousFallback: Boolean = false,
     ): File = withContext(Dispatchers.IO) {
-        val bytes = getBytes(url, allowAnonymousFallback = allowAnonymousFallback)
         targetFile.parentFile?.mkdirs()
-        val tmp = File(targetFile.parentFile, "${targetFile.name}.tmp")
-        tmp.writeBytes(bytes)
-        if (!tmp.renameTo(targetFile)) {
-            targetFile.writeBytes(bytes)
+        val tmp = File.createTempFile("download-", ".tmp", targetFile.absoluteFile.parentFile)
+        try {
+            readBinary(url, allowAnonymousFallback, tmp)
+            if (!tmp.renameTo(targetFile)) tmp.copyTo(targetFile, overwrite = true)
+        } finally {
             tmp.delete()
         }
         targetFile
@@ -734,6 +734,12 @@ class IgngHttpClient(
     suspend fun getBytes(
         url: String,
         allowAnonymousFallback: Boolean = false,
+    ): ByteArray = readBinary(url, allowAnonymousFallback, null)
+
+    private suspend fun readBinary(
+        url: String,
+        allowAnonymousFallback: Boolean,
+        target: File?,
     ): ByteArray = withContext(Dispatchers.IO) {
         val session = tokenRefresher?.snapshot()
         fun buildReq(override: String?, skipAuth: Boolean): Request = Request.Builder()
@@ -756,7 +762,14 @@ class IgngHttpClient(
                     val text = response.body?.string().orEmpty()
                     null to buildFailure(response, text)
                 } else {
-                    (response.body?.bytes() ?: ByteArray(0)) to null
+                    val body = response.body
+                    if (target == null) {
+                        (body?.bytes() ?: ByteArray(0)) to null
+                    } else {
+                        val input = body?.byteStream() ?: throw IOException("下载内容为空")
+                        target.outputStream().use { output -> input.copyTo(output) }
+                        ByteArray(0) to null
+                    }
                 }
             }
         } catch (e: IOException) {

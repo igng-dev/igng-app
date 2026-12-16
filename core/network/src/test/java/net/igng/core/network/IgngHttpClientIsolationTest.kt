@@ -47,6 +47,27 @@ class IgngHttpClientIsolationTest {
     )
 
     @Test
+    fun downloadStreamsToDestinationAndLeavesExistingFileAloneOnError() = runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("download").toFile()
+        try {
+            val file = java.io.File(dir, "book")
+            val bytes = ByteArray(65537) { it.toByte() }
+            var status = 200
+            val client = buildClient { chain ->
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(status).message("fixture").body(bytes.toResponseBody()).build()
+            }
+            val url = client.buildUrl("file")
+            client.downloadToFile(url, file)
+            assertTrue(file.readBytes().contentEquals(bytes))
+            status = 404
+            assertTrue(runCatching { client.downloadToFile(url, file) }.isFailure)
+            assertTrue(file.readBytes().contentEquals(bytes))
+            assertEquals(listOf("book"), dir.list()?.toList())
+        } finally { dir.deleteRecursively() }
+    }
+
+    @Test
     fun apiAndMediaClientsHaveIsolatedDispatchersAndConnectionPools() {
         val client = buildClient()
         assertNotSame(client.okHttpClient.dispatcher, client.mediaOkHttpClient.dispatcher)
