@@ -3,7 +3,7 @@ package net.igng.ink.feature.creator
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.util.concurrent.ConcurrentLinkedQueue
