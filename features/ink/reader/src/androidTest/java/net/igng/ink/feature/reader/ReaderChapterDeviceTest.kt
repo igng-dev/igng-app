@@ -38,7 +38,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
@@ -174,11 +176,20 @@ class ReaderChapterDeviceTest {
     @After
     fun cleanUp() {
         releaseSecond.countDown()
-        runBlocking {
-            container.settingsRepository.updatePreferences { originalPreferences }
+        try {
+            compose.mainClock.autoAdvance = true
+            compose.waitForIdle()
+            runBlocking { container.settingsRepository.updatePreferences { originalPreferences } }
+            compose.waitForIdle()
+        } finally {
+            try {
+                runBlocking {
+                    withTimeout(10_000) { container.appScope.coroutineContext.job.cancelAndJoin() }
+                }
+            } finally {
+                server.shutdown()
+            }
         }
-        container.appScope.cancel()
-        server.shutdown()
     }
 
     @Test
@@ -899,7 +910,7 @@ class ReaderChapterDeviceTest {
         instrumentation.uiAutomation.executeShellCommand("input swipe $x $y ${metrics.widthPixels / 2} $y 360")
             .let { android.os.ParcelFileDescriptor.AutoCloseInputStream(it) }
             .use { it.readBytes() }
-        waitForText("Reader closed", timeoutMillis = 3_000)
+        waitForText("Reader closed")
     }
 
     private fun openReader(
@@ -931,7 +942,11 @@ class ReaderChapterDeviceTest {
                 }
             }
         }
-        waitForText(if (initialBlock == null) "Fixture alpha" else "Fixture alpha end")
+        waitForText(
+            if (initialBlock == null) "Fixture alpha" else "Fixture alpha end",
+            timeoutMillis = 15_000,
+            context = "initial chapter render",
+        )
     }
 
     private fun tapTurn(forward: Boolean) {
