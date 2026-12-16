@@ -35,7 +35,7 @@ igng-app/
 
 ## 快速开始（开发者）
 
-环境要求：JDK 21 + Android SDK（API 36）。
+本地提交和 CI 分级说明见 [交付手册](DELIVERY.md)。按需调试 Android 代码时使用 JDK 21 和 Android SDK 36。
 
 ```bash
 # 构建与单测（单个应用）
@@ -51,7 +51,7 @@ bash scripts/check-privacy.sh
 
 ## 云端发布
 
-正式签名构建统一由 `.github/workflows/release.yml` 在 GitHub Actions 执行（三段式原子发布：`prepare → build (matrix) → publish`）：
+正式签名构建统一由 `.github/workflows/release.yml` 在 GitHub Actions 执行（准备检查后并行补测与签名构建，全部通过再统一发布）：
 - 全仓唯一版本号真源位于根 `gradle.properties`（`IGNG_APP_VERSION_NAME` / `IGNG_APP_VERSION_CODE`），编译期自动注入所有应用模块；
 - 推送统一 tag `v<x.y.z>`（或通过 Actions 页面手动触发 `workflow_dispatch`，支持 `dry_run` 预演验签）会并行使用各应用专属独立签名证书构建、验签并校验 DEX；
 - 仅当全部应用均通过测试与签名证书 SHA-256 指纹核对后，才一次性发布包含全部正式版 APK 与 `SHA256SUMS.txt` 的统一 GitHub Release（正式版自动标记为 `Latest`）。

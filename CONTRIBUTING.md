@@ -20,12 +20,8 @@
 
 1. 从 `origin/main` 切出任务分支（如 `feat/*`、`fix/*`、`docs/*`、`refactor/*`、`agent/*`）。
 2. 只暂存本次开发相关的文件：`git add <files>`。
-3. 运行隐私与敏感信息扫描：
-   - Linux / macOS：`bash scripts/check-privacy.sh`（全仓审计加 `--all`）
-   - Windows：`powershell -ExecutionPolicy Bypass -File .\scripts\check-privacy.ps1`（全仓审计加 `-All`）
-4. 运行 `git diff --cached --check` 检查空白字符与冲突标记。
-5. 涉及 Android 代码改动时，确认受影响应用的本地构建与单测通过（例如 `./gradlew :apps:bbs:assembleDebug :apps:bbs:testDebugUnitTest` 或 `./gradlew :apps:mc:assembleDebug :apps:mc:testDebugUnitTest`）且 PR 上的 CI `verify` job 为绿。
-6. 使用 Conventional Commits 格式，例如 `feat(bbs): ...`、`fix(mc): ...`、`refactor(core): ...`。
+3. 执行 `python3 scripts/delivery.py check`，确认隐私、空白和快速检查通过。Android 编译与单测由 PR CI 按修改范围执行。本地排查时只编译相关模块。
+4. 使用 Conventional Commits 提交。验证分级、按需调试包、失败处理和发版命令见 [交付手册](DELIVERY.md)。
 
 ## 推送、合并与发布规则
 

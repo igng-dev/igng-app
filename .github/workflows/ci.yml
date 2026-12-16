@@ -1,418 +1,135 @@
 name: CI
-
 on:
-  workflow_dispatch:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
   push:
     branches: [main]
-  pull_request:
+  schedule:
+    - cron: '17 19 * * 6'
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        description: 验证范围
+        options: [full, devices]
+        default: full
+      apk:
+        type: boolean
+        description: 全量验证时生成调试安装包
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.mode || 'auto' }}
   cancel-in-progress: true
 
 jobs:
   detect:
-    name: 隐私检查与受影响应用判定
+    name: 快速检查与变更范围
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    timeout-minutes: 5
     outputs:
-      run_core: ${{ steps.scope.outputs.run_core }}
-      run_bbs: ${{ steps.scope.outputs.run_bbs }}
-      run_mc: ${{ steps.scope.outputs.run_mc }}
-      run_ink: ${{ steps.scope.outputs.run_ink }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      android: ${{ steps.plan.outputs.android }}
+      devices: ${{ steps.plan.outputs.devices }}
+      reader: ${{ steps.plan.outputs.reader }}
+      creator: ${{ steps.plan.outputs.creator }}
+      marker: ${{ steps.plan.outputs.marker }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
-
-      - name: 隐私扫描、模块隔离红线、统一版本真源与脚本检查
-        run: |
-          set -euo pipefail
-          bash scripts/check-privacy.sh --all
-          sh -n scripts/check-privacy.sh
-          sh -n .githooks/pre-commit
-          bash -n .githooks/pre-push
-          python3 -m py_compile scripts/verify-release-dex.py scripts/release_utils.py scripts/test_release_utils.py
-          python3 -m unittest discover -s scripts -p 'test_*.py' -v
-          python3 scripts/release_utils.py validate-version --check-no-app-overrides
-          if grep -rnE --include='*.kt' --include='*.kts' 'net\.igng\.(bbs|mcstatus|ink)' core/; then
-            echo "::error::core 模块违规引用了业务领域代码！"
-            exit 1
-          fi
-
-      - name: 判定受影响的构建范围
-        id: scope
+      - run: bash scripts/check-fast.sh --all
+      - id: plan
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          set_all() {
-            echo "run_core=true" >> "$GITHUB_OUTPUT"
-            echo "run_bbs=true" >> "$GITHUB_OUTPUT"
-            echo "run_mc=true" >> "$GITHUB_OUTPUT"
-            echo "run_ink=true" >> "$GITHUB_OUTPUT"
-          }
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci.py plan
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "workflow_dispatch: full verification across all apps"
-            set_all
-            exit 0
-          fi
-
-          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
-            CHANGED=$(git diff --name-only "$PR_BASE_SHA" HEAD)
-          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-            CHANGED=$(git diff --name-only "$PUSH_BEFORE" HEAD)
-          else
-            echo "Initial push or unknown base: running full verification"
-            set_all
-            exit 0
-          fi
-
-          if [ -z "$CHANGED" ]; then
-            echo "No changed files; skipping Gradle build"
-            echo "run_core=false" >> "$GITHUB_OUTPUT"
-            echo "run_bbs=false" >> "$GITHUB_OUTPUT"
-            echo "run_mc=false" >> "$GITHUB_OUTPUT"
-            echo "run_ink=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          NON_DOC=$(printf '%s\n' "$CHANGED" | grep -Ev '\.md$' || true)
-          if [ -z "$NON_DOC" ]; then
-            echo "Docs-only change detected; skipping Gradle build & tests"
-            echo "run_core=false" >> "$GITHUB_OUTPUT"
-            echo "run_bbs=false" >> "$GITHUB_OUTPUT"
-            echo "run_mc=false" >> "$GITHUB_OUTPUT"
-            echo "run_ink=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          SHARED_HIT=$(printf '%s\n' "$NON_DOC" | grep -E '^(core/|build-logic/|gradle/|gradlew|settings\.gradle\.kts|build\.gradle\.kts|gradle\.properties|scripts/|\.github/workflows/ci\.yml)' || true)
-          BBS_HIT=$(printf '%s\n' "$NON_DOC" | grep -E '^(apps/bbs/|features/bbs/)' || true)
-          MC_HIT=$(printf '%s\n' "$NON_DOC" | grep -E '^(apps/mc/|features/mc/)' || true)
-          INK_HIT=$(printf '%s\n' "$NON_DOC" | grep -E '^(apps/ink/|features/ink/)' || true)
-
-          if [ -n "$SHARED_HIT" ]; then
-            echo "Shared core/build/CI files changed: verifying core + bbs + mc + ink"
-            set_all
-          else
-            RUN_BBS=$([ -n "$BBS_HIT" ] && echo "true" || echo "false")
-            RUN_MC=$([ -n "$MC_HIT" ] && echo "true" || echo "false")
-            RUN_INK=$([ -n "$INK_HIT" ] && echo "true" || echo "false")
-            echo "Selective verification: run_core=false run_bbs=$RUN_BBS run_mc=$RUN_MC run_ink=$RUN_INK"
-            echo "run_core=false" >> "$GITHUB_OUTPUT"
-            echo "run_bbs=$RUN_BBS" >> "$GITHUB_OUTPUT"
-            echo "run_mc=$RUN_MC" >> "$GITHUB_OUTPUT"
-            echo "run_ink=$RUN_INK" >> "$GITHUB_OUTPUT"
-          fi
-
-  verify-core:
-    name: Core 共享底座单元测试
+  android:
+    name: Android (${{ matrix.scope }})
     needs: detect
-    if: needs.detect.outputs.run_core == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - uses: gradle/actions/setup-gradle@v4
-
-      - name: 运行共享底座模块单元测试
-        run: |
-          sh ./gradlew \
-            :core:model:testDebugUnitTest \
-            :core:designsystem:testDebugUnitTest \
-            :core:network:testDebugUnitTest \
-            :core:auth:testDebugUnitTest \
-            :core:data:testDebugUnitTest \
-            :core:markdown:testDebugUnitTest \
-            :core:updater:testDebugUnitTest \
-            --no-daemon --stacktrace
-
-  verify-bbs:
-    name: IGNG BBS 构建、R8 与单元测试
-    needs: detect
-    if: needs.detect.outputs.run_bbs == 'true'
+    if: needs.detect.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.detect.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
-
       - uses: gradle/actions/setup-gradle@v4
-
-      - name: 校验 BBS 构建边界（禁止依赖 MC/Ink 模块）
+      - name: 编译与单元测试
+        env:
+          SCOPE: ${{ matrix.scope }}
+          R8: ${{ matrix.r8 }}
+          APK: ${{ matrix.apk }}
         run: |
-          set -euo pipefail
-          if grep -rnE --include='*.kts' 'project\(":features:(mc|ink)' apps/bbs features/bbs; then
-            echo "::error::BBS 模块违规依赖了非 BBS 领域模块！"
-            exit 1
-          fi
-
-      - name: 构建 BBS Debug 与未签名 Release APK
-        run: sh ./gradlew :apps:bbs:assembleDebug :apps:bbs:assembleRelease --no-daemon --stacktrace
-
-      - name: 校验 BBS 统一版本元数据与 Release DEX 关键符号
-        run: |
-          set -euo pipefail
-          APK=$(ls apps/bbs/build/outputs/apk/release/*.apk | head -n 1)
-          BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
-          EXPECTED_VER_NAME=$(awk -F'=' '$1 == "IGNG_APP_VERSION_NAME" { print $2; exit }' gradle.properties | tr -d ' \r')
-          EXPECTED_VER_CODE=$(awk -F'=' '$1 == "IGNG_APP_VERSION_CODE" { print $2; exit }' gradle.properties | tr -d ' \r')
-          BADGING_LINE=$("$BUILD_TOOLS/aapt2" dump badging "$APK" | awk '/^package:/ && !seen { print; seen=1 }')
-          echo "$BADGING_LINE"
-          printf '%s\n' "$BADGING_LINE" | grep -q "name='net.igng.bbs'"
-          printf '%s\n' "$BADGING_LINE" | grep -q "versionCode='${EXPECTED_VER_CODE}'"
-          printf '%s\n' "$BADGING_LINE" | grep -q "versionName='${EXPECTED_VER_NAME}'"
-          python3 scripts/verify-release-dex.py --app bbs "$APK"
-
-      - name: 运行 BBS 单元测试
-        run: |
-          sh ./gradlew \
-            :features:bbs:model:testDebugUnitTest \
-            :features:bbs:data:testDebugUnitTest \
-            :apps:bbs:testDebugUnitTest \
-            --no-daemon
-
+          tasks=$(python3 scripts/ci.py tasks "$SCOPE" "$R8" "$APK")
+          read -ra args <<< "$tasks"
+          sh ./gradlew "${args[@]}" --no-daemon --stacktrace
+      - name: 校验未签名 Release 包与 DEX
+        if: matrix.r8
+        run: bash scripts/verify-apk.sh "${{ matrix.scope }}"
       - uses: actions/upload-artifact@v4
-        if: success()
+        if: matrix.apk
         with:
-          name: bbs-debug-apk-${{ github.event.number || github.sha }}
-          path: apps/bbs/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
-          retention-days: 7
+          name: ${{ matrix.scope }}-debug-${{ github.run_attempt }}
+          path: apps/${{ matrix.scope }}/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 3
 
-  verify-mc:
-    name: IGNG MC 构建、R8 与单元测试
+  device:
+    name: Ink 设备测试
     needs: detect
-    if: needs.detect.outputs.run_mc == 'true'
+    if: needs.detect.outputs.devices == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 24
     env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
+      READER: ${{ needs.detect.outputs.reader }}
+      CREATOR: ${{ needs.detect.outputs.creator }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
-
       - uses: gradle/actions/setup-gradle@v4
-
-      - name: 校验 MC 构建边界（禁止依赖 BBS/Ink 模块）
+      - name: 构建选中的设备测试
         run: |
-          set -euo pipefail
-          if grep -rnE --include='*.kts' 'project\(":features:(bbs|ink)' apps/mc features/mc; then
-            echo "::error::MC 模块违规依赖了非 MC 领域模块！"
-            exit 1
-          fi
-
-      - name: 构建 MC Debug 与未签名 Release APK
-        run: sh ./gradlew :apps:mc:assembleDebug :apps:mc:assembleRelease --no-daemon --stacktrace
-
-      - name: 校验 MC 统一版本元数据与 Release DEX 关键符号
-        run: |
-          set -euo pipefail
-          APK=$(ls apps/mc/build/outputs/apk/release/*.apk | head -n 1)
-          BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
-          EXPECTED_VER_NAME=$(awk -F'=' '$1 == "IGNG_APP_VERSION_NAME" { print $2; exit }' gradle.properties | tr -d ' \r')
-          EXPECTED_VER_CODE=$(awk -F'=' '$1 == "IGNG_APP_VERSION_CODE" { print $2; exit }' gradle.properties | tr -d ' \r')
-          BADGING_LINE=$("$BUILD_TOOLS/aapt2" dump badging "$APK" | awk '/^package:/ && !seen { print; seen=1 }')
-          echo "$BADGING_LINE"
-          printf '%s\n' "$BADGING_LINE" | grep -q "name='net.igng.mcstatus'"
-          printf '%s\n' "$BADGING_LINE" | grep -q "versionCode='${EXPECTED_VER_CODE}'"
-          printf '%s\n' "$BADGING_LINE" | grep -q "versionName='${EXPECTED_VER_NAME}'"
-          python3 scripts/verify-release-dex.py --app mc "$APK"
-
-      - name: 运行 MC 单元测试
-        run: |
-          sh ./gradlew \
-            :features:mc:model:testDebugUnitTest \
-            :features:mc:data:testDebugUnitTest \
-            :features:mc:chat:testDebugUnitTest \
-            :apps:mc:testDebugUnitTest \
-            --no-daemon
-
+          tasks=()
+          if [[ "$READER" != off ]]; then tasks+=(:features:ink:reader:assembleDebugAndroidTest); fi
+          if [[ "$CREATOR" == true ]]; then tasks+=(:features:ink:creator:assembleDebugAndroidTest); fi
+          sh ./gradlew "${tasks[@]}" --no-daemon
+      - run: bash scripts/device-tests.sh
       - uses: actions/upload-artifact@v4
-        if: success()
+        if: failure()
         with:
-          name: mc-debug-apk-${{ github.event.number || github.sha }}
-          path: apps/mc/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
-          retention-days: 7
+          name: device-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ink-reader-test/
+          retention-days: 3
 
-  verify-ink:
-    name: IGNG Ink 构建、R8 与单元测试
-    needs: detect
-    if: needs.detect.outputs.run_ink == 'true'
+  verified:
+    name: ${{ needs.detect.outputs.marker }}
+    needs: [detect, android, device]
+    if: always() && github.event_name == 'pull_request' && needs.detect.result == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
+    timeout-minutes: 2
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - uses: gradle/actions/setup-gradle@v4
-
-      - name: 校验 Ink 构建边界（禁止依赖 BBS/MC 模块）
+      - name: 确认计划内的所有任务已通过
         run: |
-          set -euo pipefail
-          if grep -rnE --include='*.kts' 'project\(":features:(bbs|mc)' apps/ink features/ink; then
-            echo "::error::Ink 模块违规依赖了非 Ink 领域模块！"
-            exit 1
-          fi
-
-      - name: 构建 Ink Debug 与未签名 Release APK
-        run: sh ./gradlew :apps:ink:assembleDebug :apps:ink:assembleRelease --no-daemon --stacktrace
-
-      - name: 校验 Ink 统一版本元数据与 Release DEX 关键符号
-        run: |
-          set -euo pipefail
-          APK=$(ls apps/ink/build/outputs/apk/release/*.apk | head -n 1)
-          BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
-          EXPECTED_VER_NAME=$(awk -F'=' '$1 == "IGNG_APP_VERSION_NAME" { print $2; exit }' gradle.properties | tr -d ' \r')
-          EXPECTED_VER_CODE=$(awk -F'=' '$1 == "IGNG_APP_VERSION_CODE" { print $2; exit }' gradle.properties | tr -d ' \r')
-          BADGING_LINE=$("$BUILD_TOOLS/aapt2" dump badging "$APK" | awk '/^package:/ && !seen { print; seen=1 }')
-          echo "$BADGING_LINE"
-          printf '%s\n' "$BADGING_LINE" | grep -q "name='net.igng.ink'"
-          printf '%s\n' "$BADGING_LINE" | grep -q "versionCode='${EXPECTED_VER_CODE}'"
-          printf '%s\n' "$BADGING_LINE" | grep -q "versionName='${EXPECTED_VER_NAME}'"
-          python3 scripts/verify-release-dex.py --app ink "$APK"
-
-      - name: 运行 Ink 单元测试
-        run: |
-          sh ./gradlew \
-            :features:ink:model:testDebugUnitTest \
-            :features:ink:data:testDebugUnitTest \
-            :features:ink:creator:testDebugUnitTest \
-            :features:ink:reader:testDebugUnitTest \
-            :apps:ink:testDebugUnitTest \
-            --no-daemon
-
-      - uses: actions/upload-artifact@v4
-        if: success()
-        with:
-          name: ink-debug-apk-${{ github.event.number || github.sha }}
-          path: apps/ink/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
-          retention-days: 7
-
-  verify-ink-reader-device:
-    name: IGNG Ink 阅读器手势设备测试
-    needs: detect
-    if: needs.detect.outputs.run_ink == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - uses: gradle/actions/setup-gradle@v4
-
-      - name: 构建阅读器和创作中心设备测试 APK
-        run: sh ./gradlew :features:ink:reader:assembleDebugAndroidTest :features:ink:creator:assembleDebugAndroidTest --no-daemon
-
-      - name: 验证跨章、离线缓存、系统返回与创作草稿
-        shell: bash
-        run: |
-          set -euo pipefail
-          sdk_bin="$ANDROID_HOME/cmdline-tools/latest/bin"
-          image="system-images;android-35;google_apis;x86_64"
-          "$sdk_bin/sdkmanager" --install emulator platform-tools "$image"
-          adb_bin="$ANDROID_HOME/platform-tools/adb"
-          test -x "$adb_bin"
-          sudo chown "$UID" /dev/kvm
-          "$ANDROID_HOME/emulator/emulator" -accel-check
-          export ANDROID_AVD_HOME="$RUNNER_TEMP/ink-reader-avds"
-          test_output="$RUNNER_TEMP/ink-reader-test"
-          mkdir -p "$ANDROID_AVD_HOME" "$test_output"
-          echo no | "$sdk_bin/avdmanager" create avd --name ink_reader_ci --package "$image" --device pixel_6 \
-            --path "$ANDROID_AVD_HOME/ink_reader_ci.avd"
-          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx ink_reader_ci
-          "$ANDROID_HOME/emulator/emulator" -avd ink_reader_ci -accel on -memory 4096 -cores 2 \
-            -gpu swiftshader_indirect -no-window -no-snapshot -no-boot-anim -no-audio \
-            > "$test_output/emulator.log" 2>&1 &
-          emulator_pid=$!
-          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
-          timeout 150 bash -c 'until "$1" get-state 2>/dev/null | grep -qx device; do
-            kill -0 "$2" || exit 1
-            sleep 2
-          done' _ "$adb_bin" "$emulator_pid"
-          timeout 150 bash -c 'until "$1" shell getprop sys.boot_completed | tr -d "\r" | grep -qx 1; do sleep 2; done' _ "$adb_bin"
-          "$adb_bin" shell settings put global device_provisioned 1
-          "$adb_bin" shell settings put secure user_setup_complete 1
-          "$adb_bin" shell cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural
-          "$adb_bin" shell settings put secure navigation_mode 2
-          "$adb_bin" shell svc power stayon true
-          "$adb_bin" shell input keyevent KEYCODE_WAKEUP
-          "$adb_bin" shell wm dismiss-keyguard
-          "$adb_bin" shell wm size 720x1600
-          "$adb_bin" shell wm density 280
-          "$adb_bin" install -t features/ink/creator/build/outputs/apk/androidTest/debug/creator-debug-androidTest.apk
-          timeout 180 "$adb_bin" shell am instrument -w -r -e class net.igng.ink.feature.creator.CreatorDeviceTest net.igng.ink.feature.creator.test/androidx.test.runner.AndroidJUnitRunner | tee "$test_output/creator.txt"
-          grep -Eq '^OK \([0-9]+ tests\)' "$test_output/creator.txt"
-          "$adb_bin" install -t features/ink/reader/build/outputs/apk/androidTest/debug/reader-debug-androidTest.apk
-          "$adb_bin" shell atrace --async_start -b 16384 -a net.igng.ink.feature.reader.test view input \
-            > "$test_output/trace-start.log" 2>&1 || true
-          set +e
-          timeout 300 "$adb_bin" shell am instrument -w -r \
-            -e class net.igng.ink.feature.reader.ReaderChapterDeviceTest \
-            net.igng.ink.feature.reader.test/androidx.test.runner.AndroidJUnitRunner | tee "$test_output/results.txt"
-          instrument_status=${PIPESTATUS[0]}
-          set -e
-          "$adb_bin" shell atrace --async_stop view input > "$test_output/reader.atrace" 2>&1 || true
-          "$adb_bin" shell dumpsys activity exit-info net.igng.ink.feature.reader.test > "$test_output/exit-info.txt" || true
-          test "$instrument_status" -eq 0
-          grep -Eq '^OK \([0-9]+ tests\)' "$test_output/results.txt"
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ink-reader-device-tests-${{ github.event.number || github.sha }}
-          path: |
-            features/ink/reader/build/outputs/apk/androidTest/debug/*.apk
-            ${{ runner.temp }}/ink-reader-test/
-          if-no-files-found: warn
-          retention-days: 7
+          test '${{ needs.android.result }}' = '${{ needs.detect.outputs.android == 'true' && 'success' || 'skipped' }}'
+          test '${{ needs.device.result }}' = '${{ needs.detect.outputs.devices == 'true' && 'success' || 'skipped' }}'

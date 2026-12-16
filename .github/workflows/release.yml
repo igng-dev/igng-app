@@ -11,6 +11,10 @@ on:
         required: false
         type: string
         default: ''
+      expected_sha:
+        description: '可选，锁定要发布的 main 提交'
+        type: string
+        default: ''
       prerelease:
         description: '标记为 Prerelease（不设为 Latest）'
         required: false
@@ -36,7 +40,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}-${{ inputs.tag || 'auto' }}
+  group: unified-release
   cancel-in-progress: false
 
 jobs:
@@ -44,8 +48,12 @@ jobs:
     name: 校验统一版本与发布前提
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
-      apps: ${{ steps.meta.outputs.apps }}
+      tests: ${{ steps.coverage.outputs.tests }}
       version_name: ${{ steps.meta.outputs.version_name }}
       version_code: ${{ steps.meta.outputs.version_code }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -60,16 +68,20 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: 隐私扫描、脚本校验与模块边界守卫
+      - name: 确认三个应用均已配置签名和指纹
+        env:
+          BBS_READY: ${{ secrets.BBS_ANDROID_KEYSTORE_BASE64 != '' && secrets.BBS_ANDROID_KEYSTORE_PASSWORD != '' && secrets.BBS_ANDROID_KEY_ALIAS != '' && secrets.BBS_ANDROID_KEY_PASSWORD != '' && secrets.BBS_ANDROID_SIGNING_CERT_SHA256 != '' }}
+          MC_READY: ${{ secrets.MC_ANDROID_KEYSTORE_BASE64 != '' && secrets.MC_ANDROID_KEYSTORE_PASSWORD != '' && secrets.MC_ANDROID_KEY_ALIAS != '' && secrets.MC_ANDROID_KEY_PASSWORD != '' && secrets.MC_ANDROID_SIGNING_CERT_SHA256 != '' }}
+          INK_READY: ${{ secrets.INK_ANDROID_KEYSTORE_BASE64 != '' && secrets.INK_ANDROID_KEYSTORE_PASSWORD != '' && secrets.INK_ANDROID_KEY_ALIAS != '' && secrets.INK_ANDROID_KEY_PASSWORD != '' && secrets.INK_ANDROID_SIGNING_CERT_SHA256 != '' }}
         run: |
-          set -euo pipefail
-          bash scripts/check-privacy.sh --all
-          python3 -m py_compile scripts/verify-release-dex.py scripts/release_utils.py
-          python3 -m unittest discover -s scripts -p 'test_*.py' -v
-          if grep -rnE --include='*.kt' --include='*.kts' 'net\.igng\.(bbs|mcstatus|ink)' core/; then
-            echo "::error::core 模块违规引用了业务领域代码！"
-            exit 1
-          fi
+          for app in BBS MC INK; do
+            flag="${app}_READY"
+            if [[ "${!flag}" != true ]]; then
+              echo "::error::$app 缺少签名或指纹配置"
+              exit 1
+            fi
+          done
+      - run: bash scripts/check-fast.sh --all
 
       - name: 解析全仓统一版本并校验 Tag 防覆写规则
         id: meta
@@ -79,11 +91,11 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
           GITHUB_REF_FULL: ${{ github.ref }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_DRAFT: ${{ inputs.draft }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
-          INK_KS_B64: ${{ secrets.INK_ANDROID_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
           DRY_RUN=$([ "$INPUT_DRY_RUN" = "true" ] && echo "true" || echo "false")
@@ -94,6 +106,10 @@ jobs:
             exit 1
           fi
 
+          if [[ -n "$EXPECTED_SHA" && "$GITHUB_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "::error::提交已变化，请重新核对目标版本"
+            exit 1
+          fi
           TARGET_TAG=""
           if [ "$EVENT_NAME" = "push" ]; then
             TARGET_TAG="$REF_NAME"
@@ -133,15 +149,12 @@ jobs:
           SHORT_SHA=$(git rev-parse --short HEAD)
           PREV_TAG=$(git tag -l 'v*.*.*' --sort=-v:refname | awk -v t="$TAG" '$0 != t && !seen { print; seen=1 }')
 
-          APPS_JSON='["bbs","mc"]'
-          if [ -n "${INK_KS_B64:-}" ]; then
-            APPS_JSON='["bbs","mc","ink"]'
-          else
-            echo "::notice::未检测到 INK_ANDROID_KEYSTORE_BASE64 Secrets，本次统一发版仅包含 bbs 与 mc；补齐 INK_ANDROID_* Secrets 后将自动纳入 ink。"
+          if [[ "$DRY_RUN" == false ]]; then
+            git merge-base --is-ancestor HEAD origin/main
+            if [[ "$REF_TYPE" == tag ]]; then test "$REF_NAME" = "$TAG"; fi
+            python3 scripts/ci.py published "$VERSION_CODE"
           fi
-
           {
-            echo "apps=$APPS_JSON"
             echo "version_name=$VERSION_NAME"
             echo "version_code=$VERSION_CODE"
             echo "tag=$TAG"
@@ -152,6 +165,34 @@ jobs:
             echo "prev_tag=$PREV_TAG"
           } >> "$GITHUB_OUTPUT"
 
+      - name: 识别已验证的单测范围
+        id: coverage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci.py release-tests
+
+  tests:
+    name: 补齐未覆盖的单元测试
+    needs: prepare
+    if: needs.prepare.outputs.tests != 'covered'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - env:
+          TESTS: ${{ needs.prepare.outputs.tests }}
+        run: |
+          test -n "$TESTS"
+          read -ra tasks <<< "$TESTS"
+          sh ./gradlew "${tasks[@]}" --no-daemon
+
   build:
     name: 签名构建与验签 (${{ matrix.app }})
     needs: prepare
@@ -160,7 +201,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: ${{ fromJson(needs.prepare.outputs.apps) }}
+        include:
+          - { app: bbs, prefix: BBS, id: net.igng.bbs, title: IGNG BBS }
+          - { app: mc, prefix: MC, id: net.igng.mcstatus, title: IGNG MC }
+          - { app: ink, prefix: INK, id: net.igng.ink, title: IGNG Ink }
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       APP_KEY: ${{ matrix.app }}
@@ -174,60 +218,10 @@ jobs:
       - name: 解析应用元数据并解码专属签名密钥
         id: signing
         env:
-          BBS_KS_B64: ${{ secrets.BBS_ANDROID_KEYSTORE_BASE64 }}
-          BBS_KS_PASS: ${{ secrets.BBS_ANDROID_KEYSTORE_PASSWORD }}
-          BBS_KEY_ALIAS: ${{ secrets.BBS_ANDROID_KEY_ALIAS }}
-          BBS_KEY_PASS: ${{ secrets.BBS_ANDROID_KEY_PASSWORD }}
-          MC_KS_B64: ${{ secrets.MC_ANDROID_KEYSTORE_BASE64 }}
-          MC_KS_PASS: ${{ secrets.MC_ANDROID_KEYSTORE_PASSWORD }}
-          MC_KEY_ALIAS: ${{ secrets.MC_ANDROID_KEY_ALIAS }}
-          MC_KEY_PASS: ${{ secrets.MC_ANDROID_KEY_PASSWORD }}
-          INK_KS_B64: ${{ secrets.INK_ANDROID_KEYSTORE_BASE64 }}
-          INK_KS_PASS: ${{ secrets.INK_ANDROID_KEYSTORE_PASSWORD }}
-          INK_KEY_ALIAS: ${{ secrets.INK_ANDROID_KEY_ALIAS }}
-          INK_KEY_PASS: ${{ secrets.INK_ANDROID_KEY_PASSWORD }}
+          KS_B64: ${{ secrets[format('{0}_ANDROID_KEYSTORE_BASE64', matrix.prefix)] }}
         run: |
           set -euo pipefail
-          case "$APP_KEY" in
-            bbs)
-              APP_ID="net.igng.bbs"
-              APP_TITLE="IGNG BBS"
-              SIGN_PREFIX="BBS"
-              KS_B64="$BBS_KS_B64"
-              KS_PASS="$BBS_KS_PASS"
-              K_ALIAS="$BBS_KEY_ALIAS"
-              K_PASS="$BBS_KEY_PASS"
-              ;;
-            mc)
-              APP_ID="net.igng.mcstatus"
-              APP_TITLE="IGNG MC"
-              SIGN_PREFIX="MC"
-              KS_B64="$MC_KS_B64"
-              KS_PASS="$MC_KS_PASS"
-              K_ALIAS="$MC_KEY_ALIAS"
-              K_PASS="$MC_KEY_PASS"
-              ;;
-            ink)
-              APP_ID="net.igng.ink"
-              APP_TITLE="IGNG Ink"
-              SIGN_PREFIX="INK"
-              KS_B64="$INK_KS_B64"
-              KS_PASS="$INK_KS_PASS"
-              K_ALIAS="$INK_KEY_ALIAS"
-              K_PASS="$INK_KEY_PASS"
-              ;;
-            *)
-              echo "::error::未知应用目标：$APP_KEY"
-              exit 1
-              ;;
-          esac
-
-          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$K_ALIAS" ] || [ -z "$K_PASS" ]; then
-            echo "::error::缺少 ${SIGN_PREFIX}_ANDROID_KEYSTORE_* Secrets，无法执行正式签名构建"
-            exit 1
-          fi
-
-          # Unified keystore filename format: igng-<app>-release.p12
+          umask 077
           KS_PATH="${RUNNER_TEMP}/igng-${APP_KEY}-release.p12"
           printf '%s' "$KS_B64" | tr -d '\r\n ' | base64 --decode > "$KS_PATH"
           chmod 600 "$KS_PATH"
@@ -242,9 +236,6 @@ jobs:
           fi
 
           {
-            echo "app_id=$APP_ID"
-            echo "app_title=$APP_TITLE"
-            echo "sign_prefix=$SIGN_PREFIX"
             echo "keystore_path=$KS_PATH"
             echo "keystore_format=$KS_FORMAT"
           } >> "$GITHUB_OUTPUT"
@@ -256,65 +247,24 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: 运行核心模块与目标应用单元测试
-        run: |
-          set -euo pipefail
-          if [ "$APP_KEY" = "bbs" ]; then
-            sh ./gradlew :core:model:testDebugUnitTest :core:designsystem:testDebugUnitTest :core:network:testDebugUnitTest :core:auth:testDebugUnitTest :core:data:testDebugUnitTest :core:markdown:testDebugUnitTest :core:updater:testDebugUnitTest :features:bbs:model:testDebugUnitTest :features:bbs:data:testDebugUnitTest :apps:bbs:testDebugUnitTest --no-daemon
-          elif [ "$APP_KEY" = "mc" ]; then
-            sh ./gradlew :core:model:testDebugUnitTest :core:designsystem:testDebugUnitTest :core:network:testDebugUnitTest :core:auth:testDebugUnitTest :core:data:testDebugUnitTest :core:markdown:testDebugUnitTest :core:updater:testDebugUnitTest :features:mc:model:testDebugUnitTest :features:mc:data:testDebugUnitTest :features:mc:chat:testDebugUnitTest :apps:mc:testDebugUnitTest --no-daemon
-          elif [ "$APP_KEY" = "ink" ]; then
-            sh ./gradlew :core:model:testDebugUnitTest :core:designsystem:testDebugUnitTest :core:network:testDebugUnitTest :core:auth:testDebugUnitTest :core:data:testDebugUnitTest :core:markdown:testDebugUnitTest :core:updater:testDebugUnitTest :features:ink:model:testDebugUnitTest :features:ink:data:testDebugUnitTest :apps:ink:testDebugUnitTest --no-daemon
-          fi
-
-      - name: 构建正式签名 Release APK（BBS）
-        if: matrix.app == 'bbs'
+      - name: 构建当前应用正式签名 APK
         env:
           IGNG_REQUIRE_RELEASE_SIGNING: "true"
           ANDROID_SIGNING_STORE_FILE: ${{ steps.signing.outputs.keystore_path }}
-          ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.BBS_ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.BBS_ANDROID_KEY_ALIAS }}
-          ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.BBS_ANDROID_KEY_PASSWORD }}
-        run: sh ./gradlew :apps:bbs:assembleRelease --no-daemon --stacktrace
-
-      - name: 构建正式签名 Release APK（MC）
-        if: matrix.app == 'mc'
-        env:
-          IGNG_REQUIRE_RELEASE_SIGNING: "true"
-          ANDROID_SIGNING_STORE_FILE: ${{ steps.signing.outputs.keystore_path }}
-          ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.MC_ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.MC_ANDROID_KEY_ALIAS }}
-          ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.MC_ANDROID_KEY_PASSWORD }}
-        run: sh ./gradlew :apps:mc:assembleRelease --no-daemon --stacktrace
-
-      - name: 构建正式签名 Release APK（Ink）
-        if: matrix.app == 'ink'
-        env:
-          IGNG_REQUIRE_RELEASE_SIGNING: "true"
-          ANDROID_SIGNING_STORE_FILE: ${{ steps.signing.outputs.keystore_path }}
-          ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.INK_ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.INK_ANDROID_KEY_ALIAS }}
-          ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.INK_ANDROID_KEY_PASSWORD }}
-        run: sh ./gradlew :apps:ink:assembleRelease --no-daemon --stacktrace
+          ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets[format('{0}_ANDROID_KEYSTORE_PASSWORD', matrix.prefix)] }}
+          ANDROID_SIGNING_KEY_ALIAS: ${{ secrets[format('{0}_ANDROID_KEY_ALIAS', matrix.prefix)] }}
+          ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets[format('{0}_ANDROID_KEY_PASSWORD', matrix.prefix)] }}
+        run: sh ./gradlew ":apps:$APP_KEY:assembleRelease" --no-daemon --no-configuration-cache --stacktrace
 
       - name: 校验签名证书指纹、统一版本元数据与 Release DEX
         id: verify_apk
         env:
-          APP_ID: ${{ steps.signing.outputs.app_id }}
-          APP_TITLE: ${{ steps.signing.outputs.app_title }}
+          APP_ID: ${{ matrix.id }}
+          APP_TITLE: ${{ matrix.title }}
           KS_FORMAT: ${{ steps.signing.outputs.keystore_format }}
-          BBS_CERT_SHA256: ${{ secrets.BBS_ANDROID_SIGNING_CERT_SHA256 }}
-          MC_CERT_SHA256: ${{ secrets.MC_ANDROID_SIGNING_CERT_SHA256 }}
-          INK_CERT_SHA256: ${{ secrets.INK_ANDROID_SIGNING_CERT_SHA256 }}
+          EXPECTED_CERT_SHA256: ${{ secrets[format('{0}_ANDROID_SIGNING_CERT_SHA256', matrix.prefix)] }}
         run: |
           set -euo pipefail
-          case "$APP_KEY" in
-            bbs) EXPECTED_CERT_SHA256="$BBS_CERT_SHA256" ;;
-            mc)  EXPECTED_CERT_SHA256="$MC_CERT_SHA256" ;;
-            ink) EXPECTED_CERT_SHA256="$INK_CERT_SHA256" ;;
-            *)   EXPECTED_CERT_SHA256="" ;;
-          esac
-
           RAW_APK="apps/${APP_KEY}/build/outputs/apk/release/${APP_KEY}-release.apk"
           if [ ! -f "$RAW_APK" ]; then
             RAW_APK=$(ls "apps/${APP_KEY}/build/outputs/apk/release/"*-release.apk | head -n 1)
@@ -337,26 +287,14 @@ jobs:
             echo "::error::无法从 apksigner 输出中解析签名证书 SHA-256 摘要"
             exit 1
           fi
-          if [ -n "$EXPECTED_CERT_SHA256" ]; then
-            NORM_EXPECTED=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':\r\n ' | tr 'A-Z' 'a-z')
-            if [ "$CERT_SHA256" != "$NORM_EXPECTED" ]; then
-              echo "::error::签名证书 SHA-256 不匹配，中止发布以保护覆盖升级链路"
-              exit 1
-            fi
-            echo "Signing certificate SHA-256 matches expected fingerprint for ${APP_KEY}."
+          NORM_EXPECTED=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':\r\n ' | tr 'A-Z' 'a-z')
+          if [ "$CERT_SHA256" != "$NORM_EXPECTED" ]; then
+            echo "::error::签名证书指纹缺失或不匹配"
+            exit 1
           fi
           APP_LINKS_FP=$(printf '%s' "$CERT_SHA256" | tr 'a-f' 'A-F' | sed -E 's/(..)/\1:/g; s/:$//')
 
-          echo "=== aapt2 dump badging ==="
-          BADGING_OUT=$("$BUILD_TOOLS/aapt2" dump badging "$FINAL_APK")
-          BADGING_LINE=$(printf '%s\n' "$BADGING_OUT" | awk '/^package:/ && !seen { print; seen=1 }')
-          echo "$BADGING_LINE"
-          printf '%s\n' "$BADGING_LINE" | grep -q "name='${APP_ID}'"
-          printf '%s\n' "$BADGING_LINE" | grep -q "versionCode='${VERSION_CODE}'"
-          printf '%s\n' "$BADGING_LINE" | grep -q "versionName='${VERSION_NAME}'"
-
-          echo "=== dexdump verify ==="
-          python3 scripts/verify-release-dex.py --app "$APP_KEY" "$FINAL_APK" --dexdump "$BUILD_TOOLS/dexdump"
+          bash scripts/verify-apk.sh "$APP_KEY" "$FINAL_APK"
 
           export APP_KEY APP_TITLE APP_ID ASSET_NAME APK_SHA256 CERT_SHA256 APP_LINKS_FP KS_FORMAT OUT_DIR FINAL_APK
           python3 - <<'PY'
@@ -365,6 +303,8 @@ jobs:
 
           apk_size_bytes = Path(os.environ["FINAL_APK"]).stat().st_size
           meta = {
+              "commit": os.environ["GITHUB_SHA"],
+              "version_code": int(os.environ["VERSION_CODE"]),
               "app_key": os.environ["APP_KEY"],
               "app_title": os.environ["APP_TITLE"],
               "app_id": os.environ["APP_ID"],
@@ -390,11 +330,16 @@ jobs:
         with:
           name: release-bundle-${{ matrix.app }}
           path: ${{ steps.verify_apk.outputs.bundle_dir }}
+          if-no-files-found: error
+          overwrite: true
           retention-days: 1
 
   publish:
     name: 汇总校验并原子发布统一 GitHub Release
-    needs: [prepare, build]
+    needs: [prepare, build, tests]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' &&
+      (needs.tests.result == 'success' || (needs.prepare.outputs.tests == 'covered' && needs.tests.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -428,13 +373,7 @@ jobs:
         run: |
           set -euo pipefail
           ASSETS_DIR="${RUNNER_TEMP}/release-assets"
-          ls -la "$ASSETS_DIR"
-
-          (
-            cd "$ASSETS_DIR"
-            LC_ALL=C ls -1 igng-*-v"${VERSION_NAME}".apk | xargs sha256sum > SHA256SUMS.txt
-            sha256sum -c SHA256SUMS.txt
-          )
+          python3 scripts/bundle.py "$ASSETS_DIR" "$VERSION_NAME" "$VERSION_CODE" "$GITHUB_SHA"
 
           AUTO_NOTES_FILE="${RUNNER_TEMP}/auto-notes.md"
           : > "$AUTO_NOTES_FILE"
@@ -469,6 +408,7 @@ jobs:
 
           python3 scripts/release_utils.py "${RENDER_ARGS[@]}"
 
+          python3 scripts/bundle.py "$ASSETS_DIR" "$VERSION_NAME" "$VERSION_CODE" "$GITHUB_SHA" "$TAG"
           echo "assets_dir=${ASSETS_DIR}" >> "$GITHUB_OUTPUT"
           echo "notes_file=${NOTES_FILE}" >> "$GITHUB_OUTPUT"
 
