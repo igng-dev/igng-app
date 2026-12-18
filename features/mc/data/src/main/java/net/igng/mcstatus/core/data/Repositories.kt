@@ -181,6 +181,19 @@ class ChatRepository(
         json.decodeFromString(api.get("${endpoints.api}/api/v1/chat/messages/${Uri.encode(messageId)}/forward", allowAnonymousFallback = true))
 
     /**
+     * Today's chat usage aligned with bot `/使用量`. Requires a signed-in account;
+     * old sites without this v1 endpoint return 404 and callers degrade to the
+     * unavailable state without affecting normal chat loading.
+     */
+    suspend fun fetchChatUsage(groupId: String): ChatUsageResponse {
+        val url = "${endpoints.api}/api/v1/chat/usage".toHttpUrl().newBuilder()
+            .addQueryParameter("source", "qq")
+            .addQueryParameter("group_id", groupId)
+            .build().toString()
+        return json.decodeFromString(api.get(url))
+    }
+
+    /**
      * Downloads a binary chat attachment (audio/video/file) via the trusted OkHttpClient
      * (attaching `X-Client-*` and Bearer token strictly for `www.igng.net`) into [cacheDir].
      */

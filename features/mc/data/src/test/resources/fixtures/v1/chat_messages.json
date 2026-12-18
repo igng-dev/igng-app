@@ -125,17 +125,16 @@
   "persona": {
     "id": "yunying",
     "label": "云萤",
-    "description": "核心元气少女设定，带个性与风格档案"
+    "description": "云萤本人设：已满 18 岁的成年在读女生，保留可爱少女的活人感与自己的判断，使用会话风格档案并支持关系身份。"
   },
   "yunying_status": {
     "available": true,
     "base": {
       "id": "yunying",
       "label": "云萤",
-      "description": "核心元气少女设定，带个性与风格档案"
+      "description": "云萤本人设：已满 18 岁的成年在读女生，保留可爱少女的活人感与自己的判断，使用会话风格档案并支持关系身份。"
     },
-    "catgirl_mode": true,
-    "xingqing_mode": false,
+    "xingqing_mode": true,
     "active_modes": [
       {
         "key": "yunying",
@@ -143,17 +142,12 @@
         "active": true
       },
       {
-        "key": "catgirl",
-        "label": "猫娘模式",
-        "active": true
-      },
-      {
         "key": "xingqing",
         "label": "性情模式",
-        "active": false
+        "active": true
       }
     ],
-    "summary_label": "猫娘模式",
+    "summary_label": "性情模式",
     "chat_mode_enabled": true,
     "paused": false,
     "provisioning_status": "ready",

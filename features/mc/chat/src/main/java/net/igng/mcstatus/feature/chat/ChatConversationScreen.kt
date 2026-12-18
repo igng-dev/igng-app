@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -136,6 +137,7 @@ private class ChatConversationUiHolder(
     )
     val personaState = mutableStateOf(cachedLatest?.persona ?: initialPersona)
     val yunyingStatusState = mutableStateOf(cachedLatest?.yunyingStatus)
+    val usageState = mutableStateOf<ChatUsageUiState?>(null)
     val effectiveGroupIdState = mutableStateOf(initialGroupId)
     val hasMoreState = mutableStateOf(if (!initialFilter.isActive && cachedLatest != null) cachedLatest.hasMore else false)
     val loadingState = mutableStateOf(messagesState.value.isEmpty())
@@ -213,6 +215,8 @@ fun ChatConversationScreen(
     var profiles by holder.profilesState
     var persona by holder.personaState
     var yunyingStatus by holder.yunyingStatusState
+    var usageState by holder.usageState
+    var usageRefreshKey by remember { mutableIntStateOf(0) }
     var effectiveGroupId by holder.effectiveGroupIdState
     var hasMore by holder.hasMoreState
     var loading by holder.loadingState
@@ -244,6 +248,23 @@ fun ChatConversationScreen(
         while (audioController.isPlaying) {
             audioController.pollProgress()
             delay(250L)
+        }
+    }
+
+    LaunchedEffect(showYunyingStatusSheet, usageRefreshKey, source, effectiveGroupId) {
+        if (!showYunyingStatusSheet || source != "qq" || effectiveGroupId.isBlank()) return@LaunchedEffect
+        val previous = usageState?.data
+        usageState = ChatUsageUiState(loading = true, error = null, data = previous)
+        usageState = try {
+            ChatUsageUiState(loading = false, data = chatRepository.fetchChatUsage(effectiveGroupId))
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            ChatUsageUiState(
+                loading = false,
+                error = "用量服务暂不可用或站点尚未升级",
+                data = previous,
+            )
         }
     }
 
@@ -537,7 +558,7 @@ fun ChatConversationScreen(
     val yunyingIndicatorColor = remember(yunyingStatus, persona, colors.isDark) {
         when {
             yunyingStatus?.paused == true -> colors.warning
-            yunyingStatus?.catgirlMode == true || yunyingStatus?.xingqingMode == true -> semantic.personaFg
+            yunyingStatus?.xingqingMode == true -> semantic.personaFg
             yunyingStatus?.available == true || persona != null -> semantic.bot
             else -> null
         }
@@ -988,6 +1009,8 @@ fun ChatConversationScreen(
             channelTitle = title.ifBlank { sessionKind.label },
             isPrivate = isPrivate,
             today = today,
+            usage = usageState,
+            onRetryUsage = { usageRefreshKey += 1 },
             onDismiss = { showYunyingStatusSheet = false },
         )
     }

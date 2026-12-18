@@ -224,6 +224,40 @@ class DtoDeserializationTest {
     }
 
     @Test
+    fun decodesChatUsageFixtureWithMaskedAliasesAndUnavailableDefaults() {
+        val usage = json.decodeFromString<ChatUsageResponse>(fixture("chat_usage.json"))
+        assertEquals("Asia/Shanghai", usage.timezone)
+        assertEquals("2026-11-22", usage.day)
+        assertEquals("private", usage.conversationType)
+        assertTrue(usage.privileged)
+        assertEquals(true, usage.usage.session?.ok)
+        assertEquals(2, usage.usage.session?.jobs)
+        assertEquals(1234L, usage.usage.session?.totalTokens)
+        assertEquals(1, usage.usage.session?.unknownAttempts)
+        assertEquals(7, usage.usage.total?.jobs)
+        assertEquals(5678L, usage.usage.total?.totalTokens)
+        assertEquals("ok", usage.codex?.state)
+        assertTrue(usage.codex?.accounts?.first()?.alias?.startsWith("C-") == true)
+        assertEquals(80.0, usage.codex?.accounts?.first()?.groups?.first()?.fiveHour?.remainingPercent ?: 0.0, 0.0001)
+        assertEquals(40.0, usage.codex?.accounts?.first()?.groups?.first()?.weekly?.remainingPercent ?: 0.0, 0.0001)
+        assertEquals("ok", usage.agy?.state)
+        assertTrue(usage.agy?.accounts?.first()?.alias?.startsWith("G-") == true)
+        assertEquals("Gemini Models", usage.agy?.accounts?.first()?.groups?.first()?.name)
+        assertEquals(94.45, usage.agy?.accounts?.first()?.groups?.first()?.weekly?.remainingPercent ?: 0.0, 0.0001)
+
+        // Old sites/API or default config: missing fields decode safely and unavailable states stay explicit.
+        val oldApi = json.decodeFromString<ChatUsageResponse>("{}")
+        assertEquals("Asia/Shanghai", oldApi.timezone)
+        assertEquals(false, oldApi.privileged)
+        assertEquals(null, oldApi.usage.session)
+        assertEquals(null, oldApi.codex)
+        val defaultQuota = json.decodeFromString<ChatQuotaSourceDto>("{\"state\":\"unconfigured\"}")
+        assertEquals("unconfigured", defaultQuota.state)
+        assertTrue(defaultQuota.accounts.isEmpty())
+        assertEquals(0, defaultQuota.failures)
+    }
+
+    @Test
     fun decodesChatAndWikiFixtures() {
         val sources = json.decodeFromString<ChatSourcesResponse>(fixture("chat_sources.json"))
         assertEquals(3, sources.servers.first().id)
@@ -246,9 +280,10 @@ class DtoDeserializationTest {
         val status = messages.yunyingStatus
         assertNotNull(status)
         assertTrue(status!!.available)
-        assertTrue(status.catgirlMode)
-        assertFalse(status.xingqingMode)
-        assertEquals("猫娘模式", status.summaryLabel)
+        assertTrue(status.xingqingMode)
+        assertEquals("性情模式", status.summaryLabel)
+        assertEquals(listOf("yunying", "xingqing"), status.activeModes.map { it.key })
+        assertEquals("云萤", status.base?.label)
         assertEquals(true, status.chatModeEnabled)
         assertFalse(status.paused)
         assertEquals("lurk", status.activity?.wakeMode)

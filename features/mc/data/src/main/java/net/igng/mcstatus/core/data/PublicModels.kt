@@ -790,7 +790,6 @@ data class ChatYunyingMoodDto(
 data class ChatYunyingStatusDto(
     val available: Boolean = false,
     val base: ChatPersonaDto? = null,
-    @SerialName("catgirl_mode") val catgirlMode: Boolean = false,
     @SerialName("xingqing_mode") val xingqingMode: Boolean = false,
     @SerialName("active_modes") val activeModes: List<ChatYunyingModeDto> = emptyList(),
     @SerialName("summary_label") val summaryLabel: String = "",
@@ -800,6 +799,70 @@ data class ChatYunyingStatusDto(
     val activity: ChatYunyingActivityDto? = null,
     val mood: ChatYunyingMoodDto? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
+)
+
+// ==================== Chat Usage (GET /api/v1/chat/usage) ====================
+
+@Serializable
+data class ChatUsageScopeDto(
+    val ok: Boolean = false,
+    val jobs: Int = 0,
+    @SerialName("total_tokens") val totalTokens: Long = 0,
+    @SerialName("unknown_jobs") val unknownJobs: Int = 0,
+    @SerialName("unknown_attempts") val unknownAttempts: Int = 0,
+)
+
+@Serializable
+data class ChatUsageBreakdownDto(
+    val session: ChatUsageScopeDto? = null,
+    val total: ChatUsageScopeDto? = null,
+)
+
+@Serializable
+data class ChatQuotaWindowDto(
+    @SerialName("remaining_percent") val remainingPercent: Double = 0.0,
+    @SerialName("reset_at") val resetAt: String? = null,
+    @SerialName("reset_text") val resetText: String = "",
+)
+
+@Serializable
+data class ChatQuotaOtherWindowDto(
+    val label: String = "",
+    val window: ChatQuotaWindowDto? = null,
+)
+
+@Serializable
+data class ChatQuotaGroupDto(
+    val name: String = "",
+    @SerialName("five_hour") val fiveHour: ChatQuotaWindowDto? = null,
+    val weekly: ChatQuotaWindowDto? = null,
+    val other: List<ChatQuotaOtherWindowDto> = emptyList(),
+)
+
+@Serializable
+data class ChatQuotaAccountDto(
+    val alias: String = "",
+    val unavailable: Boolean = false,
+    val groups: List<ChatQuotaGroupDto> = emptyList(),
+)
+
+@Serializable
+data class ChatQuotaSourceDto(
+    val state: String = "unavailable",
+    val accounts: List<ChatQuotaAccountDto> = emptyList(),
+    val failures: Int = 0,
+)
+
+@Serializable
+data class ChatUsageResponse(
+    @SerialName("generated_at") val generatedAt: String? = null,
+    val timezone: String = "Asia/Shanghai",
+    val day: String = "",
+    @SerialName("conversation_type") val conversationType: String = "group",
+    val privileged: Boolean = false,
+    val usage: ChatUsageBreakdownDto = ChatUsageBreakdownDto(),
+    val codex: ChatQuotaSourceDto? = null,
+    val agy: ChatQuotaSourceDto? = null,
 )
 
 @Serializable
