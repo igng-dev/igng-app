@@ -1,6 +1,7 @@
 package net.igng.mcstatus.feature.chat
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,12 +46,20 @@ import net.igng.core.designsystem.IgngTheme
 import net.igng.mcstatus.core.data.ChatPersonaDto
 import net.igng.mcstatus.core.data.ChatYunyingActivityDto
 import net.igng.mcstatus.core.data.ChatYunyingMoodDto
+import net.igng.mcstatus.core.data.ChatUsageResponse
 import net.igng.mcstatus.core.data.ChatYunyingStatusDto
+
+/** Client-side usage fetch state; old sites returning 404 degrade to unavailable. */
+data class ChatUsageUiState(
+    val loading: Boolean = false,
+    val error: String? = null,
+    val data: ChatUsageResponse? = null,
+)
 
 /**
  * Collapsed-until-tapped detail sheet displaying Yunying's comprehensive runtime status
- * for the current IM conversation (base persona, orthogonal modes, group chat switch,
- * wake/activity telemetry, and mood state).
+ * for the current IM conversation (unified base persona, xingqing mode, group chat switch,
+ * wake/activity telemetry, mood state, and today's `/使用量`-aligned usage when available).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -60,14 +69,14 @@ fun ChatYunyingStatusSheet(
     channelTitle: String,
     isPrivate: Boolean,
     today: LocalDate,
+    usage: ChatUsageUiState? = null,
+    onRetryUsage: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val colors = IgngTheme.colors
     val semantic = chatSemanticColors(colors.isDark)
     val effectiveBase = status?.base ?: fallbackPersona
-    val headlineLabel = status?.summaryLabel?.takeIf { it.isNotBlank() }
-        ?: effectiveBase?.label?.takeIf { it.isNotBlank() }
-        ?: "云萤"
+    val headlineLabel = yunyingStatusHeadline(status, fallbackPersona)
 
     IgngDetailSheet(
         onDismiss = onDismiss,
@@ -97,23 +106,15 @@ fun ChatYunyingStatusSheet(
                         fg = semantic.personaFg,
                     )
                     if (status != null) {
-                        if (status.catgirlMode) {
-                            StatusPill(
-                                text = "猫娘模式 · 开",
-                                bg = semantic.relationshipBg,
-                                fg = semantic.relationshipFg,
-                            )
-                        }
                         if (status.xingqingMode) {
                             StatusPill(
                                 text = "性情模式 · 开",
                                 bg = colors.accentSoft,
                                 fg = colors.accent,
                             )
-                        }
-                        if (!status.catgirlMode && !status.xingqingMode) {
+                        } else {
                             StatusPill(
-                                text = "标准模式",
+                                text = "日常模式",
                                 bg = colors.tileSoft,
                                 fg = colors.textSecondary,
                             )
@@ -182,6 +183,12 @@ fun ChatYunyingStatusSheet(
                 YunyingMoodSection(mood = mood, semantic = semantic, today = today)
             }
 
+            ChatUsageSection(
+                usage = usage,
+                isPrivate = isPrivate,
+                onRetry = onRetryUsage,
+            )
+
             // Graceful hint when backend doesn't have a runtime status row yet
             if (status == null || !status.available) {
                 Box(
@@ -221,6 +228,138 @@ fun ChatYunyingStatusSheet(
             }
 
             Spacer(Modifier.height(4.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChatUsageSection(
+    usage: ChatUsageUiState?,
+    isPrivate: Boolean,
+    onRetry: (() -> Unit)?,
+) {
+    if (usage == null) return
+    val colors = IgngTheme.colors
+    StatusSectionCard(
+        title = "今日用量",
+        icon = Icons.Rounded.Schedule,
+        iconTint = colors.accent,
+    ) {
+        when {
+            usage.loading && usage.data == null -> Text(
+                text = "正在读取今日使用量…",
+                style = IgngTheme.type.caption,
+                color = colors.textSecondary,
+            )
+            usage.data == null -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "不可用（${usage.error ?: "用量服务暂不可用或站点尚未升级"}）",
+                    style = IgngTheme.type.caption,
+                    color = colors.textSecondary,
+                )
+                if (onRetry != null) {
+                    Text(
+                        text = "点击重试",
+                        style = IgngTheme.type.badge,
+                        color = colors.accent,
+                        modifier = Modifier.clickable { onRetry() },
+                    )
+                }
+            }
+            else -> {
+                val data = usage.data
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (data.day.isNotBlank()) {
+                        StatusPill(
+                            text = "统计日 ${data.day}",
+                            bg = colors.accentSoft,
+                            fg = colors.accent,
+                        )
+                    }
+                    StatusPill(
+                        text = data.timezone.ifBlank { "Asia/Shanghai" },
+                        bg = colors.tileSoft,
+                        fg = colors.textSecondary,
+                    )
+                    if (data.privileged) {
+                        StatusPill(
+                            text = "账号池可见",
+                            bg = colors.successBg,
+                            fg = colors.success,
+                        )
+                    }
+                }
+                if (usage.loading) {
+                    Text(
+                        text = "正在刷新今日使用量…",
+                        style = IgngTheme.type.caption,
+                        color = colors.textSecondary,
+                    )
+                }
+                if (data.conversationType != "console") {
+                    Text(
+                        text = "${if (isPrivate) "当前私聊会话今日消耗" else "当前群会话今日消耗"}：${describeChatUsageScope(data.usage.session)}",
+                        style = IgngTheme.type.caption,
+                        color = colors.textPrimary,
+                    )
+                }
+                if (data.privileged) {
+                    Text(
+                        text = "全 bot 聊天模块今日：${describeChatUsageScope(data.usage.total)}",
+                        style = IgngTheme.type.caption,
+                        color = colors.textPrimary,
+                    )
+                    Text(
+                        text = describeChatQuotaSource("Codex 账号池", data.codex),
+                        style = IgngTheme.type.caption,
+                        color = colors.textSecondary,
+                    )
+                    Text(
+                        text = describeChatQuotaSource("AGY 仅 Gemini 池", data.agy),
+                        style = IgngTheme.type.caption,
+                        color = colors.textSecondary,
+                    )
+                } else {
+                    Text(
+                        text = if (data.conversationType == "private") {
+                            "全 bot 聊天模块用量与账号池额度仅 bot 管理员或号主在私聊中可见。"
+                        } else {
+                            "群内仅显示当前群会话用量；全 bot 聊天模块用量与账号池额度仅 bot 管理员或号主在私聊中查询。"
+                        },
+                        style = IgngTheme.type.caption,
+                        color = colors.textSecondary,
+                    )
+                }
+                if (!usage.error.isNullOrBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "刷新失败（${usage.error}）",
+                            style = IgngTheme.type.caption,
+                            color = colors.warning,
+                        )
+                        if (onRetry != null) {
+                            Text(
+                                text = "重试",
+                                style = IgngTheme.type.badge,
+                                color = colors.accent,
+                                modifier = Modifier.clickable { onRetry() },
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "按 Asia/Shanghai 自然日统计聊天任务；号池仅显示脱敏别名，未配置或查询失败明确显示不可用。",
+                    style = IgngTheme.type.caption,
+                    color = colors.textMuted,
+                )
+            }
         }
     }
 }

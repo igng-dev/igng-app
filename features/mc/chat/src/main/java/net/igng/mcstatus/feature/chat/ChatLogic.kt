@@ -23,6 +23,10 @@ import net.igng.mcstatus.core.data.ChatSenderProfileDto
 import net.igng.mcstatus.core.data.ChatServerSourceDto
 import net.igng.mcstatus.core.data.ChatSourcesResponse
 import net.igng.mcstatus.core.data.ChatStructurePartDto
+import net.igng.mcstatus.core.data.ChatQuotaSourceDto
+import net.igng.mcstatus.core.data.ChatQuotaWindowDto
+import net.igng.mcstatus.core.data.ChatUsageScopeDto
+import net.igng.mcstatus.core.data.ChatYunyingStatusDto
 import net.igng.mcstatus.core.model.McTextParser
 import net.igng.core.model.SavedAccount
 
@@ -1258,4 +1262,87 @@ fun formatFileSize(bytes: Long?): String {
         bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
         else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
     }
+}
+
+
+// ==================== YunYing status + /使用量-aligned helpers ====================
+
+/**
+ * Headline derived from the unified base persona + orthogonal `xingqing_mode`.
+ * Deliberately ignores legacy `summary_label` strings (old sites may still send
+ * "猫娘模式" from the retired catgirl mode), so a new client never resurrects it.
+ */
+fun yunyingStatusHeadline(
+    status: ChatYunyingStatusDto?,
+    fallbackPersona: ChatPersonaDto? = null,
+): String {
+    val base = status?.base?.label?.takeIf { it.isNotBlank() }
+        ?: fallbackPersona?.label?.takeIf { it.isNotBlank() }
+        ?: "云萤"
+    return when {
+        status?.paused == true -> "已暂停"
+        status?.xingqingMode == true -> "性情模式"
+        base.isBlank() -> "云萤"
+        else -> base
+    }
+}
+
+fun describeChatUsageScope(scope: ChatUsageScopeDto?): String {
+    if (scope == null || !scope.ok) return "不可用（用量账本查询失败）"
+    val suffix = when {
+        scope.unknownAttempts > 0 -> "（另有 ${scope.unknownAttempts} 次请求未上报用量，未计入）"
+        scope.unknownJobs > 0 -> "（另有 ${scope.unknownJobs} 轮未上报用量，未计入）"
+        else -> ""
+    }
+    return "${scope.jobs} 轮，${scope.totalTokens} tokens$suffix"
+}
+
+fun formatChatUsagePercent(value: Double): String {
+    if (!value.isFinite()) return "未知"
+    val rounded = Math.round(value * 100.0) / 100.0
+    return if (rounded == Math.rint(rounded)) "${rounded.toLong()}%" else "$rounded%"
+}
+
+fun formatChatQuotaReset(window: ChatQuotaWindowDto?): String {
+    if (window == null) return "未知"
+    val iso = window.resetAt?.takeIf { it.isNotBlank() }
+    if (iso != null) {
+        runCatching {
+            val instant = Instant.parse(iso)
+            val formatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
+            return formatter.format(instant.atZone(ZoneId.of("Asia/Shanghai")))
+        }
+    }
+    return window.resetText.takeIf { it.isNotBlank() } ?: "未知"
+}
+
+fun describeChatQuotaWindow(label: String, window: ChatQuotaWindowDto?): String =
+    if (window == null) "$label：未知（数据源未提供）"
+    else "$label：剩余 ${formatChatUsagePercent(window.remainingPercent)}（重置 ${formatChatQuotaReset(window)}）"
+
+fun describeChatQuotaSource(title: String, source: ChatQuotaSourceDto?): String {
+    if (source == null || source.state == "unconfigured") return "$title：不可用（未配置额度数据源）"
+    if (source.state != "ok") return "$title：不可用（额度数据源请求失败）"
+    if (source.accounts.isEmpty()) {
+        return if (source.failures > 0) "$title：不可用（${source.failures} 个账号额度查询失败）"
+        else "$title：0 个账号（数据源正常）"
+    }
+    val details = source.accounts.joinToString("；") { account ->
+        val alias = account.alias.ifBlank { "未知账号" }
+        when {
+            account.unavailable -> "$alias：不可用（额度查询失败）"
+            account.groups.isEmpty() -> "$alias：额度未知（数据源未提供）"
+            else -> account.groups.joinToString("；") { group ->
+                val windows = buildList {
+                    add(describeChatQuotaWindow("5小时", group.fiveHour))
+                    add(describeChatQuotaWindow("每周", group.weekly))
+                    group.other.forEach { add(describeChatQuotaWindow(it.label.ifBlank { "其他窗口" }, it.window)) }
+                }
+                val suffix = if (title.contains("AGY")) group.name.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty() else ""
+                "$alias$suffix：" + windows.joinToString("；")
+            }
+        }
+    }
+    val failures = if (source.failures > 0) "；另有 ${source.failures} 个账号额度查询失败" else ""
+    return "$title：$details$failures"
 }

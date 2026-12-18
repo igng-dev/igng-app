@@ -9,6 +9,12 @@ import net.igng.mcstatus.core.data.ChatGroupSourceDto
 import net.igng.mcstatus.core.data.ChatLastMessageDto
 import net.igng.mcstatus.core.data.ChatMessageDto
 import net.igng.mcstatus.core.data.ChatPersonaDto
+import net.igng.mcstatus.core.data.ChatQuotaAccountDto
+import net.igng.mcstatus.core.data.ChatQuotaGroupDto
+import net.igng.mcstatus.core.data.ChatQuotaSourceDto
+import net.igng.mcstatus.core.data.ChatQuotaWindowDto
+import net.igng.mcstatus.core.data.ChatUsageScopeDto
+import net.igng.mcstatus.core.data.ChatYunyingStatusDto
 import net.igng.mcstatus.core.data.ChatSenderBadgeDto
 import net.igng.mcstatus.core.data.ChatSenderProfileDto
 import net.igng.mcstatus.core.data.ChatServerSourceDto
@@ -455,5 +461,120 @@ class ChatLogicTest {
         val olderMsg = newerMsg.copy(id = "qq-100", content = "更早的消息", createdAt = "2026-11-25T09:00:00Z")
         val unchanged = patchChatSourcesWithLatestMessage(updated, "qq", "121183016", olderMsg, null)
         assertEquals("2026-11-27T09:00:00Z", unchanged.qqGroups.first().lastMessageAt)
+    }
+
+    @Test
+    fun yunyingHeadlineDerivesFromUnifiedBaseAndXingqingModeIgnoringLegacyCatgirlSummary() {
+        assertEquals(
+            "云萤",
+            yunyingStatusHeadline(
+                ChatYunyingStatusDto(
+                    available = true,
+                    base = ChatPersonaDto(id = "yunying", label = "云萤"),
+                    summaryLabel = "猫娘模式",
+                    xingqingMode = false,
+                ),
+            ),
+        )
+        assertEquals(
+            "性情模式",
+            yunyingStatusHeadline(
+                ChatYunyingStatusDto(
+                    available = true,
+                    base = ChatPersonaDto(id = "yunying", label = "云萤"),
+                    summaryLabel = "猫娘·性情",
+                    xingqingMode = true,
+                ),
+            ),
+        )
+        assertEquals("已暂停", yunyingStatusHeadline(ChatYunyingStatusDto(paused = true)))
+        assertEquals("云萤", yunyingStatusHeadline(null, ChatPersonaDto(id = "yunying", label = "云萤")))
+        assertEquals("云萤", yunyingStatusHeadline(null, null))
+    }
+
+    @Test
+    fun chatUsageScopeAndQuotaFormattingKeepsZeroUnknownAndUnavailableDistinct() {
+        assertEquals("不可用（用量账本查询失败）", describeChatUsageScope(null))
+        assertEquals("不可用（用量账本查询失败）", describeChatUsageScope(ChatUsageScopeDto(ok = false)))
+        assertEquals("0 轮，0 tokens", describeChatUsageScope(ChatUsageScopeDto(ok = true)))
+        assertEquals(
+            "2 轮，1234 tokens（另有 1 次请求未上报用量，未计入）",
+            describeChatUsageScope(ChatUsageScopeDto(ok = true, jobs = 2, totalTokens = 1234, unknownAttempts = 1)),
+        )
+        assertEquals(
+            "3 轮，50 tokens（另有 2 轮未上报用量，未计入）",
+            describeChatUsageScope(ChatUsageScopeDto(ok = true, jobs = 3, totalTokens = 50, unknownJobs = 2)),
+        )
+        assertEquals("80%", formatChatUsagePercent(80.0))
+        assertEquals("94.45%", formatChatUsagePercent(94.45))
+        assertEquals("未知", formatChatUsagePercent(Double.NaN))
+
+        val reset = ChatQuotaWindowDto(remainingPercent = 80.0, resetAt = "2026-11-22T13:00:00Z")
+        assertEquals("11-22 21:00", formatChatQuotaReset(reset))
+        assertEquals("约 1 天", formatChatQuotaReset(ChatQuotaWindowDto(resetText = "约 1 天")))
+        assertEquals("未知", formatChatQuotaReset(null))
+        assertEquals("5小时：剩余 80%（重置 11-22 21:00）", describeChatQuotaWindow("5小时", reset))
+        assertEquals("每周：未知（数据源未提供）", describeChatQuotaWindow("每周", null))
+
+        assertEquals("Codex 账号池：不可用（未配置额度数据源）", describeChatQuotaSource("Codex 账号池", null))
+        assertEquals(
+            "AGY 仅 Gemini 池：不可用（未配置额度数据源）",
+            describeChatQuotaSource("AGY 仅 Gemini 池", ChatQuotaSourceDto(state = "unconfigured")),
+        )
+        assertEquals(
+            "AGY 仅 Gemini 池：不可用（额度数据源请求失败）",
+            describeChatQuotaSource("AGY 仅 Gemini 池", ChatQuotaSourceDto(state = "unavailable")),
+        )
+        assertEquals(
+            "Codex 账号池：0 个账号（数据源正常）",
+            describeChatQuotaSource("Codex 账号池", ChatQuotaSourceDto(state = "ok")),
+        )
+        assertEquals(
+            "Codex 账号池：不可用（1 个账号额度查询失败）",
+            describeChatQuotaSource("Codex 账号池", ChatQuotaSourceDto(state = "ok", failures = 1)),
+        )
+        val codex = ChatQuotaSourceDto(
+            state = "ok",
+            accounts = listOf(
+                ChatQuotaAccountDto(
+                    alias = "C-a1b2c3",
+                    groups = listOf(
+                        ChatQuotaGroupDto(
+                            name = "",
+                            fiveHour = ChatQuotaWindowDto(remainingPercent = 80.0, resetAt = "2026-11-22T13:00:00Z"),
+                            weekly = ChatQuotaWindowDto(remainingPercent = 40.0, resetText = "3天"),
+                        ),
+                    ),
+                ),
+                ChatQuotaAccountDto(alias = "C-broken", unavailable = true),
+            ),
+            failures = 1,
+        )
+        val summary = describeChatQuotaSource("Codex 账号池", codex)
+        assertTrue(summary.contains("C-a1b2c3"))
+        assertTrue(summary.contains("5小时：剩余 80%（重置 11-22 21:00）"))
+        assertTrue(summary.contains("每周：剩余 40%（重置 3天）"))
+        assertTrue(summary.contains("C-broken：不可用（额度查询失败）"))
+        assertTrue(summary.contains("另有 1 个账号额度查询失败"))
+        val agy = describeChatQuotaSource(
+            "AGY 仅 Gemini 池",
+            ChatQuotaSourceDto(
+                state = "ok",
+                accounts = listOf(
+                    ChatQuotaAccountDto(
+                        alias = "G-abcdef",
+                        groups = listOf(
+                            ChatQuotaGroupDto(
+                                name = "Gemini Models",
+                                weekly = ChatQuotaWindowDto(remainingPercent = 94.45, resetAt = "2026-11-24T06:04:43Z"),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertTrue(agy.contains("G-abcdef · Gemini Models"))
+        assertTrue(agy.contains("5小时：未知（数据源未提供）"))
+        assertTrue(agy.contains("每周：剩余 94.45%（重置 11-24 14:04）"))
     }
 }

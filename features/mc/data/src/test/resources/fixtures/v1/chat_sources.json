@@ -39,7 +39,7 @@
       "persona": {
         "id": "yunying",
         "label": "云萤",
-        "description": "核心元气少女设定，带个性与风格档案"
+        "description": "云萤本人设：已满 18 岁的成年在读女生，保留可爱少女的活人感与自己的判断，使用会话风格档案并支持关系身份。"
       },
       "name_observed_at": null
     },
@@ -65,7 +65,7 @@
       "persona": {
         "id": "yunying",
         "label": "云萤",
-        "description": "核心元气少女设定，带个性与风格档案"
+        "description": "云萤本人设：已满 18 岁的成年在读女生，保留可爱少女的活人感与自己的判断，使用会话风格档案并支持关系身份。"
       },
       "name_observed_at": null
     }
@@ -91,9 +91,9 @@
         "message_source_label": null
       },
       "persona": {
-        "id": "raw",
-        "label": "原生",
-        "description": "网页端 Gemini 原生知性风格，表达完整清晰"
+        "id": "yunying",
+        "label": "云萤",
+        "description": "云萤本人设：已满 18 岁的成年在读女生，保留可爱少女的活人感与自己的判断，使用会话风格档案并支持关系身份。"
       },
       "name_observed_at": null
     }
