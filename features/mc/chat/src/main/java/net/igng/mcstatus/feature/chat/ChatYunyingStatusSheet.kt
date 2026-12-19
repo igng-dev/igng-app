@@ -285,13 +285,6 @@ private fun ChatUsageSection(
                         bg = colors.tileSoft,
                         fg = colors.textSecondary,
                     )
-                    if (data.privileged) {
-                        StatusPill(
-                            text = "账号池可见",
-                            bg = colors.successBg,
-                            fg = colors.success,
-                        )
-                    }
                 }
                 if (usage.loading) {
                     Text(
@@ -300,40 +293,29 @@ private fun ChatUsageSection(
                         color = colors.textSecondary,
                     )
                 }
-                if (data.conversationType != "console") {
+                val usageText = chatUsageSectionText(data, isPrivate)
+                if (usageText.session != null) {
                     Text(
-                        text = "${if (isPrivate) "当前私聊会话今日消耗" else "当前群会话今日消耗"}：${describeChatUsageScope(data.usage.session)}",
+                        text = usageText.session,
                         style = IgngTheme.type.caption,
                         color = colors.textPrimary,
                     )
                 }
-                if (data.privileged) {
-                    Text(
-                        text = "全 bot 聊天模块今日：${describeChatUsageScope(data.usage.total)}",
-                        style = IgngTheme.type.caption,
-                        color = colors.textPrimary,
-                    )
-                    Text(
-                        text = describeChatQuotaSource("Codex 账号池", data.codex),
-                        style = IgngTheme.type.caption,
-                        color = colors.textSecondary,
-                    )
-                    Text(
-                        text = describeChatQuotaSource("AGY 仅 Gemini 池", data.agy),
-                        style = IgngTheme.type.caption,
-                        color = colors.textSecondary,
-                    )
-                } else {
-                    Text(
-                        text = if (data.conversationType == "private") {
-                            "全 bot 聊天模块用量与账号池额度仅 bot 管理员或号主在私聊中可见。"
-                        } else {
-                            "群内仅显示当前群会话用量；全 bot 聊天模块用量与账号池额度仅 bot 管理员或号主在私聊中查询。"
-                        },
-                        style = IgngTheme.type.caption,
-                        color = colors.textSecondary,
-                    )
-                }
+                Text(
+                    text = usageText.total,
+                    style = IgngTheme.type.caption,
+                    color = colors.textPrimary,
+                )
+                Text(
+                    text = usageText.codex,
+                    style = IgngTheme.type.caption,
+                    color = colors.textSecondary,
+                )
+                Text(
+                    text = usageText.agy,
+                    style = IgngTheme.type.caption,
+                    color = colors.textSecondary,
+                )
                 if (!usage.error.isNullOrBlank()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -355,7 +337,7 @@ private fun ChatUsageSection(
                     }
                 }
                 Text(
-                    text = "按 Asia/Shanghai 自然日统计聊天任务；号池仅显示脱敏别名，未配置或查询失败明确显示不可用。",
+                    text = "按 Asia/Shanghai 自然日统计聊天任务；任何有权访问当前会话的用户均可查看当前会话、全 bot 今日合计与脱敏号池额度，不区分管理员或私聊；未配置或查询失败明确显示不可用。",
                     style = IgngTheme.type.caption,
                     color = colors.textMuted,
                 )

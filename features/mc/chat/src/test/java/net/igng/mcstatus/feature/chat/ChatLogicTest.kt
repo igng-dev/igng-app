@@ -13,6 +13,8 @@ import net.igng.mcstatus.core.data.ChatQuotaAccountDto
 import net.igng.mcstatus.core.data.ChatQuotaGroupDto
 import net.igng.mcstatus.core.data.ChatQuotaSourceDto
 import net.igng.mcstatus.core.data.ChatQuotaWindowDto
+import net.igng.mcstatus.core.data.ChatUsageBreakdownDto
+import net.igng.mcstatus.core.data.ChatUsageResponse
 import net.igng.mcstatus.core.data.ChatUsageScopeDto
 import net.igng.mcstatus.core.data.ChatYunyingStatusDto
 import net.igng.mcstatus.core.data.ChatSenderBadgeDto
@@ -496,6 +498,9 @@ class ChatLogicTest {
     fun chatUsageScopeAndQuotaFormattingKeepsZeroUnknownAndUnavailableDistinct() {
         assertEquals("不可用（用量账本查询失败）", describeChatUsageScope(null))
         assertEquals("不可用（用量账本查询失败）", describeChatUsageScope(ChatUsageScopeDto(ok = false)))
+        assertEquals("不可用（站点尚未提供全 bot 合计）", describeChatUsageTotal(null))
+        assertEquals("不可用（用量账本查询失败）", describeChatUsageTotal(ChatUsageScopeDto(ok = false)))
+        assertEquals("2 轮，34 tokens", describeChatUsageTotal(ChatUsageScopeDto(ok = true, jobs = 2, totalTokens = 34)))
         assertEquals("0 轮，0 tokens", describeChatUsageScope(ChatUsageScopeDto(ok = true)))
         assertEquals(
             "2 轮，1234 tokens（另有 1 次请求未上报用量，未计入）",
@@ -576,5 +581,65 @@ class ChatLogicTest {
         assertTrue(agy.contains("G-abcdef · Gemini Models"))
         assertTrue(agy.contains("5小时：未知（数据源未提供）"))
         assertTrue(agy.contains("每周：剩余 94.45%（重置 11-24 14:04）"))
+    }
+
+    @Test
+    fun groupAndPrivateUsageDetailsRenderSameSectionsRegardlessOfPrivilegedFlag() {
+        val response = ChatUsageResponse(
+            timezone = "Asia/Shanghai",
+            day = "2026-12-18",
+            conversationType = "group",
+            privileged = false,
+            usage = ChatUsageBreakdownDto(
+                session = ChatUsageScopeDto(ok = true, jobs = 2, totalTokens = 1234, unknownAttempts = 1),
+                total = ChatUsageScopeDto(ok = true, jobs = 7, totalTokens = 5678, unknownJobs = 2),
+            ),
+            codex = ChatQuotaSourceDto(
+                state = "ok",
+                accounts = listOf(
+                    ChatQuotaAccountDto(
+                        alias = "C-a1b2c3",
+                        groups = listOf(
+                            ChatQuotaGroupDto(
+                                fiveHour = ChatQuotaWindowDto(remainingPercent = 80.0, resetAt = "2026-11-22T13:00:00Z"),
+                                weekly = ChatQuotaWindowDto(remainingPercent = 40.0, resetText = "3天"),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            agy = ChatQuotaSourceDto(state = "unconfigured"),
+        )
+        val group = chatUsageSectionText(response, isPrivate = false)
+        assertEquals("当前群会话今日消耗：2 轮，1234 tokens（另有 1 次请求未上报用量，未计入）", group.session)
+        assertEquals("全 bot 聊天模块今日：7 轮，5678 tokens（另有 2 轮未上报用量，未计入）", group.total)
+        assertTrue(group.codex.contains("C-a1b2c3"))
+        assertTrue(group.codex.contains("5小时：剩余 80%（重置 11-22 21:00）"))
+        assertTrue(group.codex.contains("每周：剩余 40%（重置 3天）"))
+        assertEquals("AGY 仅 Gemini 池：不可用（未配置额度数据源）", group.agy)
+        assertTrue(group.codex.contains("AGY") == false && !group.codex.contains("email"))
+
+        // Admin/private and ordinary/group callers receive the same sections;
+        // the legacy privileged flag is ignored for display.
+        val sameForAdmin = chatUsageSectionText(response.copy(privileged = true), isPrivate = false)
+        assertEquals(group, sameForAdmin)
+        val private = chatUsageSectionText(response.copy(privileged = false), isPrivate = true)
+        assertEquals("当前私聊会话今日消耗：2 轮，1234 tokens（另有 1 次请求未上报用量，未计入）", private.session)
+        assertEquals(group.total, private.total)
+        assertEquals(group.codex, private.codex)
+        assertEquals(group.agy, private.agy)
+
+        // Old site response without total still shows quota sources honestly.
+        val oldSite = chatUsageSectionText(
+            ChatUsageResponse(
+                timezone = "Asia/Shanghai",
+                day = "2026-12-18",
+                conversationType = "group",
+                usage = ChatUsageBreakdownDto(session = ChatUsageScopeDto(ok = true, jobs = 1, totalTokens = 5)),
+            ),
+            isPrivate = false,
+        )
+        assertEquals("全 bot 聊天模块今日：不可用（站点尚未提供全 bot 合计）", oldSite.total)
+        assertEquals("Codex 账号池：不可用（未配置额度数据源）", oldSite.codex)
     }
 }

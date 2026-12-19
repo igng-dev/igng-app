@@ -859,6 +859,8 @@ data class ChatUsageResponse(
     val timezone: String = "Asia/Shanghai",
     val day: String = "",
     @SerialName("conversation_type") val conversationType: String = "group",
+    // Legacy visibility flag retained for compatibility with old clients/sites;
+    // the current server always returns the full shared report to authorized users.
     val privileged: Boolean = false,
     val usage: ChatUsageBreakdownDto = ChatUsageBreakdownDto(),
     val codex: ChatQuotaSourceDto? = null,
