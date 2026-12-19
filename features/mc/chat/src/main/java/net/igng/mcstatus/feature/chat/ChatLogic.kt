@@ -25,6 +25,7 @@ import net.igng.mcstatus.core.data.ChatSourcesResponse
 import net.igng.mcstatus.core.data.ChatStructurePartDto
 import net.igng.mcstatus.core.data.ChatQuotaSourceDto
 import net.igng.mcstatus.core.data.ChatQuotaWindowDto
+import net.igng.mcstatus.core.data.ChatUsageResponse
 import net.igng.mcstatus.core.data.ChatUsageScopeDto
 import net.igng.mcstatus.core.data.ChatYunyingStatusDto
 import net.igng.mcstatus.core.model.McTextParser
@@ -1295,6 +1296,36 @@ fun describeChatUsageScope(scope: ChatUsageScopeDto?): String {
         else -> ""
     }
     return "${scope.jobs} 轮，${scope.totalTokens} tokens$suffix"
+}
+
+/** Whole-bot total is optional for old sites; distinguish missing from ledger failure. */
+fun describeChatUsageTotal(scope: ChatUsageScopeDto?): String =
+    if (scope == null) "不可用（站点尚未提供全 bot 合计）" else describeChatUsageScope(scope)
+
+/** Text lines rendered by the Yunying status sheet usage section. */
+data class ChatUsageSectionText(
+    val session: String?,
+    val total: String,
+    val codex: String,
+    val agy: String,
+)
+
+/**
+ * Every authorized caller (group member, private user or admin) gets the same
+ * sections from the server; visibility is no longer gated by `privileged`.
+ */
+fun chatUsageSectionText(data: ChatUsageResponse, isPrivate: Boolean): ChatUsageSectionText {
+    val session = if (data.conversationType != "console") {
+        "${if (isPrivate) "当前私聊会话今日消耗" else "当前群会话今日消耗"}：${describeChatUsageScope(data.usage.session)}"
+    } else {
+        null
+    }
+    return ChatUsageSectionText(
+        session = session,
+        total = "全 bot 聊天模块今日：${describeChatUsageTotal(data.usage.total)}",
+        codex = describeChatQuotaSource("Codex 账号池", data.codex),
+        agy = describeChatQuotaSource("AGY 仅 Gemini 池", data.agy),
+    )
 }
 
 fun formatChatUsagePercent(value: Double): String {
