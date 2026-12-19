@@ -826,31 +826,26 @@ data class ChatQuotaWindowDto(
 )
 
 @Serializable
-data class ChatQuotaOtherWindowDto(
-    val label: String = "",
+data class ChatQuotaWindowStatusDto(
+    val state: String = "unavailable",
+    val reason: String = "upstream_error",
     val window: ChatQuotaWindowDto? = null,
 )
 
 @Serializable
-data class ChatQuotaGroupDto(
-    val name: String = "",
-    @SerialName("five_hour") val fiveHour: ChatQuotaWindowDto? = null,
-    val weekly: ChatQuotaWindowDto? = null,
-    val other: List<ChatQuotaOtherWindowDto> = emptyList(),
-)
-
-@Serializable
-data class ChatQuotaAccountDto(
-    val alias: String = "",
-    val unavailable: Boolean = false,
-    val groups: List<ChatQuotaGroupDto> = emptyList(),
+data class ChatQuotaWindowsDto(
+    @SerialName("five_hour") val fiveHour: ChatQuotaWindowStatusDto = ChatQuotaWindowStatusDto(),
+    val weekly: ChatQuotaWindowStatusDto = ChatQuotaWindowStatusDto(),
 )
 
 @Serializable
 data class ChatQuotaSourceDto(
+    val provider: String = "",
     val state: String = "unavailable",
-    val accounts: List<ChatQuotaAccountDto> = emptyList(),
-    val failures: Int = 0,
+    val reason: String = "upstream_error",
+    @SerialName("group_name") val groupName: String = "",
+    @SerialName("generated_at") val generatedAt: String? = null,
+    val windows: ChatQuotaWindowsDto = ChatQuotaWindowsDto(),
 )
 
 @Serializable

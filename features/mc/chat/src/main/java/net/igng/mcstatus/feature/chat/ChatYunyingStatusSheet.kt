@@ -337,7 +337,7 @@ private fun ChatUsageSection(
                     }
                 }
                 Text(
-                    text = "按 Asia/Shanghai 自然日统计聊天任务；任何有权访问当前会话的用户均可查看当前会话、全 bot 今日合计与脱敏号池额度，不区分管理员或私聊；未配置或查询失败明确显示不可用。",
+                    text = "按 Asia/Shanghai 自然日统计聊天任务；任何有权访问当前会话的用户均可查看当前会话、全 bot 今日合计与当前 Bot 运行时实际登录的单一 Codex/AGY(Gemini) 账号额度，不区分管理员或私聊；不显示账号标识或凭据，部分窗口不支持或来源异常时注明原因。",
                     style = IgngTheme.type.caption,
                     color = colors.textMuted,
                 )

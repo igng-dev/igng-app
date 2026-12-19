@@ -9,10 +9,10 @@ import net.igng.mcstatus.core.data.ChatGroupSourceDto
 import net.igng.mcstatus.core.data.ChatLastMessageDto
 import net.igng.mcstatus.core.data.ChatMessageDto
 import net.igng.mcstatus.core.data.ChatPersonaDto
-import net.igng.mcstatus.core.data.ChatQuotaAccountDto
-import net.igng.mcstatus.core.data.ChatQuotaGroupDto
 import net.igng.mcstatus.core.data.ChatQuotaSourceDto
 import net.igng.mcstatus.core.data.ChatQuotaWindowDto
+import net.igng.mcstatus.core.data.ChatQuotaWindowStatusDto
+import net.igng.mcstatus.core.data.ChatQuotaWindowsDto
 import net.igng.mcstatus.core.data.ChatUsageBreakdownDto
 import net.igng.mcstatus.core.data.ChatUsageResponse
 import net.igng.mcstatus.core.data.ChatUsageScopeDto
@@ -495,7 +495,7 @@ class ChatLogicTest {
     }
 
     @Test
-    fun chatUsageScopeAndQuotaFormattingKeepsZeroUnknownAndUnavailableDistinct() {
+    fun chatUsageScopeAndQuotaFormattingKeepsZeroUnknownPartialAndUnavailableDistinct() {
         assertEquals("不可用（用量账本查询失败）", describeChatUsageScope(null))
         assertEquals("不可用（用量账本查询失败）", describeChatUsageScope(ChatUsageScopeDto(ok = false)))
         assertEquals("不可用（站点尚未提供全 bot 合计）", describeChatUsageTotal(null))
@@ -518,69 +518,68 @@ class ChatLogicTest {
         assertEquals("11-22 21:00", formatChatQuotaReset(reset))
         assertEquals("约 1 天", formatChatQuotaReset(ChatQuotaWindowDto(resetText = "约 1 天")))
         assertEquals("未知", formatChatQuotaReset(null))
-        assertEquals("5小时：剩余 80%（重置 11-22 21:00）", describeChatQuotaWindow("5小时", reset))
-        assertEquals("每周：未知（数据源未提供）", describeChatQuotaWindow("每周", null))
+        assertEquals("5小时：剩余 80%（重置 11-22 21:00）", describeChatQuotaWindowStatus("5小时", ChatQuotaWindowStatusDto(state = "ok", reason = "ok", window = reset)))
+        assertEquals(
+            "5小时：不可用（运行时额度端点返回重定向）",
+            describeChatQuotaWindowStatus("5小时", ChatQuotaWindowStatusDto(state = "unavailable", reason = "runtime_redirect")),
+        )
+        assertEquals(
+            "每周：不可用（官方只读未提供该窗口）",
+            describeChatQuotaWindowStatus("每周", ChatQuotaWindowStatusDto(state = "unavailable", reason = "window_missing")),
+        )
 
-        assertEquals("Codex 账号池：不可用（未配置额度数据源）", describeChatQuotaSource("Codex 账号池", null))
         assertEquals(
-            "AGY 仅 Gemini 池：不可用（未配置额度数据源）",
-            describeChatQuotaSource("AGY 仅 Gemini 池", ChatQuotaSourceDto(state = "unconfigured")),
+            "Codex 运行时账号：不可用（未配置 Bot 运行时额度来源）",
+            describeChatQuotaSource("Codex 运行时账号", ChatQuotaSourceDto(provider = "codex", state = "unconfigured", reason = "runtime_source_unconfigured")),
         )
         assertEquals(
-            "AGY 仅 Gemini 池：不可用（额度数据源请求失败）",
-            describeChatQuotaSource("AGY 仅 Gemini 池", ChatQuotaSourceDto(state = "unavailable")),
+            "AGY Gemini 运行时账号：不可用（官方只读额度查询失败）",
+            describeChatQuotaSource("AGY Gemini 运行时账号", ChatQuotaSourceDto(provider = "agy", state = "unavailable", reason = "upstream_error")),
         )
         assertEquals(
-            "Codex 账号池：0 个账号（数据源正常）",
-            describeChatQuotaSource("Codex 账号池", ChatQuotaSourceDto(state = "ok")),
+            "AGY Gemini 运行时账号：不可用（当前 Bot 运行引擎未使用该 provider）",
+            describeChatQuotaSource("AGY Gemini 运行时账号", ChatQuotaSourceDto(provider = "agy", state = "unavailable", reason = "provider_not_active")),
         )
-        assertEquals(
-            "Codex 账号池：不可用（1 个账号额度查询失败）",
-            describeChatQuotaSource("Codex 账号池", ChatQuotaSourceDto(state = "ok", failures = 1)),
-        )
+
         val codex = ChatQuotaSourceDto(
+            provider = "codex",
             state = "ok",
-            accounts = listOf(
-                ChatQuotaAccountDto(
-                    alias = "C-a1b2c3",
-                    groups = listOf(
-                        ChatQuotaGroupDto(
-                            name = "",
-                            fiveHour = ChatQuotaWindowDto(remainingPercent = 80.0, resetAt = "2026-11-22T13:00:00Z"),
-                            weekly = ChatQuotaWindowDto(remainingPercent = 40.0, resetText = "3天"),
-                        ),
-                    ),
+            reason = "ok",
+            windows = ChatQuotaWindowsDto(
+                fiveHour = ChatQuotaWindowStatusDto(
+                    state = "ok", reason = "ok",
+                    window = ChatQuotaWindowDto(remainingPercent = 80.0, resetAt = "2026-11-22T13:00:00Z"),
                 ),
-                ChatQuotaAccountDto(alias = "C-broken", unavailable = true),
+                weekly = ChatQuotaWindowStatusDto(
+                    state = "ok", reason = "ok",
+                    window = ChatQuotaWindowDto(remainingPercent = 40.0, resetText = "3天"),
+                ),
             ),
-            failures = 1,
         )
-        val summary = describeChatQuotaSource("Codex 账号池", codex)
-        assertTrue(summary.contains("C-a1b2c3"))
-        assertTrue(summary.contains("5小时：剩余 80%（重置 11-22 21:00）"))
-        assertTrue(summary.contains("每周：剩余 40%（重置 3天）"))
-        assertTrue(summary.contains("C-broken：不可用（额度查询失败）"))
-        assertTrue(summary.contains("另有 1 个账号额度查询失败"))
+        val summary = describeChatQuotaSource("Codex 运行时账号", codex)
+        assertEquals("Codex 运行时账号：5小时：剩余 80%（重置 11-22 21:00）；每周：剩余 40%（重置 3天）", summary)
+        assertTrue(summary.contains("账号池") == false && summary.contains("C-") == false)
+
         val agy = describeChatQuotaSource(
-            "AGY 仅 Gemini 池",
+            "AGY Gemini 运行时账号",
             ChatQuotaSourceDto(
+                provider = "agy",
                 state = "ok",
-                accounts = listOf(
-                    ChatQuotaAccountDto(
-                        alias = "G-abcdef",
-                        groups = listOf(
-                            ChatQuotaGroupDto(
-                                name = "Gemini Models",
-                                weekly = ChatQuotaWindowDto(remainingPercent = 94.45, resetAt = "2026-11-24T06:04:43Z"),
-                            ),
-                        ),
+                reason = "ok",
+                groupName = "Gemini Models",
+                windows = ChatQuotaWindowsDto(
+                    fiveHour = ChatQuotaWindowStatusDto(state = "unavailable", reason = "window_missing"),
+                    weekly = ChatQuotaWindowStatusDto(
+                        state = "ok", reason = "ok",
+                        window = ChatQuotaWindowDto(remainingPercent = 94.45, resetAt = "2026-11-24T06:04:43Z"),
                     ),
                 ),
             ),
         )
-        assertTrue(agy.contains("G-abcdef · Gemini Models"))
-        assertTrue(agy.contains("5小时：未知（数据源未提供）"))
-        assertTrue(agy.contains("每周：剩余 94.45%（重置 11-24 14:04）"))
+        assertEquals(
+            "AGY Gemini 运行时账号 · Gemini Models：5小时：不可用（官方只读未提供该窗口）；每周：剩余 94.45%（重置 11-24 14:04）",
+            agy,
+        )
     }
 
     @Test
@@ -595,28 +594,27 @@ class ChatLogicTest {
                 total = ChatUsageScopeDto(ok = true, jobs = 7, totalTokens = 5678, unknownJobs = 2),
             ),
             codex = ChatQuotaSourceDto(
+                provider = "codex",
                 state = "ok",
-                accounts = listOf(
-                    ChatQuotaAccountDto(
-                        alias = "C-a1b2c3",
-                        groups = listOf(
-                            ChatQuotaGroupDto(
-                                fiveHour = ChatQuotaWindowDto(remainingPercent = 80.0, resetAt = "2026-11-22T13:00:00Z"),
-                                weekly = ChatQuotaWindowDto(remainingPercent = 40.0, resetText = "3天"),
-                            ),
-                        ),
+                reason = "ok",
+                windows = ChatQuotaWindowsDto(
+                    fiveHour = ChatQuotaWindowStatusDto(
+                        state = "ok", reason = "ok",
+                        window = ChatQuotaWindowDto(remainingPercent = 80.0, resetAt = "2026-11-22T13:00:00Z"),
+                    ),
+                    weekly = ChatQuotaWindowStatusDto(
+                        state = "ok", reason = "ok",
+                        window = ChatQuotaWindowDto(remainingPercent = 40.0, resetText = "3天"),
                     ),
                 ),
             ),
-            agy = ChatQuotaSourceDto(state = "unconfigured"),
+            agy = ChatQuotaSourceDto(provider = "agy", state = "unconfigured", reason = "runtime_source_unconfigured"),
         )
         val group = chatUsageSectionText(response, isPrivate = false)
         assertEquals("当前群会话今日消耗：2 轮，1234 tokens（另有 1 次请求未上报用量，未计入）", group.session)
         assertEquals("全 bot 聊天模块今日：7 轮，5678 tokens（另有 2 轮未上报用量，未计入）", group.total)
-        assertTrue(group.codex.contains("C-a1b2c3"))
-        assertTrue(group.codex.contains("5小时：剩余 80%（重置 11-22 21:00）"))
-        assertTrue(group.codex.contains("每周：剩余 40%（重置 3天）"))
-        assertEquals("AGY 仅 Gemini 池：不可用（未配置额度数据源）", group.agy)
+        assertEquals("Codex 运行时账号：5小时：剩余 80%（重置 11-22 21:00）；每周：剩余 40%（重置 3天）", group.codex)
+        assertEquals("AGY Gemini 运行时账号：不可用（未配置 Bot 运行时额度来源）", group.agy)
         assertTrue(group.codex.contains("AGY") == false && !group.codex.contains("email"))
 
         // Admin/private and ordinary/group callers receive the same sections;
@@ -629,7 +627,15 @@ class ChatLogicTest {
         assertEquals(group.codex, private.codex)
         assertEquals(group.agy, private.agy)
 
-        // Old site response without total still shows quota sources honestly.
+        // Old site shape (accounts/groups only, no windows): new client must not
+        // show pool content or crash; quota defaults to unavailable while daily
+        // usage still renders normally.
+        val legacySiteQuota = ChatQuotaSourceDto(state = "ok", provider = "", reason = "upstream_error")
+        val legacyQuotaText = describeChatQuotaSource("Codex 运行时账号", legacySiteQuota)
+        assertEquals("Codex 运行时账号：5小时：不可用（官方只读额度查询失败）；每周：不可用（官方只读额度查询失败）", legacyQuotaText)
+        assertTrue(legacyQuotaText.contains("账号池") == false && legacyQuotaText.contains("C-") == false)
+
+        // Old site response without total/quota fields still fails closed with a reason.
         val oldSite = chatUsageSectionText(
             ChatUsageResponse(
                 timezone = "Asia/Shanghai",
@@ -640,6 +646,6 @@ class ChatLogicTest {
             isPrivate = false,
         )
         assertEquals("全 bot 聊天模块今日：不可用（站点尚未提供全 bot 合计）", oldSite.total)
-        assertEquals("Codex 账号池：不可用（未配置额度数据源）", oldSite.codex)
+        assertEquals("Codex 运行时账号：不可用（未配置 Bot 运行时额度来源）", oldSite.codex)
     }
 }

@@ -25,6 +25,7 @@ import net.igng.mcstatus.core.data.ChatSourcesResponse
 import net.igng.mcstatus.core.data.ChatStructurePartDto
 import net.igng.mcstatus.core.data.ChatQuotaSourceDto
 import net.igng.mcstatus.core.data.ChatQuotaWindowDto
+import net.igng.mcstatus.core.data.ChatQuotaWindowStatusDto
 import net.igng.mcstatus.core.data.ChatUsageResponse
 import net.igng.mcstatus.core.data.ChatUsageScopeDto
 import net.igng.mcstatus.core.data.ChatYunyingStatusDto
@@ -1323,8 +1324,8 @@ fun chatUsageSectionText(data: ChatUsageResponse, isPrivate: Boolean): ChatUsage
     return ChatUsageSectionText(
         session = session,
         total = "全 bot 聊天模块今日：${describeChatUsageTotal(data.usage.total)}",
-        codex = describeChatQuotaSource("Codex 账号池", data.codex),
-        agy = describeChatQuotaSource("AGY 仅 Gemini 池", data.agy),
+        codex = describeChatQuotaSource("Codex 运行时账号", data.codex),
+        agy = describeChatQuotaSource("AGY Gemini 运行时账号", data.agy),
     )
 }
 
@@ -1347,33 +1348,55 @@ fun formatChatQuotaReset(window: ChatQuotaWindowDto?): String {
     return window.resetText.takeIf { it.isNotBlank() } ?: "未知"
 }
 
-fun describeChatQuotaWindow(label: String, window: ChatQuotaWindowDto?): String =
-    if (window == null) "$label：未知（数据源未提供）"
-    else "$label：剩余 ${formatChatUsagePercent(window.remainingPercent)}（重置 ${formatChatQuotaReset(window)}）"
+private val chatQuotaReasonText = mapOf(
+    "ok" to "正常",
+    "runtime_source_unconfigured" to "未配置 Bot 运行时额度来源",
+    "runtime_token_unconfigured" to "未配置运行时只读令牌",
+    "runtime_unauthorized" to "运行时拒绝只读查询",
+    "runtime_timeout" to "运行时额度查询超时",
+    "runtime_unreachable" to "无法连接 Bot 运行时",
+    "runtime_http_error" to "运行时额度查询失败",
+    "runtime_redirect" to "运行时额度端点返回重定向",
+    "invalid_runtime_response" to "运行时额度响应无效",
+    "runtime_response_stale" to "运行时额度响应已过期",
+    "provider_not_active" to "当前 Bot 运行引擎未使用该 provider",
+    "no_subscription_login" to "当前登录方式不提供订阅额度（API key）",
+    "login_required" to "运行时未登录该 provider",
+    "official_usage_unsupported" to "当前官方 CLI 不支持只读额度查询",
+    "upstream_error" to "官方只读额度查询失败",
+    "invalid_official_response" to "官方只读响应无效",
+    "invalid_usage_value" to "官方只读额度值无效",
+    "window_missing" to "官方只读未提供该窗口",
+    "window_duration_missing" to "官方只读未标明窗口时长",
+    "window_unsupported" to "官方只读仅支持其他窗口",
+    "reset_missing" to "官方只读未提供有效重置时间",
+    "reset_expired" to "额度窗口重置时间已过",
+    "reset_out_of_range" to "额度窗口重置时间异常",
+    "duplicate_window" to "官方只读返回重复窗口",
+    "gemini_group_missing" to "官方只读未提供 Gemini 额度组",
+    "gemini_group_ambiguous" to "官方只读返回多个 Gemini 额度组",
+)
+
+fun chatQuotaReasonText(reason: String?): String =
+    chatQuotaReasonText[reason] ?: "原因未知"
+
+fun describeChatQuotaWindowStatus(label: String, status: ChatQuotaWindowStatusDto?): String {
+    val window = status?.window
+    if (status != null && status.state == "ok" && window != null) {
+        return "$label：剩余 ${formatChatUsagePercent(window.remainingPercent)}（重置 ${formatChatQuotaReset(window)}）"
+    }
+    return "$label：不可用（${chatQuotaReasonText(status?.reason ?: "upstream_error")}）"
+}
 
 fun describeChatQuotaSource(title: String, source: ChatQuotaSourceDto?): String {
-    if (source == null || source.state == "unconfigured") return "$title：不可用（未配置额度数据源）"
-    if (source.state != "ok") return "$title：不可用（额度数据源请求失败）"
-    if (source.accounts.isEmpty()) {
-        return if (source.failures > 0) "$title：不可用（${source.failures} 个账号额度查询失败）"
-        else "$title：0 个账号（数据源正常）"
+    if (source == null) return "$title：不可用（${chatQuotaReasonText("runtime_source_unconfigured")}）"
+    if (source.state != "ok") {
+        val fallbackReason = if (source.state == "unconfigured") "runtime_source_unconfigured" else "upstream_error"
+        val reason = source.reason.ifBlank { fallbackReason }
+        return "$title：不可用（${chatQuotaReasonText(reason)}）"
     }
-    val details = source.accounts.joinToString("；") { account ->
-        val alias = account.alias.ifBlank { "未知账号" }
-        when {
-            account.unavailable -> "$alias：不可用（额度查询失败）"
-            account.groups.isEmpty() -> "$alias：额度未知（数据源未提供）"
-            else -> account.groups.joinToString("；") { group ->
-                val windows = buildList {
-                    add(describeChatQuotaWindow("5小时", group.fiveHour))
-                    add(describeChatQuotaWindow("每周", group.weekly))
-                    group.other.forEach { add(describeChatQuotaWindow(it.label.ifBlank { "其他窗口" }, it.window)) }
-                }
-                val suffix = if (title.contains("AGY")) group.name.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty() else ""
-                "$alias$suffix：" + windows.joinToString("；")
-            }
-        }
-    }
-    val failures = if (source.failures > 0) "；另有 ${source.failures} 个账号额度查询失败" else ""
-    return "$title：$details$failures"
+    val prefix = title + if (source.groupName.isNotBlank()) " · ${source.groupName}" else ""
+    val fiveHour = describeChatQuotaWindowStatus("5小时", source.windows.fiveHour)
+    val weekly = describeChatQuotaWindowStatus("每周", source.windows.weekly)
+    return "$prefix：$fiveHour；$weekly"
 }

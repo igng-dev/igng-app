@@ -224,7 +224,7 @@ class DtoDeserializationTest {
     }
 
     @Test
-    fun decodesChatUsageFixtureWithMaskedAliasesAndUnavailableDefaults() {
+    fun decodesChatUsageFixtureWithSingleRuntimeAccountWindowsAndUnavailableDefaults() {
         val usage = json.decodeFromString<ChatUsageResponse>(fixture("chat_usage.json"))
         assertEquals("Asia/Shanghai", usage.timezone)
         assertEquals("2026-11-22", usage.day)
@@ -236,25 +236,82 @@ class DtoDeserializationTest {
         assertEquals(1, usage.usage.session?.unknownAttempts)
         assertEquals(7, usage.usage.total?.jobs)
         assertEquals(5678L, usage.usage.total?.totalTokens)
+        assertEquals("codex", usage.codex?.provider)
         assertEquals("ok", usage.codex?.state)
-        assertTrue(usage.codex?.accounts?.first()?.alias?.startsWith("C-") == true)
-        assertEquals(80.0, usage.codex?.accounts?.first()?.groups?.first()?.fiveHour?.remainingPercent ?: 0.0, 0.0001)
-        assertEquals(40.0, usage.codex?.accounts?.first()?.groups?.first()?.weekly?.remainingPercent ?: 0.0, 0.0001)
+        assertEquals("ok", usage.codex?.reason)
+        assertEquals("", usage.codex?.groupName)
+        assertEquals("ok", usage.codex?.windows?.fiveHour?.state)
+        assertEquals(80.0, usage.codex?.windows?.fiveHour?.window?.remainingPercent ?: 0.0, 0.0001)
+        assertEquals(40.0, usage.codex?.windows?.weekly?.window?.remainingPercent ?: 0.0, 0.0001)
+        assertEquals("agy", usage.agy?.provider)
         assertEquals("ok", usage.agy?.state)
-        assertTrue(usage.agy?.accounts?.first()?.alias?.startsWith("G-") == true)
-        assertEquals("Gemini Models", usage.agy?.accounts?.first()?.groups?.first()?.name)
-        assertEquals(94.45, usage.agy?.accounts?.first()?.groups?.first()?.weekly?.remainingPercent ?: 0.0, 0.0001)
+        assertEquals("Gemini Models", usage.agy?.groupName)
+        assertEquals("unavailable", usage.agy?.windows?.fiveHour?.state)
+        assertEquals("window_missing", usage.agy?.windows?.fiveHour?.reason)
+        assertNull(usage.agy?.windows?.fiveHour?.window)
+        assertEquals(94.45, usage.agy?.windows?.weekly?.window?.remainingPercent ?: 0.0, 0.0001)
 
-        // Old sites/API or default config: missing fields decode safely and unavailable states stay explicit.
+        // Old sites/API or default config: missing fields decode safely and stay fail-closed.
         val oldApi = json.decodeFromString<ChatUsageResponse>("{}")
         assertEquals("Asia/Shanghai", oldApi.timezone)
         assertEquals(false, oldApi.privileged)
-        assertEquals(null, oldApi.usage.session)
-        assertEquals(null, oldApi.codex)
-        val defaultQuota = json.decodeFromString<ChatQuotaSourceDto>("{\"state\":\"unconfigured\"}")
+        assertNull(oldApi.usage.session)
+        assertNull(oldApi.codex)
+        val defaultQuota = json.decodeFromString<ChatQuotaSourceDto>("{\"state\":\"unconfigured\",\"reason\":\"runtime_source_unconfigured\"}")
         assertEquals("unconfigured", defaultQuota.state)
-        assertTrue(defaultQuota.accounts.isEmpty())
-        assertEquals(0, defaultQuota.failures)
+        assertEquals("runtime_source_unconfigured", defaultQuota.reason)
+        assertEquals("unavailable", defaultQuota.windows.fiveHour.state)
+        assertEquals("upstream_error", defaultQuota.windows.fiveHour.reason)
+        assertNull(defaultQuota.windows.fiveHour.window)
+        // Legacy pool fields are ignored (unknown keys), never resurrecting pool accounts.
+        val legacy = json.decodeFromString<ChatQuotaSourceDto>("{\"state\":\"ok\",\"accounts\":[{\"alias\":\"C-abc\"}]}")
+        assertEquals("ok", legacy.state)
+        assertEquals("unavailable", legacy.windows.fiveHour.state)
+        assertNull(legacy.windows.fiveHour.window)
+    }
+
+    @Test
+    fun decodesLegacyV32602SiteUsageResponseSafelyWithoutPoolLeak() {
+        // Released site v3.26.2 returned only state/accounts/failures/groups.
+        // The new client ignores the legacy pool-shaped fields, keeps daily
+        // usage intact and defaults quota windows to unavailable.
+        val legacy = """{
+          "generated_at": "2026-11-22T12:00:00.000Z",
+          "timezone": "Asia/Shanghai",
+          "day": "2026-11-22",
+          "conversation_type": "private",
+          "privileged": true,
+          "usage": {
+            "session": {"ok": true, "jobs": 2, "total_tokens": 1234, "unknown_jobs": 0, "unknown_attempts": 1},
+            "total": {"ok": true, "jobs": 7, "total_tokens": 5678, "unknown_jobs": 1, "unknown_attempts": 2}
+          },
+          "codex": {
+            "state": "ok", "failures": 0,
+            "accounts": [{
+              "alias": "C-legacy-pool-item", "unavailable": false,
+              "groups": [{"name": "", "five_hour": {"remaining_percent": 80, "reset_at": "2026-11-22T13:00:00.000Z", "reset_text": ""}, "weekly": null, "other": []}]
+            }]
+          },
+          "agy": {
+            "state": "unavailable", "failures": 1,
+            "accounts": [{"alias": "G-legacy-pool-item", "unavailable": true, "groups": []}]
+          }
+        }""".trimIndent()
+        val usage = json.decodeFromString<ChatUsageResponse>(legacy)
+        assertEquals("Asia/Shanghai", usage.timezone)
+        assertEquals("2026-11-22", usage.day)
+        assertTrue(usage.privileged)
+        assertEquals(2, usage.usage.session?.jobs)
+        assertEquals(1234L, usage.usage.session?.totalTokens)
+        assertEquals(7, usage.usage.total?.jobs)
+        assertEquals(5678L, usage.usage.total?.totalTokens)
+        assertEquals("ok", usage.codex?.state)
+        assertEquals("", usage.codex?.provider)
+        assertEquals("unavailable", usage.codex?.windows?.fiveHour?.state)
+        assertEquals("upstream_error", usage.codex?.windows?.fiveHour?.reason)
+        assertNull(usage.codex?.windows?.fiveHour?.window)
+        assertEquals("unavailable", usage.agy?.state)
+        assertNull(usage.agy?.windows?.weekly?.window)
     }
 
     @Test

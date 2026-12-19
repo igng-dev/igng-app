@@ -21,10 +21,34 @@
     }
   },
   "codex": {
+    "provider": "codex",
     "state": "ok",
+    "reason": "ok",
+    "group_name": "",
+    "generated_at": "2026-11-22T12:00:00.000Z",
+    "windows": {
+      "five_hour": {
+        "state": "ok",
+        "reason": "ok",
+        "window": {
+          "remaining_percent": 80,
+          "reset_at": "2026-11-22T13:00:00.000Z",
+          "reset_text": ""
+        }
+      },
+      "weekly": {
+        "state": "ok",
+        "reason": "ok",
+        "window": {
+          "remaining_percent": 40,
+          "reset_at": "2026-11-25T12:00:00.000Z",
+          "reset_text": ""
+        }
+      }
+    },
     "accounts": [
       {
-        "alias": "C-a58782",
+        "alias": "当前运行时账号",
         "unavailable": false,
         "groups": [
           {
@@ -43,14 +67,33 @@
           }
         ]
       }
-    ],
-    "failures": 0
+    ]
   },
   "agy": {
+    "provider": "agy",
     "state": "ok",
+    "reason": "ok",
+    "group_name": "Gemini Models",
+    "generated_at": "2026-11-22T12:00:00.000Z",
+    "windows": {
+      "five_hour": {
+        "state": "unavailable",
+        "reason": "window_missing",
+        "window": null
+      },
+      "weekly": {
+        "state": "ok",
+        "reason": "ok",
+        "window": {
+          "remaining_percent": 94.45,
+          "reset_at": "2026-11-24T06:04:43.000Z",
+          "reset_text": ""
+        }
+      }
+    },
     "accounts": [
       {
-        "alias": "G-e43a54",
+        "alias": "当前运行时账号",
         "unavailable": false,
         "groups": [
           {
@@ -65,7 +108,6 @@
           }
         ]
       }
-    ],
-    "failures": 0
+    ]
   }
 }
