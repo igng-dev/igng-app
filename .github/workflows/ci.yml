@@ -22,12 +22,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.mode || 'auto' }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.mode || 'auto' }}${{ (github.event_name == 'pull_request' && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'full-ci' && github.event.label.name != 'build-apk') && format('-ignored-{0}', github.event.label.name) || '' }}
   cancel-in-progress: true
 
 jobs:
   detect:
     name: 快速检查与变更范围
+    if: github.event_name != 'pull_request' || (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'full-ci' || github.event.label.name == 'build-apk'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -41,12 +42,20 @@ jobs:
       reader: ${{ steps.plan.outputs.reader }}
       creator: ${{ steps.plan.outputs.creator }}
       marker: ${{ steps.plan.outputs.marker }}
+      ios: ${{ steps.plan.outputs.ios }}
+      schemes: ${{ steps.plan.outputs.schemes }}
+      ios_mode: ${{ steps.plan.outputs.ios_mode }}
+      tree: ${{ steps.plan.outputs.tree }}
+      version: ${{ steps.plan.outputs.version }}
+      build: ${{ steps.plan.outputs.build }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
       - run: bash scripts/check-fast.sh --all
+      - name: 校验 iOS 设计同步
+        run: python3 scripts/ci.py ios-sync
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -108,13 +117,8 @@ jobs:
           distribution: temurin
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v4
-      - name: 构建选中的设备测试
-        run: |
-          tasks=()
-          if [[ "$READER" != off ]]; then tasks+=(:features:ink:reader:assembleDebugAndroidTest); fi
-          if [[ "$CREATOR" == true ]]; then tasks+=(:features:ink:creator:assembleDebugAndroidTest); fi
-          sh ./gradlew "${tasks[@]}" --no-daemon
-      - run: bash scripts/device-tests.sh
+      - name: 重叠预热模拟器并构建设备测试
+        run: bash scripts/device-tests.sh
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -122,14 +126,84 @@ jobs:
           path: ${{ runner.temp }}/ink-reader-test/
           retention-days: 3
 
+  ios_checks:
+    name: iOS 校验
+    needs: detect
+    if: needs.detect.outputs.ios == 'true'
+    uses: ./.github/workflows/ios.yml
+    with:
+      mode: ${{ needs.detect.outputs.ios_mode }}
+      schemes: ${{ needs.detect.outputs.schemes }}
+      source_sha: ${{ github.sha }}
+      version: ${{ needs.detect.outputs.version }}
+      build: ${{ needs.detect.outputs.build }}
+      tested_tree: ''
+    permissions:
+      contents: read
+
   verified:
-    name: ${{ needs.detect.outputs.marker }}
-    needs: [detect, android, device]
+    name: ${{ needs.detect.outputs.marker || 'verified' }}
+    needs: [detect, android, device, ios_checks]
     if: always() && github.event_name == 'pull_request' && needs.detect.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: 确认计划内的所有任务已通过
+        env:
+          ANDROID_PLANNED: ${{ needs.detect.outputs.android }}
+          ANDROID_RESULT: ${{ needs.android.result }}
+          DEVICE_PLANNED: ${{ needs.detect.outputs.devices }}
+          DEVICE_RESULT: ${{ needs.device.result }}
+          IOS_PLANNED: ${{ needs.detect.outputs.ios }}
+          IOS_RESULT: ${{ needs.ios_checks.result }}
+          IOS_GATE_RESULT: ${{ needs.ios_checks.outputs.result }}
         run: |
-          test '${{ needs.android.result }}' = '${{ needs.detect.outputs.android == 'true' && 'success' || 'skipped' }}'
-          test '${{ needs.device.result }}' = '${{ needs.detect.outputs.devices == 'true' && 'success' || 'skipped' }}'
+          test "$ANDROID_RESULT" = "$([ "$ANDROID_PLANNED" = true ] && echo success || echo skipped)"
+          test "$DEVICE_RESULT" = "$([ "$DEVICE_PLANNED" = true ] && echo success || echo skipped)"
+          test "$IOS_RESULT" = "$([ "$IOS_PLANNED" = true ] && echo success || echo skipped)"
+          if [ "$IOS_PLANNED" = true ]; then
+            test "$IOS_GATE_RESULT" = success
+          fi
+
+  ios_verified:
+    name: ${{ needs.ios_checks.outputs.proof || 'iOS proof' }}
+    needs: [detect, ios_checks]
+    if: always() && github.event_name == 'pull_request' && needs.detect.result == 'success' && needs.detect.outputs.ios == 'true' && needs.ios_checks.result == 'success' && needs.ios_checks.outputs.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: 确认版本化 iOS 证明
+        env:
+          IOS_PROOF: ${{ needs.ios_checks.outputs.proof }}
+        run: test -n "$IOS_PROOF"
+
+  ci_gate:
+    name: CI Gate
+    needs: [detect, android, device, ios_checks]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 评估计划内结果
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          ANDROID_PLANNED: ${{ needs.detect.outputs.android }}
+          ANDROID_RESULT: ${{ needs.android.result }}
+          DEVICE_PLANNED: ${{ needs.detect.outputs.devices }}
+          DEVICE_RESULT: ${{ needs.device.result }}
+          IOS_PLANNED: ${{ needs.detect.outputs.ios }}
+          IOS_RESULT: ${{ needs.ios_checks.result }}
+          IOS_GATE_RESULT: ${{ needs.ios_checks.outputs.result }}
+        run: python3 scripts/ci.py gate
+      - name: 输出 CI 时序摘要
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci.py timing

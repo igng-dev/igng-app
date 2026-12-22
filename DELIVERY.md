@@ -17,6 +17,7 @@
 | 输入 | Android 验证 |
 |---|---|
 | Markdown、仅修改两个合法且递增的版本字段 | 无。升版还要超过已发布稳定版 |
+| 仅 `ios/**` 或 `.github/workflows/ios.yml` | Android 不运行；`ios.yml` 在托管 `macos-26` 验证受影响 scheme（Core、工程、配置、脚本或未知 iOS 输入为全部三个）。跨平台共享主题/动效（`IgngTheme.kt`、`IgngMotion.kt`）与 `gradle.properties` 同时触发两端 |
 | 应用功能与升版一起提交 | 按功能范围，忽略纯版本值差异 |
 | 应用或功能模块 | 应用 Debug 编译，同领域所有存在 test/testDebug 源集的模块单测 |
 | Core | Core 单测和三个应用的编译与单测 |
@@ -28,6 +29,9 @@
 - `full-ci` 标签可扩大至全量，`build-apk` 标签按需生成调试包，保留 3 天。仓库可在首次使用时建立同名标签。Actions 手动运行 CI 可选择 `full` 或 `devices`，全量模式下可勾选 `apk`。每周日北京时间 03:17 执行两套完整设备回归。
 - 调度逻辑集中在 `scripts/ci.py`。新增模块需在 settings 中登记，新增设备套件需更新依赖判定、执行脚本与测试。路径和源码规则不能识别所有反射用法，有疑问加 `full-ci`。
 - PR 的 `verified` 任务记录基线、合并树和实际测试范围。main 只在单父提交、推送前基线、已合并 PR、PR head、成功 CI 和证明全部匹配时省去 Android 工作。取证失败回退全量。手动 CI 可随时强制重验。
+- `ci_gate` 是稳定必需检查，使用 `always()` 核对计划内全部任务结果并拒绝失败、取消与意外跳过。仅修改无关标签不会取消进行中的运行。iOS 另有版本化证明标记（树、scheme、测试、SDK/工具链与检查策略摘要）和独立 `ios_gate`；PR 中仅构建 IPA 从不视为测试证据。
+- 跨平台输入和 iOS 变更在 `detect` 先执行 `python3 ios/scripts/sync-design.py --check`（早于仅版本字段剥离），生成文件必须由源 PR 同步。设备测试脚本为 SDK 安装、AVD 创建、启动、安装和各套件记录耗时，并与测试 APK 组装并行预热模拟器。
+- 自托管 macOS 回退默认关闭：只有 `IOS_FALLBACK_ENABLED == 'true'` 且来源受信任（main、schedule、从 main 可达的稳定 tag；绝不包括 PR）才可能启用；强制回退需要额外 `FORCE_SELF_HOSTED_IOS == 'true'` 且回退不可用时立即失败。未修改组织 runner 组可见性或标签。
 - 首次 CI 出现明确的下载故障时，`watch RUN_ID --retry-infra` 只重跑失败任务及其依赖后续任务，最多一次。断言、崩溃、校验异常、未知失败及 Release 不自动重跑。人工定位后可用 `gh run rerun RUN_ID --failed`。签名中间产物只保留一天，已失效或输入变化时重新验证完整构建。
 
 ## 已获授权的发版
@@ -37,6 +41,8 @@
 - 仅在变更签名配置、发布流程或排查签名问题时使用 `--dry-run`。预演会实际签名并暂存产物，跳过创建 Release。需要分支预演时在 Actions 指定已审查的仓库内分支并勾选 `dry_run`。
 - 准备阶段检查 BBS、MC、INK 各自的 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`、`ANDROID_SIGNING_CERT_SHA256` 是否齐备。实际名称使用应用大写前缀和下划线。构建仅注入当前应用配置，不在本地存放正式密钥。
 - 三应用始终全量签名构建，单测只复用同一树、同一基线且已验证的范围，缺失范围由一个并行任务补齐。签名任务禁用配置缓存。发布前检查证书指纹、包名、版本、DEX、三个 APK 和元数据的提交与摘要，并交叉核对清单。仅全部通过后创建统一 Release。
+- 稳定版默认组合发布（`release_mode=auto`）：3 个签名 APK + 3 个未签名 IPA + `SHA256SUMS.txt`（6 条有序校验）+ 保持原字段的 `update-manifest.json`。预发布保持 Android-only，显式组合预发布会在 `prepare` 被拒绝；可用 `release_mode=android` 临时恢复 Android-only。`dry_run` 仍执行完整下载、汇总、校验和说明生成，仅跳过创建 Release。发布任务使用显式只读 Gradle 缓存（`cache-read-only: true`，签名构建继续 `--no-configuration-cache`），可通过 `gradle_cache=false` 关闭。
+- iOS 发布优先复用同一提交、同一合并树、同一检查策略且覆盖三 scheme 双设备家族的成功 PR 证明（`package`）；证明缺失或不完整时自动改为 `regression` 重新运行测试并构建。发布收集任务只下载 Gate 选中的 iOS 产物与三个 Android 产物，在 Linux 上重新计算大小和摘要并拒绝缺失、额外、重复或元数据不一致的二进制。
 - 用 `python3 scripts/delivery.py verify vX.Y.Z` 下载发布资产，对照标签核对版本、提交、包名、大小和两份 SHA-256 记录，自动清理临时文件。证书与预期指纹的比对由云端签名任务完成。
 
 ## 观察和回退

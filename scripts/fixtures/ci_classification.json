@@ -1,0 +1,410 @@
+{
+  "cases": [
+    {
+      "name": "pr76-ios-only",
+      "files": [
+        "ios/.gitignore",
+        "ios/Apps/BBS/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+        "ios/Apps/BBS/Assets.xcassets/AppIcon.appiconset/Contents.json",
+        "ios/Apps/BBS/Assets.xcassets/Contents.json",
+        "ios/Apps/BBS/BBSApp.swift",
+        "ios/Apps/Ink/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+        "ios/Apps/Ink/Assets.xcassets/AppIcon.appiconset/Contents.json",
+        "ios/Apps/Ink/Assets.xcassets/Contents.json",
+        "ios/Apps/Ink/InkApp.swift",
+        "ios/Apps/MC/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+        "ios/Apps/MC/Assets.xcassets/AppIcon.appiconset/Contents.json",
+        "ios/Apps/MC/Assets.xcassets/Contents.json",
+        "ios/Apps/MC/MCApp.swift",
+        "ios/Config/Info.plist",
+        "ios/Config/Shared.xcconfig",
+        "ios/Config/Version.xcconfig",
+        "ios/IGNG.xcodeproj/project.pbxproj",
+        "ios/IGNG.xcodeproj/xcshareddata/xcschemes/BBS.xcscheme",
+        "ios/IGNG.xcodeproj/xcshareddata/xcschemes/Ink.xcscheme",
+        "ios/IGNG.xcodeproj/xcshareddata/xcschemes/MC.xcscheme",
+        "ios/Packages/BBS/Package.swift",
+        "ios/Packages/BBS/Sources/IGNGBBS/BBSHome.swift",
+        "ios/Packages/BBS/Sources/IGNGBBS/Editor.swift",
+        "ios/Packages/Core/Package.swift",
+        "ios/Packages/Core/Sources/IGNGCore/BentoComponents.swift",
+        "ios/Packages/Core/Sources/IGNGCore/BentoRoot.swift",
+        "ios/Packages/Core/Sources/IGNGCore/BentoTheme.swift",
+        "ios/Packages/Core/Sources/IGNGCore/BentoTokens.swift",
+        "ios/Packages/Core/Sources/IGNGCore/OAuth.swift",
+        "ios/Packages/Core/Tests/IGNGCoreTests/CoreTests.swift",
+        "ios/Packages/Ink/Package.swift",
+        "ios/Packages/Ink/Sources/IGNGInk/InkHome.swift",
+        "ios/Packages/MC/Package.swift",
+        "ios/Packages/MC/Sources/IGNGMC/MCHome.swift",
+        "ios/README.md",
+        "ios/Tests/ShellTests.swift",
+        "ios/scripts/build-unsigned-ipa.sh",
+        "ios/scripts/check-boundaries.py",
+        "ios/scripts/sync-design.py",
+        "ios/scripts/verify-ipa.py"
+      ],
+      "expected": {
+        "job_scopes": [],
+        "r8": [],
+        "apk": [],
+        "schemes": [
+          "BBS",
+          "MC",
+          "Ink"
+        ],
+        "reader": "off",
+        "creator": false,
+        "reason": "selective",
+        "ios_mode": "verify"
+      }
+    },
+    {
+      "name": "pr75-android-tablet",
+      "files": [
+        "apps/bbs/src/main/java/net/igng/bbs/BbsAppRoot.kt",
+        "apps/bbs/src/main/java/net/igng/bbs/BbsPostPanes.kt",
+        "apps/bbs/src/main/java/net/igng/bbs/MainActivity.kt",
+        "apps/bbs/src/test/java/net/igng/bbs/BbsDesignContractTest.kt",
+        "apps/bbs/src/test/java/net/igng/bbs/BbsReaderStoreTest.kt",
+        "apps/ink/src/main/java/net/igng/ink/InkAppRoot.kt",
+        "apps/ink/src/main/java/net/igng/ink/MainActivity.kt",
+        "apps/mc/src/main/java/net/igng/mcstatus/IgngMcApp.kt",
+        "apps/mc/src/main/java/net/igng/mcstatus/MainActivity.kt",
+        "apps/mc/src/test/java/net/igng/mcstatus/McDesignContractTest.kt",
+        "core/designsystem/build.gradle.kts",
+        "core/designsystem/src/main/java/net/igng/core/designsystem/IgngAdaptiveScaffold.kt",
+        "core/designsystem/src/main/java/net/igng/core/designsystem/IgngAdaptiveSheet.kt",
+        "core/designsystem/src/main/java/net/igng/core/designsystem/IgngCharts.kt",
+        "core/designsystem/src/main/java/net/igng/core/designsystem/IgngComponents.kt",
+        "core/designsystem/src/main/java/net/igng/core/designsystem/IgngFloatingDockBar.kt",
+        "core/designsystem/src/main/java/net/igng/core/designsystem/IgngImageLightbox.kt",
+        "core/designsystem/src/main/java/net/igng/core/designsystem/IgngProfileAndSettingsScaffold.kt",
+        "core/designsystem/src/main/java/net/igng/core/designsystem/IgngSettingsComponents.kt",
+        "core/designsystem/src/test/java/net/igng/core/designsystem/IgngAdaptiveMediaTest.kt",
+        "core/designsystem/src/test/java/net/igng/core/designsystem/IgngWindowTest.kt",
+        "core/markdown/src/main/java/net/igng/core/markdown/IgngMarkdownCanvas.kt",
+        "features/bbs/column/src/main/java/net/igng/bbs/feature/column/ColumnScreens.kt",
+        "features/bbs/creator/src/main/java/net/igng/bbs/feature/creator/CreatorHubScreen.kt",
+        "features/bbs/creator/src/main/java/net/igng/bbs/feature/creator/CreatorManageScreens.kt",
+        "features/bbs/creator/src/main/java/net/igng/bbs/feature/creator/CreatorMediaAndCommentsScreens.kt",
+        "features/bbs/creator/src/main/java/net/igng/bbs/feature/creator/CreatorSeriesScreens.kt",
+        "features/bbs/creator/src/main/java/net/igng/bbs/feature/creator/CreatorUiComponents.kt",
+        "features/bbs/creator/src/main/java/net/igng/bbs/feature/creator/NativeWysiwygEditorScreen.kt",
+        "features/bbs/feed/src/main/java/net/igng/bbs/feature/feed/CategoryTagSearchRulesScreens.kt",
+        "features/bbs/feed/src/main/java/net/igng/bbs/feature/feed/FeedHomeScreen.kt",
+        "features/bbs/feed/src/main/java/net/igng/bbs/feature/feed/PostSelection.kt",
+        "features/bbs/post/src/main/java/net/igng/bbs/feature/post/PostCommentsSection.kt",
+        "features/bbs/post/src/main/java/net/igng/bbs/feature/post/PostReaderScreen.kt",
+        "features/bbs/post/src/main/java/net/igng/bbs/feature/post/ReadingTracker.kt",
+        "features/bbs/profile/src/main/java/net/igng/bbs/feature/profile/AccountAndSettingsScreens.kt",
+        "features/bbs/profile/src/main/java/net/igng/bbs/feature/profile/ProfileScreens.kt",
+        "gradle/libs.versions.toml"
+      ],
+      "expected": {
+        "job_scopes": [
+          "core",
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "r8": [
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "apk": [],
+        "schemes": [],
+        "reader": "full",
+        "creator": true,
+        "reason": "build or unknown input",
+        "ios_mode": "verify"
+      }
+    },
+    {
+      "name": "docs-only",
+      "files": [
+        "README.md",
+        "DELIVERY.md",
+        "ios/README.md",
+        "docs/guide.md"
+      ],
+      "expected": {
+        "job_scopes": [],
+        "r8": [],
+        "apk": [],
+        "schemes": [],
+        "reader": "off",
+        "creator": false,
+        "reason": "metadata only",
+        "ios_mode": "verify"
+      }
+    },
+    {
+      "name": "shared-theme-motion",
+      "files": [
+        "core/designsystem/src/main/java/net/igng/core/designsystem/IgngTheme.kt",
+        "core/designsystem/src/main/java/net/igng/core/designsystem/IgngMotion.kt"
+      ],
+      "expected": {
+        "job_scopes": [
+          "core",
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "r8": [],
+        "apk": [],
+        "schemes": [
+          "BBS",
+          "MC",
+          "Ink"
+        ],
+        "reader": "smoke",
+        "creator": true,
+        "reason": "selective",
+        "ios_mode": "verify"
+      }
+    },
+    {
+      "name": "gradle-properties-shared",
+      "files": [
+        "gradle.properties"
+      ],
+      "expected": {
+        "job_scopes": [
+          "core",
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "r8": [
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "apk": [],
+        "schemes": [
+          "BBS",
+          "MC",
+          "Ink"
+        ],
+        "reader": "full",
+        "creator": true,
+        "reason": "build or unknown input",
+        "ios_mode": "regression"
+      }
+    },
+    {
+      "name": "workflow-planner",
+      "files": [
+        ".github/workflows/ci.yml"
+      ],
+      "expected": {
+        "job_scopes": [
+          "core",
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "r8": [
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "apk": [],
+        "schemes": [
+          "BBS",
+          "MC",
+          "Ink"
+        ],
+        "reader": "full",
+        "creator": true,
+        "reason": "delivery changes",
+        "ios_mode": "regression"
+      }
+    },
+    {
+      "name": "workflow-ios-only",
+      "files": [
+        ".github/workflows/ios.yml"
+      ],
+      "expected": {
+        "job_scopes": [],
+        "r8": [],
+        "apk": [],
+        "schemes": [
+          "BBS",
+          "MC",
+          "Ink"
+        ],
+        "reader": "off",
+        "creator": false,
+        "reason": "selective",
+        "ios_mode": "verify"
+      }
+    },
+    {
+      "name": "ios-app-only",
+      "files": [
+        "ios/Apps/BBS/BBSApp.swift"
+      ],
+      "expected": {
+        "job_scopes": [],
+        "r8": [],
+        "apk": [],
+        "schemes": [
+          "BBS"
+        ],
+        "reader": "off",
+        "creator": false,
+        "reason": "selective",
+        "ios_mode": "verify"
+      }
+    },
+    {
+      "name": "ios-package-subset",
+      "files": [
+        "ios/Apps/MC/MCApp.swift",
+        "ios/Packages/Ink/Sources/IGNGInk/InkHome.swift"
+      ],
+      "expected": {
+        "job_scopes": [],
+        "r8": [],
+        "apk": [],
+        "schemes": [
+          "MC",
+          "Ink"
+        ],
+        "reader": "off",
+        "creator": false,
+        "reason": "selective",
+        "ios_mode": "verify"
+      }
+    },
+    {
+      "name": "ios-shared-core",
+      "files": [
+        "ios/Packages/Core/Sources/IGNGCore/OAuth.swift"
+      ],
+      "expected": {
+        "job_scopes": [],
+        "r8": [],
+        "apk": [],
+        "schemes": [
+          "BBS",
+          "MC",
+          "Ink"
+        ],
+        "reader": "off",
+        "creator": false,
+        "reason": "selective",
+        "ios_mode": "verify"
+      }
+    },
+    {
+      "name": "mixed-android-ios",
+      "files": [
+        "apps/bbs/src/main/java/net/igng/bbs/BbsAppRoot.kt",
+        "ios/Apps/Ink/InkApp.swift"
+      ],
+      "expected": {
+        "job_scopes": [
+          "bbs"
+        ],
+        "r8": [],
+        "apk": [],
+        "schemes": [
+          "Ink"
+        ],
+        "reader": "off",
+        "creator": false,
+        "reason": "selective",
+        "ios_mode": "verify"
+      }
+    },
+    {
+      "name": "android-build-only",
+      "files": [
+        "gradle/libs.versions.toml"
+      ],
+      "expected": {
+        "job_scopes": [
+          "core",
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "r8": [
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "apk": [],
+        "schemes": [],
+        "reader": "full",
+        "creator": true,
+        "reason": "build or unknown input",
+        "ios_mode": "verify"
+      }
+    },
+    {
+      "name": "unknown-shared",
+      "files": [
+        "unknown"
+      ],
+      "expected": {
+        "job_scopes": [
+          "core",
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "r8": [
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "apk": [],
+        "schemes": [
+          "BBS",
+          "MC",
+          "Ink"
+        ],
+        "reader": "full",
+        "creator": true,
+        "reason": "build or unknown input",
+        "ios_mode": "regression"
+      }
+    },
+    {
+      "name": "planner-scripts",
+      "files": [
+        "scripts/ci.py"
+      ],
+      "expected": {
+        "job_scopes": [
+          "core",
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "r8": [
+          "bbs",
+          "mc",
+          "ink"
+        ],
+        "apk": [],
+        "schemes": [
+          "BBS",
+          "MC",
+          "Ink"
+        ],
+        "reader": "full",
+        "creator": true,
+        "reason": "delivery changes",
+        "ios_mode": "regression"
+      }
+    }
+  ]
+}

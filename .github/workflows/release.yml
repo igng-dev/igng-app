@@ -30,6 +30,17 @@ on:
         required: false
         type: boolean
         default: false
+      release_mode:
+        description: '发布模式：auto（稳定版含 iOS IPA，预发布仅 Android）/ android / combined'
+        required: false
+        type: choice
+        options: [auto, android, combined]
+        default: auto
+      gradle_cache:
+        description: '发布任务只读复用主分支 Gradle 缓存（不写入缓存）'
+        required: false
+        type: boolean
+        default: true
       notes:
         description: '自定义发布说明（留空则按模块自动汇总变更记录）'
         required: false
@@ -62,6 +73,13 @@ jobs:
       dry_run: ${{ steps.meta.outputs.dry_run }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
       prev_tag: ${{ steps.meta.outputs.prev_tag }}
+      gradle_cache: ${{ steps.meta.outputs.gradle_cache }}
+      ios: ${{ steps.ios.outputs.ios }}
+      ios_mode: ${{ steps.ios.outputs.ios_mode }}
+      ios_schemes: ${{ steps.ios.outputs.ios_schemes }}
+      ios_tested_tree: ${{ steps.ios.outputs.ios_tested_tree }}
+      ios_build: ${{ steps.ios.outputs.ios_build }}
+      ios_version: ${{ steps.ios.outputs.ios_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,10 +114,12 @@ jobs:
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_DRAFT: ${{ inputs.draft }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_GRADLE_CACHE: ${{ inputs.gradle_cache }}
         run: |
           set -euo pipefail
           DRY_RUN=$([ "$INPUT_DRY_RUN" = "true" ] && echo "true" || echo "false")
           DRAFT=$([ "$INPUT_DRAFT" = "true" ] && echo "true" || echo "false")
+          GRADLE_CACHE=$([ "$INPUT_GRADLE_CACHE" = "false" ] && echo "false" || echo "true")
 
           if [ "$DRY_RUN" != "true" ] && [ "$GITHUB_REF_FULL" != "refs/heads/main" ] && [ "$REF_TYPE" != "tag" ]; then
             echo "::error::正式发布只能从 main 分支或 v*.*.* tag 触发（当前 ref=${GITHUB_REF_FULL}）；如需在分支预演请勾选 dry_run"
@@ -163,7 +183,23 @@ jobs:
             echo "dry_run=$DRY_RUN"
             echo "short_sha=$SHORT_SHA"
             echo "prev_tag=$PREV_TAG"
+            echo "gradle_cache=$GRADLE_CACHE"
           } >> "$GITHUB_OUTPUT"
+
+      - name: 校验 iOS 发布策略、版本与已验证证据
+        id: ios
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          INPUT_RELEASE_MODE: ${{ inputs.release_mode }}
+        run: |
+          python3 scripts/ci.py release-ios \
+            --version-name "$VERSION_NAME" \
+            --version-code "$VERSION_CODE" \
+            --prerelease "$PRERELEASE" \
+            --release-mode "${INPUT_RELEASE_MODE:-auto}"
 
       - name: 识别已验证的单测范围
         id: coverage
@@ -186,6 +222,9 @@ jobs:
           distribution: temurin
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: 'true'
+          cache-disabled: ${{ needs.prepare.outputs.gradle_cache != 'true' }}
       - env:
           TESTS: ${{ needs.prepare.outputs.tests }}
         run: |
@@ -246,6 +285,9 @@ jobs:
           java-version: "21"
 
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: 'true'
+          cache-disabled: ${{ needs.prepare.outputs.gradle_cache != 'true' }}
 
       - name: 构建当前应用正式签名 APK
         env:
@@ -334,46 +376,74 @@ jobs:
           overwrite: true
           retention-days: 1
 
-  publish:
-    name: 汇总校验并原子发布统一 GitHub Release
-    needs: [prepare, build, tests]
+  ios_package:
+    name: 构建 iOS 未签名 IPA
+    needs: prepare
+    if: needs.prepare.result == 'success' && needs.prepare.outputs.ios == 'true'
+    uses: ./.github/workflows/ios.yml
+    with:
+      mode: ${{ needs.prepare.outputs.ios_mode }}
+      schemes: ${{ needs.prepare.outputs.ios_schemes }}
+      source_sha: ${{ github.sha }}
+      version: ${{ needs.prepare.outputs.version_name }}
+      build: ${{ needs.prepare.outputs.ios_build }}
+      tested_tree: ${{ needs.prepare.outputs.ios_tested_tree }}
+    permissions:
+      contents: read
+
+  collect:
+    name: 汇总并校验发布产物
+    needs: [prepare, build, tests, ios_package]
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' &&
-      (needs.tests.result == 'success' || (needs.prepare.outputs.tests == 'covered' && needs.tests.result == 'skipped'))
+      (needs.tests.result == 'success' || (needs.prepare.outputs.tests == 'covered' && needs.tests.result == 'skipped')) &&
+      (needs.prepare.outputs.ios != 'true' ||
+       (needs.ios_package.result == 'success' && needs.ios_package.outputs.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TAG: ${{ needs.prepare.outputs.tag }}
       VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
       VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+      TAG: ${{ needs.prepare.outputs.tag }}
       SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
       PREV_TAG: ${{ needs.prepare.outputs.prev_tag }}
       PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
       DRAFT: ${{ needs.prepare.outputs.draft }}
       DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+      IOS: ${{ needs.prepare.outputs.ios }}
       CUSTOM_NOTES: ${{ inputs.notes }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: 汇总全部已验签应用产物
+      - name: 下载三个 Android 已验签产物
         uses: actions/download-artifact@v4
         with:
           pattern: release-bundle-*
           path: ${{ runner.temp }}/release-assets
           merge-multiple: true
 
-      - name: 生成统一 SHA256SUMS.txt 与家族发布说明
+      - name: 下载 Gate 选中的 iOS 产物
+        if: needs.prepare.outputs.ios == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.ios_package.outputs.artifact_name }}
+          path: ${{ runner.temp }}/release-assets
+
+      - name: 生成统一 SHA256SUMS.txt、更新清单与发布说明
         id: assemble
+        env:
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
         run: |
           set -euo pipefail
-          ASSETS_DIR="${RUNNER_TEMP}/release-assets"
-          python3 scripts/bundle.py "$ASSETS_DIR" "$VERSION_NAME" "$VERSION_CODE" "$GITHUB_SHA"
+          IOS_FLAG="--android-only"
+          if [ "$IOS" = "true" ]; then IOS_FLAG="--combined"; fi
+          python3 scripts/bundle.py "$ASSETS_DIR" "$VERSION_NAME" "$VERSION_CODE" "$GITHUB_SHA" "$IOS_FLAG"
 
           AUTO_NOTES_FILE="${RUNNER_TEMP}/auto-notes.md"
           : > "$AUTO_NOTES_FILE"
@@ -386,7 +456,7 @@ jobs:
             printf '%s\n' "$AUTO_NOTES" > "$AUTO_NOTES_FILE"
           fi
 
-          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          NOTES_FILE="${ASSETS_DIR}/release-notes.md"
           MANIFEST_FILE="${ASSETS_DIR}/update-manifest.json"
           RENDER_ARGS=(
             render-notes
@@ -402,35 +472,122 @@ jobs:
             --custom-notes "${CUSTOM_NOTES}"
             --auto-notes-file "${AUTO_NOTES_FILE}"
           )
+          if [ "${IOS}" = "true" ]; then RENDER_ARGS+=(--combined); fi
           if [ "${DRY_RUN}" = "true" ]; then RENDER_ARGS+=(--dry-run); fi
           if [ "${PRERELEASE}" = "true" ]; then RENDER_ARGS+=(--prerelease); fi
           if [ "${DRAFT}" = "true" ]; then RENDER_ARGS+=(--draft); fi
 
           python3 scripts/release_utils.py "${RENDER_ARGS[@]}"
 
-          python3 scripts/bundle.py "$ASSETS_DIR" "$VERSION_NAME" "$VERSION_CODE" "$GITHUB_SHA" "$TAG"
+          python3 scripts/bundle.py "$ASSETS_DIR" "$VERSION_NAME" "$VERSION_CODE" "$GITHUB_SHA" "$TAG" "$IOS_FLAG"
           echo "assets_dir=${ASSETS_DIR}" >> "$GITHUB_OUTPUT"
           echo "notes_file=${NOTES_FILE}" >> "$GITHUB_OUTPUT"
 
+      - name: 暂存已校验的发布目录供发布任务使用
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-verified-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: 汇总校验并原子发布统一 GitHub Release
+    needs: [prepare, collect]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && needs.collect.result == 'success' &&
+      needs.prepare.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+      VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+      SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+      PREV_TAG: ${{ needs.prepare.outputs.prev_tag }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      DRAFT: ${{ needs.prepare.outputs.draft }}
+      DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+      IOS: ${{ needs.prepare.outputs.ios }}
+      CUSTOM_NOTES: ${{ inputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: 下载已完整校验的统一发布目录
+        uses: actions/download-artifact@v4
+        with:
+          name: release-verified-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-verified
+
       - name: 创建统一 GitHub Release
-        if: needs.prepare.outputs.dry_run != 'true'
         env:
-          ASSETS_DIR: ${{ steps.assemble.outputs.assets_dir }}
-          NOTES_FILE: ${{ steps.assemble.outputs.notes_file }}
+          ASSETS_DIR: ${{ runner.temp }}/release-verified
         run: |
           set -euo pipefail
+          IOS_FLAG="--android-only"
+          if [ "$IOS" = "true" ]; then IOS_FLAG="--combined"; fi
+          python3 scripts/bundle.py "$ASSETS_DIR" "$VERSION_NAME" "$VERSION_CODE" "$GITHUB_SHA" "$TAG" "$IOS_FLAG"
+
+          # Publish has the write token required by generate-notes; render
+          # release notes here without rewriting the already-verified manifest.
+          AUTO_NOTES_FILE="${RUNNER_TEMP}/auto-notes.md"
+          : > "$AUTO_NOTES_FILE"
+          if [ -z "${CUSTOM_NOTES}" ]; then
+            AUTO_NOTES=$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="${TAG}" \
+              -f target_commitish="${GITHUB_SHA}" \
+              ${PREV_TAG:+-f previous_tag_name="${PREV_TAG}"} \
+              -q '.body' 2>/dev/null || true)
+            printf '%s\n' "$AUTO_NOTES" > "$AUTO_NOTES_FILE"
+          fi
+          NOTES_FILE="${ASSETS_DIR}/release-notes.md"
+          RENDER_ARGS=(
+            render-notes
+            --tag "${TAG}"
+            --version-name "${VERSION_NAME}"
+            --version-code "${VERSION_CODE}"
+            --commit "${SHORT_SHA}"
+            --meta-dir "${ASSETS_DIR}"
+            --output "${NOTES_FILE}"
+            --prev-tag "${PREV_TAG}"
+            --custom-notes "${CUSTOM_NOTES}"
+            --auto-notes-file "${AUTO_NOTES_FILE}"
+          )
+          if [ "$IOS" = "true" ]; then RENDER_ARGS+=(--combined); fi
+          if [ "${PRERELEASE}" = "true" ]; then RENDER_ARGS+=(--prerelease); fi
+          if [ "${DRAFT}" = "true" ]; then RENDER_ARGS+=(--draft); fi
+          python3 scripts/release_utils.py "${RENDER_ARGS[@]}"
+
           mapfile -t APK_FILES < <(LC_ALL=C ls -1 "${ASSETS_DIR}"/igng-*-v"${VERSION_NAME}".apk)
-          if [ "${#APK_FILES[@]}" -eq 0 ]; then
-            echo "::error::未找到待发布的 APK 资产"
+          if [ "${#APK_FILES[@]}" -ne 3 ]; then
+            echo "::error::需要恰好 3 个 Android APK 资产"
             exit 1
           fi
+          ASSETS=( "${APK_FILES[@]}" )
+          TITLE="IGNG Android Apps v${VERSION_NAME}"
+          if [ "$IOS" = "true" ]; then
+            mapfile -t IPA_FILES < <(LC_ALL=C ls -1 "${ASSETS_DIR}"/*-ios-v"${VERSION_NAME}".ipa)
+            if [ "${#IPA_FILES[@]}" -ne 3 ]; then
+              echo "::error::需要恰好 3 个 iOS IPA 资产"
+              exit 1
+            fi
+            ASSETS+=( "${IPA_FILES[@]}" )
+            TITLE="IGNG Apps v${VERSION_NAME}"
+          fi
 
+          NOTES_FILE="${ASSETS_DIR}/release-notes.md"
           ARGS=(
             "$TAG"
-            "${APK_FILES[@]}"
+            "${ASSETS[@]}"
             "${ASSETS_DIR}/SHA256SUMS.txt"
             "${ASSETS_DIR}/update-manifest.json"
-            --title "IGNG Android Apps v${VERSION_NAME}"
+            --title "$TITLE"
             --notes-file "$NOTES_FILE"
           )
 
