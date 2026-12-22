@@ -1,0 +1,645 @@
+name: iOS
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: 'verify / regression / package'
+        required: true
+        type: string
+      schemes:
+        description: 'Comma-separated scheme allowlist: BBS,MC,Ink'
+        required: true
+        type: string
+      source_sha:
+        description: 'Exact commit SHA to verify or package'
+        required: true
+        type: string
+      version:
+        description: 'Planned CFBundleShortVersionString'
+        required: true
+        type: string
+      build:
+        description: 'Planned CFBundleVersion'
+        required: true
+        type: string
+      tested_tree:
+        description: 'Exact verified tree SHA for package mode'
+        required: false
+        type: string
+        default: ''
+    outputs:
+      result:
+        description: 'ios_gate result (success when exactly one verified producer exists)'
+        value: ${{ jobs.ios_gate.outputs.result }}
+      proof:
+        description: 'Versioned iOS proof marker'
+        value: ${{ jobs.ios_gate.outputs.proof }}
+      artifact_id:
+        description: 'Gate-selected artifact id'
+        value: ${{ jobs.ios_gate.outputs.artifact_id }}
+      artifact_name:
+        description: 'Gate-selected artifact name'
+        value: ${{ jobs.ios_gate.outputs.artifact_name }}
+      selected_leg:
+        description: 'official or self-hosted'
+        value: ${{ jobs.ios_gate.outputs.selected_leg }}
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: iOS 预检
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    outputs:
+      plan_ok: ${{ steps.plan.outputs.plan_ok }}
+      trusted: ${{ steps.plan.outputs.trusted }}
+      force: ${{ steps.plan.outputs.force }}
+      fallback_enabled: ${{ steps.plan.outputs.fallback_enabled }}
+      eligible: ${{ steps.plan.outputs.eligible }}
+      run_official: ${{ steps.plan.outputs.run_official }}
+      mode: ${{ steps.plan.outputs.mode }}
+      schemes: ${{ steps.plan.outputs.schemes }}
+      tests: ${{ steps.plan.outputs.tests }}
+      families: ${{ steps.plan.outputs.families }}
+      tree: ${{ steps.plan.outputs.tree }}
+      policy: ${{ steps.plan.outputs.policy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: 校验 iOS 设计同步
+        run: python3 ios/scripts/sync-design.py --check
+      - name: 校验计划、版本、来源与回退开关
+        id: plan
+        # IOS_FALLBACK_ENABLED must be exactly 'true'; PRs and untrusted refs
+        # always stay on hosted macos-26. Do not change runner-group visibility.
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_SCHEMES: ${{ inputs.schemes }}
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD: ${{ inputs.build }}
+          INPUT_TESTED_TREE: ${{ inputs.tested_tree }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          GITHUB_SHA_VALUE: ${{ github.sha }}
+          FORCE_SELF_HOSTED: ${{ vars.FORCE_SELF_HOSTED_IOS }}
+          FALLBACK_ENABLED: ${{ vars.IOS_FALLBACK_ENABLED }}
+        run: python3 scripts/ci.py ios-preflight
+
+  ios_official:
+    name: iOS 官方托管 (${{ inputs.mode }})
+    needs: preflight
+    if: needs.preflight.result == 'success' && needs.preflight.outputs.run_official == 'true'
+    runs-on: macos-26
+    timeout-minutes: ${{ inputs.mode == 'package' && 20 || 35 }}
+    permissions:
+      contents: read
+    env:
+      LEG: official
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      VERSION: ${{ inputs.version }}
+      BUILD: ${{ inputs.build }}
+      MODE: ${{ inputs.mode }}
+      SCHEMES: ${{ needs.preflight.outputs.schemes }}
+      TESTS: ${{ needs.preflight.outputs.tests }}
+      FAMILIES: ${{ needs.preflight.outputs.families }}
+      TREE: ${{ needs.preflight.outputs.tree }}
+      POLICY: ${{ needs.preflight.outputs.policy }}
+    outputs:
+      passed: ${{ steps.final.outputs.passed }}
+      infra_retryable: ${{ steps.final.outputs.infra_retryable }}
+      coverage: ${{ steps.final.outputs.coverage }}
+      artifact_id: ${{ steps.final.outputs.artifact_id }}
+      artifact_name: ${{ steps.final.outputs.artifact_name }}
+      sdk: ${{ steps.final.outputs.sdk }}
+      toolchain: ${{ steps.final.outputs.toolchain }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: 校验检出提交与工作树
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$TREE"
+      - name: 探测 Xcode、SDK 与模拟器
+        id: probe
+        continue-on-error: true
+        run: python3 ios/scripts/probe.py --out "$RUNNER_TEMP/ios-probe.json" --families "$FAMILIES"
+      - name: 归类探测结果
+        id: probe_env
+        if: always()
+        env:
+          PROBE_OUTCOME: ${{ steps.probe.outcome }}
+        run: |
+          set -euo pipefail
+          json="$RUNNER_TEMP/ios-probe.json"
+          status="hard"
+          if [ -f "$json" ]; then
+            status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$json")
+          fi
+          if [ "$PROBE_OUTCOME" = "success" ] && [ "$status" = "ok" ]; then
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(f"{k}=" + str(d.get(k, "")) for k in ("toolchain","sdk","simulator_runtime","iphone_udid","ipad_udid","developer_dir")))' "$json" >> "$GITHUB_OUTPUT"
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "retryable=false" >> "$GITHUB_OUTPUT"
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("DEVELOPER_DIR="+d.get("developer_dir","")); print("IOS_SDK="+d.get("sdk","")); print("IOS_TOOLCHAIN="+d.get("toolchain","")); print("IOS_IPHONE_UDID="+d.get("iphone_udid","")); print("IOS_IPAD_UDID="+d.get("ipad_udid","")); print("IOS_SIMULATOR_RUNTIME="+d.get("simulator_runtime",""))' "$json" >> "$GITHUB_ENV"
+          elif [ "$status" = "infra_retryable" ]; then
+            {
+              echo "ok=false"
+              echo "retryable=true"
+              echo "toolchain="
+              echo "sdk="
+            } >> "$GITHUB_OUTPUT"
+            echo "::warning::Recognized retryable iOS infrastructure probe failure"
+          else
+            {
+              echo "ok=false"
+              echo "retryable=false"
+              echo "toolchain="
+              echo "sdk="
+            } >> "$GITHUB_OUTPUT"
+            if [ -f "$json" ]; then cat "$json" >&2; fi
+            echo "::error::iOS environment probe failed hard"
+            exit 1
+          fi
+      - name: 准备隔离构建目录
+        id: scratch
+        if: steps.probe_env.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          free_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
+          if [ "$LEG" = "self-hosted" ] && [ "${free_kb:-0}" -lt 20971520 ]; then
+            echo "::error::Self-hosted macOS free disk below 20 GiB"
+            exit 1
+          fi
+          scratch="$HOME/.build/igng-app/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${LEG}"
+          rm -rf "$scratch"
+          mkdir -p "$scratch/logs" "$scratch/reports"
+          echo "IOS_SCRATCH=$scratch" >> "$GITHUB_ENV"
+          echo "dir=$scratch" >> "$GITHUB_OUTPUT"
+          df -h "$scratch" || true
+      - name: 校验边界与设计同步
+        id: boundaries
+        if: steps.probe_env.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          python3 ios/scripts/sync-design.py --check
+          python3 ios/scripts/check-boundaries.py
+      - name: 运行 Core 与模拟器测试
+        id: tests
+        if: steps.probe_env.outputs.ok == 'true' && inputs.mode != 'package'
+        run: |
+          set -euo pipefail
+          scratch="$IOS_SCRATCH"
+          core_log="$scratch/logs/core.log"
+          status=0
+          set +e
+          swift test --package-path ios/Packages/Core --scratch-path "$scratch/Core" -j 4 > "$core_log" 2>&1
+          status=$?
+          set -e
+          python3 ios/scripts/test-summary.py --log "$core_log" --token core --output-dir "$scratch/reports" || status=1
+          if [ "$status" -ne 0 ]; then
+            tail -n 80 "$core_log" >&2
+            exit 1
+          fi
+          IFS=',' read -ra schemes <<< "$SCHEMES"
+          IFS=',' read -ra family_list <<< "$FAMILIES"
+          for scheme in "${schemes[@]}"; do
+            for family in "${family_list[@]}"; do
+              if [ "$family" = "iPad" ]; then
+                udid="$IOS_IPAD_UDID"
+              else
+                udid="$IOS_IPHONE_UDID"
+              fi
+              if [ -z "$udid" ]; then
+                echo "::error::Missing simulator UDID for $scheme/$family"
+                exit 1
+              fi
+              token="${scheme}-${family}"
+              log="$scratch/logs/${token}.log"
+              status=0
+              set +e
+              xcodebuild -project ios/IGNG.xcodeproj -scheme "$scheme" -configuration Debug \
+                -derivedDataPath "$scratch/Sim" -destination "platform=iOS Simulator,id=$udid" \
+                -jobs 4 -resultBundlePath "$scratch/reports/${token}.xcresult" test > "$log" 2>&1
+              status=$?
+              set -e
+              python3 ios/scripts/test-summary.py --log "$log" --token "$token" --output-dir "$scratch/reports" || status=1
+              if [ "$status" -ne 0 ]; then
+                tail -n 120 "$log" >&2
+                exit 1
+              fi
+            done
+          done
+          printf '%s\n' "$TESTS" > "$scratch/reports/tests.txt"
+      - name: 构建并校验未签名 IPA
+        id: build
+        if: steps.probe_env.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          scratch="$IOS_SCRATCH"
+          export BUILD_SCRATCH_ROOT="$scratch/package"
+          packages=()
+          case "$MODE" in
+            package|regression)
+              packages=(all)
+              ;;
+            verify)
+              IFS=',' read -ra schemes <<< "$SCHEMES"
+              for scheme in "${schemes[@]}"; do
+                packages+=("$(printf '%s' "$scheme" | tr '[:upper:]' '[:lower:]')")
+              done
+              ;;
+          esac
+          bash ios/scripts/build-unsigned-ipa.sh "${packages[@]}"
+          tests_value="package"
+          if [ -f "$scratch/reports/tests.txt" ]; then tests_value=$(cat "$scratch/reports/tests.txt"); fi
+          python3 ios/scripts/write-evidence.py \
+            --ipa-dir "$scratch/package/ipa" \
+            --out-dir "$scratch/artifact" \
+            --source-sha "$SOURCE_SHA" \
+            --tree "$TREE" \
+            --version "$VERSION" \
+            --build "$BUILD" \
+            --mode "$MODE" \
+            --schemes "$SCHEMES" \
+            --tests "$tests_value" \
+            --sdk "$IOS_SDK" \
+            --toolchain "$IOS_TOOLCHAIN" \
+            --policy "$POLICY" \
+            --reports-dir "$scratch/reports"
+      - name: 上传 iOS 产物与验证证据
+        id: upload
+        if: steps.probe_env.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-${{ inputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.LEG }}
+          path: ${{ steps.scratch.outputs.dir }}/artifact
+          if-no-files-found: error
+          retention-days: 1
+      - name: 汇总生产者结果
+        id: final
+        if: always()
+        env:
+          PROBE_OK: ${{ steps.probe_env.outputs.ok }}
+          RETRYABLE: ${{ steps.probe_env.outputs.retryable }}
+          BOUNDARY_OUTCOME: ${{ steps.boundaries.outcome }}
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          UPLOAD_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          artifact_name="ios-${SOURCE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${LEG}"
+          artifact_id="${UPLOAD_ID:-$artifact_name}"
+          {
+            echo "artifact_id=$artifact_id"
+            echo "artifact_name=$artifact_name"
+            echo "sdk=${IOS_SDK:-}"
+            echo "toolchain=${IOS_TOOLCHAIN:-}"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$RETRYABLE" = "true" ]; then
+            {
+              echo "passed=false"
+              echo "infra_retryable=true"
+              echo "coverage="
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$PROBE_OK" != "true" ]; then
+            {
+              echo "passed=false"
+              echo "infra_retryable=false"
+              echo "coverage="
+            } >> "$GITHUB_OUTPUT"
+            echo "::error::iOS probe failed without recognized retryable classification"
+            exit 1
+          fi
+          expected_tests=success
+          if [ "$MODE" = "package" ]; then expected_tests=skipped; fi
+          if [ "$BOUNDARY_OUTCOME" != "success" ] || [ "$TEST_OUTCOME" != "$expected_tests" ] || [ "$BUILD_OUTCOME" != "success" ] || [ "$UPLOAD_OUTCOME" != "success" ]; then
+            {
+              echo "passed=false"
+              echo "infra_retryable=false"
+              echo "coverage="
+            } >> "$GITHUB_OUTPUT"
+            echo "::error::iOS leg failed (boundary=$BOUNDARY_OUTCOME test=$TEST_OUTCOME build=$BUILD_OUTCOME upload=$UPLOAD_OUTCOME)"
+            exit 1
+          fi
+          {
+            echo "passed=true"
+            echo "infra_retryable=false"
+            echo "coverage=$TESTS"
+          } >> "$GITHUB_OUTPUT"
+
+  ios_self_hosted:
+    name: iOS 受控自托管 (${{ inputs.mode }})
+    needs: [preflight, ios_official]
+    # Hosted-first: only trusted refs with IOS_FALLBACK_ENABLED == 'true' and
+    # an eligible force/retryable official outcome may enter this runner pool.
+    if: >-
+      always() && !cancelled() &&
+      needs.preflight.result == 'success' &&
+      needs.preflight.outputs.plan_ok == 'true' &&
+      needs.preflight.outputs.eligible == 'true' &&
+      ((needs.preflight.outputs.force == 'true' && needs.ios_official.result == 'skipped') ||
+       (needs.ios_official.result == 'success' &&
+        needs.ios_official.outputs.infra_retryable == 'true' &&
+        needs.ios_official.outputs.passed != 'true'))
+    runs-on: [self-hosted, X64, macOS, macos26-dev]
+    timeout-minutes: ${{ inputs.mode == 'package' && 25 || 40 }}
+    permissions:
+      contents: read
+    env:
+      LEG: self-hosted
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      VERSION: ${{ inputs.version }}
+      BUILD: ${{ inputs.build }}
+      MODE: ${{ inputs.mode }}
+      SCHEMES: ${{ needs.preflight.outputs.schemes }}
+      TESTS: ${{ needs.preflight.outputs.tests }}
+      FAMILIES: ${{ needs.preflight.outputs.families }}
+      TREE: ${{ needs.preflight.outputs.tree }}
+      POLICY: ${{ needs.preflight.outputs.policy }}
+    outputs:
+      passed: ${{ steps.final.outputs.passed }}
+      infra_retryable: ${{ steps.final.outputs.infra_retryable }}
+      coverage: ${{ steps.final.outputs.coverage }}
+      artifact_id: ${{ steps.final.outputs.artifact_id }}
+      artifact_name: ${{ steps.final.outputs.artifact_name }}
+      sdk: ${{ steps.final.outputs.sdk }}
+      toolchain: ${{ steps.final.outputs.toolchain }}
+    steps:
+      - name: 校验目标自托管 runner 身份
+        run: test "$RUNNER_NAME" = "macos26-dev-igng-dev"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: 校验检出提交与工作树
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$TREE"
+      - name: 探测 Xcode、SDK 与模拟器
+        id: probe
+        continue-on-error: true
+        run: python3 ios/scripts/probe.py --out "$RUNNER_TEMP/ios-probe.json" --families "$FAMILIES"
+      - name: 归类探测结果
+        id: probe_env
+        if: always()
+        env:
+          PROBE_OUTCOME: ${{ steps.probe.outcome }}
+        run: |
+          set -euo pipefail
+          json="$RUNNER_TEMP/ios-probe.json"
+          status="hard"
+          if [ -f "$json" ]; then
+            status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$json")
+          fi
+          if [ "$PROBE_OUTCOME" = "success" ] && [ "$status" = "ok" ]; then
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(f"{k}=" + str(d.get(k, "")) for k in ("toolchain","sdk","simulator_runtime","iphone_udid","ipad_udid","developer_dir")))' "$json" >> "$GITHUB_OUTPUT"
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "retryable=false" >> "$GITHUB_OUTPUT"
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("DEVELOPER_DIR="+d.get("developer_dir","")); print("IOS_SDK="+d.get("sdk","")); print("IOS_TOOLCHAIN="+d.get("toolchain","")); print("IOS_IPHONE_UDID="+d.get("iphone_udid","")); print("IOS_IPAD_UDID="+d.get("ipad_udid","")); print("IOS_SIMULATOR_RUNTIME="+d.get("simulator_runtime",""))' "$json" >> "$GITHUB_ENV"
+          elif [ "$status" = "infra_retryable" ]; then
+            {
+              echo "ok=false"
+              echo "retryable=true"
+              echo "toolchain="
+              echo "sdk="
+            } >> "$GITHUB_OUTPUT"
+            echo "::warning::Recognized retryable iOS infrastructure probe failure"
+          else
+            {
+              echo "ok=false"
+              echo "retryable=false"
+              echo "toolchain="
+              echo "sdk="
+            } >> "$GITHUB_OUTPUT"
+            if [ -f "$json" ]; then cat "$json" >&2; fi
+            echo "::error::iOS environment probe failed hard"
+            exit 1
+          fi
+      - name: 准备隔离构建目录
+        id: scratch
+        if: steps.probe_env.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          free_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
+          if [ "$LEG" = "self-hosted" ] && [ "${free_kb:-0}" -lt 20971520 ]; then
+            echo "::error::Self-hosted macOS free disk below 20 GiB"
+            exit 1
+          fi
+          scratch="$HOME/.build/igng-app/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${LEG}"
+          rm -rf "$scratch"
+          mkdir -p "$scratch/logs" "$scratch/reports"
+          echo "IOS_SCRATCH=$scratch" >> "$GITHUB_ENV"
+          echo "dir=$scratch" >> "$GITHUB_OUTPUT"
+          df -h "$scratch" || true
+      - name: 校验边界与设计同步
+        id: boundaries
+        if: steps.probe_env.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          python3 ios/scripts/sync-design.py --check
+          python3 ios/scripts/check-boundaries.py
+      - name: 运行 Core 与模拟器测试
+        id: tests
+        if: steps.probe_env.outputs.ok == 'true' && inputs.mode != 'package'
+        run: |
+          set -euo pipefail
+          scratch="$IOS_SCRATCH"
+          core_log="$scratch/logs/core.log"
+          status=0
+          set +e
+          swift test --package-path ios/Packages/Core --scratch-path "$scratch/Core" -j 4 > "$core_log" 2>&1
+          status=$?
+          set -e
+          python3 ios/scripts/test-summary.py --log "$core_log" --token core --output-dir "$scratch/reports" || status=1
+          if [ "$status" -ne 0 ]; then
+            tail -n 80 "$core_log" >&2
+            exit 1
+          fi
+          IFS=',' read -ra schemes <<< "$SCHEMES"
+          IFS=',' read -ra family_list <<< "$FAMILIES"
+          for scheme in "${schemes[@]}"; do
+            for family in "${family_list[@]}"; do
+              if [ "$family" = "iPad" ]; then
+                udid="$IOS_IPAD_UDID"
+              else
+                udid="$IOS_IPHONE_UDID"
+              fi
+              if [ -z "$udid" ]; then
+                echo "::error::Missing simulator UDID for $scheme/$family"
+                exit 1
+              fi
+              token="${scheme}-${family}"
+              log="$scratch/logs/${token}.log"
+              status=0
+              set +e
+              xcodebuild -project ios/IGNG.xcodeproj -scheme "$scheme" -configuration Debug \
+                -derivedDataPath "$scratch/Sim" -destination "platform=iOS Simulator,id=$udid" \
+                -jobs 4 -resultBundlePath "$scratch/reports/${token}.xcresult" test > "$log" 2>&1
+              status=$?
+              set -e
+              python3 ios/scripts/test-summary.py --log "$log" --token "$token" --output-dir "$scratch/reports" || status=1
+              if [ "$status" -ne 0 ]; then
+                tail -n 120 "$log" >&2
+                exit 1
+              fi
+            done
+          done
+          printf '%s\n' "$TESTS" > "$scratch/reports/tests.txt"
+      - name: 构建并校验未签名 IPA
+        id: build
+        if: steps.probe_env.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          scratch="$IOS_SCRATCH"
+          export BUILD_SCRATCH_ROOT="$scratch/package"
+          packages=()
+          case "$MODE" in
+            package|regression)
+              packages=(all)
+              ;;
+            verify)
+              IFS=',' read -ra schemes <<< "$SCHEMES"
+              for scheme in "${schemes[@]}"; do
+                packages+=("$(printf '%s' "$scheme" | tr '[:upper:]' '[:lower:]')")
+              done
+              ;;
+          esac
+          bash ios/scripts/build-unsigned-ipa.sh "${packages[@]}"
+          tests_value="package"
+          if [ -f "$scratch/reports/tests.txt" ]; then tests_value=$(cat "$scratch/reports/tests.txt"); fi
+          python3 ios/scripts/write-evidence.py \
+            --ipa-dir "$scratch/package/ipa" \
+            --out-dir "$scratch/artifact" \
+            --source-sha "$SOURCE_SHA" \
+            --tree "$TREE" \
+            --version "$VERSION" \
+            --build "$BUILD" \
+            --mode "$MODE" \
+            --schemes "$SCHEMES" \
+            --tests "$tests_value" \
+            --sdk "$IOS_SDK" \
+            --toolchain "$IOS_TOOLCHAIN" \
+            --policy "$POLICY" \
+            --reports-dir "$scratch/reports"
+      - name: 上传 iOS 产物与验证证据
+        id: upload
+        if: steps.probe_env.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-${{ inputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.LEG }}
+          path: ${{ steps.scratch.outputs.dir }}/artifact
+          if-no-files-found: error
+          retention-days: 1
+      - name: 汇总生产者结果
+        id: final
+        if: always()
+        env:
+          PROBE_OK: ${{ steps.probe_env.outputs.ok }}
+          RETRYABLE: ${{ steps.probe_env.outputs.retryable }}
+          BOUNDARY_OUTCOME: ${{ steps.boundaries.outcome }}
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          UPLOAD_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          artifact_name="ios-${SOURCE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${LEG}"
+          artifact_id="${UPLOAD_ID:-$artifact_name}"
+          {
+            echo "artifact_id=$artifact_id"
+            echo "artifact_name=$artifact_name"
+            echo "sdk=${IOS_SDK:-}"
+            echo "toolchain=${IOS_TOOLCHAIN:-}"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$RETRYABLE" = "true" ]; then
+            {
+              echo "passed=false"
+              echo "infra_retryable=true"
+              echo "coverage="
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$PROBE_OK" != "true" ]; then
+            {
+              echo "passed=false"
+              echo "infra_retryable=false"
+              echo "coverage="
+            } >> "$GITHUB_OUTPUT"
+            echo "::error::iOS probe failed without recognized retryable classification"
+            exit 1
+          fi
+          expected_tests=success
+          if [ "$MODE" = "package" ]; then expected_tests=skipped; fi
+          if [ "$BOUNDARY_OUTCOME" != "success" ] || [ "$TEST_OUTCOME" != "$expected_tests" ] || [ "$BUILD_OUTCOME" != "success" ] || [ "$UPLOAD_OUTCOME" != "success" ]; then
+            {
+              echo "passed=false"
+              echo "infra_retryable=false"
+              echo "coverage="
+            } >> "$GITHUB_OUTPUT"
+            echo "::error::iOS leg failed (boundary=$BOUNDARY_OUTCOME test=$TEST_OUTCOME build=$BUILD_OUTCOME upload=$UPLOAD_OUTCOME)"
+            exit 1
+          fi
+          {
+            echo "passed=true"
+            echo "infra_retryable=false"
+            echo "coverage=$TESTS"
+          } >> "$GITHUB_OUTPUT"
+
+  ios_gate:
+    name: iOS Gate
+    needs: [preflight, ios_official, ios_self_hosted]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.gate.outputs.result }}
+      proof: ${{ steps.gate.outputs.proof }}
+      artifact_id: ${{ steps.gate.outputs.artifact_id }}
+      artifact_name: ${{ steps.gate.outputs.artifact_name }}
+      selected_leg: ${{ steps.gate.outputs.selected_leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 校验唯一生产者并生成 iOS 证明
+        id: gate
+        env:
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          PREFLIGHT_PLAN_OK: ${{ needs.preflight.outputs.plan_ok }}
+          OFFICIAL_RESULT: ${{ needs.ios_official.result }}
+          OFFICIAL_PASSED: ${{ needs.ios_official.outputs.passed }}
+          OFFICIAL_RETRYABLE: ${{ needs.ios_official.outputs.infra_retryable }}
+          OFFICIAL_COVERAGE: ${{ needs.ios_official.outputs.coverage }}
+          OFFICIAL_ARTIFACT_ID: ${{ needs.ios_official.outputs.artifact_id }}
+          OFFICIAL_ARTIFACT_NAME: ${{ needs.ios_official.outputs.artifact_name }}
+          OFFICIAL_SDK: ${{ needs.ios_official.outputs.sdk }}
+          OFFICIAL_TOOLCHAIN: ${{ needs.ios_official.outputs.toolchain }}
+          FALLBACK_RESULT: ${{ needs.ios_self_hosted.result }}
+          FALLBACK_PASSED: ${{ needs.ios_self_hosted.outputs.passed }}
+          FALLBACK_RETRYABLE: ${{ needs.ios_self_hosted.outputs.infra_retryable }}
+          FALLBACK_COVERAGE: ${{ needs.ios_self_hosted.outputs.coverage }}
+          FALLBACK_ARTIFACT_ID: ${{ needs.ios_self_hosted.outputs.artifact_id }}
+          FALLBACK_ARTIFACT_NAME: ${{ needs.ios_self_hosted.outputs.artifact_name }}
+          FALLBACK_SDK: ${{ needs.ios_self_hosted.outputs.sdk }}
+          FALLBACK_TOOLCHAIN: ${{ needs.ios_self_hosted.outputs.toolchain }}
+          TREE: ${{ needs.preflight.outputs.tree }}
+          SCHEMES: ${{ needs.preflight.outputs.schemes }}
+          REQUIRED_TESTS: ${{ needs.preflight.outputs.tests }}
+          POLICY: ${{ needs.preflight.outputs.policy }}
+        run: python3 scripts/ci.py ios-gate

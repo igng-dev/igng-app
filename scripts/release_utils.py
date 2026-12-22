@@ -33,6 +33,33 @@ SHARED_EXACT_PATHS = {
 }
 
 
+def ios_build_number(version_code: int) -> str:
+    """Return the deterministic CFBundleVersion for a family version code.
+
+    P0 iOS packaging only supports stable versions. The build number mirrors
+    ios/scripts/sync-design.py: floor(code / 100).(code % 100).sequence with
+    sequence fixed at 1 until prerelease build sequencing is defined.
+    """
+    if version_code <= 0:
+        raise ValueError(f"Invalid version code {version_code}")
+    return f"{version_code // 100}.{version_code % 100}.1"
+
+
+def ios_version_build(version_name: str, version_code: int) -> tuple[str, str]:
+    """Validate a stable iOS release version and return (version, build)."""
+    match = SEMVER_RE.fullmatch(version_name.strip())
+    if not match:
+        raise ValueError(
+            f"Invalid iOS version {version_name!r}; expected stable SemVer like 3.26.3"
+        )
+    if match.group(4):
+        raise ValueError(
+            f"iOS IPA release requires a stable version; prerelease {version_name!r} is not supported"
+        )
+    name, code = validate_unified_version(version_name, str(version_code))
+    return name, ios_build_number(code)
+
+
 def parse_gradle_properties(path: Path) -> dict[str, str]:
     if not path.is_file():
         raise FileNotFoundError(f"gradle.properties not found: {path}")
@@ -247,9 +274,12 @@ def build_release_notes(
     scopes: dict[str, bool] | None = None,
     custom_notes: str = "",
     auto_notes: str = "",
+    combined: bool = False,
+    ios_evidence: dict[str, Any] | None = None,
 ) -> str:
+    family_title = "IGNG Apps" if combined else "IGNG Android Apps"
     lines: list[str] = [
-        f"## IGNG Android Apps v{version_name} (`{tag}`)",
+        f"## {family_title} v{version_name} (`{tag}`)",
         "",
     ]
 
@@ -271,6 +301,32 @@ def build_release_notes(
             f"| **{item['app_title']}** | `{item['app_id']}` | {status} | `{item['asset_name']}` |"
         )
     lines.append("")
+
+    if combined:
+        ios_apps = (ios_evidence or {}).get("apps", {})
+        lines.extend(
+            [
+                "### iOS 未签名 IPA（需自行重签）",
+                "",
+                "本版本同时提供 BBS、MC、Ink 三款未签名 IPA，包名与回调与 Android 一致。"
+                "IPA 不包含 Apple 签名凭据或描述文件，**安装前必须由用户使用个人证书重签**；"
+                "重签时请保留原 Bundle ID、URL scheme 与 OAuth 客户端映射。",
+                "",
+                "| 应用 | 包名 | 版本 / 构建号 | IPA 文件 | SHA-256 |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        app_titles = {"bbs": "IGNG BBS", "mc": "IGNG MC", "ink": "IGNG Ink"}
+        for key in APP_ORDER:
+            item = ios_apps.get(key, {})
+            if not item:
+                continue
+            lines.append(
+                f"| **{app_titles.get(key, key)}** | `{item['bundle_id']}` "
+                f"| `{item['version']}` / `{item['build']}` | `{item['asset_name']}` "
+                f"| `{item['sha256']}` |"
+            )
+        lines.append("")
 
     lines.extend(
         [
@@ -296,6 +352,17 @@ def build_release_notes(
             f"| `{item['cert_sha256']}` | `{item['applinks_fp']}` |"
         )
     lines.append("")
+    if combined and ios_evidence:
+        lines.extend(
+            [
+                f"- iOS 工具链：`{ios_evidence.get('toolchain', '')}`，"
+                f"SDK：`{ios_evidence.get('sdk', '')}`，"
+                f"构建号：`{ios_evidence.get('build', '')}`",
+                "- `update-manifest.json` 保持 Android 更新器 schema 与证书字段不变；"
+                "`SHA256SUMS.txt` 同时覆盖三款 APK 与三款 IPA。",
+                "",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -309,12 +376,15 @@ def build_step_summary(
     prerelease: bool,
     draft: bool,
     apps: list[dict[str, Any]],
+    combined: bool = False,
+    ios_evidence: dict[str, Any] | None = None,
 ) -> str:
     mode = "dry-run（仅验签，未发布 Release）" if dry_run else (
         "草稿发布（Draft）" if draft else ("预发布（Prerelease）" if prerelease else "正式发布（Latest）")
     )
+    family_title = "IGNG Apps" if combined else "IGNG Android Apps"
     lines = [
-        f"### IGNG Android Apps 统一发布结果（`{tag}`）",
+        f"### {family_title} 统一发布结果（`{tag}`）",
         "",
         f"- 模式：`{mode}`",
         f"- 统一版本：`v{version_name}`（`versionCode = {version_code}`，Commit `{commit}`）",
@@ -329,6 +399,24 @@ def build_step_summary(
             f"| `{ks_fmt}` | 已通过（`{item['cert_sha256']}`） |"
         )
     lines.append("")
+    if combined and ios_evidence:
+        lines.extend(
+            [
+                "| iOS 应用 | 包名 | IPA 文件名 | 构建号 | 工具体验 |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        app_titles = {"bbs": "IGNG BBS", "mc": "IGNG MC", "ink": "IGNG Ink"}
+        for key in APP_ORDER:
+            item = (ios_evidence.get("apps") or {}).get(key)
+            if not item:
+                continue
+            lines.append(
+                f"| **{app_titles.get(key, key)}** | `{item['bundle_id']}` "
+                f"| `{item['asset_name']}` | `{item['build']}` "
+                f"| 未签名并已校验（需自行重签） |"
+            )
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -371,6 +459,12 @@ def cmd_validate_version(args: argparse.Namespace) -> int:
 def cmd_render_notes(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     apps = load_app_metadata(Path(args.meta_dir))
+    ios_evidence: dict[str, Any] | None = None
+    if getattr(args, "combined", False):
+        evidence_path = Path(args.meta_dir) / "ios-evidence.json"
+        if not evidence_path.is_file():
+            raise FileNotFoundError(f"Missing iOS evidence: {evidence_path}")
+        ios_evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
     scopes = detect_changed_scopes(repo_root, args.prev_tag or None)
     auto_notes = ""
     if args.auto_notes_file:
@@ -388,6 +482,8 @@ def cmd_render_notes(args: argparse.Namespace) -> int:
         scopes=scopes,
         custom_notes=args.custom_notes or "",
         auto_notes=auto_notes,
+        combined=getattr(args, "combined", False),
+        ios_evidence=ios_evidence,
     )
     Path(args.output).write_text(notes, encoding="utf-8")
 
@@ -418,6 +514,8 @@ def cmd_render_notes(args: argparse.Namespace) -> int:
             prerelease=args.prerelease,
             draft=args.draft,
             apps=apps,
+            combined=getattr(args, "combined", False),
+            ios_evidence=ios_evidence,
         )
         with Path(args.summary_output).open("a", encoding="utf-8") as fh:
             fh.write(summary)
@@ -456,6 +554,7 @@ def main(argv: list[str] | None = None) -> int:
     p_notes.add_argument("--dry-run", action="store_true")
     p_notes.add_argument("--prerelease", action="store_true")
     p_notes.add_argument("--draft", action="store_true")
+    p_notes.add_argument("--combined", action="store_true")
     p_notes.set_defaults(func=cmd_render_notes)
 
     args = parser.parse_args(argv)

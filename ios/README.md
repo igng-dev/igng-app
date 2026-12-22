@@ -23,11 +23,11 @@
 
 ```bash
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
-export BUILD_SCRATCH_ROOT="${BUILD_SCRATCH_ROOT:-$HOME/.build}"
+export BUILD_SCRATCH_ROOT="${BUILD_SCRATCH_ROOT:-$HOME/.build/igng-app/ios-native-p0/run-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 ios/scripts/build-unsigned-ipa.sh all
 ```
 
-输出目录为 `$BUILD_SCRATCH_ROOT/igng-app/ios-native-p0/ipa/`。文件名为 `<app>-ios-v<ver>.ipa`，例如 `bbs-ios-v3.26.3.ipa`，统一小写且不加 `unsigned` 后缀。每个文件只包含一份 `Payload/<Scheme>.app`。脚本使用通用 iOS 设备 Release 构建，关闭签名，检查 arm64 架构，清除打包副本中的调试符号并校验压缩包。**安装前需由用户自行重签**。脚本无需团队或描述文件，不上传产物。
+`BUILD_SCRATCH_ROOT` 是每次运行独立的根目录；未设置时脚本会自动创建 `$HOME/.build/igng-app/ios-native-p0/run-<run-id>-<attempt>`。输出目录为该根目录下的 `ipa/`，并会先清空旧输出，防止复用上一次运行的产物。文件名为 `<app>-ios-v<ver>.ipa`，例如 `bbs-ios-v3.26.3.ipa`，统一小写且不加 `unsigned` 后缀。每个文件只包含一份 `Payload/<Scheme>.app`。脚本使用通用 iOS 设备 Release 构建，关闭签名，按 `Config/Version.xcconfig` 的 `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` 校验 `CFBundleShortVersionString` 与 `CFBundleVersion`，检查 arm64 架构，清除打包副本中的调试符号，并校验压缩包无重复条目、无符号链接、无嵌套 payload、无本地路径及无构建后签名。**安装前需由用户自行重签**。脚本无需团队或描述文件，不上传产物。
 
 版本来自根 `gradle.properties`。例如版本码 32603 对应构建号 326.3.1，末段为同版本构建序号。调整版本或 Android 设计参数后运行 `python3 ios/scripts/sync-design.py` 并审阅生成的配置和 Swift 文件。脚本从 `IgngTheme.kt` 和 `IgngMotion.kt` 导出 Bento 2.0 明暗色、字号、字重、行高、圆角、描边、动效曲线与时长。间距与卡片按 `IgngComponents.kt` 手工映射，默认 1 dp 对应 1 pt。系统字体行高与中文基线仍需真机对照。
 
@@ -36,14 +36,16 @@ ios/scripts/build-unsigned-ipa.sh all
 以下命令使用本机已安装的 iOS 26.5 模拟器。可将设备名换为 `iPad (A16)`。Core 也支持在 macOS 上直接执行单测。托管测试会从三个实际应用的包内读取并验证最终配置。
 
 ```bash
-scratch="${BUILD_SCRATCH_ROOT:-$HOME/.build}/igng-app/ios-native-p0"
+scratch="${BUILD_SCRATCH_ROOT:-$HOME/.build/igng-app/ios-native-p0/verify-$$}"
 mkdir -p "$scratch"
 df -h "$scratch"
 python3 ios/scripts/sync-design.py --check
 python3 ios/scripts/check-boundaries.py
-swift test --package-path ios/Packages/Core --scratch-path "$scratch/Core"
+swift test --package-path ios/Packages/Core --scratch-path "$scratch/Core" -j 4
 for app in BBS MC Ink; do
-  xcodebuild -project ios/IGNG.xcodeproj -scheme "$app" -derivedDataPath "$scratch/Debug" \
-    -destination 'platform=iOS Simulator,name=iPhone 17' test || exit 1
+  xcodebuild -project ios/IGNG.xcodeproj -scheme "$app" -derivedDataPath "$scratch/Sim" \
+    -destination 'platform=iOS Simulator,name=iPhone 17' -jobs 4 test || exit 1
 done
 ```
+
+PR 与发布由 `.github/workflows/ios.yml`（只读 `workflow_call`）执行：默认使用 GitHub 托管 `macos-26`，先探测 Xcode、SDK、模拟器运行时和可用目标，再按 scheme 串行运行测试、构建并校验未签名 IPA。自托管回退默认关闭，必须同时满足 `vars.IOS_FALLBACK_ENABLED == 'true'`、受信任来源（绝不包括 PR）以及 `vars.FORCE_SELF_HOSTED_IOS` 条件。
