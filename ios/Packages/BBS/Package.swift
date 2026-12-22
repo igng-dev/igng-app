@@ -1,0 +1,12 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "IGNGBBS",
+    platforms: [.iOS("17.4")],
+    products: [.library(name: "IGNGBBS", targets: ["IGNGBBS"])],
+    dependencies: [.package(path: "../Core")],
+    targets: [
+        .target(name: "IGNGBBS", dependencies: [.product(name: "IGNGCore", package: "Core")])
+    ]
+)
