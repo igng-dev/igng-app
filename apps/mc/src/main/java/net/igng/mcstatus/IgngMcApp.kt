@@ -2,9 +2,6 @@ package net.igng.mcstatus
 
 import net.igng.mcstatus.core.model.adminRole
 
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.Forum
@@ -14,8 +11,6 @@ import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.SportsEsports
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -27,10 +22,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -45,7 +37,7 @@ import kotlinx.coroutines.launch
 import net.igng.core.auth.AuthUiState
 import net.igng.core.data.LaunchedAppForegroundResumeEffect
 import net.igng.core.designsystem.IgngAuthOverlayHost
-import net.igng.core.designsystem.IgngDockHost
+import net.igng.core.designsystem.IgngAdaptiveScaffold
 import net.igng.core.designsystem.IgngNavTabItem
 import net.igng.core.designsystem.IgngPredictiveBackProfile
 import net.igng.core.designsystem.IgngPredictiveNavHost
@@ -55,7 +47,6 @@ import net.igng.core.designsystem.LocalIgngDockBottomPadding
 import net.igng.core.designsystem.LocalIgngPredictiveBackState
 import net.igng.core.designsystem.LocalIgngPullRefreshStyle
 import net.igng.core.designsystem.igngComposable
-import net.igng.core.designsystem.rememberIgngDockBottomPadding
 import net.igng.core.designsystem.rememberIgngPredictiveBackState
 import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.model.SessionAuthStatus
@@ -276,20 +267,45 @@ fun IgngMcApp(
             )
         }
 
-        val bottomBarPadding = rememberIgngDockBottomPadding(dockVisible = activeTabId != null)
-        val topLevelBottomBarPadding = rememberIgngDockBottomPadding(dockVisible = true)
         val predictiveBackState = rememberIgngPredictiveBackState()
 
         CompositionLocalProvider(
-            LocalIgngDockBottomPadding provides bottomBarPadding,
             LocalIgngPredictiveBackState provides predictiveBackState,
             LocalIgngPullRefreshStyle provides IgngPullRefreshStyle.TopBar,
         ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            Scaffold(
-                containerColor = colors.canvas,
-                bottomBar = {},
-            ) { _ ->
+            IgngAdaptiveScaffold(
+                items = navItems,
+                selectedId = activeTabId,
+                onSelect = { id ->
+                    val route: AppRoute = when (id) {
+                        "chat" -> AppRoute.Chat
+                        "wiki" -> AppRoute.Wiki
+                        "player" -> AppRoute.PlayerCenter
+                        else -> AppRoute.Explore
+                    }
+                    navController.navigate(route) {
+                        popUpTo(AppRoute.Explore) { saveState = true }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                },
+                snackbarHostState = snackbarHostState,
+                overlays = {
+                    // Unified OAuth exchange veil, auth error & non-destructive session re-auth / family handoff overlay
+                    IgngAuthOverlayHost(
+                        isExchanging = authUiState is AuthUiState.Busy,
+                        authError = (authUiState as? AuthUiState.Error)?.message,
+                        onDismissAuthError = { container.sessionManager.clearAuthError() },
+                        showSessionReauthSheet = sessionExpiredPrompt,
+                        sessionAuthStatus = sessionAuthStatus,
+                        activeAccount = activeAccount,
+                        familyAccounts = familyAccounts,
+                        onDismissSessionReauth = { sessionExpiredPrompt = false },
+                        onSignInWithBrowser = { startBrowserOAuth(forceLogin = false) },
+                        onSyncWithFamilyAccount = ::syncWithFamilyAccount,
+                    )
+                },
+            ) {
                 IgngPredictiveNavHost(
                     navController = navController,
                     startDestination = AppRoute.Explore,
@@ -307,7 +323,7 @@ fun IgngMcApp(
                             settingsRepository = container.settingsRepository,
                             activeAccount = activeAccount,
                             sessionAuthStatus = sessionAuthStatus,
-                            bottomPadding = topLevelBottomBarPadding,
+                            bottomPadding = LocalIgngDockBottomPadding.current,
                             onSignIn = { startOAuth(forceLogin = false) },
                             onOpenSearch = { navController.navigate(AppRoute.GlobalSearch) },
                             onOpenStatusWall = { navController.navigate(AppRoute.StatusWall) },
@@ -357,7 +373,7 @@ fun IgngMcApp(
                             activeAccount = activeAccount,
                             sessionAuthStatus = sessionAuthStatus,
                             sessionEpoch = sessionEpoch,
-                            bottomPadding = topLevelBottomBarPadding,
+                            bottomPadding = LocalIgngDockBottomPadding.current,
                             onSignIn = { startOAuth(forceLogin = false) },
                             onOpenSession = { session ->
                                 navController.navigate(
@@ -417,7 +433,7 @@ fun IgngMcApp(
                         WikiCatalogScreen(
                             wikiRepository = container.wikiRepository,
                             settingsRepository = container.settingsRepository,
-                            bottomPadding = topLevelBottomBarPadding,
+                            bottomPadding = LocalIgngDockBottomPadding.current,
                             onOpenArticle = { pageId, resume ->
                                 navController.navigate(AppRoute.WikiArticle(pageId, resumeProgress = resume))
                             },
@@ -433,7 +449,7 @@ fun IgngMcApp(
                             hasAppUpdate = updateSnapshot.hasBadgeAlert,
                             playerRepository = container.playerRepository,
                             ticketRepository = container.ticketRepository,
-                            bottomPadding = topLevelBottomBarPadding,
+                            bottomPadding = LocalIgngDockBottomPadding.current,
                             onSignIn = { startOAuth(forceLogin = false) },
                             onSyncFamilyAccount = ::syncWithFamilyAccount,
                             onRefreshFamilySync = { container.syncFamilyAccountsAndAutoSignIn(forceRetry = true) },
@@ -667,49 +683,6 @@ fun IgngMcApp(
                     }
                 }
             }
-
-            // Unified Floating Compact Expanding-Pill Dock (visible only on the 4 top-level tabs)
-            IgngDockHost(
-                visible = activeTabId != null,
-                items = navItems,
-                selectedId = activeTabId,
-                onSelect = { id ->
-                    val route: AppRoute = when (id) {
-                        "chat" -> AppRoute.Chat
-                        "wiki" -> AppRoute.Wiki
-                        "player" -> AppRoute.PlayerCenter
-                        else -> AppRoute.Explore
-                    }
-                    navController.navigate(route) {
-                        popUpTo(AppRoute.Explore) { saveState = true }
-                        launchSingleTop = true
-                        restoreState = true
-                    }
-                },
-                modifier = Modifier.align(Alignment.BottomCenter),
-            )
-
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = bottomBarPadding.calculateBottomPadding() + 8.dp),
-            )
-
-            // Unified OAuth exchange veil, auth error & non-destructive session re-auth / family handoff overlay
-            IgngAuthOverlayHost(
-                isExchanging = authUiState is AuthUiState.Busy,
-                authError = (authUiState as? AuthUiState.Error)?.message,
-                onDismissAuthError = { container.sessionManager.clearAuthError() },
-                showSessionReauthSheet = sessionExpiredPrompt,
-                sessionAuthStatus = sessionAuthStatus,
-                activeAccount = activeAccount,
-                familyAccounts = familyAccounts,
-                onDismissSessionReauth = { sessionExpiredPrompt = false },
-                onSignInWithBrowser = { startBrowserOAuth(forceLogin = false) },
-                onSyncWithFamilyAccount = ::syncWithFamilyAccount,
-            )
-        }
         }
     }
 }

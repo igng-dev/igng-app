@@ -1,8 +1,6 @@
 package net.igng.bbs
 
 import android.net.Uri
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Create
 import androidx.compose.material.icons.outlined.FolderShared
@@ -12,7 +10,6 @@ import androidx.compose.material.icons.rounded.Create
 import androidx.compose.material.icons.rounded.FolderShared
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -24,10 +21,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -43,7 +37,6 @@ import net.igng.bbs.core.data.BbsAppContainer
 import net.igng.bbs.core.model.AppPreferences
 import net.igng.bbs.feature.admin.AdminConsoleScreen
 import net.igng.bbs.feature.column.ColumnDetailScreen
-import net.igng.bbs.feature.column.ColumnSquareScreen
 import net.igng.bbs.feature.creator.CreatorColumnsScreen
 import net.igng.bbs.feature.creator.CreatorCommentsScreen
 import net.igng.bbs.feature.creator.CreatorHubScreen
@@ -58,7 +51,6 @@ import net.igng.bbs.feature.feed.RulesScreen
 import net.igng.bbs.feature.feed.SearchScreen
 import net.igng.bbs.feature.feed.TagFeedScreen
 import net.igng.bbs.feature.inbox.InboxScreen
-import net.igng.bbs.feature.post.PostReaderScreen
 import net.igng.bbs.feature.profile.AppSettingsScreen
 import net.igng.bbs.feature.profile.BbsLoginDevicesScreen
 import net.igng.bbs.feature.profile.FavoritesScreen
@@ -70,10 +62,9 @@ import net.igng.bbs.feature.profile.UserProfileScreen
 import net.igng.core.auth.AuthUiState
 import net.igng.core.data.LaunchedAppForegroundResumeEffect
 import net.igng.core.data.LaunchedForegroundPollingEffect
-import net.igng.core.designsystem.IgngAmbientCanvas
 import net.igng.core.designsystem.IgngAuthOverlayHost
 import net.igng.core.designsystem.IgngBrowserLauncher
-import net.igng.core.designsystem.IgngDockHost
+import net.igng.core.designsystem.IgngAdaptiveScaffold
 import net.igng.core.designsystem.IgngNavTabItem
 import net.igng.core.designsystem.IgngPredictiveBackProfile
 import net.igng.core.designsystem.IgngPredictiveNavHost
@@ -83,7 +74,6 @@ import net.igng.core.designsystem.LocalIgngDockBottomPadding
 import net.igng.core.designsystem.LocalIgngPredictiveBackState
 import net.igng.core.designsystem.LocalIgngPullRefreshStyle
 import net.igng.core.designsystem.igngComposable
-import net.igng.core.designsystem.rememberIgngDockBottomPadding
 import net.igng.core.designsystem.rememberIgngPredictiveBackState
 import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.model.SessionAuthStatus
@@ -264,9 +254,6 @@ fun BbsAppRoot(
         val currentBackStack by navController.currentBackStackEntryAsState()
         val dest = currentBackStack?.destination
         val activeTabId = dest.resolveTabId()
-        val showBottomBar = activeTabId != null
-        val dockBottomPadding = rememberIgngDockBottomPadding(dockVisible = showBottomBar)
-        val topLevelDockBottomPadding = rememberIgngDockBottomPadding(dockVisible = true)
         val predictiveBackState = rememberIgngPredictiveBackState()
 
         val tabs = remember {
@@ -279,11 +266,45 @@ fun BbsAppRoot(
         }
 
         CompositionLocalProvider(
-            LocalIgngDockBottomPadding provides dockBottomPadding,
             LocalIgngPredictiveBackState provides predictiveBackState,
             LocalIgngPullRefreshStyle provides IgngPullRefreshStyle.TopBar,
         ) {
-            IgngAmbientCanvas(modifier = Modifier.fillMaxSize()) {
+            IgngAdaptiveScaffold(
+                items = tabs,
+                selectedId = activeTabId,
+                onSelect = { target ->
+                    if (target != activeTabId) {
+                        val route: BbsRoute = when (target) {
+                            "columns" -> BbsRoute.Columns
+                            "creator" -> BbsRoute.Creator
+                            "profile" -> BbsRoute.Profile
+                            else -> BbsRoute.Feed
+                        }
+                        navController.navigate(route) {
+                            popUpTo(BbsRoute.Feed) { saveState = true }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    }
+                },
+                snackbarHostState = snackbarHostState,
+                overlays = {
+                    // Unified OAuth exchange veil, auth error & non-destructive session re-auth / family handoff overlay
+                    IgngAuthOverlayHost(
+                        isExchanging = authUiState is AuthUiState.Busy,
+                        authError = (authUiState as? AuthUiState.Error)?.message,
+                        onDismissAuthError = { container.sessionManager.clearAuthError() },
+                        showSessionReauthSheet = sessionExpiredReason != null,
+                        sessionAuthStatus = sessionAuthStatus,
+                        activeAccount = activeAccount,
+                        familyAccounts = familyAccounts,
+                        onDismissSessionReauth = { sessionExpiredReason = null },
+                        onSignInWithBrowser = { launchBrowserSso(forceSwitchAccount = false) },
+                        onSyncWithFamilyAccount = ::syncWithFamilyAccount,
+                        sessionReauthReasonOverride = sessionExpiredReason,
+                    )
+                },
+            ) {
                 IgngPredictiveNavHost(
                     navController = navController,
                     startDestination = BbsRoute.Feed,
@@ -292,28 +313,25 @@ fun BbsAppRoot(
                     predictiveBackState = predictiveBackState,
                 ) {
                     igngComposable<BbsRoute.Feed> {
-                        FeedHomeScreen(
-                            onResumePost = { navController.navigate(BbsRoute.PostDetail(it, resume = true)) },
-                            onHistory = { navController.navigate(BbsRoute.History) },
-                            container = container,
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
-                            onOpenCategory = { slug, title -> navController.navigate(BbsRoute.Category(slug, title)) },
-                            onOpenTag = { navController.navigate(BbsRoute.Tag(it)) },
-                            onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
-                            onOpenSearch = { navController.navigate(BbsRoute.Search) },
-                            onOpenInbox = { navController.navigate(BbsRoute.Inbox) },
-                            onOpenRules = { navController.navigate(BbsRoute.Rules) },
-                            bottomInsetPadding = topLevelDockBottomPadding,
-                        )
+                        BbsPostPanes(container, navController, ::openUrlOrDeepLink, { launchSso() }) { pane ->
+                            FeedHomeScreen(
+                                onResumePost = { pane.open(BbsRoute.PostDetail(it, resume = true)) },
+                                onHistory = { navController.navigate(BbsRoute.History) },
+                                container = container,
+                                onOpenPost = { pane.open(BbsRoute.PostDetail(it)) },
+                                onOpenCategory = { slug, title -> navController.navigate(BbsRoute.Category(slug, title)) },
+                                onOpenTag = { navController.navigate(BbsRoute.Tag(it)) },
+                                onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
+                                onOpenSearch = { navController.navigate(BbsRoute.Search) },
+                                onOpenInbox = { navController.navigate(BbsRoute.Inbox) },
+                                onOpenRules = { navController.navigate(BbsRoute.Rules) },
+                                bottomInsetPadding = LocalIgngDockBottomPadding.current,
+                            )
+                        }
                     }
 
                     igngComposable<BbsRoute.Columns> {
-                        ColumnSquareScreen(
-                            container = container,
-                            onOpenColumn = { navController.navigate(BbsRoute.ColumnDetail(it)) },
-                            onOpenCreatorColumns = { navController.navigate(BbsRoute.CreatorColumns) },
-                            bottomInsetPadding = topLevelDockBottomPadding,
-                        )
+                        BbsColumnPanes(container, navController, onRequireLogin = { launchSso() })
                     }
 
                     igngComposable<BbsRoute.Creator> {
@@ -328,7 +346,7 @@ fun BbsAppRoot(
                             onOpenReviews = { navController.navigate(BbsRoute.CreatorReviews) },
                             onOpenMedia = { navController.navigate(BbsRoute.CreatorMedia) },
                             onRequireLogin = { launchSso() },
-                            bottomInsetPadding = topLevelDockBottomPadding,
+                            bottomInsetPadding = LocalIgngDockBottomPadding.current,
                         )
                     }
 
@@ -352,19 +370,21 @@ fun BbsAppRoot(
                             onOpenPrivacyPreferences = { navController.navigate(BbsRoute.PrivacyPreferences) },
                             onOpenSettings = { navController.navigate(BbsRoute.AppSettings) },
                             onOpenRules = { navController.navigate(BbsRoute.Rules) },
-                            bottomInsetPadding = topLevelDockBottomPadding,
+                            bottomInsetPadding = LocalIgngDockBottomPadding.current,
                         )
                     }
 
                     igngComposable<BbsRoute.Search> {
-                        SearchScreen(
-                            container = container,
-                            onBack = { navController.popBackStack() },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
-                            onOpenColumn = { navController.navigate(BbsRoute.ColumnDetail(it)) },
-                            onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
-                            onOpenTag = { navController.navigate(BbsRoute.Tag(it)) },
-                        )
+                        BbsPostPanes(container, navController, ::openUrlOrDeepLink, { launchSso() }) { pane ->
+                            SearchScreen(
+                                container = container,
+                                onBack = pane.back,
+                                onOpenPost = { pane.open(BbsRoute.PostDetail(it)) },
+                                onOpenColumn = { navController.navigate(BbsRoute.ColumnDetail(it)) },
+                                onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
+                                onOpenTag = { navController.navigate(BbsRoute.Tag(it)) },
+                            )
+                        }
                     }
 
                     igngComposable<BbsRoute.Rules> {
@@ -372,94 +392,91 @@ fun BbsAppRoot(
                     }
 
                     igngComposable<BbsRoute.Inbox> {
-                        InboxScreen(
-                            container = container,
-                            onBack = { navController.popBackStack() },
-                            onOpenPost = { postId, openComments ->
-                                navController.navigate(BbsRoute.PostDetail(postId, openComments = openComments))
-                            },
-                            onOpenComment = { postId, commentId ->
-                                navController.navigate(
-                                    BbsRoute.PostDetail(
-                                        postId = postId,
-                                        openComments = true,
-                                        targetCommentId = commentId,
-                                    ),
-                                )
-                            },
-                            onRequireLogin = { launchSso() },
-                        )
+                        BbsPostPanes(container, navController, ::openUrlOrDeepLink, { launchSso() }) { pane ->
+                            InboxScreen(
+                                container = container,
+                                onBack = pane.back,
+                                onOpenPost = { postId, openComments ->
+                                    pane.open(BbsRoute.PostDetail(postId, openComments = openComments))
+                                },
+                                onOpenComment = { postId, commentId ->
+                                    pane.open(
+                                        BbsRoute.PostDetail(
+                                            postId = postId,
+                                            openComments = true,
+                                            targetCommentId = commentId,
+                                        ),
+                                    )
+                                },
+                                onRequireLogin = { launchSso() },
+                            )
+                        }
                     }
 
                     igngComposable<BbsRoute.Category> { entry ->
                         val route = entry.toRoute<BbsRoute.Category>()
-                        CategoryFeedScreen(
-                            container = container,
-                            categorySlug = route.slug,
-                            categoryTitle = route.title,
-                            onBack = { navController.popBackStack() },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
-                            onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
-                            onOpenTag = { navController.navigate(BbsRoute.Tag(it)) },
-                        )
+                        BbsPostPanes(container, navController, ::openUrlOrDeepLink, { launchSso() }) { pane ->
+                            CategoryFeedScreen(
+                                container = container,
+                                categorySlug = route.slug,
+                                categoryTitle = route.title,
+                                onBack = pane.back,
+                                onOpenPost = { pane.open(BbsRoute.PostDetail(it)) },
+                                onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
+                                onOpenTag = { navController.navigate(BbsRoute.Tag(it)) },
+                            )
+                        }
                     }
 
                     igngComposable<BbsRoute.Tag> { entry ->
                         val route = entry.toRoute<BbsRoute.Tag>()
-                        TagFeedScreen(
-                            container = container,
-                            tag = route.tag,
-                            onBack = { navController.popBackStack() },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
-                            onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
-                            onOpenTag = { navController.navigate(BbsRoute.Tag(it)) },
-                        )
+                        BbsPostPanes(container, navController, ::openUrlOrDeepLink, { launchSso() }) { pane ->
+                            TagFeedScreen(
+                                container = container,
+                                tag = route.tag,
+                                onBack = pane.back,
+                                onOpenPost = { pane.open(BbsRoute.PostDetail(it)) },
+                                onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
+                                onOpenTag = { navController.navigate(BbsRoute.Tag(it)) },
+                            )
+                        }
                     }
 
                     igngComposable<BbsRoute.ColumnDetail> { entry ->
                         val route = entry.toRoute<BbsRoute.ColumnDetail>()
-                        ColumnDetailScreen(
-                            container = container,
-                            columnIdOrSlug = route.columnId,
-                            onBack = { navController.popBackStack() },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
-                            onOpenColumn = { navController.navigate(BbsRoute.ColumnDetail(it)) },
-                            onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
-                            onOpenEditorForColumn = { colId -> navController.navigate(BbsRoute.CreatorEditor(columnId = colId)) },
-                            onRequireLogin = { launchSso() },
-                        )
+                        BbsPostPanes(container, navController, ::openUrlOrDeepLink, { launchSso() }) { pane ->
+                            ColumnDetailScreen(
+                                container = container,
+                                columnIdOrSlug = route.columnId,
+                                onBack = pane.back,
+                                onOpenPost = { pane.open(BbsRoute.PostDetail(it)) },
+                                onOpenColumn = { navController.navigate(BbsRoute.ColumnDetail(it)) },
+                                onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
+                                onOpenEditorForColumn = { colId -> navController.navigate(BbsRoute.CreatorEditor(columnId = colId)) },
+                                onRequireLogin = { launchSso() },
+                            )
+                        }
                     }
 
                     igngComposable<BbsRoute.PostDetail> { entry ->
                         val route = entry.toRoute<BbsRoute.PostDetail>()
-                        PostReaderScreen(
-                            onNextPost = { navController.navigate(BbsRoute.PostDetail(it, resume = true)) },
-                            resume = route.resume,
-                            fromStart = route.fromStart,
-                            container = container,
-                            postId = route.postId,
-                            initialOpenComments = route.openComments || !route.targetCommentId.isNullOrBlank(),
-                            targetCommentId = route.targetCommentId,
+                        BbsPostDestination(
+                            route, container, navController, ::openUrlOrDeepLink, { launchSso() },
                             onBack = { navController.popBackStack() },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
-                            onOpenColumn = { navController.navigate(BbsRoute.ColumnDetail(it)) },
-                            onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
-                            onOpenTag = { navController.navigate(BbsRoute.Tag(it)) },
-                            onOpenLink = ::openUrlOrDeepLink,
-                            onEditPost = { navController.navigate(BbsRoute.CreatorEditor(postId = it)) },
-                            onRequireLogin = { launchSso() },
                         )
                     }
 
                     igngComposable<BbsRoute.UserProfile> { entry ->
                         val route = entry.toRoute<BbsRoute.UserProfile>()
-                        UserProfileScreen(
-                            container = container,
-                            userIdOrUsername = route.userId,
-                            onBack = { navController.popBackStack() },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
-                            onRequireLogin = { launchSso() },
-                        )
+                        BbsPostPanes(container, navController, ::openUrlOrDeepLink, { launchSso() }) { pane ->
+                            UserProfileScreen(
+                                container = container,
+                                userIdOrUsername = route.userId,
+                                onBack = pane.back,
+                                onOpenPost = { pane.open(BbsRoute.PostDetail(it)) },
+                                onRequireLogin = { launchSso() },
+                            )
+                        }
                     }
 
                     igngComposable<BbsRoute.CreatorEditor>(
@@ -479,13 +496,15 @@ fun BbsAppRoot(
                     }
 
                     igngComposable<BbsRoute.CreatorPosts> {
-                        CreatorPostsScreen(
-                            container = container,
-                            onBack = { navController.popBackStack() },
-                            onNewArticle = { navController.navigate(BbsRoute.CreatorEditor()) },
-                            onEditPost = { navController.navigate(BbsRoute.CreatorEditor(postId = it)) },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
-                        )
+                        BbsPostPanes(container, navController, ::openUrlOrDeepLink, { launchSso() }) { pane ->
+                            CreatorPostsScreen(
+                                container = container,
+                                onBack = pane.back,
+                                onNewArticle = { navController.navigate(BbsRoute.CreatorEditor()) },
+                                onEditPost = { navController.navigate(BbsRoute.CreatorEditor(postId = it)) },
+                                onOpenPost = { pane.open(BbsRoute.PostDetail(it)) },
+                            )
+                        }
                     }
 
                     igngComposable<BbsRoute.CreatorColumns> {
@@ -501,20 +520,22 @@ fun BbsAppRoot(
                     }
 
                     igngComposable<BbsRoute.CreatorComments> {
-                        CreatorCommentsScreen(
-                            container = container,
-                            onBack = { navController.popBackStack() },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it, openComments = true)) },
-                            onOpenComment = { postId, commentId ->
-                                navController.navigate(
-                                    BbsRoute.PostDetail(
-                                        postId = postId,
-                                        openComments = true,
-                                        targetCommentId = commentId,
-                                    ),
-                                )
-                            },
-                        )
+                        BbsPostPanes(container, navController, ::openUrlOrDeepLink, { launchSso() }) { pane ->
+                            CreatorCommentsScreen(
+                                container = container,
+                                onBack = pane.back,
+                                onOpenPost = { pane.open(BbsRoute.PostDetail(it, openComments = true)) },
+                                onOpenComment = { postId, commentId ->
+                                    pane.open(
+                                        BbsRoute.PostDetail(
+                                            postId = postId,
+                                            openComments = true,
+                                            targetCommentId = commentId,
+                                        ),
+                                    )
+                                },
+                            )
+                        }
                     }
 
                     igngComposable<BbsRoute.CreatorReviews> {
@@ -526,11 +547,13 @@ fun BbsAppRoot(
                     }
 
                     igngComposable<BbsRoute.Favorites> {
-                        FavoritesScreen(
-                            container = container,
-                            onBack = { navController.popBackStack() },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
-                        )
+                        BbsPostPanes(container, navController, ::openUrlOrDeepLink, { launchSso() }) { pane ->
+                            FavoritesScreen(
+                                container = container,
+                                onBack = pane.back,
+                                onOpenPost = { pane.open(BbsRoute.PostDetail(it)) },
+                            )
+                        }
                     }
 
                     igngComposable<BbsRoute.Following> {
@@ -542,12 +565,14 @@ fun BbsAppRoot(
                     }
 
                     igngComposable<BbsRoute.History> {
-                        ReadingHistoryScreen(
-                            container = container,
-                            onBack = { navController.popBackStack() },
-                            onLogin = { launchSso() },
-                            onOpenPost = { id, resume -> navController.navigate(BbsRoute.PostDetail(id, resume = resume, fromStart = !resume)) },
-                        )
+                        BbsPostPanes(container, navController, ::openUrlOrDeepLink, { launchSso() }) { pane ->
+                            ReadingHistoryScreen(
+                                container = container,
+                                onBack = pane.back,
+                                onLogin = { launchSso() },
+                                onOpenPost = { id, resume -> pane.open(BbsRoute.PostDetail(id, resume = resume, fromStart = !resume)) },
+                            )
+                        }
                     }
 
                     igngComposable<BbsRoute.PrivacyPreferences> {
@@ -575,59 +600,16 @@ fun BbsAppRoot(
                     }
 
                     igngComposable<BbsRoute.AdminConsole> {
-                        AdminConsoleScreen(
-                            container = container,
-                            onBack = { navController.popBackStack() },
-                            onOpenPost = { navController.navigate(BbsRoute.PostDetail(it)) },
-                            onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
-                        )
+                        BbsPostPanes(container, navController, ::openUrlOrDeepLink, { launchSso() }) { pane ->
+                            AdminConsoleScreen(
+                                container = container,
+                                onBack = pane.back,
+                                onOpenPost = { pane.open(BbsRoute.PostDetail(it)) },
+                                onOpenUser = { navController.navigate(BbsRoute.UserProfile(it)) },
+                            )
+                        }
                     }
                 }
-
-                // Unified Floating Compact Expanding-Pill Dock
-                IgngDockHost(
-                    visible = showBottomBar,
-                    items = tabs,
-                    selectedId = activeTabId,
-                    onSelect = { target ->
-                        if (target != activeTabId) {
-                            val route: BbsRoute = when (target) {
-                                "columns" -> BbsRoute.Columns
-                                "creator" -> BbsRoute.Creator
-                                "profile" -> BbsRoute.Profile
-                                else -> BbsRoute.Feed
-                            }
-                            navController.navigate(route) {
-                                popUpTo(BbsRoute.Feed) { saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
-                        }
-                    },
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                )
-
-                SnackbarHost(
-                    hostState = snackbarHostState,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = dockBottomPadding.calculateBottomPadding() + 8.dp),
-                )
-
-                // Unified OAuth exchange veil, auth error & non-destructive session re-auth / family handoff overlay
-                IgngAuthOverlayHost(
-                    isExchanging = authUiState is AuthUiState.Busy,
-                    authError = (authUiState as? AuthUiState.Error)?.message,
-                    onDismissAuthError = { container.sessionManager.clearAuthError() },
-                    showSessionReauthSheet = sessionExpiredReason != null,
-                    sessionAuthStatus = sessionAuthStatus,
-                    activeAccount = activeAccount,
-                    familyAccounts = familyAccounts,
-                    onDismissSessionReauth = { sessionExpiredReason = null },
-                    onSignInWithBrowser = { launchBrowserSso(forceSwitchAccount = false) },
-                    onSyncWithFamilyAccount = ::syncWithFamilyAccount,
-                    sessionReauthReasonOverride = sessionExpiredReason,
-                )
             }
         }
     }

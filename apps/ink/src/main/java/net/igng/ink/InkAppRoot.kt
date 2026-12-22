@@ -1,8 +1,6 @@
 package net.igng.ink
 
 import android.net.Uri
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.CollectionsBookmark
@@ -12,7 +10,6 @@ import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.CollectionsBookmark
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -24,10 +21,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -41,10 +35,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import net.igng.core.auth.AuthUiState
 import net.igng.core.data.LaunchedAppForegroundResumeEffect
-import net.igng.core.designsystem.IgngAmbientCanvas
 import net.igng.core.designsystem.IgngAuthOverlayHost
 import net.igng.core.designsystem.IgngBrowserLauncher
-import net.igng.core.designsystem.IgngDockHost
+import net.igng.core.designsystem.IgngAdaptiveScaffold
 import net.igng.core.designsystem.IgngNavTabItem
 import net.igng.core.designsystem.IgngPredictiveNavHost
 import net.igng.core.designsystem.IgngPullRefreshStyle
@@ -53,7 +46,6 @@ import net.igng.core.designsystem.LocalIgngDockBottomPadding
 import net.igng.core.designsystem.LocalIgngPredictiveBackState
 import net.igng.core.designsystem.LocalIgngPullRefreshStyle
 import net.igng.core.designsystem.igngComposable
-import net.igng.core.designsystem.rememberIgngDockBottomPadding
 import net.igng.core.designsystem.rememberIgngPredictiveBackState
 import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.model.SessionAuthStatus
@@ -262,10 +254,6 @@ fun InkAppRoot(
         val currentBackStack by navController.currentBackStackEntryAsState()
         val dest = currentBackStack?.destination
         val activeTabId = dest.resolveTabId()
-        val showBottomBar = activeTabId != null
-        val dockBottomPadding = rememberIgngDockBottomPadding(dockVisible = showBottomBar)
-        val topLevelDockBottomPadding = rememberIgngDockBottomPadding(dockVisible = true)
-        val topLevelBottomDp = topLevelDockBottomPadding.calculateBottomPadding()
         val predictiveBackState = rememberIgngPredictiveBackState()
 
         // 4-Tab Floating Bottom Dock: 书架(默认) / 小说 / 漫画 / 我的
@@ -279,12 +267,54 @@ fun InkAppRoot(
         }
 
         CompositionLocalProvider(
-            LocalIgngDockBottomPadding provides dockBottomPadding,
             LocalIgngPredictiveBackState provides predictiveBackState,
             LocalIgngPullRefreshStyle provides IgngPullRefreshStyle.TopBar,
             LocalInkCoverImageLoader provides container.coverImageLoader,
         ) {
-            IgngAmbientCanvas(modifier = Modifier.fillMaxSize()) {
+            IgngAdaptiveScaffold(
+                items = tabs,
+                selectedId = activeTabId,
+                onSelect = { target ->
+                    if (target != activeTabId) {
+                        val route: InkRoute = when (target) {
+                            "novels" -> InkRoute.Novels()
+                            "comics" -> InkRoute.Comics()
+                            "profile" -> InkRoute.Profile
+                            else -> InkRoute.Shelf
+                        }
+                        navigateTopLevel(route)
+                    }
+                },
+                snackbarHostState = snackbarHostState,
+                overlays = {
+                    // Default Reader Preferences Sheet (opened from Profile / Settings)
+                    if (showDefaultReaderPrefs) {
+                        ReaderSettingsSheet(
+                            prefs = prefs,
+                            isGallery = null,
+                            onUpdate = { transform ->
+                                scope.launch { container.settingsRepository.updatePreferences(transform) }
+                            },
+                            onDismiss = { showDefaultReaderPrefs = false },
+                        )
+                    }
+
+                    // Unified OAuth exchange veil, auth error & non-destructive session re-auth / family handoff overlay
+                    IgngAuthOverlayHost(
+                        isExchanging = authUiState is AuthUiState.Busy,
+                        authError = (authUiState as? AuthUiState.Error)?.message,
+                        onDismissAuthError = { container.clearAuthError() },
+                        showSessionReauthSheet = sessionExpiredReason != null,
+                        sessionAuthStatus = sessionAuthStatus,
+                        activeAccount = activeAccount,
+                        familyAccounts = familyAccounts,
+                        onDismissSessionReauth = { sessionExpiredReason = null },
+                        onSignInWithBrowser = { launchBrowserSso(forceSwitchAccount = false) },
+                        onSyncWithFamilyAccount = ::syncWithFamilyAccount,
+                        sessionReauthReasonOverride = sessionExpiredReason,
+                    )
+                },
+            ) {
                 IgngPredictiveNavHost(
                     navController = navController,
                     startDestination = InkRoute.Shelf,
@@ -296,7 +326,7 @@ fun InkAppRoot(
                     igngComposable<InkRoute.Shelf> {
                         ShelfHomeScreen(
                             container = container,
-                            bottomPadding = topLevelBottomDp,
+                            bottomPadding = LocalIgngDockBottomPadding.current.calculateBottomPadding(),
                             onOpenReader = { workId, nodeId ->
                                 navController.navigate(InkRoute.Reader(workId, nodeId, explicitNode = false))
                             },
@@ -318,7 +348,7 @@ fun InkAppRoot(
                         ExploreCollectionScreen(
                             container = container,
                             workType = "MANUSCRIPT",
-                            bottomPadding = topLevelBottomDp,
+                            bottomPadding = LocalIgngDockBottomPadding.current.calculateBottomPadding(),
                             initialTag = route.initialTag,
                             onOpenSearch = { type -> navController.navigate(InkRoute.Search(initialType = type)) },
                             onOpenWorkDetail = { workId -> navController.navigate(InkRoute.WorkDetail(workId)) },
@@ -331,7 +361,7 @@ fun InkAppRoot(
                         ExploreCollectionScreen(
                             container = container,
                             workType = "GALLERY",
-                            bottomPadding = topLevelBottomDp,
+                            bottomPadding = LocalIgngDockBottomPadding.current.calculateBottomPadding(),
                             initialTag = route.initialTag,
                             onOpenSearch = { type -> navController.navigate(InkRoute.Search(initialType = type)) },
                             onOpenWorkDetail = { workId -> navController.navigate(InkRoute.WorkDetail(workId)) },
@@ -342,7 +372,7 @@ fun InkAppRoot(
                     igngComposable<InkRoute.Profile> {
                         InkProfileCenterScreen(
                             container = container,
-                            bottomPadding = topLevelBottomDp,
+                            bottomPadding = LocalIgngDockBottomPadding.current.calculateBottomPadding(),
                             onLogin = { launchSso() },
                             onSyncFamilyAccount = ::syncWithFamilyAccount,
                             onOpenStats = { navController.navigate(InkRoute.Stats) },
@@ -581,59 +611,6 @@ fun InkAppRoot(
                         )
                     }
                 }
-
-                // Unified Floating Compact Expanding-Pill Dock
-                IgngDockHost(
-                    visible = showBottomBar,
-                    items = tabs,
-                    selectedId = activeTabId,
-                    onSelect = { target ->
-                        if (target != activeTabId) {
-                            val route: InkRoute = when (target) {
-                                "novels" -> InkRoute.Novels()
-                                "comics" -> InkRoute.Comics()
-                                "profile" -> InkRoute.Profile
-                                else -> InkRoute.Shelf
-                            }
-                            navigateTopLevel(route)
-                        }
-                    },
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                )
-
-                SnackbarHost(
-                    hostState = snackbarHostState,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = dockBottomPadding.calculateBottomPadding() + 8.dp),
-                )
-
-                // Default Reader Preferences Sheet (opened from Profile / Settings)
-                if (showDefaultReaderPrefs) {
-                    ReaderSettingsSheet(
-                        prefs = prefs,
-                        isGallery = null,
-                        onUpdate = { transform ->
-                            scope.launch { container.settingsRepository.updatePreferences(transform) }
-                        },
-                        onDismiss = { showDefaultReaderPrefs = false },
-                    )
-                }
-
-                // Unified OAuth exchange veil, auth error & non-destructive session re-auth / family handoff overlay
-                IgngAuthOverlayHost(
-                    isExchanging = authUiState is AuthUiState.Busy,
-                    authError = (authUiState as? AuthUiState.Error)?.message,
-                    onDismissAuthError = { container.clearAuthError() },
-                    showSessionReauthSheet = sessionExpiredReason != null,
-                    sessionAuthStatus = sessionAuthStatus,
-                    activeAccount = activeAccount,
-                    familyAccounts = familyAccounts,
-                    onDismissSessionReauth = { sessionExpiredReason = null },
-                    onSignInWithBrowser = { launchBrowserSso(forceSwitchAccount = false) },
-                    onSyncWithFamilyAccount = ::syncWithFamilyAccount,
-                    sessionReauthReasonOverride = sessionExpiredReason,
-                )
             }
         }
     }

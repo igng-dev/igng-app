@@ -110,6 +110,30 @@ class McDesignContractTest {
     }
 
     @Test
+    fun appNavigationUsesLayoutColumnsAndActiveClearance() {
+        val root = repoRoot()
+        val scaffold = File(root, "core/designsystem/src/main/java/net/igng/core/designsystem/IgngAdaptiveScaffold.kt").readText()
+        assertTrue(scaffold.contains("currentWindowAdaptiveInfo(supportLargeAndXLargeWidth = true)"))
+        assertTrue(scaffold.contains("widthIn(max = 480.dp)"))
+        assertTrue(scaffold.contains("width(nav.startWidth)"))
+        assertTrue(scaffold.contains("if (window.sizeClass.navigation.hasDock)"))
+        listOf(
+            "apps/mc/src/main/java/net/igng/mcstatus/IgngMcApp.kt",
+            "apps/bbs/src/main/java/net/igng/bbs/BbsAppRoot.kt",
+            "apps/ink/src/main/java/net/igng/ink/InkAppRoot.kt",
+        ).forEach { path ->
+            val app = File(root, path).readText()
+            assertTrue(path, app.contains("IgngAdaptiveScaffold("))
+            assertTrue(path, app.contains("LocalIgngDockBottomPadding.current"))
+            assertTrue(path, app.contains("IgngPredictiveNavHost("))
+            assertFalse(path, app.contains("dockVisible = true"))
+            listOf("ModalNavigationDrawer", "ModalDrawerSheet").forEach { forbidden ->
+                assertFalse(path, app.contains(forbidden) || scaffold.contains(forbidden))
+            }
+        }
+    }
+
+    @Test
     fun wikiFollowsMobileNativeQuietCraftArchitecture() {
         val root = repoRoot()
         val wikiMainDir = File(root, "features/mc/wiki/src/main")

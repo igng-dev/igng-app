@@ -1,5 +1,7 @@
 package net.igng.bbs.feature.profile
 
+import net.igng.core.designsystem.IgngContentWidths
+import net.igng.core.designsystem.igngContentWidth
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -137,7 +139,7 @@ fun PrivacyPreferencesScreen(
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     IgngAmbientCanvas {
-        Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+        Column(modifier = Modifier.igngContentWidth(IgngContentWidths.Form).fillMaxSize().statusBarsPadding()) {
             IgngTopBar(title = "隐私与内容偏好", onBack = onBack)
             IgngPullToRefreshBox(
                 isRefreshing = settingsState.isUserRefreshing,

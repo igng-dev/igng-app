@@ -10,21 +10,25 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -46,19 +50,25 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.SingletonImageLoader
@@ -107,12 +117,22 @@ fun IgngImageLightbox(
     if (imageUrls.isEmpty()) return
     val safeInitial = initialIndex.coerceIn(0, imageUrls.lastIndex)
     val pagerState = rememberPagerState(initialPage = safeInitial) { imageUrls.size }
+    // A post can embed the same image more than once.
+    val pageKeys = remember(imageUrls) {
+        val occurrences = mutableMapOf<String, Int>()
+        imageUrls.map { url ->
+            val ordinal = occurrences.getOrDefault(url, 0)
+            occurrences[url] = ordinal + 1
+            "$ordinal:$url"
+        }
+    }
     val colors = IgngTheme.colors
     val intensity = IgngTheme.motionIntensity
     val haptic = rememberIgngHaptics()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val density = LocalDensity.current
+    val foldPadding = LocalIgngWindow.current.foldPadding
 
     // Lightweight prefetch of immediate neighbor images when browsing multi-image galleries
     LaunchedEffect(pagerState.currentPage, imageUrls) {
@@ -277,11 +297,15 @@ fun IgngImageLightbox(
                         borderColor = Color.White.copy(alpha = 0.24f),
                         accentColor = colors.accent,
                         drawCardChrome = true,
-                    ),
+                    )
+                    .padding(foldPadding)
+                    .consumeWindowInsets(foldPadding)
+                    .safeDrawingPadding(),
                 contentAlignment = Alignment.Center,
             ) {
                 HorizontalPager(
                     state = pagerState,
+                    key = { pageKeys[it] },
                     modifier = Modifier.fillMaxSize(),
                     userScrollEnabled = imageUrls.size > 1 && !backActive && !verticalDismissing,
                 ) { page ->
@@ -350,7 +374,6 @@ fun IgngImageLightbox(
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
                         .graphicsLayer { alpha = chromeAlpha }
-                        .statusBarsPadding()
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -400,8 +423,7 @@ fun IgngImageLightbox(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .graphicsLayer { alpha = chromeAlpha }
-                            .navigationBarsPadding(),
+                            .graphicsLayer { alpha = chromeAlpha },
                     ) {
                         bottomOverlay(pagerState.currentPage)
                     }
@@ -410,7 +432,6 @@ fun IgngImageLightbox(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .graphicsLayer { alpha = chromeAlpha }
-                            .navigationBarsPadding()
                             .padding(bottom = 18.dp)
                             .clip(IgngTheme.radii.pill)
                             .background(Color.Black.copy(alpha = 0.45f))
@@ -425,6 +446,53 @@ fun IgngImageLightbox(
                 }
             }
         }
+    }
+}
+
+/** The point under the viewport center is stored in image coordinates, independent of pixels. */
+internal data class LightboxZoom(
+    val scale: Float = 1f,
+    val focus: Offset = Offset(0.5f, 0.5f),
+) {
+    fun translation(viewport: Size, aspectRatio: Float): Offset {
+        val image = fittedSize(viewport, aspectRatio) * scale
+        fun axis(fraction: Float, content: Float, window: Float): Float {
+            val limit = ((content - window) / 2f).coerceAtLeast(0f)
+            return ((0.5f - fraction) * content).coerceIn(-limit, limit)
+        }
+        return Offset(axis(focus.x, image.width, viewport.width), axis(focus.y, image.height, viewport.height))
+    }
+
+    fun transform(viewport: Size, aspectRatio: Float, pivot: Offset, pan: Offset, zoom: Float): LightboxZoom {
+        val nextScale = (scale * zoom).coerceIn(1f, 5f)
+        if (nextScale == 1f) return LightboxZoom()
+        val image = fittedSize(viewport, aspectRatio) * nextScale
+        if (image.isEmpty()) return this
+        val relative = pivot - Offset(viewport.width / 2f, viewport.height / 2f)
+        val moved = relative + pan + (translation(viewport, aspectRatio) - relative) * (nextScale / scale)
+        fun axis(offset: Float, content: Float, window: Float): Float {
+            val margin = (window / (2f * content)).coerceAtMost(0.5f)
+            return (0.5f - offset / content).coerceIn(margin, 1f - margin)
+        }
+        return LightboxZoom(
+            scale = nextScale,
+            focus = Offset(axis(moved.x, image.width, viewport.width), axis(moved.y, image.height, viewport.height)),
+        )
+    }
+
+    // Mirror ContentScale.Fit, so letterboxing never increases the pan range.
+    private fun fittedSize(viewport: Size, ratio: Float): Size =
+        if (ratio > 0f && ratio.isFinite()) {
+            Size(minOf(viewport.width, viewport.height * ratio), minOf(viewport.height, viewport.width / ratio))
+        } else {
+            viewport
+        }
+
+    companion object {
+        val Saver = listSaver<LightboxZoom, Float>(
+            save = { listOf(it.scale, it.focus.x, it.focus.y) },
+            restore = { LightboxZoom(it[0], Offset(it[1], it[2])) },
+        )
     }
 }
 
@@ -444,8 +512,8 @@ private fun ZoomableLightboxPage(
     val reduced = IgngTheme.motionReduced
     val haptic = rememberIgngHaptics()
 
-    var scale by remember(imageUrl) { mutableFloatStateOf(1f) }
-    var offset by remember(imageUrl) { mutableStateOf(Offset.Zero) }
+    var zoom by rememberSaveable(imageUrl, stateSaver = LightboxZoom.Saver) { mutableStateOf(LightboxZoom()) }
+    var aspectRatio by remember(imageUrl) { mutableFloatStateOf(0f) }
     var loadState by remember(imageUrl) { mutableStateOf(IgngImageLoadState.Loading) }
     var fromMemoryCache by remember(imageUrl) { mutableStateOf(false) }
     var retryNonce by remember(imageUrl) { mutableIntStateOf(0) }
@@ -479,36 +547,56 @@ private fun ZoomableLightboxPage(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .clipToBounds()
             .pointerInput(imageUrl, isSuccess) {
                 detectTapGestures(
-                    onDoubleTap = {
+                    onDoubleTap = { tap ->
                         if (!isSuccess) return@detectTapGestures
-                        if (scale > 1.2f) {
-                            scale = 1f
-                            offset = Offset.Zero
+                        zoom = if (zoom.scale > 1f) {
+                            LightboxZoom()
                         } else {
-                            scale = 2.4f
+                            zoom.transform(size.toSize(), aspectRatio, tap, Offset.Zero, 2.4f)
                         }
                     },
-                    onTap = {
-                        if (scale <= 1.05f) onDismiss()
-                    },
+                    onTap = { if (zoom.scale == 1f) onDismiss() },
                 )
             }
-            .pointerInput(imageUrl, scale, isSuccess) {
-                if (!isSuccess || scale <= 1.05f) {
+            .pointerInput(imageUrl, zoom.scale == 1f) {
+                if (zoom.scale == 1f) {
                     detectVerticalDragGestures(
                         onDragEnd = onDragEnd,
                         onDragCancel = onDragCancel,
                     ) { _, delta ->
                         onDragDelta(delta)
                     }
-                } else {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        val nextScale = (scale * zoom).coerceIn(1f, 5f)
-                        scale = nextScale
-                        offset = if (nextScale <= 1.02f) Offset.Zero else offset + pan
-                    }
+                }
+            }
+            .pointerInput(imageUrl, isSuccess) {
+                if (!isSuccess) return@pointerInput
+                // Do not restart this handler on every pinch frame or steal paging at 1x.
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var transforming = false
+                    var pan = Offset.Zero
+                    do {
+                        val event = awaitPointerEvent()
+                        if (event.changes.any { it.isConsumed }) break
+                        val fingers = event.changes.count { it.pressed }
+                        if (fingers == 0) break
+                        val delta = event.calculatePan()
+                        pan += delta
+                        if (fingers >= 2 || (zoom.scale > 1f && pan.getDistance() > viewConfiguration.touchSlop)) {
+                            transforming = true
+                        }
+                        if (transforming) {
+                            val pivot = event.calculateCentroid(useCurrent = false)
+                            val factor = event.calculateZoom()
+                            if (delta != Offset.Zero || factor != 1f) {
+                                zoom = zoom.transform(size.toSize(), aspectRatio, pivot, delta, factor)
+                            }
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
                 }
             },
         contentAlignment = Alignment.Center,
@@ -567,12 +655,15 @@ private fun ZoomableLightboxPage(
                         is AsyncImagePainter.State.Success -> {
                             fromMemoryCache = state.result.dataSource == DataSource.MEMORY_CACHE ||
                                 state.result.dataSource == DataSource.MEMORY
+                            val image = state.result.image
+                            if (image.width > 0 && image.height > 0) {
+                                aspectRatio = image.width.toFloat() / image.height
+                            }
                             loadState = IgngImageLoadState.Success
                         }
                         is AsyncImagePainter.State.Error -> {
                             fromMemoryCache = false
-                            scale = 1f
-                            offset = Offset.Zero
+                            zoom = LightboxZoom()
                             loadState = IgngImageLoadState.Error
                         }
                     }
@@ -581,8 +672,9 @@ private fun ZoomableLightboxPage(
                     .fillMaxSize()
                     .graphicsLayer {
                         val dismissScale = (1f - abs(dragY) / 1450f).coerceIn(0.76f, 1f)
-                        scaleX = scale * dismissScale
-                        scaleY = scale * dismissScale
+                        val offset = zoom.translation(size, aspectRatio)
+                        scaleX = zoom.scale * dismissScale
+                        scaleY = zoom.scale * dismissScale
                         translationX = offset.x
                         translationY = offset.y + dragY
                         alpha = dismissAlpha * imageAlpha

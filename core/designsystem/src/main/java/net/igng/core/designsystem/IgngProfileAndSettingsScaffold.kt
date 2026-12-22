@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,12 +19,19 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
@@ -31,6 +39,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -39,7 +48,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -270,8 +281,6 @@ fun IgngAppSettingsScaffold(
         }
     }
 
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-
     IgngAmbientCanvas {
         Column(
             modifier = Modifier
@@ -279,15 +288,7 @@ fun IgngAppSettingsScaffold(
                 .statusBarsPadding(),
         ) {
             IgngTopBar(title = "设置", onBack = onBack)
-            LazyColumn(
-                contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
-                    top = 12.dp,
-                    bottom = 24.dp + navBottom,
-                ),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
+            SettingsPanes(authed = authed) {
                 // 1. Unified Multi-Account Vault + Cross-App Family SSO
                 item(key = "accounts") {
                     IgngAccountVaultCard(
@@ -434,6 +435,117 @@ fun IgngAppSettingsScaffold(
                 onOpenInstallPermission = openInstallPermission,
                 onOpenReleasePage = { url -> IgngBrowserLauncher.openExternalUrl(context, url, colors.isDark) },
             )
+        }
+    }
+}
+
+@Composable
+private fun SettingsPanes(authed: Boolean, cards: LazyListScope.() -> Unit) {
+    val window = LocalIgngWindow.current
+    val indexWidth = window.listWidth
+    val maxWidth = IgngContentWidths.Form + if (indexWidth == null) 0.dp else indexWidth + window.gap
+    val state = rememberLazyListState()
+    val contentPadding = PaddingValues(
+        top = 12.dp,
+        bottom = 24.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
+    )
+    Row(
+        modifier = Modifier
+            .padding(horizontal = window.margin)
+            .igngContentWidth(maxWidth)
+            .imePadding(),
+        horizontalArrangement = Arrangement.spacedBy(window.gap),
+    ) {
+        if (indexWidth != null) {
+            SettingsIndex(
+                authed = authed,
+                state = state,
+                contentPadding = contentPadding,
+                modifier = Modifier.width(indexWidth),
+            )
+        }
+        LazyColumn(
+            state = state,
+            modifier = Modifier.weight(1f),
+            contentPadding = contentPadding,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            content = cards,
+        )
+    }
+}
+
+@Composable
+private fun SettingsIndex(
+    authed: Boolean,
+    state: LazyListState,
+    contentPadding: PaddingValues,
+    modifier: Modifier,
+) {
+    val colors = IgngTheme.colors
+    val scope = rememberCoroutineScope()
+    val haptic = rememberIgngHaptics()
+    // The app slot can add any number of cards between appearance and the three common final cards.
+    val count by remember(state) { derivedStateOf { state.layoutInfo.totalItemsCount } }
+    val groups = remember(authed, count) {
+        val appearance = if (authed) 3 else 1
+        val cache = count - 3
+        buildList {
+            add(0 to "账户与切换")
+            if (authed) {
+                add(1 to "头像与用户名")
+                add(2 to "登录设备")
+            }
+            add(appearance to "外观与动效")
+            if (cache > appearance + 1) add(appearance + 1 to "应用偏好")
+            if (cache > appearance) add(cache to "缓存、更新与关于")
+        }
+    }
+    // On a tall display several groups can share the same final scroll position.
+    var clickedAtEnd by remember(groups, state) { mutableStateOf<Int?>(null) }
+    val atEnd = !state.canScrollForward
+    LaunchedEffect(atEnd) {
+        if (!atEnd) clickedAtEnd = null
+    }
+    val selected by remember(groups, state) {
+        derivedStateOf {
+            when {
+                !state.canScrollForward && clickedAtEnd != null -> clickedAtEnd
+                state.canScrollBackward && !state.canScrollForward -> groups.last().first
+                else -> groups.last { it.first <= state.firstVisibleItemIndex }.first
+            }
+        }
+    }
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = contentPadding,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        groups.forEach { (index, label) ->
+            item(key = label) {
+                val active = selected == index
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(IgngTheme.radii.sm)
+                        .background(if (active) colors.accentSoft else colors.tile)
+                        .selectable(selected = active, role = Role.Tab) {
+                            haptic(IgngHapticKind.Tick)
+                            scope.launch {
+                                state.scrollToItem(index)
+                                clickedAtEnd = if (state.canScrollForward) null else index
+                            }
+                        }
+                        .heightIn(min = 48.dp)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = label,
+                        style = IgngTheme.type.bodyMedium,
+                        color = if (active) colors.accent else colors.textPrimary,
+                    )
+                }
+            }
         }
     }
 }

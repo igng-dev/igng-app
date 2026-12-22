@@ -1,6 +1,8 @@
 package net.igng.bbs.feature.creator
 
 import android.net.Uri
+import net.igng.core.designsystem.IgngContentWidths
+import net.igng.core.designsystem.igngContentWidth
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -216,6 +218,7 @@ fun CreatorPostsScreen(
 
     Column(
         modifier = Modifier
+            .igngContentWidth(IgngContentWidths.Feed)
             .fillMaxSize()
             .background(colors.canvas)
             .statusBarsPadding(),
@@ -981,6 +984,7 @@ fun CreatorColumnsScreen(
 
     Column(
         modifier = Modifier
+            .igngContentWidth(IgngContentWidths.Feed)
             .fillMaxSize()
             .background(colors.canvas)
             .statusBarsPadding(),
@@ -1413,6 +1417,7 @@ fun CreatorReviewsScreen(
 
     Column(
         modifier = Modifier
+            .igngContentWidth(IgngContentWidths.Feed)
             .fillMaxSize()
             .background(colors.canvas)
             .statusBarsPadding(),

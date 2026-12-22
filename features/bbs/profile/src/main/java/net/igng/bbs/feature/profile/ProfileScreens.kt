@@ -1,5 +1,7 @@
 package net.igng.bbs.feature.profile
 
+import net.igng.core.designsystem.IgngContentWidths
+import net.igng.core.designsystem.igngContentWidth
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -119,6 +121,7 @@ fun ProfileCenterScreen(
     IgngAmbientCanvas {
         Column(
             modifier = Modifier
+                .igngContentWidth(IgngContentWidths.Feed)
                 .fillMaxSize()
                 .statusBarsPadding(),
         ) {
@@ -321,7 +324,7 @@ fun UserProfileScreen(
     val profile = profileState.data
     var notice by remember { mutableStateOf<String?>(null) }
 
-    Column(modifier = Modifier.fillMaxSize().background(colors.canvas).statusBarsPadding()) {
+    Column(modifier = Modifier.igngContentWidth(IgngContentWidths.Feed).fillMaxSize().background(colors.canvas).statusBarsPadding()) {
         IgngTopBar(title = profile?.user?.displayName ?: "用户主页", onBack = onBack)
         IgngPullToRefreshBox(
             isRefreshing = profileState.isUserRefreshing,
@@ -519,7 +522,7 @@ fun FavoritesScreen(
 
     val items = favState.data?.data.orEmpty()
 
-    Column(modifier = Modifier.fillMaxSize().background(colors.canvas).statusBarsPadding()) {
+    Column(modifier = Modifier.igngContentWidth(IgngContentWidths.Feed).fillMaxSize().background(colors.canvas).statusBarsPadding()) {
         IgngTopBar(title = "我的收藏", onBack = onBack)
         IgngPullToRefreshBox(
             isRefreshing = favState.isUserRefreshing,
@@ -587,7 +590,7 @@ fun FollowingScreen(
 
     val list = followingState.data?.data.orEmpty()
 
-    Column(modifier = Modifier.fillMaxSize().background(colors.canvas).statusBarsPadding()) {
+    Column(modifier = Modifier.igngContentWidth(IgngContentWidths.Feed).fillMaxSize().background(colors.canvas).statusBarsPadding()) {
         IgngTopBar(
             title = "关注与粉丝",
             onBack = onBack,

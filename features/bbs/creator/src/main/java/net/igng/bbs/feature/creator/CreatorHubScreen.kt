@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
@@ -45,6 +47,9 @@ import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.rememberSwrResource
 import net.igng.core.data.toKotlinResult
 import net.igng.core.designsystem.ChartPoint
+import net.igng.core.designsystem.IgngContentWidths
+import net.igng.core.designsystem.LocalIgngWindow
+import net.igng.core.designsystem.igngContentWidth
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngEmptyTile
@@ -100,9 +105,11 @@ fun CreatorHubScreen(
         upcoming = (plans as? net.igng.core.network.ApiResult.Success)?.data?.data?.firstOrNull()?.let { it.title + " · " + planText(it.scheduledAt) }
     }
     val overview = overviewState.data
+    val window = LocalIgngWindow.current
 
     Column(
         modifier = Modifier
+            .igngContentWidth(IgngContentWidths.Dashboard)
             .fillMaxSize()
             .background(colors.canvas)
             .statusBarsPadding(),
@@ -151,10 +158,14 @@ fun CreatorHubScreen(
                 }
                 overview != null -> {
                     val data = overview
-                    LazyColumn(
+                    // Each stats group needs room for two tiles. Keep narrow screens in their original order.
+                    val paired = window.contentWidth >= 840.dp + window.gap && window.fontScale < 1.5f
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(if (paired) 2 else 1),
+                        horizontalArrangement = Arrangement.spacedBy(window.gap),
                         contentPadding = PaddingValues(
-                            start = 16.dp,
-                            end = 16.dp,
+                            start = window.margin,
+                            end = window.margin,
                             top = 4.dp,
                             bottom = bottomInsetPadding.calculateBottomPadding() + 16.dp,
                         ),
@@ -162,7 +173,7 @@ fun CreatorHubScreen(
                     ) {
                         // Totals 2-column summary
                         upcoming?.let { plan ->
-                            item(key = "scheduled") { IgngTile(onClick = onOpenPosts) {
+                            item(key = "scheduled", span = { GridItemSpan(maxLineSpan) }) { IgngTile(onClick = onOpenPosts) {
                                 Text("定时计划", color = colors.accent)
                                 Text(plan, color = colors.textPrimary)
                             } }
@@ -219,7 +230,7 @@ fun CreatorHubScreen(
                         val todos = data.todos
                         val totalTodos = todos.pendingPostInvites + todos.pendingColumnEvents + todos.pendingSubscriptions + todos.rejectedPosts
                         if (totalTodos > 0) {
-                            item(key = "todos") {
+                            item(key = "todos", span = { GridItemSpan(maxLineSpan) }) {
                                 IgngTile(soft = true) {
                                     Text("待处理事项（$totalTodos）", style = IgngTheme.type.bodyMedium, color = colors.warning)
                                     Spacer(Modifier.height(8.dp))

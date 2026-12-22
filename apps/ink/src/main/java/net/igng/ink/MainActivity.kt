@@ -7,13 +7,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.CompositionLocalProvider
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
 import net.igng.ink.feature.reader.InkVolumeKeyBridge
 import net.igng.ink.feature.reader.LocalInkVolumeKeyBridge
 
 class MainActivity : ComponentActivity() {
 
-    private val deepLinkEvents = MutableSharedFlow<InkRoute>(extraBufferCapacity = 4)
+    private val deepLinkEvents = Channel<InkRoute>(Channel.BUFFERED)
     private val volumeKeyBridge = InkVolumeKeyBridge()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -25,12 +26,12 @@ class MainActivity : ComponentActivity() {
             CompositionLocalProvider(LocalInkVolumeKeyBridge provides volumeKeyBridge) {
                 InkAppRoot(
                     container = app.container,
-                    incomingDeepLinks = deepLinkEvents,
+                    incomingDeepLinks = deepLinkEvents.receiveAsFlow(),
                 )
             }
         }
 
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) handleIncomingIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -61,7 +62,7 @@ class MainActivity : ComponentActivity() {
         }
 
         AppRoutes.resolveDeepLink(uri)?.let { route ->
-            deepLinkEvents.tryEmit(route)
+            deepLinkEvents.trySend(route)
         }
     }
 }

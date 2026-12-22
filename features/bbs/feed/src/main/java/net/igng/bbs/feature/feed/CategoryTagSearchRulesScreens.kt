@@ -33,6 +33,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +62,7 @@ import net.igng.core.designsystem.IgngBadge
 import net.igng.core.designsystem.IgngBadgeTone
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
+import net.igng.core.designsystem.IgngContentWidths
 import net.igng.core.designsystem.IgngEmptyTile
 import net.igng.core.designsystem.IgngErrorTile
 import net.igng.core.designsystem.IgngGroupedListItem
@@ -75,6 +77,7 @@ import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTile
 import net.igng.core.designsystem.IgngTone
 import net.igng.core.designsystem.IgngTopBar
+import net.igng.core.designsystem.igngContentWidth
 import net.igng.core.designsystem.igngGroupedPosition
 import net.igng.core.designsystem.rememberIgngPageContentPadding
 import net.igng.core.network.ApiResult
@@ -125,19 +128,16 @@ fun TagFeedScreen(
 }
 
 private class FilteredFeedUiHolder {
-    val sortState = mutableStateOf("latest")
     var extraKey by mutableStateOf("")
     var extraPosts by mutableStateOf<List<PostSummaryDto>>(emptyList())
     var loadedPage by mutableIntStateOf(1)
     var extraTotalPages by mutableIntStateOf(1)
-    var loadingMore by mutableStateOf(false)
 
     fun resetPagination(key: String) {
         extraKey = key
         extraPosts = emptyList()
         loadedPage = 1
         extraTotalPages = 1
-        loadingMore = false
     }
 }
 
@@ -156,8 +156,9 @@ private fun FilteredPostListScreen(
     val colors = IgngTheme.colors
     val scope = rememberCoroutineScope()
     val holderKey = "bbs_filtered_${categorySlug.orEmpty()}_${tag.orEmpty()}"
-    val holder = rememberScreenHolder(holderKey) { FilteredFeedUiHolder() }
-    var sort by holder.sortState
+    // The UI holder and the SWR handle below share one entry-scoped registry.
+    val holder = rememberScreenHolder("${holderKey}_ui") { FilteredFeedUiHolder() }
+    var sort by rememberSaveable(holderKey) { mutableStateOf("latest") }
 
     val cacheKey = if (categorySlug != null) {
         BbsCacheKeys.feed(categorySlug, sort)
@@ -203,10 +204,12 @@ private fun FilteredPostListScreen(
         (feedState.data?.pagination?.totalPages ?: 1).coerceAtLeast(1)
     }
 
+    var loadingMore by remember(cacheKey) { mutableStateOf(false) }
+
     suspend fun loadMore() {
-        if (holder.loadingMore || page >= totalPages) return
+        if (loadingMore || page >= totalPages) return
         val targetKey = cacheKey
-        holder.loadingMore = true
+        loadingMore = true
         when (
             val res = container.feedRepository.listPosts(
                 page = page + 1,
@@ -230,7 +233,7 @@ private fun FilteredPostListScreen(
             }
             is ApiResult.Failure -> Unit
         }
-        holder.loadingMore = false
+        loadingMore = false
     }
 
     Column(
@@ -278,6 +281,7 @@ private fun FilteredPostListScreen(
                             ) {
                                 BbsPostRow(
                                     post = post,
+                                    modifier = Modifier.postSelection(post.id),
                                     onClick = { onOpenPost(post.id) },
                                     onAuthorClick = post.author?.id?.let { uid -> { onOpenUser(uid) } },
                                     onTagClick = onOpenTag,
@@ -295,10 +299,10 @@ private fun FilteredPostListScreen(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     IgngButton(
-                                        text = if (holder.loadingMore) "加载中…" else "加载更多",
+                                        text = if (loadingMore) "加载中…" else "加载更多",
                                         style = IgngButtonStyle.Secondary,
                                         compact = true,
-                                        loading = holder.loadingMore,
+                                        loading = loadingMore,
                                         onClick = { scope.launch { loadMore() } },
                                     )
                                 }
@@ -312,9 +316,7 @@ private fun FilteredPostListScreen(
 }
 
 private class SearchUiHolder {
-    val queryState = mutableStateOf("")
     val resultState = mutableStateOf<SearchResponseDto?>(null)
-    val searchingState = mutableStateOf(false)
     val errorState = mutableStateOf<String?>(null)
 }
 
@@ -331,9 +333,9 @@ fun SearchScreen(
     val colors = IgngTheme.colors
     val scope = rememberCoroutineScope()
     val holder = rememberScreenHolder("bbs_search_ui") { SearchUiHolder() }
-    var query by holder.queryState
+    var query by rememberSaveable { mutableStateOf("") }
     var result by holder.resultState
-    var searching by holder.searchingState
+    var searching by remember { mutableStateOf(false) }
     var error by holder.errorState
 
     val (tagsState, _) = rememberSwrResource<ListWrapperDto<TagStatDto>>(
@@ -522,6 +524,7 @@ fun SearchScreen(
                                 res.data.forEachIndexed { idx, post ->
                                     BbsPostRow(
                                         post = post,
+                                        modifier = Modifier.postSelection(post.id),
                                         onClick = { onOpenPost(post.id) },
                                         onAuthorClick = post.author?.id?.let { uid -> { onOpenUser(uid) } },
                                         onTagClick = onOpenTag,
@@ -565,6 +568,7 @@ fun RulesScreen(
 
     Column(
         modifier = Modifier
+            .igngContentWidth(IgngContentWidths.Reading)
             .fillMaxSize()
             .background(colors.canvas)
             .statusBarsPadding(),

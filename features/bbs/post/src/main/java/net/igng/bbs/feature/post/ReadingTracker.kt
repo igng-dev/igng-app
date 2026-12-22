@@ -6,6 +6,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -41,8 +42,9 @@ internal fun ReadingTracker(
     var lastPosition by remember { mutableStateOf<ReadingPoint?>(null) }
     var completed by remember { mutableStateOf(false) }
     var furthest by remember { mutableIntStateOf(0) }
-    var visited by remember { mutableStateOf(false) }
-    var seconds by remember { mutableIntStateOf(0) }
+    var visited by rememberSaveable(uid, post.id) { mutableStateOf(false) }
+    var seconds by rememberSaveable(uid, post.id) { mutableIntStateOf(0) }
+    var resumeHandled by rememberSaveable(uid, post.id) { mutableStateOf(false) }
     LifecycleResumeEffect(uid, post.id) {
         foreground = true
         lastActivity = SystemClock.elapsedRealtime()
@@ -76,11 +78,12 @@ internal fun ReadingTracker(
         }
         if (!openedForComments && !done && percent > 0 && !fromStart && changed) {
             saved = point
-            if (resume && !initialized && !interacted && list.firstVisibleItemIndex == 0) {
+            if (resume && !resumeHandled && !initialized && !interacted && list.firstVisibleItemIndex == 0) {
                 index.restore(list, header, point)
                 jump = true
             }
         }
+        resumeHandled = true
         initialized = true
     }
 

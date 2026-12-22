@@ -48,6 +48,8 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,6 +89,9 @@ import net.igng.core.data.toKotlinResult
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngDetailSheet
+import net.igng.core.designsystem.IgngContentWidths
+import net.igng.core.designsystem.LocalIgngWindow
+import net.igng.core.designsystem.igngContentWidth
 import net.igng.core.designsystem.IgngInfoBanner
 import net.igng.core.designsystem.IgngLoadingCenter
 import net.igng.core.designsystem.IgngPrimaryButton
@@ -108,6 +113,44 @@ private enum class EditorSurfaceMode {
 }
 
 private val AUTO_SAVED_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+
+// Scoped to this navigation entry. Keep the latest bridge snapshot across Activity recreation,
+// without putting the document, WebView, upload bytes or pending commands into a saved-state Bundle.
+private class EditorSession(postId: String?, initialColumnId: String?) : ViewModel() {
+    var loaded = false
+    val previewOpen = mutableStateOf(false)
+    val currentPostId = mutableStateOf(postId)
+    val title = mutableStateOf("")
+    val content = mutableStateOf("")
+    val plainLength = mutableStateOf(0)
+    val format = mutableStateOf("markdown")
+    val surfaceMode = mutableStateOf(EditorSurfaceMode.WYSIWYG)
+    val selectedCategoryId = mutableStateOf<String?>(null)
+    val selectedColumnId = mutableStateOf(initialColumnId)
+    val visibility = mutableStateOf("public")
+    val summary = mutableStateOf("")
+    val tagsInput = mutableStateOf("")
+    val requestSummary = mutableStateOf(false)
+    val suggestedTags = mutableStateOf<List<String>>(emptyList())
+    val requestTags = mutableStateOf(false)
+    val commentsEnabled = mutableStateOf(true)
+    val copyright = mutableStateOf("")
+    val cover = mutableStateOf("")
+    val version = mutableStateOf<Int?>(null)
+    val owner = mutableStateOf(postId == null)
+    val canPublish = mutableStateOf(postId == null)
+    val planVersion = mutableStateOf<Int?>(null)
+    val schedule = mutableStateOf(false)
+    val time = mutableStateOf(defaultTime())
+    val mediaUrlsMap = mutableStateOf<Map<String, String>>(emptyMap())
+    val mediaMetaMap = mutableStateOf<Map<String, MediaMetaDto>>(emptyMap())
+    val loading = mutableStateOf(postId != null)
+    val recoverableDraft = mutableStateOf<LocalEditorDraft?>(null)
+    val lastCloudSavedLabel = mutableStateOf<String?>(null)
+    val baselineSignature = mutableStateOf("")
+    val cloudBaselineSignature = mutableStateOf("")
+    val autoSavePaused = mutableStateOf(false)
+}
 
 /**
  * Quiet Craft Tiptap WYSIWYG article editor for IGNG BBS.
@@ -131,52 +174,53 @@ fun NativeWysiwygEditorScreen(
 
     val draftKey = postId ?: "new_post_${initialColumnId ?: "root"}"
 
-    var currentPostId by remember(postId) { mutableStateOf(postId) }
-    var title by remember { mutableStateOf("") }
-    var content by remember { mutableStateOf("") }
-    var plainLength by remember { mutableStateOf(0) }
-    var format by remember { mutableStateOf("markdown") }
-    var surfaceMode by remember { mutableStateOf(EditorSurfaceMode.WYSIWYG) }
+    val session = viewModel { EditorSession(postId, initialColumnId) }
+    var currentPostId by session.currentPostId
+    var title by session.title
+    var content by session.content
+    var plainLength by session.plainLength
+    var format by session.format
+    var surfaceMode by session.surfaceMode
     var accessoryPanel by remember { mutableStateOf(EditorAccessoryPanel.NONE) }
     var selectionState by remember { mutableStateOf(EditorSelectionState()) }
 
     // Metadata for settings & publish
-    var selectedCategoryId by remember { mutableStateOf<String?>(null) }
-    var selectedColumnId by remember { mutableStateOf(initialColumnId) }
-    var visibility by remember { mutableStateOf("public") }
-    var summary by remember { mutableStateOf("") }
-    var tagsInput by remember { mutableStateOf("") }
-    var requestSummary by remember { mutableStateOf(false) }
-    var suggestedTags by remember { mutableStateOf<List<String>>(emptyList()) }
-    var requestTags by remember { mutableStateOf(false) }
-    var commentsEnabled by remember { mutableStateOf(true) }
-    var copyright by remember { mutableStateOf("") }
-    var cover by remember { mutableStateOf("") }
+    var selectedCategoryId by session.selectedCategoryId
+    var selectedColumnId by session.selectedColumnId
+    var visibility by session.visibility
+    var summary by session.summary
+    var tagsInput by session.tagsInput
+    var requestSummary by session.requestSummary
+    var suggestedTags by session.suggestedTags
+    var requestTags by session.requestTags
+    var commentsEnabled by session.commentsEnabled
+    var copyright by session.copyright
+    var cover by session.cover
 
-    var version by remember { mutableStateOf<Int?>(null) }
-    var owner by remember { mutableStateOf(postId == null) }
-    var canPublish by remember { mutableStateOf(postId == null) }
-    var planVersion by remember { mutableStateOf<Int?>(null) }
-    var schedule by remember { mutableStateOf(false) }
-    var time by remember { mutableStateOf(defaultTime()) }
+    var version by session.version
+    var owner by session.owner
+    var canPublish by session.canPublish
+    var planVersion by session.planVersion
+    var schedule by session.schedule
+    var time by session.time
 
-    var mediaUrlsMap by remember(postId) { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var mediaMetaMap by remember(postId) { mutableStateOf<Map<String, MediaMetaDto>>(emptyMap()) }
+    var mediaUrlsMap by session.mediaUrlsMap
+    var mediaMetaMap by session.mediaMetaMap
 
     // Status & Safety State
-    var loading by remember { mutableStateOf(postId != null) }
+    var loading by session.loading
     var busy by remember { mutableStateOf(false) }
     var uploadingCover by remember { mutableStateOf(false) }
     var pendingUploads by remember { mutableStateOf<Map<String, PendingImageUpload>>(emptyMap()) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var statusBannerTone by remember { mutableStateOf(IgngTone.ACCENT) }
-    var recoverableDraft by remember { mutableStateOf<LocalEditorDraft?>(null) }
+    var recoverableDraft by session.recoverableDraft
     var saveStatus by remember { mutableStateOf(CloudSaveStatus.CLEAN) }
-    var lastCloudSavedLabel by remember { mutableStateOf<String?>(null) }
-    var baselineSignature by remember { mutableStateOf("") }
-    var cloudBaselineSignature by remember { mutableStateOf("") }
-    var autoSavePaused by remember { mutableStateOf(false) }
-    var editorInitialized by remember { mutableStateOf(false) }
+    var lastCloudSavedLabel by session.lastCloudSavedLabel
+    var baselineSignature by session.baselineSignature
+    var cloudBaselineSignature by session.cloudBaselineSignature
+    var autoSavePaused by session.autoSavePaused
+    var editorInitialized by remember { mutableStateOf(surfaceMode != EditorSurfaceMode.WYSIWYG) }
     var webReady by remember { mutableStateOf(false) }
 
     // Modals & Sheets
@@ -432,6 +476,7 @@ fun NativeWysiwygEditorScreen(
 
     // Load initial post & check recoverable local draft
     LaunchedEffect(postId) {
+        if (session.loaded) return@LaunchedEffect
         if (selectedCategoryId == null) {
             selectedCategoryId = bootstrap?.categories?.firstOrNull()?.id
         }
@@ -488,6 +533,7 @@ fun NativeWysiwygEditorScreen(
             cloudBaselineSignature = sig
         }
 
+        session.loaded = true
         val local = container.settingsRepository.loadEditorDraft(draftKey)
         if (local != null && (local.title.isNotBlank() || local.content.isNotBlank())) {
             val localNorm = normalizeEditorCompareText(local.content)
@@ -857,15 +903,10 @@ fun NativeWysiwygEditorScreen(
                 surfaceMode = target
             }
         } else {
-            if (target == EditorSurfaceMode.WYSIWYG && editorInitialized) {
-                controller.setDocument(
-                    EditorSetDocPayload(
-                        format = format,
-                        title = title,
-                        content = content,
-                        readOnly = false,
-                    ),
-                )
+            if (target == EditorSurfaceMode.WYSIWYG) {
+                // A new WebView needs its own ready signal and init, even for the same document.
+                webReady = false
+                editorInitialized = false
             }
             surfaceMode = target
         }
@@ -901,13 +942,62 @@ fun NativeWysiwygEditorScreen(
 
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.canvas)
-            .statusBarsPadding()
-            .imePadding(),
-    ) {
+    val window = LocalIgngWindow.current
+    val canPreview = window.height >= 480.dp && window.contentWidth >= 520.dp + window.gap + 440.dp &&
+        window.fontScale < 2f && surfaceMode != EditorSurfaceMode.PREVIEW
+    var previewOpen by session.previewOpen
+    val split = canPreview && previewOpen
+    val preview: @Composable (Modifier) -> Unit = { modifier ->
+        var previewText by remember { mutableStateOf(content) }
+        LaunchedEffect(content) {
+            delay(300L)
+            previewText = content
+        }
+        val doc = remember(previewText, format, currentPostId, mediaUrlsMap, mediaMetaMap) {
+            MarkdownParser.parse(
+                source = previewText,
+                format = format,
+                resolveUrl = { raw ->
+                    container.endpoints.resolvePostMediaUrl(raw, currentPostId, mediaUrlsMap)
+                },
+                resolveImageAspectRatio = { raw, resolved ->
+                    container.endpoints.resolvePostMediaAspectRatio(raw, mediaMetaMap)
+                        ?: container.endpoints.resolvePostMediaAspectRatio(resolved, mediaMetaMap)
+                },
+            )
+        }
+        LazyColumn(
+            modifier = modifier.navigationBarsPadding(),
+            contentPadding = PaddingValues(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                Text(
+                    text = title.ifBlank { "（未填写标题）" },
+                    style = IgngTheme.type.pageTitle.copy(fontWeight = FontWeight.Bold),
+                    color = colors.textPrimary,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = metaStripText,
+                    style = IgngTheme.type.meta,
+                    color = colors.textMuted,
+                )
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = colors.line)
+            }
+            item {
+                IgngMarkdownDocumentView(
+                    document = doc,
+                    typography = prefs.reader,
+                    onImageClick = {},
+                    onLinkClick = {},
+                )
+            }
+        }
+    }
+
+    EditorPanes(split, preview) {
         // Slim Quiet Craft TopBar (52dp feel, no second mode-switcher row)
         IgngTopBar(
             title = if (currentPostId == null) "写文章" else "编辑文章",
@@ -917,11 +1007,14 @@ fun NativeWysiwygEditorScreen(
                 when (surfaceMode) {
                     EditorSurfaceMode.WYSIWYG -> {
                         IconButton(
-                            onClick = { switchSurfaceMode(EditorSurfaceMode.PREVIEW) },
+                            onClick = {
+                                if (canPreview) previewOpen = !previewOpen
+                                else switchSurfaceMode(EditorSurfaceMode.PREVIEW)
+                            },
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Visibility,
-                                contentDescription = "阅读预览",
+                                contentDescription = if (split) "关闭预览" else "阅读预览",
                                 tint = colors.textPrimary,
                             )
                         }
@@ -972,7 +1065,7 @@ fun NativeWysiwygEditorScreen(
 
         if (loading) {
             IgngLoadingCenter(loading = true)
-            return
+            return@EditorPanes
         }
 
         recoverableDraft?.let { saved ->
@@ -1194,48 +1287,7 @@ fun NativeWysiwygEditorScreen(
             }
 
             EditorSurfaceMode.PREVIEW -> {
-                val doc = remember(content, format, mediaUrlsMap, mediaMetaMap) {
-                    MarkdownParser.parse(
-                        source = content,
-                        format = format,
-                        resolveUrl = { raw ->
-                            container.endpoints.resolvePostMediaUrl(raw, currentPostId, mediaUrlsMap)
-                        },
-                        resolveImageAspectRatio = { raw, resolved ->
-                            container.endpoints.resolvePostMediaAspectRatio(raw, mediaMetaMap)
-                                ?: container.endpoints.resolvePostMediaAspectRatio(resolved, mediaMetaMap)
-                        },
-                    )
-                }
-                LazyColumn(
-                    modifier = Modifier.weight(1f).navigationBarsPadding(),
-                    contentPadding = PaddingValues(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    item {
-                        Text(
-                            text = title.ifBlank { "（未填写标题）" },
-                            style = IgngTheme.type.pageTitle.copy(fontWeight = FontWeight.Bold),
-                            color = colors.textPrimary,
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = metaStripText,
-                            style = IgngTheme.type.meta,
-                            color = colors.textMuted,
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        HorizontalDivider(color = colors.line)
-                    }
-                    item {
-                        IgngMarkdownDocumentView(
-                            document = doc,
-                            typography = prefs.reader,
-                            onImageClick = {},
-                            onLinkClick = {},
-                        )
-                    }
-                }
+                preview(Modifier.weight(1f))
             }
         }
     }
@@ -1593,5 +1645,29 @@ fun NativeWysiwygEditorScreen(
                 }
             },
         ) {}
+    }
+}
+
+@Composable
+private fun EditorPanes(
+    split: Boolean,
+    preview: @Composable (Modifier) -> Unit,
+    editor: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    val window = LocalIgngWindow.current
+    val spacing = if (split) window.gap else 0.dp
+    val maxWidth = IgngContentWidths.Editor + if (split) spacing + IgngContentWidths.Reading else 0.dp
+    Row(
+        modifier = Modifier.fillMaxSize().background(IgngTheme.colors.canvas)
+            .padding(horizontal = if (split) window.margin else 0.dp)
+            .igngContentWidth(maxWidth).statusBarsPadding().imePadding(),
+        horizontalArrangement = Arrangement.spacedBy(spacing),
+    ) {
+        // Keep the editable surface at the same composition site when the preview disappears.
+        Column(modifier = Modifier.weight(1f).fillMaxSize(), content = editor)
+        if (split) {
+            val width = ((window.contentWidth - spacing) * 0.46f).coerceIn(440.dp, IgngContentWidths.Reading)
+            preview(Modifier.width(width).fillMaxSize())
+        }
     }
 }
