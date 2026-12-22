@@ -1,0 +1,682 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 60;
+	objects = {
+		BDFC0299F3D988BA46A2FF52 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "text.xcconfig";
+			path = "Config/Shared.xcconfig";
+			sourceTree = "<group>";
+		};
+		2741B30B0C8EB2DC300ABD99 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "text.xcconfig";
+			path = "Config/Version.xcconfig";
+			sourceTree = "<group>";
+		};
+		6AE27F664CD0832AD1AAA396 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "text.plist.xml";
+			path = "Config/Info.plist";
+			sourceTree = "<group>";
+		};
+		87E89ABB4C1C551FE08D355D = {
+			isa = PBXGroup;
+			name = Config;
+			children = (BDFC0299F3D988BA46A2FF52, 2741B30B0C8EB2DC300ABD99, 6AE27F664CD0832AD1AAA396);
+			sourceTree = "<group>";
+		};
+		17BEDB347C83B09F64971211 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "sourcecode.swift";
+			path = "Tests/ShellTests.swift";
+			sourceTree = "<group>";
+		};
+		15402131B929FFDD0121E259 = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "Packages/Core";
+		};
+		90BC0F4B4F9E3A7AAC6B32C2 = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "Packages/BBS";
+		};
+		7E21E14F3AE6547FEE9827FB = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "Packages/MC";
+		};
+		8B6E3B7E4665359A5889636C = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "Packages/Ink";
+		};
+		1CD3F3F88BA963549B168E84 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "sourcecode.swift";
+			path = "Apps/BBS/BBSApp.swift";
+			sourceTree = "<group>";
+		};
+		964674C7E4B9C3D319C70B56 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "folder.assetcatalog";
+			path = "Apps/BBS/Assets.xcassets";
+			sourceTree = "<group>";
+		};
+		5F506B2F739FDDE1F1681444 = {
+			isa = PBXGroup;
+			name = BBS;
+			children = (1CD3F3F88BA963549B168E84, 964674C7E4B9C3D319C70B56);
+			sourceTree = "<group>";
+		};
+		F4A31C44A3291AB1E6FE4C5B = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.application";
+			path = "BBS.app";
+			sourceTree = "BUILT_PRODUCTS";
+		};
+		B86D28990E7715C63621CE7B = {
+			isa = XCSwiftPackageProductDependency;
+			package = 15402131B929FFDD0121E259;
+			productName = IGNGCore;
+		};
+		5C78D6D270142EFED80A57C8 = {
+			isa = PBXBuildFile;
+			productRef = B86D28990E7715C63621CE7B;
+		};
+		CF10C6D4AD78D4810246B916 = {
+			isa = XCSwiftPackageProductDependency;
+			package = 90BC0F4B4F9E3A7AAC6B32C2;
+			productName = IGNGBBS;
+		};
+		539048679227252BC993ED52 = {
+			isa = PBXBuildFile;
+			productRef = CF10C6D4AD78D4810246B916;
+		};
+		BE84A5BDC51080D2FD29EE98 = {
+			isa = PBXBuildFile;
+			fileRef = 964674C7E4B9C3D319C70B56;
+		};
+		444EAB29B766848F88BA170E = {
+			isa = PBXBuildFile;
+			fileRef = 1CD3F3F88BA963549B168E84;
+		};
+		8832A29895161936516438F1 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (444EAB29B766848F88BA170E);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E1C7E4FB33AD57AF07E6BCA9 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (5C78D6D270142EFED80A57C8, 539048679227252BC993ED52);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9FA1FA463E0DFE580761582C = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (BE84A5BDC51080D2FD29EE98);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B5ACDFEDC3D844B76B1A8DE9 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "net.igng.bbs";
+				INFOPLIST_FILE = "Config/Info.plist";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				OAUTH_CLIENT_ID = "igng_bbs_ios";
+				OAUTH_CALLBACK_SCHEME = "net.igng.bbs";
+			};
+			name = Debug;
+		};
+		BAA49A8C42C61FE30A5A729A = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "net.igng.bbs";
+				INFOPLIST_FILE = "Config/Info.plist";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				OAUTH_CLIENT_ID = "igng_bbs_ios";
+				OAUTH_CALLBACK_SCHEME = "net.igng.bbs";
+			};
+			name = Release;
+		};
+		90E65B1B9B4B97B78E8FA03D = {
+			isa = XCConfigurationList;
+			buildConfigurations = (B5ACDFEDC3D844B76B1A8DE9, BAA49A8C42C61FE30A5A729A);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		74E139EEEFDC513F3B372601 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 90E65B1B9B4B97B78E8FA03D;
+			buildPhases = (8832A29895161936516438F1, E1C7E4FB33AD57AF07E6BCA9, 9FA1FA463E0DFE580761582C);
+			buildRules = ();
+			dependencies = ();
+			name = BBS;
+			packageProductDependencies = (B86D28990E7715C63621CE7B, CF10C6D4AD78D4810246B916);
+			productName = BBS;
+			productReference = F4A31C44A3291AB1E6FE4C5B;
+			productType = "com.apple.product-type.application";
+		};
+		253F04AF20604BF8D725CC2A = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.cfbundle";
+			path = "BBSTests.xctest";
+			sourceTree = "BUILT_PRODUCTS";
+		};
+		31E9BF2A21E59D15A45F0B9F = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 4813494D137E1631BBA301D5;
+			proxyType = 1;
+			remoteGlobalIDString = 74E139EEEFDC513F3B372601;
+			remoteInfo = BBS;
+		};
+		ACB8EA346A6111A9609EAF8F = {
+			isa = PBXTargetDependency;
+			target = 74E139EEEFDC513F3B372601;
+			targetProxy = 31E9BF2A21E59D15A45F0B9F;
+		};
+		B1F7AD3A5874EA8BA7D698EF = {
+			isa = PBXBuildFile;
+			fileRef = 17BEDB347C83B09F64971211;
+		};
+		A462AC130797F2B43E0F46DA = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (B1F7AD3A5874EA8BA7D698EF);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A82359BF960EC966A54DEC7C = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1E96C9C6AB287BD93996CA88 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9163A5C5B1AFCA89D9120DCF = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "net.igng.bbs.tests";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/BBS.app/BBS";
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+			};
+			name = Debug;
+		};
+		0F684E5524852990ECA5E93E = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "net.igng.bbs.tests";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/BBS.app/BBS";
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+			};
+			name = Release;
+		};
+		07F38E8DC55EABD6F9E23995 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (9163A5C5B1AFCA89D9120DCF, 0F684E5524852990ECA5E93E);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		ED418AA0E0F41D25442751C5 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 07F38E8DC55EABD6F9E23995;
+			buildPhases = (A462AC130797F2B43E0F46DA, A82359BF960EC966A54DEC7C, 1E96C9C6AB287BD93996CA88);
+			buildRules = ();
+			dependencies = (ACB8EA346A6111A9609EAF8F);
+			name = BBSTests;
+			packageProductDependencies = ();
+			productName = BBSTests;
+			productReference = 253F04AF20604BF8D725CC2A;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		29F5763BDFFB6D3BD5F98978 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "sourcecode.swift";
+			path = "Apps/MC/MCApp.swift";
+			sourceTree = "<group>";
+		};
+		273820ECCE1A15135258A163 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "folder.assetcatalog";
+			path = "Apps/MC/Assets.xcassets";
+			sourceTree = "<group>";
+		};
+		CA34AB5C748C6607C7CA4A82 = {
+			isa = PBXGroup;
+			name = MC;
+			children = (29F5763BDFFB6D3BD5F98978, 273820ECCE1A15135258A163);
+			sourceTree = "<group>";
+		};
+		C0595CC123388AC33B6F9B2D = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.application";
+			path = "MC.app";
+			sourceTree = "BUILT_PRODUCTS";
+		};
+		A0210EAC560D2895BC5244FC = {
+			isa = XCSwiftPackageProductDependency;
+			package = 15402131B929FFDD0121E259;
+			productName = IGNGCore;
+		};
+		426141A28B47592970DBC92D = {
+			isa = PBXBuildFile;
+			productRef = A0210EAC560D2895BC5244FC;
+		};
+		4D167C7C2CF3C0EBC7B8A82A = {
+			isa = XCSwiftPackageProductDependency;
+			package = 7E21E14F3AE6547FEE9827FB;
+			productName = IGNGMC;
+		};
+		7F6D312DC28C9A9D554DC78C = {
+			isa = PBXBuildFile;
+			productRef = 4D167C7C2CF3C0EBC7B8A82A;
+		};
+		37C862AAA3BF9ADE43C771B6 = {
+			isa = PBXBuildFile;
+			fileRef = 273820ECCE1A15135258A163;
+		};
+		AEDE6267DA74CA45E331D916 = {
+			isa = PBXBuildFile;
+			fileRef = 29F5763BDFFB6D3BD5F98978;
+		};
+		54568E0961325C3E184AD99D = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AEDE6267DA74CA45E331D916);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CFE53DDC01BF5437E64D1EDB = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (426141A28B47592970DBC92D, 7F6D312DC28C9A9D554DC78C);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		936D147883C3ECAEF9907C9C = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (37C862AAA3BF9ADE43C771B6);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		712797F084FB0DA1920DDE8F = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "net.igng.mcstatus";
+				INFOPLIST_FILE = "Config/Info.plist";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				OAUTH_CLIENT_ID = "igng_mc_ios";
+				OAUTH_CALLBACK_SCHEME = "net.igng.mcstatus";
+			};
+			name = Debug;
+		};
+		D40AC17063102441C3F461A8 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "net.igng.mcstatus";
+				INFOPLIST_FILE = "Config/Info.plist";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				OAUTH_CLIENT_ID = "igng_mc_ios";
+				OAUTH_CALLBACK_SCHEME = "net.igng.mcstatus";
+			};
+			name = Release;
+		};
+		FD337F92FC941C04230061AE = {
+			isa = XCConfigurationList;
+			buildConfigurations = (712797F084FB0DA1920DDE8F, D40AC17063102441C3F461A8);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		EF93CED2E10AF14783176AE3 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FD337F92FC941C04230061AE;
+			buildPhases = (54568E0961325C3E184AD99D, CFE53DDC01BF5437E64D1EDB, 936D147883C3ECAEF9907C9C);
+			buildRules = ();
+			dependencies = ();
+			name = MC;
+			packageProductDependencies = (A0210EAC560D2895BC5244FC, 4D167C7C2CF3C0EBC7B8A82A);
+			productName = MC;
+			productReference = C0595CC123388AC33B6F9B2D;
+			productType = "com.apple.product-type.application";
+		};
+		3ED847D1A9E15D68A8C6FCA7 = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.cfbundle";
+			path = "MCTests.xctest";
+			sourceTree = "BUILT_PRODUCTS";
+		};
+		CB6A46CE08F623C32D0B22D2 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 4813494D137E1631BBA301D5;
+			proxyType = 1;
+			remoteGlobalIDString = EF93CED2E10AF14783176AE3;
+			remoteInfo = MC;
+		};
+		672B8CECB2A981A47D8C99C9 = {
+			isa = PBXTargetDependency;
+			target = EF93CED2E10AF14783176AE3;
+			targetProxy = CB6A46CE08F623C32D0B22D2;
+		};
+		1AF7938205ACF5164B1D5CD1 = {
+			isa = PBXBuildFile;
+			fileRef = 17BEDB347C83B09F64971211;
+		};
+		CE98FA585FDE48E460BCBF13 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (1AF7938205ACF5164B1D5CD1);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		648416E326A12817F1B65A73 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		70B8C69852E8E05E6F1262B9 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CC9075E00E9663DE24DA126A = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "net.igng.mcstatus.tests";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MC.app/MC";
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+			};
+			name = Debug;
+		};
+		B83DC4B4BB64829D315786D7 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "net.igng.mcstatus.tests";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MC.app/MC";
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+			};
+			name = Release;
+		};
+		4710C44EA00999484DB82D0C = {
+			isa = XCConfigurationList;
+			buildConfigurations = (CC9075E00E9663DE24DA126A, B83DC4B4BB64829D315786D7);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F8DD9909284EB61ED57B3F53 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4710C44EA00999484DB82D0C;
+			buildPhases = (CE98FA585FDE48E460BCBF13, 648416E326A12817F1B65A73, 70B8C69852E8E05E6F1262B9);
+			buildRules = ();
+			dependencies = (672B8CECB2A981A47D8C99C9);
+			name = MCTests;
+			packageProductDependencies = ();
+			productName = MCTests;
+			productReference = 3ED847D1A9E15D68A8C6FCA7;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		176FC13C19636BE92FBA581E = {
+			isa = PBXFileReference;
+			lastKnownFileType = "sourcecode.swift";
+			path = "Apps/Ink/InkApp.swift";
+			sourceTree = "<group>";
+		};
+		90CA15CA22C44E5201AC1C1E = {
+			isa = PBXFileReference;
+			lastKnownFileType = "folder.assetcatalog";
+			path = "Apps/Ink/Assets.xcassets";
+			sourceTree = "<group>";
+		};
+		F089D62295937BB4EA34E0A5 = {
+			isa = PBXGroup;
+			name = Ink;
+			children = (176FC13C19636BE92FBA581E, 90CA15CA22C44E5201AC1C1E);
+			sourceTree = "<group>";
+		};
+		16801E0CE66BBEF8A74932E0 = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.application";
+			path = "Ink.app";
+			sourceTree = "BUILT_PRODUCTS";
+		};
+		540F2970CEC9FEEC0512E008 = {
+			isa = XCSwiftPackageProductDependency;
+			package = 15402131B929FFDD0121E259;
+			productName = IGNGCore;
+		};
+		18F69310FABD82771F76DA12 = {
+			isa = PBXBuildFile;
+			productRef = 540F2970CEC9FEEC0512E008;
+		};
+		6C8F7CA9EEC856C271A24982 = {
+			isa = XCSwiftPackageProductDependency;
+			package = 8B6E3B7E4665359A5889636C;
+			productName = IGNGInk;
+		};
+		80082C12665BC5218F32E1AD = {
+			isa = PBXBuildFile;
+			productRef = 6C8F7CA9EEC856C271A24982;
+		};
+		3B149CE62DAFB42F62703A14 = {
+			isa = PBXBuildFile;
+			fileRef = 90CA15CA22C44E5201AC1C1E;
+		};
+		A426414CB1584375FE64CF9A = {
+			isa = PBXBuildFile;
+			fileRef = 176FC13C19636BE92FBA581E;
+		};
+		C010D5FC68209AE5151BDFAA = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A426414CB1584375FE64CF9A);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		11B3ABDAE829E114AD58E45C = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (18F69310FABD82771F76DA12, 80082C12665BC5218F32E1AD);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		474BA425E3AEDCE470DD756B = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (3B149CE62DAFB42F62703A14);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1080CDAA61BB26EA57AADE99 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "net.igng.ink";
+				INFOPLIST_FILE = "Config/Info.plist";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				OAUTH_CLIENT_ID = "igng_ink_ios";
+				OAUTH_CALLBACK_SCHEME = "net.igng.ink";
+			};
+			name = Debug;
+		};
+		4C673BC6FBF30C3560AA49FC = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "net.igng.ink";
+				INFOPLIST_FILE = "Config/Info.plist";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				OAUTH_CLIENT_ID = "igng_ink_ios";
+				OAUTH_CALLBACK_SCHEME = "net.igng.ink";
+			};
+			name = Release;
+		};
+		C69CF1CE839BDBECF799CACD = {
+			isa = XCConfigurationList;
+			buildConfigurations = (1080CDAA61BB26EA57AADE99, 4C673BC6FBF30C3560AA49FC);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		2D3AEF7BF7B4A471B3BFD616 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C69CF1CE839BDBECF799CACD;
+			buildPhases = (C010D5FC68209AE5151BDFAA, 11B3ABDAE829E114AD58E45C, 474BA425E3AEDCE470DD756B);
+			buildRules = ();
+			dependencies = ();
+			name = Ink;
+			packageProductDependencies = (540F2970CEC9FEEC0512E008, 6C8F7CA9EEC856C271A24982);
+			productName = Ink;
+			productReference = 16801E0CE66BBEF8A74932E0;
+			productType = "com.apple.product-type.application";
+		};
+		C8263298C7AA1E6C25807686 = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.cfbundle";
+			path = "InkTests.xctest";
+			sourceTree = "BUILT_PRODUCTS";
+		};
+		5DD779542EDBCC3D4A8565FA = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 4813494D137E1631BBA301D5;
+			proxyType = 1;
+			remoteGlobalIDString = 2D3AEF7BF7B4A471B3BFD616;
+			remoteInfo = Ink;
+		};
+		D6C67676B3D4CD0FD49484E6 = {
+			isa = PBXTargetDependency;
+			target = 2D3AEF7BF7B4A471B3BFD616;
+			targetProxy = 5DD779542EDBCC3D4A8565FA;
+		};
+		EB2E864D5C1337D9E4FF2388 = {
+			isa = PBXBuildFile;
+			fileRef = 17BEDB347C83B09F64971211;
+		};
+		5D77D18D81C4141A4534D81D = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (EB2E864D5C1337D9E4FF2388);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		0BE470906EA4D4EFF7AA3D68 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4DD38F4F557D7355F16798CD = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8CEA7B7CD6FDD3D9F5EC23B3 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "net.igng.ink.tests";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Ink.app/Ink";
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+			};
+			name = Debug;
+		};
+		8043FA3E9700875BCBCE64DB = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = "net.igng.ink.tests";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Ink.app/Ink";
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+			};
+			name = Release;
+		};
+		917636E4A58D0E68B6899EA5 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (8CEA7B7CD6FDD3D9F5EC23B3, 8043FA3E9700875BCBCE64DB);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		ECEB5E40945044FF64356E8B = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 917636E4A58D0E68B6899EA5;
+			buildPhases = (5D77D18D81C4141A4534D81D, 0BE470906EA4D4EFF7AA3D68, 4DD38F4F557D7355F16798CD);
+			buildRules = ();
+			dependencies = (D6C67676B3D4CD0FD49484E6);
+			name = InkTests;
+			packageProductDependencies = ();
+			productName = InkTests;
+			productReference = C8263298C7AA1E6C25807686;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		4EDC8BFAFC6BD936B849F38C = {
+			isa = PBXGroup;
+			name = Products;
+			children = (F4A31C44A3291AB1E6FE4C5B, 253F04AF20604BF8D725CC2A, C0595CC123388AC33B6F9B2D, 3ED847D1A9E15D68A8C6FCA7, 16801E0CE66BBEF8A74932E0, C8263298C7AA1E6C25807686);
+			sourceTree = "<group>";
+		};
+		433548979C024CC63B5F3B8D = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ONLY_ACTIVE_ARCH = YES;
+				ENABLE_TESTABILITY = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+			};
+			name = Debug;
+			baseConfigurationReference = BDFC0299F3D988BA46A2FF52;
+		};
+		B800A40FDE6F0A0218D9BCD2 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ONLY_ACTIVE_ARCH = NO;
+			};
+			name = Release;
+			baseConfigurationReference = BDFC0299F3D988BA46A2FF52;
+		};
+		A9D611CBB74DE5A90A5674D4 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (433548979C024CC63B5F3B8D, B800A40FDE6F0A0218D9BCD2);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		3B7D93E68C54FC7283B7D349 = {
+			isa = PBXGroup;
+			name = IGNG;
+			children = (87E89ABB4C1C551FE08D355D, 17BEDB347C83B09F64971211, 5F506B2F739FDDE1F1681444, CA34AB5C748C6607C7CA4A82, F089D62295937BB4EA34E0A5, 4EDC8BFAFC6BD936B849F38C);
+			sourceTree = "<group>";
+		};
+		4813494D137E1631BBA301D5 = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+			};
+			buildConfigurationList = A9D611CBB74DE5A90A5674D4;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = "zh-Hans";
+			knownRegions = ("zh-Hans", en, Base);
+			mainGroup = 3B7D93E68C54FC7283B7D349;
+			packageReferences = (15402131B929FFDD0121E259, 90BC0F4B4F9E3A7AAC6B32C2, 7E21E14F3AE6547FEE9827FB, 8B6E3B7E4665359A5889636C);
+			productRefGroup = 4EDC8BFAFC6BD936B849F38C;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (74E139EEEFDC513F3B372601, ED418AA0E0F41D25442751C5, EF93CED2E10AF14783176AE3, F8DD9909284EB61ED57B3F53, 2D3AEF7BF7B4A471B3BFD616, ECEB5E40945044FF64356E8B);
+		};
+	};
+	rootObject = 4813494D137E1631BBA301D5;
+}
