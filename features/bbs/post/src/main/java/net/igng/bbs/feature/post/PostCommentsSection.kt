@@ -46,13 +46,9 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.ThumbUpOffAlt
-import androidx.compose.material3.BottomSheetDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -72,6 +68,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -91,6 +88,7 @@ import net.igng.core.data.LaunchedForegroundPollingEffect
 import net.igng.core.data.rememberScreenHolder
 import net.igng.core.data.rememberSwrResource
 import net.igng.core.data.toKotlinResult
+import net.igng.core.designsystem.IgngAdaptiveSheet
 import net.igng.core.designsystem.IgngAvatar
 import net.igng.core.designsystem.IgngBadge
 import net.igng.core.designsystem.IgngBadgeTone
@@ -107,6 +105,7 @@ import net.igng.core.designsystem.IgngLoadingCenter
 import net.igng.core.designsystem.IgngMotion
 import net.igng.core.designsystem.IgngRadius
 import net.igng.core.designsystem.IgngSearchField
+import net.igng.core.designsystem.IgngSheetPresentation
 import net.igng.core.designsystem.IgngStroke
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTile
@@ -135,7 +134,6 @@ private class PostCommentsUiHolder {
     var extraComments by mutableStateOf<List<CommentDto>>(emptyList())
     var loadedPage by mutableIntStateOf(1)
     var extraTotalPages by mutableIntStateOf(1)
-    var loadingMore by mutableStateOf(false)
     var handledTargetCommentId by mutableStateOf<String?>(null)
     var triedNewestFallbackForTargetId by mutableStateOf<String?>(null)
 
@@ -144,7 +142,6 @@ private class PostCommentsUiHolder {
         extraComments = emptyList()
         loadedPage = 1
         extraTotalPages = 1
-        loadingMore = false
     }
 }
 
@@ -235,12 +232,11 @@ fun PostCommentsEntryStrip(
 }
 
 /**
- * Modal bottom-sheet comments experience for [PostReaderScreen].
+ * Modal discussion for [PostReaderScreen], beside the article on wide windows.
  * Opening or interacting with comments never disturbs the article's scroll position or reading progress.
  * Draft text, reply/re-edit target, sort selection, and folded expansion state survive dismiss/re-open
  * within the same post visit via [PostCommentsUiHolder].
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PostCommentsSheet(
     commentsEnabled: Boolean,
@@ -261,11 +257,10 @@ fun PostCommentsSheet(
     val haptic = rememberIgngHaptics()
     val activeAccount by container.sessionStore.activeAccount.collectAsState()
 
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val commentsListState = rememberLazyListState()
     val composerFocusRequester = remember { FocusRequester() }
 
-    val holder = rememberScreenHolder("bbs_post_comments_ui_$postId") { PostCommentsUiHolder() }
+    val holder = rememberScreenHolder("bbs_post_comments_ui_${activeAccount?.userId}_$postId") { PostCommentsUiHolder() }
     var sortBy by holder.sortByState
     var draftText by holder.draftTextState
     var hasNewComments by holder.hasNewCommentsState
@@ -316,7 +311,8 @@ fun PostCommentsSheet(
     } else {
         (commentsState.data?.pagination?.totalPages ?: 1).coerceAtLeast(1)
     }
-    val loadingMore = holder.loadingMore && holder.extraSortKey == sortBy
+    // The request belongs to this composition. A cancelled load must not lock a recreated sheet.
+    var loadingMore by remember(holder, sortBy) { mutableStateOf(false) }
 
     val latestCommentId = commentsState.data?.latestCommentId
     val isInitialLoading = commentsState.isInitialLoading && commentsState.data == null
@@ -349,10 +345,8 @@ fun PostCommentsSheet(
     }
 
     suspend fun loadNextPage() {
-        if (holder.loadingMore || page >= totalPages) return
         val targetSort = sortBy
         val nextPage = page + 1
-        holder.loadingMore = true
         when (
             val res = container.postRepository.listComments(
                 postId = postId,
@@ -375,25 +369,29 @@ fun PostCommentsSheet(
             }
             is ApiResult.Failure -> Unit
         }
-        holder.loadingMore = false
     }
 
     val shouldLoadMore by remember {
         derivedStateOf {
-            val lastVisible = commentsListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val lastVisible = commentsListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: return@derivedStateOf false
             lastVisible >= (commentsListState.layoutInfo.totalItemsCount - 4).coerceAtLeast(0)
         }
     }
-    LaunchedEffect(shouldLoadMore, comments.size, sortBy) {
-        if (shouldLoadMore && comments.isNotEmpty() && page < totalPages && !holder.loadingMore) {
-            loadNextPage()
+    LaunchedEffect(holder, shouldLoadMore, comments.size, sortBy) {
+        if (shouldLoadMore && comments.isNotEmpty() && page < totalPages) {
+            loadingMore = true
+            try {
+                loadNextPage()
+            } finally {
+                loadingMore = false
+            }
         }
     }
 
     // Lifecycle-aware 15-second poll runs ONLY while this comments sheet is open
     LaunchedForegroundPollingEffect(
         intervalMs = 15_000L,
-        key1 = postId,
+        key1 = holder,
         key2 = latestCommentId,
         enabled = latestCommentId != null,
     ) {
@@ -421,7 +419,7 @@ fun PostCommentsSheet(
     }
 
     // Locate target comment across pages once per post visit, unfold & highlight in view
-    LaunchedEffect(targetCommentId, commentsState.data, sortBy) {
+    LaunchedEffect(holder, targetCommentId, commentsState.data, sortBy) {
         val targetId = targetCommentId?.trim()?.takeIf { it.isNotEmpty() } ?: return@LaunchedEffect
         val page1Payload = commentsState.data ?: return@LaunchedEffect
         if (holder.handledTargetCommentId == targetId) return@LaunchedEffect
@@ -518,33 +516,38 @@ fun PostCommentsSheet(
         }
     }
 
-    fun dismissSmoothly() {
-        scope.launch {
-            runCatching { sheetState.hide() }
-            onDismiss()
-        }
-    }
-
     val displayedCount = if (totalCommentCount > 0) totalCommentCount else comments.size
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = colors.lineStrong) },
-        containerColor = colors.tile,
-        contentColor = colors.textPrimary,
-        scrimColor = colors.scrim,
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+    IgngAdaptiveSheet(
+        onDismiss = onDismiss,
+        widePresentation = IgngSheetPresentation.Side,
+        dragHandleColor = colors.lineStrong,
         contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
-    ) {
+    ) { wide, close ->
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.84f)
+                .fillMaxHeight(if (wide) 1f else 0.84f)
+                .padding(top = if (wide) 12.dp else 0.dp)
                 .navigationBarsPadding()
                 .imePadding(),
         ) {
             // 1. Fixed Sheet Header: Title + Count + Sort Toggle + Close Button
+            val stackSort = LocalDensity.current.fontScale >= 1.3f
+            val sortToggle: @Composable () -> Unit = {
+                CommentsSortToggle(
+                    sortBy = sortBy,
+                    onSelect = { next ->
+                        if (sortBy != next) {
+                            haptic(IgngHapticKind.Tick)
+                            sortBy = next
+                            hasNewComments = false
+                            holder.resetPagination(next)
+                            scope.launch { commentsListState.scrollToItem(0) }
+                        }
+                    },
+                )
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -572,24 +575,13 @@ fun PostCommentsSheet(
                         )
                     }
                 }
-                CommentsSortToggle(
-                    sortBy = sortBy,
-                    onSelect = { next ->
-                        if (sortBy != next) {
-                            haptic(IgngHapticKind.Tick)
-                            sortBy = next
-                            hasNewComments = false
-                            holder.resetPagination(next)
-                            scope.launch { commentsListState.scrollToItem(0) }
-                        }
-                    },
-                )
+                if (!stackSort) sortToggle()
                 IconButton(
                     onClick = {
                         haptic(IgngHapticKind.Tap)
-                        dismissSmoothly()
+                        close()
                     },
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier.size(if (wide) 48.dp else 36.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
@@ -598,6 +590,9 @@ fun PostCommentsSheet(
                         modifier = Modifier.size(20.dp),
                     )
                 }
+            }
+            if (stackSort) {
+                Box(Modifier.padding(start = 16.dp, bottom = 10.dp)) { sortToggle() }
             }
             IgngHairlineDivider()
 

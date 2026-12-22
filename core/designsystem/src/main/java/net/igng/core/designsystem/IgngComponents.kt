@@ -25,6 +25,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -48,6 +49,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -65,21 +68,16 @@ import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.BottomSheetDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,8 +99,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import kotlin.math.min
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -110,7 +112,6 @@ import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
 import coil3.decode.DataSource
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /**
  * Quiet Craft root canvas.
@@ -672,8 +673,7 @@ fun IgngButton(
                     style = if (compact) IgngTheme.type.caption.copy(fontWeight = FontWeight.SemiBold)
                     else IgngTheme.type.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                     color = contentColor.copy(alpha = textAlpha),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
                 )
             }
             if (loading) {
@@ -924,6 +924,16 @@ fun <T> IgngSegmentedTabs(
     val haptic = rememberIgngHaptics()
     val selectedIndex = items.indexOf(selected).coerceAtLeast(0)
     val thumbShape = RoundedCornerShape(8.dp)
+    val density = LocalDensity.current
+    val measurer = rememberTextMeasurer()
+    val labels = items.map(labelOf)
+    val selectedStyle = IgngTheme.type.caption.copy(fontWeight = FontWeight.SemiBold)
+    val sizes = remember(labels, measurer, selectedStyle) {
+        labels.map { measurer.measure(it, style = selectedStyle, maxLines = 1).size }
+    }
+    val minimumWidth = with(density) { maxOf(48.dp, sizes.maxOf { it.width }.toDp() + 12.dp) }
+    val segmentHeight = with(density) { maxOf(32.dp, sizes.maxOf { it.height }.toDp() + 8.dp) }
+    val scroll = rememberScrollState()
 
     BoxWithConstraints(
         modifier = modifier
@@ -933,57 +943,70 @@ fun <T> IgngSegmentedTabs(
             .border(IgngStroke.hairline, colors.line, IgngTheme.radii.sm)
             .padding(3.dp),
     ) {
-        val segmentWidth = maxWidth / items.size
+        val segmentWidth = if (constraints.hasBoundedWidth) maxOf(minimumWidth, maxWidth / items.size) else minimumWidth
+        val viewportWidth = maxWidth
+        LaunchedEffect(selectedIndex, segmentWidth, viewportWidth, density) {
+            if (viewportWidth < segmentWidth * items.size) {
+                val target = segmentWidth * selectedIndex - (viewportWidth - segmentWidth) / 2
+                scroll.scrollTo(with(density) { target.roundToPx() }.coerceAtLeast(0))
+            }
+        }
         val indicatorOffset by animateDpAsState(
             targetValue = segmentWidth * selectedIndex,
             animationSpec = IgngMotion.dockSpring(intensity),
             label = "segmentIndicator",
         )
 
-        Box(
-            modifier = Modifier
-                .offset(x = indicatorOffset)
-                .width(segmentWidth)
-                .height(32.dp)
-                .clip(thumbShape)
-                .background(colors.tile)
-                .border(IgngStroke.hairline, colors.line, thumbShape),
-        )
+        val trackWidth = segmentWidth * items.size
+        val scrollModifier = if (trackWidth > viewportWidth) Modifier.horizontalScroll(scroll) else Modifier
+        Box(scrollModifier.width(trackWidth)) {
+            Box(
+                modifier = Modifier
+                    .offset(x = indicatorOffset)
+                    .width(segmentWidth)
+                    .height(segmentHeight)
+                    .clip(thumbShape)
+                    .background(colors.tile)
+                    .border(IgngStroke.hairline, colors.line, thumbShape),
+            )
 
-        Row(modifier = Modifier.fillMaxWidth()) {
-            items.forEach { item ->
-                val isSelected = item == selected
-                val textColor by animateColorAsState(
-                    targetValue = if (isSelected) colors.textPrimary else colors.textSecondary,
-                    animationSpec = IgngMotion.microTween(intensity),
-                    label = "segmentText",
-                )
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(32.dp)
-                        .clip(thumbShape)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = {
-                                if (!isSelected) {
-                                    haptic(IgngHapticKind.Tick)
-                                    onSelect(item)
-                                }
-                            },
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = labelOf(item),
-                        style = IgngTheme.type.caption.copy(
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        ),
-                        color = textColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+            Row(modifier = Modifier.fillMaxWidth().selectableGroup()) {
+                items.forEachIndexed { index, item ->
+                    val isSelected = item == selected
+                    val textColor by animateColorAsState(
+                        targetValue = if (isSelected) colors.textPrimary else colors.textSecondary,
+                        animationSpec = IgngMotion.microTween(intensity),
+                        label = "segmentText",
                     )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(segmentHeight)
+                            .clip(thumbShape)
+                            .selectable(
+                                selected = isSelected,
+                                role = Role.Tab,
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {
+                                    if (!isSelected) {
+                                        haptic(IgngHapticKind.Tick)
+                                        onSelect(item)
+                                    }
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = labels[index],
+                            style = IgngTheme.type.caption.copy(
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = textColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -1403,7 +1426,6 @@ fun IgngStateBlock(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun IgngDetailSheet(
     onDismiss: () -> Unit,
@@ -1412,11 +1434,15 @@ fun IgngDetailSheet(
     scrollable: Boolean = false,
     sheetGesturesEnabled: Boolean = true,
     footer: (@Composable ColumnScope.() -> Unit)? = null,
+    widePresentation: IgngSheetPresentation = if (scrollable || !sheetGesturesEnabled) {
+        IgngSheetPresentation.Side
+    } else {
+        IgngSheetPresentation.Center
+    },
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = IgngTheme.colors
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val scope = rememberCoroutineScope()
+    val scrollMod = if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier
     val heading: @Composable ColumnScope.() -> Unit = {
         if (!title.isNullOrBlank()) {
             Text(text = title, style = IgngTheme.type.subpageTitle, color = colors.textPrimary)
@@ -1439,22 +1465,16 @@ fun IgngDetailSheet(
             )
         }
     }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
+    IgngAdaptiveSheet(
+        onDismiss = onDismiss,
+        widePresentation = widePresentation,
         sheetGesturesEnabled = sheetGesturesEnabled,
-        dragHandle = if (sheetGesturesEnabled) ({ BottomSheetDefaults.DragHandle() }) else null,
-        containerColor = colors.tile,
-        contentColor = colors.textPrimary,
-        scrimColor = colors.scrim,
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-    ) {
-        val scrollMod = if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier
+    ) { wide, close ->
         val rootModifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
             .imePadding()
-        if (sheetGesturesEnabled) {
+        if (!wide && sheetGesturesEnabled) {
             if (footer == null) {
                 Column(
                     rootModifier.then(scrollMod).padding(horizontal = 20.dp).padding(bottom = 24.dp),
@@ -1483,7 +1503,8 @@ fun IgngDetailSheet(
                 }
             }
         } else {
-            Column(rootModifier.fillMaxHeight(0.94f)) {
+            val centered = wide && widePresentation == IgngSheetPresentation.Center
+            Column(if (wide) rootModifier else rootModifier.fillMaxHeight(0.94f)) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1491,19 +1512,14 @@ fun IgngDetailSheet(
                     verticalAlignment = Alignment.Top,
                 ) {
                     Column(Modifier.weight(1f), content = heading)
-                    IconButton(onClick = {
-                        scope.launch {
-                            sheetState.hide()
-                            if (!sheetState.isVisible) onDismiss()
-                        }
-                    }) {
+                    IconButton(onClick = close) {
                         Icon(Icons.Rounded.Close, contentDescription = "关闭")
                     }
                 }
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .weight(1f)
+                        .weight(1f, fill = !centered)
                         .then(scrollMod)
                         .padding(horizontal = 20.dp)
                         .padding(bottom = if (footer == null) 24.dp else 16.dp),
@@ -1529,45 +1545,68 @@ fun IgngConfirmDialog(
     extraContent: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val colors = IgngTheme.colors
-    AlertDialog(
-        onDismissRequest = { if (!loading) onDismiss() },
-        containerColor = colors.tile,
-        shape = IgngTheme.radii.lg,
-        title = { Text(title, style = IgngTheme.type.sectionTitle, color = colors.textPrimary) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (message.isNotBlank()) {
-                    Text(message, style = IgngTheme.type.body, color = colors.textSecondary)
+    val dismiss: () -> Unit = { if (!loading) onDismiss() }
+    val heading: @Composable () -> Unit = {
+        Text(title, style = IgngTheme.type.sectionTitle, color = colors.textPrimary)
+    }
+    val body: @Composable ColumnScope.() -> Unit = {
+        if (message.isNotBlank()) {
+            Text(message, style = IgngTheme.type.body, color = colors.textSecondary)
+        }
+        extraContent?.invoke(this)
+    }
+    val actions: @Composable () -> Unit = {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            IgngButton(
+                text = cancelLabel,
+                onClick = dismiss,
+                style = IgngButtonStyle.Secondary,
+                enabled = !loading,
+                modifier = Modifier.weight(1f),
+            )
+            IgngButton(
+                text = confirmLabel,
+                onClick = onConfirm,
+                style = if (danger) IgngButtonStyle.Danger else IgngButtonStyle.Primary,
+                enabled = confirmEnabled && !loading,
+                loading = loading,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+    val window = LocalIgngWindow.current
+    if (window.useWideSheet() || window.hasFoldPadding()) {
+        IgngModalSurface(dismiss, IgngSheetPresentation.Center) {
+            Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                Column(
+                    modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    heading()
+                    body()
                 }
-                extraContent?.invoke(this)
+                actions()
             }
-        },
-        confirmButton = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                IgngButton(
-                    text = cancelLabel,
-                    onClick = onDismiss,
-                    style = IgngButtonStyle.Secondary,
-                    enabled = !loading,
-                    compact = false,
-                    modifier = Modifier.weight(1f),
+        }
+    } else {
+        AlertDialog(
+            onDismissRequest = dismiss,
+            containerColor = colors.tile,
+            shape = IgngTheme.radii.lg,
+            title = heading,
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    content = body,
                 )
-                IgngButton(
-                    text = confirmLabel,
-                    onClick = onConfirm,
-                    style = if (danger) IgngButtonStyle.Danger else IgngButtonStyle.Primary,
-                    enabled = confirmEnabled && !loading,
-                    loading = loading,
-                    compact = false,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        },
-        dismissButton = null,
-    )
+            },
+            confirmButton = actions,
+        )
+    }
 }
 
 @Composable

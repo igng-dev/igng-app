@@ -2,6 +2,8 @@ package net.igng.bbs.feature.creator
 
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import net.igng.core.designsystem.IgngContentWidths
+import net.igng.core.designsystem.igngContentWidth
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -157,6 +159,7 @@ fun CreatorSeriesScreen(
 
     Column(
         modifier = Modifier
+            .igngContentWidth(IgngContentWidths.Feed)
             .fillMaxSize()
             .background(colors.canvas)
             .statusBarsPadding(),

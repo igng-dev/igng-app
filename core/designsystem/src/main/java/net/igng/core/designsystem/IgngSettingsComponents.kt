@@ -42,7 +42,7 @@ import net.igng.core.model.ThemeMode
  */
 @Composable
 fun rememberIgngPageContentPadding(
-    horizontal: Dp = 16.dp,
+    horizontal: Dp = LocalIgngWindow.current.margin,
     top: Dp = 16.dp,
     bottom: Dp = 24.dp,
 ): PaddingValues {
@@ -315,7 +315,7 @@ fun IgngAppearanceMotionSettingsCard(
 }
 
 /**
- * Shared reader typography & canvas tone bottom sheet used by both BBS PostReader and MC WikiArticle.
+ * Shared reader typography and canvas tone controls.
  */
 @Composable
 fun IgngReaderTypographySheet(
@@ -329,6 +329,7 @@ fun IgngReaderTypographySheet(
         title = "阅读排版与画布",
         subtitle = "调整正文大小、行距与护眼画布",
         scrollable = true,
+        widePresentation = IgngSheetPresentation.Center,
     ) {
         Text(
             text = "字号：${prefs.fontSizeSp.toInt()} sp",

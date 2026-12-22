@@ -43,6 +43,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,22 +87,22 @@ import net.igng.core.designsystem.igngGroupedPosition
 import net.igng.core.designsystem.rememberIgngHaptics
 import net.igng.core.network.ApiResult
 
-private class FeedHomeUiHolder {
-    val sortState = mutableStateOf("latest")
-    val selectedCategoryState = mutableStateOf<CategoryDto?>(null)
+private val CategoryFilterSaver = listSaver<CategoryDto?, String>(
+    save = { category -> category?.let { listOf(it.id, it.slug, it.name) }.orEmpty() },
+    restore = { CategoryDto(id = it[0], slug = it[1], name = it[2]) },
+)
 
+private class FeedHomeUiHolder {
     var extraFeedKey by mutableStateOf("")
     var extraPosts by mutableStateOf<List<PostSummaryDto>>(emptyList())
     var loadedPage by mutableIntStateOf(1)
     var extraTotalPages by mutableIntStateOf(1)
-    var loadingMore by mutableStateOf(false)
 
     fun resetPagination(feedKey: String) {
         extraFeedKey = feedKey
         extraPosts = emptyList()
         loadedPage = 1
         extraTotalPages = 1
-        loadingMore = false
     }
 }
 
@@ -132,8 +134,8 @@ fun FeedHomeScreen(
     }
 
     val holder = rememberScreenHolder("bbs_feed_home_ui") { FeedHomeUiHolder() }
-    var sort by holder.sortState
-    var selectedCategory by holder.selectedCategoryState
+    var sort by rememberSaveable { mutableStateOf("latest") }
+    var selectedCategory by rememberSaveable(stateSaver = CategoryFilterSaver) { mutableStateOf<CategoryDto?>(null) }
 
     val excludeSeriesOnFeed = selectedCategory == null
     val isDefaultFeed = selectedCategory == null && sort == "latest"
@@ -202,13 +204,11 @@ fun FeedHomeScreen(
     val errorMessage = if (posts.isEmpty()) feedState.error else null
     val refreshing = feedState.isUserRefreshing || homeState.isUserRefreshing
     val revalidating = feedState.isRevalidating || (selectedCategory == null && homeState.isRevalidating)
-    val loadingMore = holder.loadingMore && holder.extraFeedKey == feedKey
+    var loadingMore by remember(feedKey) { mutableStateOf(false) }
 
     suspend fun loadNextPage() {
-        if (holder.loadingMore || page >= totalPages) return
         val targetKey = feedKey
         val nextPage = page + 1
-        holder.loadingMore = true
         when (
             val res = container.feedRepository.listPosts(
                 page = nextPage,
@@ -233,7 +233,6 @@ fun FeedHomeScreen(
             }
             is ApiResult.Failure -> Unit
         }
-        holder.loadingMore = false
     }
 
     val listState = rememberLazyListState()
@@ -244,8 +243,13 @@ fun FeedHomeScreen(
         }
     }
     LaunchedEffect(shouldLoadMore, posts.size, feedKey) {
-        if (shouldLoadMore && posts.isNotEmpty() && page < totalPages && !holder.loadingMore) {
-            loadNextPage()
+        if (shouldLoadMore && posts.isNotEmpty() && page < totalPages && !loadingMore) {
+            loadingMore = true
+            try {
+                loadNextPage()
+            } finally {
+                loadingMore = false
+            }
         }
     }
 
@@ -434,6 +438,7 @@ fun FeedHomeScreen(
                             ) {
                                 BbsPostRow(
                                     post = post,
+                                    modifier = Modifier.postSelection(post.id),
                                     onClick = { onOpenPost(post.id) },
                                     onAuthorClick = post.author?.id?.let { uid -> { onOpenUser(uid) } },
                                     onTagClick = onOpenTag,

@@ -19,6 +19,8 @@ dependencies {
     api(libs.androidx.compose.material.icons.extended)
     api(libs.androidx.activity.compose)
     api(libs.coil.compose)
+    implementation(libs.androidx.adaptive)
+    implementation(libs.androidx.adaptive.layout)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.browser)
     implementation(libs.androidx.lifecycle.runtime.compose)

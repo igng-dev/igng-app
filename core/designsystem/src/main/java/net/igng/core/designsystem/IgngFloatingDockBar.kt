@@ -4,7 +4,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,12 +12,9 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -52,17 +49,7 @@ import net.igng.core.model.MotionIntensity
  * Provides real bottom clearance (docked navigation bar height + system navigation bar inset)
  * to top-level screens so scrolled content never hides behind the bottom bar.
  */
-val LocalIgngDockBottomPadding = compositionLocalOf { PaddingValues(bottom = 64.dp) }
-
-@Composable
-fun rememberIgngDockBottomPadding(dockVisible: Boolean = true): PaddingValues {
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    return if (dockVisible) {
-        PaddingValues(bottom = navBottom + 62.dp)
-    } else {
-        PaddingValues(bottom = navBottom)
-    }
-}
+val LocalIgngDockBottomPadding = compositionLocalOf { PaddingValues(0.dp) }
 
 /**
  * Animated visibility host for [IgngFloatingDockBar] (docked fixed-slot navigation bar).
@@ -96,7 +83,7 @@ fun IgngDockHost(
     val dockVisibility = remember { Animatable(if (visible) 1f else 0f) }
 
     LaunchedEffect(isPredictivePeeking, visible, intensity, predictiveBack) {
-        if (isPredictivePeeking && predictiveBack != null) {
+        if (isPredictivePeeking) {
             snapshotFlow { predictiveBack.dockRevealProgress }.collectLatest { peek ->
                 dockVisibility.snapTo(peek.coerceIn(0f, 1f))
             }
@@ -178,7 +165,7 @@ fun IgngFloatingDockBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .height(58.dp)
+                .height(LocalIgngWindow.current.dockHeight)
                 .padding(horizontal = 8.dp)
                 .drawBehind {
                     val slotWidth = size.width / items.size
@@ -210,7 +197,8 @@ fun IgngFloatingDockBar(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .clickable(
+                            .selectable(
+                                selected = isSelected,
                                 interactionSource = remember(item.id) { MutableInteractionSource() },
                                 indication = null,
                                 role = Role.Tab,

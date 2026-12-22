@@ -53,6 +53,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -430,7 +431,7 @@ fun CreatorMediaScreen(
 
     var uploading by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
-    var lightboxIndex by remember { mutableStateOf<Int?>(null) }
+    var lightboxFileId by rememberSaveable { mutableStateOf<String?>(null) }
     var actionMenuFile by remember { mutableStateOf<CreatorMediaFileDto?>(null) }
     var appealMediaId by remember { mutableStateOf<String?>(null) }
     var appealReason by remember { mutableStateOf("") }
@@ -616,7 +617,7 @@ fun CreatorMediaScreen(
                             when (mode) {
                                 MediaViewMode.GALLERY -> {
                                     LazyVerticalGrid(
-                                        columns = GridCells.Fixed(3),
+                                        columns = GridCells.Adaptive(minSize = 112.dp),
                                         contentPadding = rememberIgngPageContentPadding(),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -625,7 +626,7 @@ fun CreatorMediaScreen(
                                         item(span = { GridItemSpan(maxLineSpan) }, key = "gallery_header") {
                                             headerSection()
                                         }
-                                        itemsIndexed(allFiles, key = { _, file -> file.id }) { idx, file ->
+                                        itemsIndexed(allFiles, key = { _, file -> file.id }) { _, file ->
                                             val resolvedUrl = container.endpoints.resolveMediaUrl(file.url)
                                             val shape = RoundedCornerShape(IgngRadius.control)
                                             val flagged = file.auditStatus == "rejected" || file.auditStatus == "flagged"
@@ -636,7 +637,7 @@ fun CreatorMediaScreen(
                                                     .clip(shape)
                                                     .border(IgngStroke.hairline, colors.line, shape)
                                                     .combinedClickable(
-                                                        onClick = { lightboxIndex = idx },
+                                                        onClick = { lightboxFileId = file.id },
                                                         onLongClick = { actionMenuFile = file },
                                                     ),
                                             ) {
@@ -683,13 +684,13 @@ fun CreatorMediaScreen(
                                         modifier = Modifier.fillMaxSize(),
                                     ) {
                                         item(key = "list_header") { headerSection() }
-                                        itemsIndexed(allFiles, key = { _, file -> file.id }) { idx, file ->
+                                        itemsIndexed(allFiles, key = { _, file -> file.id }) { _, file ->
                                             val resolvedUrl = container.endpoints.resolveMediaUrl(file.url)
                                             val flagged = file.auditStatus == "rejected" || file.auditStatus == "flagged"
                                             IgngTile(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 padding = PaddingValues(12.dp),
-                                                onClick = { lightboxIndex = idx },
+                                                onClick = { lightboxFileId = file.id },
                                             ) {
                                                 Row(
                                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -794,7 +795,9 @@ fun CreatorMediaScreen(
     }
 
     // Full-screen zoomable lightbox with bottom metadata & quick actions
-    lightboxIndex?.let { initialIdx ->
+    lightboxFileId?.let { id ->
+        val initialIdx = allFiles.indexOfFirst { it.id == id }
+        if (initialIdx < 0) return@let
         val urls = remember(allFiles) { allFiles.map { container.endpoints.resolveMediaUrl(it.url) ?: it.url } }
         val titles = remember(allFiles) { allFiles.map { it.originalName?.takeIf { n -> n.isNotBlank() } ?: it.id } }
         IgngImageLightbox(
@@ -873,7 +876,7 @@ fun CreatorMediaScreen(
                                 icon = Icons.Rounded.Gavel,
                                 style = IgngButtonStyle.Danger,
                                 onClick = {
-                                    lightboxIndex = null
+                                    lightboxFileId = null
                                     appealError = null
                                     appealMediaId = currentFile.id
                                 },
@@ -883,7 +886,7 @@ fun CreatorMediaScreen(
                     }
                 }
             },
-            onDismiss = { lightboxIndex = null },
+            onDismiss = { lightboxFileId = null },
         )
     }
 
@@ -914,7 +917,7 @@ fun CreatorMediaScreen(
                     onClick = {
                         val idx = allFiles.indexOfFirst { it.id == file.id }
                         actionMenuFile = null
-                        if (idx >= 0) lightboxIndex = idx
+                        if (idx >= 0) lightboxFileId = file.id
                     },
                 )
                 IgngListRow(

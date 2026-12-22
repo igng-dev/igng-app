@@ -1,5 +1,6 @@
 package net.igng.bbs
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -117,6 +118,33 @@ class BbsDesignContractTest {
             "BBS CreatorEditor must use IgngPredictiveBackProfile.SurfaceSlide for WebView stability",
             appRoot.contains("igngComposable<BbsRoute.CreatorEditor>(\n                        predictiveBackProfile = IgngPredictiveBackProfile.SurfaceSlide"),
         )
+    }
+
+    @Test
+    fun adaptiveReadingAndEditingKeepOneActiveDestination() {
+        val root = repoRoot()
+        val app = File(root, "apps/bbs/src/main/java/net/igng/bbs")
+        val panes = File(app, "BbsPostPanes.kt").readText()
+        assertTrue(panes.contains("IgngLocalBackHandler(enabled = selected != null"))
+        assertTrue(panes.contains("rememberSaveable(stateSaver = PostSelectionSaver)"))
+        assertTrue(panes.contains("LocalViewModelStoreOwner provides readerStore"))
+        assertTrue(panes.contains("key(route.postId)"))
+        assertTrue(File(app, "MainActivity.kt").readText().contains("if (savedInstanceState == null) handleIncomingIntent(intent)"))
+
+        val comments = File(root, "features/bbs/post/src/main/java/net/igng/bbs/feature/post/PostCommentsSection.kt").readText()
+        assertTrue(comments.contains("IgngAdaptiveSheet("))
+        assertTrue(comments.contains("IgngSheetPresentation.Side"))
+        assertFalse(comments.contains("ModalBottomSheet("))
+
+        val creator = File(root, "features/bbs/creator/src/main/java/net/igng/bbs/feature/creator")
+        listOf("CreatorUiComponents.kt", "CreatorMediaAndCommentsScreens.kt").forEach { name ->
+            val grid = File(creator, name).readText()
+            assertTrue(name, grid.contains("GridCells.Adaptive(minSize = 112.dp)"))
+            assertFalse(name, grid.contains("GridCells.Fixed(3)"))
+        }
+        val editor = File(creator, "NativeWysiwygEditorScreen.kt").readText()
+        assertEquals(1, editor.split("TiptapEditorWebCanvas(").size - 1)
+        assertTrue(editor.contains("if (session.loaded) return@LaunchedEffect"))
     }
 
     @Test

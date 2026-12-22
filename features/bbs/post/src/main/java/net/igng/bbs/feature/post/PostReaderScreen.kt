@@ -41,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +50,9 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import net.igng.bbs.common.BbsFloatingArticleBar
@@ -65,6 +69,7 @@ import net.igng.core.data.rememberScreenHolder
 import net.igng.core.data.rememberSwrResource
 import net.igng.core.data.toKotlinResult
 import net.igng.core.designsystem.IgngAvatar
+import net.igng.core.designsystem.IgngContentWidths
 import net.igng.core.designsystem.IgngDetailSheet
 import net.igng.core.designsystem.IgngErrorTile
 import net.igng.core.designsystem.IgngHairlineDivider
@@ -83,6 +88,7 @@ import net.igng.core.designsystem.IgngTone
 import net.igng.core.designsystem.IgngTopBar
 import net.igng.core.designsystem.IgngTopRefreshBar
 import net.igng.core.designsystem.ProvideIgngReaderSurface
+import net.igng.core.designsystem.igngContentWidth
 import net.igng.core.designsystem.readerSurfaceColors
 import net.igng.core.designsystem.rememberIgngScrollBarVisibility
 import net.igng.core.markdown.IgngMarkdownBlockView
@@ -92,8 +98,7 @@ import net.igng.core.network.ApiResult
 
 private class PostReaderUiHolder {
     val acknowledgedRestrictionState = mutableStateOf(false)
-    var viewRecorded by mutableStateOf(false)
-    var autoOpenedComments by mutableStateOf(false)
+    var refreshedUserId: Long? = null
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -103,6 +108,7 @@ fun PostReaderScreen(
     postId: String,
     initialOpenComments: Boolean = false,
     targetCommentId: String? = null,
+    commentsRequest: Int = 0,
     resume: Boolean,
     fromStart: Boolean,
     onNextPost: (String) -> Unit,
@@ -140,7 +146,10 @@ fun PostReaderScreen(
     }
 
     LaunchedEffect(postId, readingUserId) {
-        if (readingUserId != null && detailState.data != null) detailHandle.silentRefresh()
+        if (readingUserId != null && holder.refreshedUserId != readingUserId) {
+            holder.refreshedUserId = readingUserId
+            if (detailState.data != null) detailHandle.silentRefresh()
+        }
     }
     val detail = detailState.data
     val liked = detail?.viewerState?.isLiked ?: false
@@ -148,32 +157,30 @@ fun PostReaderScreen(
     val favorited = detail?.viewerState?.isFavorited ?: false
     val followingAuthor = detail?.viewerState?.isFollowingAuthor ?: false
 
-    var showCommentsSheet by remember { mutableStateOf(false) }
+    // The restriction gate below still applies. Restoring a dismissed deep link must not reopen it.
+    var showCommentsSheet by rememberSaveable(postId, initialOpenComments, targetCommentId, commentsRequest) {
+        mutableStateOf(initialOpenComments || !targetCommentId.isNullOrBlank())
+    }
     var commentsExternalNotice by remember { mutableStateOf<String?>(null) }
     var showTocSheet by remember { mutableStateOf(false) }
     var showTypoSheet by remember { mutableStateOf(false) }
     var showReportDialog by remember { mutableStateOf(false) }
     var reportTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var lightboxIndex by remember { mutableStateOf<Int?>(null) }
+    var lightboxIndex by rememberSaveable(postId) { mutableStateOf<Int?>(null) }
     var feedbackBanner by remember { mutableStateOf<String?>(null) }
 
-    // Auto-open comments sheet once when arriving from reply/mention inbox notifications or creator comment jump
-    LaunchedEffect(initialOpenComments, targetCommentId, detail?.id, detail?.restrictedWarning, acknowledgedRestriction) {
+    // A predictive-back preview can compose the previous entry without resuming it.
+    var viewRecorded by rememberSaveable(postId) { mutableStateOf(false) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, detail?.id) {
         val current = detail ?: return@LaunchedEffect
-        val shouldOpen = initialOpenComments || !targetCommentId.isNullOrBlank()
-        if (shouldOpen && !holder.autoOpenedComments && (!current.restrictedWarning || acknowledgedRestriction)) {
-            holder.autoOpenedComments = true
-            showCommentsSheet = true
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            if (!viewRecorded) {
+                delay(1200L)
+                viewRecorded = true
+                container.postRepository.recordView(current.id)
+            }
         }
-    }
-
-    // Record view once per reader visit after brief dwell (never re-fires on predictive back)
-    LaunchedEffect(detail?.id) {
-        val current = detail ?: return@LaunchedEffect
-        if (holder.viewRecorded) return@LaunchedEffect
-        delay(1200L)
-        holder.viewRecorded = true
-        container.postRepository.recordView(current.id)
     }
 
     val document = remember(detail?.content, detail?.format, detail?.id, detail?.mediaUrls, detail?.mediaMeta) {
@@ -209,6 +216,7 @@ fun PostReaderScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .background(surfaceColors.canvas)
+                .igngContentWidth(IgngContentWidths.Reading)
                 .statusBarsPadding(),
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
@@ -614,7 +622,7 @@ fun PostReaderScreen(
     }
 
     // Image Lightbox
-    lightboxIndex?.let { idx ->
+    lightboxIndex?.takeIf { detail != null && (!detail.restrictedWarning || acknowledgedRestriction) }?.let { idx ->
         val imageBlocks = remember(document) {
             document?.blocks?.filterIsInstance<MarkdownBlock.Image>().orEmpty()
         }

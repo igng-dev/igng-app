@@ -18,13 +18,21 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,8 +49,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -70,6 +80,85 @@ fun resolveChartStrokeWidthDp(pointCount: Int, overrideDp: Float? = null): Float
     }
 }
 
+internal data class LineChartLayout(
+    val height: Dp,
+    val ticks: List<Int>,
+    val stackDetails: Boolean,
+)
+
+internal fun lineChartLayout(width: Dp, fontScale: Float, pointCount: Int, minHeight: Dp): LineChartLayout {
+    val textWidth = width.value / fontScale.coerceAtLeast(1f)
+    val tickCount = (textWidth / 96f).toInt().coerceIn(2, 7).coerceAtMost(pointCount)
+    val ticks = if (tickCount < 2) emptyList() else List(tickCount) { step ->
+        (step.toFloat() * (pointCount - 1) / (tickCount - 1)).roundToInt()
+    }
+    return LineChartLayout(
+        height = (width * 0.4f).coerceIn(160.dp, 280.dp).coerceAtLeast(minHeight),
+        ticks = ticks,
+        stackDetails = textWidth < 280f,
+    )
+}
+
+@Composable
+private fun ChartColumn(
+    modifier: Modifier,
+    minHeight: Dp,
+    pointCount: Int,
+    content: @Composable (LineChartLayout) -> Unit,
+) {
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val layout = lineChartLayout(maxWidth, LocalDensity.current.fontScale, pointCount, minHeight)
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            content(layout)
+        }
+    }
+}
+
+@Composable
+private fun ChartValues(
+    points: List<IgngChartPoint>,
+    valueFormatter: (Double) -> String,
+    onSelect: (Int) -> Unit,
+) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    IconButton(onClick = { open = true }) {
+        Icon(Icons.AutoMirrored.Rounded.FormatListBulleted, contentDescription = "查看数值列表")
+    }
+    if (open) {
+        val listState = rememberLazyListState()
+        IgngDetailSheet(
+            title = "数值列表",
+            widePresentation = IgngSheetPresentation.Side,
+            onDismiss = { open = false },
+        ) {
+            LazyColumn(Modifier.fillMaxWidth(), state = listState) {
+                items(points.size) { index ->
+                    val point = points[index]
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onSelect(index)
+                                open = false
+                            }
+                            .padding(vertical = 14.dp),
+                    ) {
+                        Text(
+                            text = "${point.label} · ${valueFormatter(point.value)}",
+                            style = IgngTheme.type.bodyMedium,
+                            color = IgngTheme.colors.textPrimary,
+                        )
+                        if (point.detail.isNotBlank()) {
+                            Text(point.detail, style = IgngTheme.type.caption, color = IgngTheme.colors.textSecondary)
+                        }
+                    }
+                    if (index < points.lastIndex) IgngHairlineDivider()
+                }
+            }
+        }
+    }
+}
+
 /**
  * Interactive line chart with density-adaptive fine strokes, optional Y/X axes, reference baseline,
  * and tap-to-lock / drag-to-scrub inspection.
@@ -93,7 +182,7 @@ fun IgngLineChart(
     val colors = IgngTheme.colors
     val intensity = IgngTheme.motionIntensity
     val haptic = rememberIgngHaptics()
-    var selectedIndex by remember(points) { mutableStateOf<Int?>(null) }
+    var selectedIndex by rememberSaveable(points) { mutableStateOf<Int?>(null) }
 
     val drawProgress = remember(points) { Animatable(if (intensity == net.igng.core.model.MotionIntensity.REDUCED) 1f else 0f) }
     LaunchedEffect(points, intensity) {
@@ -106,16 +195,18 @@ fun IgngLineChart(
     }
 
     if (points.isEmpty()) {
-        Box(
-            modifier = modifier
-                .fillMaxWidth()
-                .height(height)
-                .clip(IgngTheme.radii.md)
-                .background(colors.tileSoft)
-                .border(0.5.dp, colors.line, IgngTheme.radii.md),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text("暂无采样点", style = IgngTheme.type.caption, color = colors.textMuted)
+        ChartColumn(modifier, height, points.size) { layout ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(layout.height)
+                    .clip(IgngTheme.radii.md)
+                    .background(colors.tileSoft)
+                    .border(IgngStroke.hairline, colors.line, IgngTheme.radii.md),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("暂无采样点", style = IgngTheme.type.caption, color = colors.textMuted)
+            }
         }
         return
     }
@@ -138,48 +229,43 @@ fun IgngLineChart(
     val useSmooth = smooth ?: (points.size <= 32)
     val active = selectedIndex?.let { points.getOrNull(it) } ?: points.last()
 
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    val detail = if (active.detail.isNotBlank()) "${active.label} · ${active.detail}" else active.label
+    ChartColumn(modifier, height, points.size) { layout ->
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = valueFormatter(active.value),
-                    style = IgngTheme.type.metricMedium,
-                    color = lineColor,
-                )
-                if (selectedIndex != null) {
-                    Text(
-                        text = "复位",
-                        style = IgngTheme.type.badge.copy(fontSize = 10.sp),
-                        color = colors.textSecondary,
-                        modifier = Modifier
-                            .clip(IgngTheme.radii.pill)
-                            .background(colors.tileSoft)
-                            .border(0.5.dp, colors.line, IgngTheme.radii.pill)
-                            .clickable { selectedIndex = null }
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
+            Text(
+                text = valueFormatter(active.value),
+                style = IgngTheme.type.metricMedium,
+                color = lineColor,
+                modifier = Modifier.weight(1f),
+            )
+            if (selectedIndex != null) {
+                TextButton(onClick = { selectedIndex = null }) {
+                    Text("复位", style = IgngTheme.type.badge, color = colors.textSecondary)
                 }
             }
-            Text(
-                text = if (active.detail.isNotBlank()) "${active.label} · ${active.detail}" else active.label,
-                style = IgngTheme.type.caption,
-                color = colors.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (!layout.stackDetails) {
+                Text(
+                    text = detail,
+                    style = IgngTheme.type.caption,
+                    color = colors.textSecondary,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.weight(2f),
+                )
+            }
+            ChartValues(points, valueFormatter) { selectedIndex = it }
+        }
+        if (layout.stackDetails) {
+            Text(text = detail, style = IgngTheme.type.caption, color = colors.textSecondary)
         }
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(height)
+                .height(layout.height)
                 .clip(IgngTheme.radii.md)
                 .background(colors.tileSoft)
                 .border(0.5.dp, colors.line, IgngTheme.radii.md),
@@ -401,11 +487,21 @@ fun IgngLineChart(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(points.first().label, style = axisTimeStyle, color = colors.textMuted, maxLines = 1)
-                if (points.size >= 5) {
-                    Text(points[points.size / 2].label, style = axisTimeStyle, color = colors.textMuted, maxLines = 1)
+                layout.ticks.forEach { index ->
+                    Text(
+                        text = points[index].label,
+                        style = axisTimeStyle,
+                        color = colors.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = when (index) {
+                            0 -> TextAlign.Start
+                            points.lastIndex -> TextAlign.End
+                            else -> TextAlign.Center
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
-                Text(points.last().label, style = axisTimeStyle, color = colors.textMuted, maxLines = 1)
             }
         }
     }

@@ -5,10 +5,11 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
 
 class MainActivity : ComponentActivity() {
-    private val shortcutEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    private val shortcutEvents = Channel<String>(Channel.BUFFERED)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -17,10 +18,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             IgngMcApp(
                 container = app.container,
-                incomingShortcuts = shortcutEvents,
+                incomingShortcuts = shortcutEvents.receiveAsFlow(),
             )
         }
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) handleIncomingIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -35,7 +36,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         intent?.getStringExtra(EXTRA_SHORTCUT_ACTION)?.takeIf { it.isNotBlank() }?.let { action ->
-            shortcutEvents.tryEmit(action)
+            shortcutEvents.trySend(action)
         }
     }
 }

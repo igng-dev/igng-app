@@ -1,6 +1,11 @@
 package net.igng.bbs.feature.column
 
+import net.igng.core.designsystem.IgngContentWidths
+import net.igng.core.designsystem.igngContentWidth
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.RoundedCornerShape
+import net.igng.core.designsystem.IgngRadius
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -82,6 +87,7 @@ fun ColumnSquareScreen(
     onOpenColumn: (String) -> Unit,
     onOpenCreatorColumns: () -> Unit,
     bottomInsetPadding: PaddingValues = PaddingValues(bottom = 96.dp),
+    selectedColumnId: String? = null,
 ) {
     val colors = IgngTheme.colors
     val bootstrap by container.bootstrap.collectAsState()
@@ -122,6 +128,7 @@ fun ColumnSquareScreen(
 
     Column(
         modifier = Modifier
+            .igngContentWidth(IgngContentWidths.Feed)
             .fillMaxSize()
             .background(colors.canvas)
             .statusBarsPadding(),
@@ -216,6 +223,9 @@ fun ColumnSquareScreen(
                     items(columns, key = { it.id }) { col ->
                         ColumnSummaryCard(
                             column = col,
+                            modifier = if (selectedColumnId == col.id) {
+                                Modifier.border(1.dp, colors.accent, RoundedCornerShape(IgngRadius.tile))
+                            } else Modifier,
                             onClick = { onOpenColumn(col.id) },
                         )
                     }
@@ -310,6 +320,7 @@ fun ColumnDetailScreen(
 
     Column(
         modifier = Modifier
+            .igngContentWidth(IgngContentWidths.Feed)
             .fillMaxSize()
             .background(colors.canvas)
             .statusBarsPadding(),

@@ -52,11 +52,13 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import net.igng.core.designsystem.IgngColors
 import net.igng.core.designsystem.IgngContentImage
+import net.igng.core.designsystem.IgngContentWidths
 import net.igng.core.designsystem.IgngHairlineDivider
 import net.igng.core.designsystem.IgngHapticKind
 import net.igng.core.designsystem.IgngStroke
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.copyTextToClipboard
+import net.igng.core.designsystem.igngContentWidth
 import net.igng.core.designsystem.igngPressScale
 import net.igng.core.designsystem.readerSurfaceColors
 import net.igng.core.designsystem.rememberIgngHaptics
@@ -115,6 +117,8 @@ fun IgngMarkdownBlockView(
         color = primaryText,
     )
 
+    // Lazy readers also render single blocks directly, outside IgngMarkdownDocumentView.
+    val blockModifier = modifier.igngContentWidth(IgngContentWidths.Reading)
     when (block) {
         is MarkdownBlock.Heading -> {
             val scale = when (block.level) {
@@ -132,7 +136,7 @@ fun IgngMarkdownBlockView(
             val annotated = remember(block.inlines, colors, onLinkClick, onMentionClick, onInlineCodeClick) {
                 buildInlineAnnotatedString(block.inlines, colors, onLinkClick, onMentionClick, onInlineCodeClick)
             }
-            Column(modifier = modifier.padding(top = topSpace)) {
+            Column(modifier = blockModifier.padding(top = topSpace)) {
                 Text(
                     text = annotated,
                     style = baseBodyStyle.copy(
@@ -156,12 +160,12 @@ fun IgngMarkdownBlockView(
             Text(
                 text = annotated,
                 style = baseBodyStyle,
-                modifier = modifier.fillMaxWidth(),
+                modifier = blockModifier,
             )
         }
 
         is MarkdownBlock.BulletList -> {
-            Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Column(modifier = blockModifier, verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 block.items.forEach { item ->
                     val annotated = remember(item, colors, onLinkClick, onMentionClick, onInlineCodeClick) {
                         buildInlineAnnotatedString(item, colors, onLinkClick, onMentionClick, onInlineCodeClick)
@@ -183,7 +187,7 @@ fun IgngMarkdownBlockView(
         }
 
         is MarkdownBlock.OrderedList -> {
-            Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Column(modifier = blockModifier, verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 block.items.forEachIndexed { idx, item ->
                     val annotated = remember(item, colors, onLinkClick, onMentionClick, onInlineCodeClick) {
                         buildInlineAnnotatedString(item, colors, onLinkClick, onMentionClick, onInlineCodeClick)
@@ -209,7 +213,7 @@ fun IgngMarkdownBlockView(
         }
 
         is MarkdownBlock.TaskList -> {
-            Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Column(modifier = blockModifier, verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 block.items.forEach { item ->
                     val annotated = remember(item.inlines, colors, onLinkClick, onMentionClick, onInlineCodeClick) {
                         buildInlineAnnotatedString(item.inlines, colors, onLinkClick, onMentionClick, onInlineCodeClick)
@@ -242,8 +246,7 @@ fun IgngMarkdownBlockView(
 
         is MarkdownBlock.Blockquote -> {
             Row(
-                modifier = modifier
-                    .fillMaxWidth()
+                modifier = blockModifier
                     .height(IntrinsicSize.Min)
                     .clip(radii.sm)
                     .background(colors.tileSoft)
@@ -286,8 +289,7 @@ fun IgngMarkdownBlockView(
                 }
             }
             Column(
-                modifier = modifier
-                    .fillMaxWidth()
+                modifier = blockModifier
                     .clip(radii.md)
                     .background(colors.codeBackground)
                     .border(IgngStroke.hairline, colors.line, radii.md),
@@ -302,6 +304,9 @@ fun IgngMarkdownBlockView(
                 ) {
                     Text(
                         text = block.language.ifBlank { "代码" },
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         style = IgngTheme.type.mono.copy(fontSize = 11.5.sp),
                         color = colors.textSecondary,
                     )
@@ -352,8 +357,7 @@ fun IgngMarkdownBlockView(
 
         is MarkdownBlock.Table -> {
             Box(
-                modifier = modifier
-                    .fillMaxWidth()
+                modifier = blockModifier
                     .clip(radii.md)
                     .border(IgngStroke.hairline, colors.line, radii.md)
                     .horizontalScroll(rememberScrollState()),
@@ -406,12 +410,12 @@ fun IgngMarkdownBlockView(
         }
 
         is MarkdownBlock.Divider -> {
-            IgngHairlineDivider(modifier = modifier.padding(vertical = 8.dp))
+            IgngHairlineDivider(modifier = blockModifier.padding(vertical = 8.dp))
         }
 
         is MarkdownBlock.Image -> {
             Column(
-                modifier = modifier.fillMaxWidth(),
+                modifier = blockModifier,
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 IgngContentImage(
@@ -434,8 +438,7 @@ fun IgngMarkdownBlockView(
 
         is MarkdownBlock.VideoEmbed -> {
             Row(
-                modifier = modifier
-                    .fillMaxWidth()
+                modifier = blockModifier
                     .clip(radii.md)
                     .background(colors.tileSoft)
                     .border(IgngStroke.hairline, colors.line, radii.md)
