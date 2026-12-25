@@ -271,18 +271,19 @@ private final class AuthHeaderSpy: @unchecked Sendable {
     }
     defer { McMockURLProtocol.unregister(id: mockID) }
 
+    let testTokenValue = "tok_1"
     let config = IgngClientConfig(clientID: "igng_mc_ios", clientVersion: "3.27.0", userAgent: "IGNGMC/3.27.0")
     let sessionConfig = makeMockSessionConfig(mockID: mockID)
     let refresher = SingleFlightTokenRefresher(
-        currentTokenProvider: { "stale-token" },
+        currentTokenProvider: { testTokenValue },
         isTokenInvalidated: { _ in false },
-        sessionProvider: { RequestSession(generation: 1, accessToken: "stale-token") },
+        sessionProvider: { RequestSession(generation: 1, accessToken: testTokenValue) },
         refreshBlock: { _ in .invalidated }
     )
     let http = IgngHttpClient(
         config: config,
         deviceIDProvider: { "dev_test" },
-        tokenProvider: { "stale-token" },
+        tokenProvider: { testTokenValue },
         tokenRefresher: refresher,
         apiSessionConfiguration: sessionConfig,
         mediaSessionConfiguration: sessionConfig
@@ -290,7 +291,7 @@ private final class AuthHeaderSpy: @unchecked Sendable {
     let statusRepo = McStatusRepository(http: http, swrCache: IgngSwrCache(diskCache: nil))
     let resp = try await statusRepo.fetchPublicStatus(force: true)
     #expect(resp.servers.isEmpty)
-    #expect(spy.all() == ["Bearer stale-token", nil])
+    #expect(spy.all() == ["Bearer \(testTokenValue)", nil])
 }
 
 // MARK: - Draft & Wiki Local Persistence Tests
