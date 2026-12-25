@@ -1,0 +1,323 @@
+import CoreGraphics
+import Foundation
+import IGNGCore
+import Testing
+@testable import IGNGMC
+
+// MARK: - Mock URLProtocol for Anonymous Fallback & Repository Tests
+
+private final class McMockURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
+
+    static func register(id: String, handler: @escaping Handler) {
+        lock.withLock { handlers[id] = handler }
+    }
+
+    static func unregister(id: String) {
+        lock.withLock { _ = handlers.removeValue(forKey: id) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let headerID = request.value(forHTTPHeaderField: "X-Mock-ID") ?? ""
+        let handler = Self.lock.withLock { Self.handlers[headerID] }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private func makeMockSessionConfig(mockID: String) -> URLSessionConfiguration {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [McMockURLProtocol.self]
+    config.httpAdditionalHeaders = ["X-Mock-ID": mockID]
+    return config
+}
+
+private final class AuthHeaderSpy: @unchecked Sendable {
+    private let lock = NSLock()
+    private var headers: [String?] = []
+    func append(_ authHeader: String?) { lock.withLock { headers.append(authHeader) } }
+    func all() -> [String?] { lock.withLock { headers } }
+}
+
+// MARK: - DTO Decoding Tests (Client API v1 Schemas)
+
+@Test func decodeBootstrapAndServersV1() throws {
+    let bootstrapJSON = """
+    {
+      "api_version": "1.21",
+      "contract_version": "1.21.0",
+      "features": {
+        "login_history": { "available": true, "reason": null },
+        "penalty_history": { "available": true, "reason": null },
+        "mc_account_bind_web_only": true,
+        "wiki_default_kb": "IGNGmc"
+      },
+      "viewer": {
+        "authenticated": true,
+        "user": { "id": "usr_1024", "numeric_id": 1024, "username": "alice", "nickname": "Alice" },
+        "admin_role": "SUPERADMIN",
+        "is_mc_admin": true,
+        "is_elevated_admin": true,
+        "bound_mc_accounts": [
+          { "account_id": "mca_128", "username": "Alice_CN", "verified": true, "is_public": true }
+        ]
+      }
+    }
+    """
+    let boot = try IgngJSON.makeDecoder().decode(McBootstrapResponse.self, from: Data(bootstrapJSON.utf8))
+    #expect(boot.viewer.authenticated)
+    #expect(boot.viewer.resolvedAdminRole == .superAdmin)
+    #expect(boot.viewer.isElevatedAdmin)
+    #expect(boot.viewer.boundMcAccounts.first?.username == "Alice_CN")
+
+    let serversJSON = """
+    {
+      "families": [
+        {
+          "slug": "survival",
+          "name": "IGNG 生存服",
+          "theme_key": "clear",
+          "sort_order": 1,
+          "primary_season": {
+            "slug": "s6",
+            "family_slug": "survival",
+            "label": "第六周目",
+            "state": "live",
+            "is_primary": true,
+            "map_mode": "conflux",
+            "has_map": true,
+            "server_id": "srv_3",
+            "numeric_server_id": 3,
+            "address": "mc.igng.net",
+            "version": "1.21.4",
+            "plugins": ["CoreProtect", { "label": "Residence", "href": "https://wiki.igng.net" }],
+            "worlds": [["主世界", "world"], { "label": "下界", "world": "world_nether" }]
+          }
+        }
+      ],
+      "servers": [
+        { "server_id": "srv_3", "numeric_id": 3, "server_name": "生存服 S6", "slug": "s6", "family_slug": "survival" }
+      ]
+    }
+    """
+    let home = try IgngJSON.makeDecoder().decode(McHomeServersResponse.self, from: Data(serversJSON.utf8))
+    #expect(home.families.count == 1)
+    let season = try #require(home.families.first?.primarySeason)
+    #expect(season.serverID == 3)
+    #expect(season.hasViewableMap)
+    #expect(season.plugins.map(\.displayTitle) == ["CoreProtect", "Residence"])
+    #expect(season.worlds.map(\.world) == ["world", "world_nether"])
+}
+
+@Test func decodeStatusHistoryChatWikiTicketsV1() throws {
+    let statusJSON = """
+    {
+      "generated_at": "2026-11-22T12:00:00Z",
+      "servers": [
+        {
+          "id": "srv_3",
+          "numeric_id": 3,
+          "name": "生存服 S6",
+          "status": "online",
+          "online": true,
+          "online_players": 18,
+          "max_players": 100,
+          "tps": 19.95,
+          "ping_ms": 24.5
+        }
+      ]
+    }
+    """
+    let status = try IgngJSON.makeDecoder().decode(McPublicStatusResponse.self, from: Data(statusJSON.utf8))
+    #expect(status.servers.first?.id == 3)
+    #expect(status.servers.first?.tps == 19.95)
+
+    let historyJSON = """
+    {
+      "bucket_minutes": 10,
+      "servers": {
+        "srv_3": {
+          "server_id": "srv_3",
+          "numeric_server_id": 3,
+          "latencies": [{ "timestamp_at": "2026-11-22T11:50:00Z", "avg_latency_ms": 22.0, "packet_loss_pct": 0.0 }],
+          "performance": [{ "recorded_at": "2026-11-22T11:50:00Z", "avg_tps": 19.9, "avg_mspt": 15.1, "online_players": 16 }],
+          "status_grid": [{ "bucket_at": "2026-11-22T11:50:00Z", "status": "good" }]
+        }
+      }
+    }
+    """
+    let history = try IgngJSON.makeDecoder().decode(McPublicStatusHistoryResponse.self, from: Data(historyJSON.utf8))
+    #expect(history.series(for: 3)?.performance.first?.avgTps == 19.9)
+
+    let ticketJSON = """
+    {
+      "id": "tk_2048",
+      "title": "误封申诉",
+      "ticket_type": "appeal",
+      "ticket_status": "open",
+      "server_scope": "specific",
+      "server_id": "srv_3",
+      "server_name": "生存服",
+      "can_reply": true,
+      "can_edit": true,
+      "etag": "\\"tk-2048-977a98f2\\"",
+      "messages": [
+        { "id": "msg_9012", "author_type": "user", "kind": "initial", "content": "请帮忙核实", "attachments": [] }
+      ]
+    }
+    """
+    let ticket = try IgngJSON.makeDecoder().decode(McTicketDetailDTO.self, from: Data(ticketJSON.utf8))
+    #expect(ticket.id == 2048)
+    #expect(ticket.typeLabel == "申诉")
+    #expect(ticket.statusLabel == "处理中")
+    #expect(ticket.messages.first?.isInitial == true)
+
+    let wikiCatalogJSON = """
+    {
+      "schema_version": 1,
+      "knowledge_base": {
+        "id": 1,
+        "slug": "IGNGmc",
+        "name": "IGNG Minecraft 百科",
+        "root_page": { "id": 10, "slug": "", "title": "欢迎来到 IGNG", "current_version": 3 }
+      },
+      "nodes": [
+        {
+          "id": 2,
+          "node_type": "page",
+          "title": "新手入门",
+          "page": { "id": 11, "slug": "getting-started", "title": "新手入门", "current_version": 2 }
+        }
+      ]
+    }
+    """
+    let catalog = try IgngJSON.makeDecoder().decode(McWikiCatalogResponse.self, from: Data(wikiCatalogJSON.utf8))
+    #expect(catalog.pages.map(\.id) == [10, 11])
+}
+
+// MARK: - Chart Math & Map Viewport Math Tests
+
+@Test func chartDomainAndDragIndexClamping() {
+    let domain = McChartMath.computeDomain(values: [18.5, 19.8, 20.0], referenceValue: 20.0, fixedMin: 0, fixedMax: 20.5)
+    #expect(domain.minY == 0)
+    #expect(domain.maxY == 20.5)
+    #expect(domain.normalizedY(for: 20.5) == 0)
+    #expect(domain.normalizedY(for: 0) == 1)
+
+    let flatDomain = McChartMath.computeDomain(values: [25.0, 25.0])
+    #expect(flatDomain.maxY > flatDomain.minY)
+
+    #expect(McChartMath.selectedIndex(locationX: -50, width: 300, count: 12) == 0)
+    #expect(McChartMath.selectedIndex(locationX: 999, width: 300, count: 12) == 11)
+    #expect(McChartMath.selectedIndex(locationX: 150, width: 300, count: 11) == 5)
+    #expect(McChartMath.selectedIndex(locationX: 100, width: 0, count: 5) == nil)
+}
+
+@Test func worldMapClampingAndFocalZoom() {
+    let viewport = CGSize(width: 400, height: 400)
+    #expect(McMapViewportMath.clampedOffset(CGSize(width: 500, height: -500), scale: 1.0, viewportSize: viewport) == .zero)
+
+    let clampedAt2x = McMapViewportMath.clampedOffset(CGSize(width: 500, height: -500), scale: 2.0, viewportSize: viewport)
+    #expect(clampedAt2x.width == 200)
+    #expect(clampedAt2x.height == -200)
+
+    // Zooming at the right edge should keep right edge anchored by shifting offset leftwards (clamped)
+    let zoomed = McMapViewportMath.anchoredZoom(
+        currentZoom: 1.0,
+        currentOffset: .zero,
+        pinchScale: 2.0,
+        anchor: CGPoint(x: 300, y: 200),
+        viewportSize: viewport
+    )
+    #expect(zoomed.zoom == 2.0)
+    #expect(zoomed.offset.width < 0)
+    #expect(zoomed.offset.height == 0)
+}
+
+// MARK: - Anonymous Fallback Logic Test
+
+@Test func publicGetFallsBackToAnonymousOn401() async throws {
+    let mockID = "mc-anon-fallback-\(UUID().uuidString)"
+    let spy = AuthHeaderSpy()
+    McMockURLProtocol.register(id: mockID) { request in
+        let auth = request.value(forHTTPHeaderField: "Authorization")
+        spy.append(auth)
+        let url = try #require(request.url)
+        if auth != nil {
+            let errJSON = #"{"error":{"code":"auth.token_invalid","message":"expired"}}"#
+            let resp = HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!
+            return (resp, Data(errJSON.utf8))
+        }
+        let okJSON = #"{"generated_at":"2026-11-22T12:00:00Z","servers":[]}"#
+        let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (resp, Data(okJSON.utf8))
+    }
+    defer { McMockURLProtocol.unregister(id: mockID) }
+
+    let config = IgngClientConfig(clientID: "igng_mc_ios", clientVersion: "3.27.0", userAgent: "IGNGMC/3.27.0")
+    let sessionConfig = makeMockSessionConfig(mockID: mockID)
+    let refresher = SingleFlightTokenRefresher(
+        currentTokenProvider: { "stale-token" },
+        isTokenInvalidated: { _ in false },
+        sessionProvider: { RequestSession(generation: 1, accessToken: "stale-token") },
+        refreshBlock: { _ in .invalidated }
+    )
+    let http = IgngHttpClient(
+        config: config,
+        deviceIDProvider: { "dev_test" },
+        tokenProvider: { "stale-token" },
+        tokenRefresher: refresher,
+        apiSessionConfiguration: sessionConfig,
+        mediaSessionConfiguration: sessionConfig
+    )
+    let statusRepo = McStatusRepository(http: http, swrCache: IgngSwrCache(diskCache: nil))
+    let resp = try await statusRepo.fetchPublicStatus(force: true)
+    #expect(resp.servers.isEmpty)
+    #expect(spy.all() == ["Bearer stale-token", nil])
+}
+
+// MARK: - Draft & Wiki Local Persistence Tests
+
+@Test func ticketDraftAndWikiProgressPersistence() {
+    let suiteName = "mc-test-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let store = McLocalStore(defaults: defaults)
+    #expect(store.readTicketDraft() == nil)
+
+    let draft = McTicketDraft(title: "领地权限异常", content: "无法添加成员", type: "feedback", serverScope: "specific", serverID: "srv_3", targets: ["Steve"])
+    store.saveTicketDraft(draft)
+    #expect(store.readTicketDraft() == draft)
+    store.clearTicketDraft()
+    #expect(store.readTicketDraft() == nil)
+
+    store.saveWikiProgress(pageID: 11, ratio: 0.75)
+    #expect(store.wikiProgressMap()[11]?.progressPercent == 75)
+    #expect(store.toggleWikiBookmark(11) == [11])
+    #expect(store.toggleWikiBookmark(11).isEmpty)
+}
+
+@Test func errorMapperAndFormatters() {
+    let err = ApiError(statusCode: 401, errorCode: "mc.credential_invalid", serverMessage: "invalid")
+    #expect(McErrorMapper.message(for: err).contains("原游戏密码"))
+    #expect(McFormatters.playTime(seconds: 3660) == "1小时 1分")
+    #expect(McFormatters.coordinates(x: 10.2, y: 64.0, z: -25.7) == "10, 64, -26")
+}
