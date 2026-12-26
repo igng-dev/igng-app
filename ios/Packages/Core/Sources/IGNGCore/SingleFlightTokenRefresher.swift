@@ -4,7 +4,12 @@ public struct SessionExpiredEvent: Equatable, Sendable {
     public let url: String
     public let message: String
 
-    public init(url: String, message: String) {
+    public let generation: Int?
+    public let userID: Int64?
+
+    public init(url: String, message: String, session: RequestSession? = nil) {
+        generation = session?.generation
+        userID = session?.userID
         self.url = url
         self.message = message
     }
@@ -15,7 +20,11 @@ public final class SessionExpiredNotifier: @unchecked Sendable {
     private let lock = NSLock()
     private var continuations: [UUID: AsyncStream<SessionExpiredEvent>.Continuation] = [:]
 
-    public init() {}
+    private let current: @Sendable () -> RequestSession?
+
+    public init(current: @escaping @Sendable () -> RequestSession? = { nil }) {
+        self.current = current
+    }
 
     public func events() -> AsyncStream<SessionExpiredEvent> {
         let id = UUID()
@@ -31,8 +40,8 @@ public final class SessionExpiredNotifier: @unchecked Sendable {
         }
     }
 
-    public func notify(url: String, message: String) {
-        let event = SessionExpiredEvent(url: url, message: message)
+    public func notify(url: String, message: String, session: RequestSession? = nil) {
+        let event = SessionExpiredEvent(url: url, message: message, session: session ?? current())
         let active = lock.withLock { Array(continuations.values) }
         for continuation in active {
             continuation.yield(event)
@@ -54,7 +63,10 @@ public struct RequestSession: Equatable, Sendable {
     public let generation: Int
     public let accessToken: String?
 
-    public init(generation: Int, accessToken: String?) {
+    public let userID: Int64?
+
+    public init(generation: Int, accessToken: String?, userID: Int64? = nil) {
+        self.userID = userID
         self.generation = generation
         self.accessToken = accessToken
     }

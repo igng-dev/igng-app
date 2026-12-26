@@ -1139,3 +1139,36 @@ public struct McWikiReadingProgress: Codable, Equatable, Sendable {
         self.updatedAtMs = updatedAtMs
     }
 }
+
+extension McChatMessageDTO {
+    func profile(in profiles: [String: McChatSenderProfileDTO]) -> McChatSenderProfileDTO? {
+        let provider = (platform.isEmpty ? source : platform).lowercased()
+        if source == "server" {
+            return profiles["player:\(senderName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"]
+        }
+        guard let senderID, !senderID.isEmpty else { return nil }
+        return profiles["\(provider):\(senderID)"] ?? profiles[senderID]
+    }
+}
+
+struct McChatHistory {
+    private(set) var messages: [McChatMessageDTO] = []
+    private(set) var profiles: [String: McChatSenderProfileDTO] = [:]
+    private(set) var hasMore = false
+    private var paginated = false
+
+    mutating func merge(_ response: McChatLogsResponse, older: Bool) {
+        var seen = Set(messages.map(\.id))
+        let additions = response.messages.filter { seen.insert($0.id).inserted }
+        if older {
+            messages.insert(contentsOf: additions, at: 0)
+            profiles.merge(response.senderProfiles) { existing, _ in existing }
+            paginated = true
+        } else {
+            let latest = Dictionary(response.messages.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+            messages = messages.map { latest[$0.id] ?? $0 } + additions
+            profiles.merge(response.senderProfiles) { _, new in new }
+        }
+        if older || !paginated { hasMore = response.hasMore }
+    }
+}

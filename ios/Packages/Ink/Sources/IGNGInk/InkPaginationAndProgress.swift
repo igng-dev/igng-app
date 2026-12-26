@@ -252,12 +252,12 @@ public struct NovelPaginationSpec: Hashable, Sendable {
 
     public init(viewportSize: CGSize, preferences: InkReaderPreferences) {
         self.viewportWidthPt = max(180, Int(viewportSize.width.rounded(.down)))
-        self.viewportHeightPt = max(220, Int(viewportSize.height.rounded(.down)))
+        self.viewportHeightPt = max(140, Int(viewportSize.height.rounded(.down)))
         self.fontSizeTenths = max(120, min(360, Int((preferences.fontSizePt * 10).rounded())))
         self.fontID = preferences.fontID
         self.lineHeightHundredths = max(125, min(260, Int((preferences.lineHeightMultiplier * 100).rounded())))
         self.paragraphGapPt = max(4, min(36, Int(preferences.paragraphGapPt.rounded())))
-        self.horizontalMarginPt = max(12, min(56, Int(preferences.horizontalMarginPt.rounded())))
+        self.horizontalMarginPt = max(12, min(56, (viewportWidthPt - 140) / 2, Int(preferences.horizontalMarginPt.rounded())))
         self.firstLineIndent = preferences.firstLineIndent
         self.showParagraphComments = preferences.showParagraphComments
     }
@@ -268,7 +268,7 @@ public struct NovelPaginationSpec: Hashable, Sendable {
     public var paragraphGap: CGFloat { CGFloat(paragraphGapPt) }
     public var horizontalMargin: CGFloat { CGFloat(horizontalMarginPt) }
     public var contentWidth: CGFloat { max(140, CGFloat(viewportWidthPt) - horizontalMargin * 2) }
-    public var contentHeight: CGFloat { max(180, CGFloat(viewportHeightPt)) }
+    public var contentHeight: CGFloat { CGFloat(viewportHeightPt) }
 }
 
 public struct NovelStyledSegment: Equatable, Sendable {
@@ -428,15 +428,7 @@ public enum NovelPaginator {
 
         // Page 0 Chapter Header
         let cleanTitle = chapterTitle.nilIfBlank ?? InkFormatters.displayNodeTitle(nodeDetail.node)
-        let titleHeight = measureSingleBlockHeight(
-            text: cleanTitle,
-            fontSize: spec.fontSize * 1.28,
-            bold: true,
-            fontID: spec.fontID,
-            lineSpacing: spec.lineSpacing,
-            width: width
-        ) + 12
-        appendItem(.chapterTitle(cleanTitle), height: min(maxHeight * 0.45, titleHeight))
+        appendItem(.chapterTitle(cleanTitle), height: titleHeight(cleanTitle, spec: spec))
 
         // Paginate Body Format v2 blocks
         for (blockIdx, block) in nodeDetail.node.blocks.enumerated() {
@@ -577,11 +569,11 @@ public enum NovelPaginator {
         let isHeading = block.style == "heading"
         let isQuote = block.style == "quote"
         let shouldIndentFirst = spec.firstLineIndent && !isHeading && !isQuote && !fullPlain.hasPrefix("　") && !fullPlain.hasPrefix(" ")
-        let effectiveWidth = isQuote ? max(100, spec.contentWidth - 18) : spec.contentWidth
+        let effectiveWidth = spec.contentWidth - (isQuote ? 14 : 0)
         let fontScale: CGFloat = isHeading ? ((block.level ?? 2) <= 2 ? 1.20 : 1.10) : 1.0
         let fontSize = spec.fontSize * fontScale
         let lineHeight = ceil(fontSize * spec.lineHeightMultiplier)
-        let commentBadgeExtra: CGFloat = commentCount > 0 ? 22 : 0
+        let commentBadgeExtra: CGFloat = commentCount > 0 ? 24 : 0
 
         let utf16Total = fullPlain.utf16.count
         var cursorUTF16 = 0
@@ -599,21 +591,11 @@ public enum NovelPaginator {
 
             let isStart = cursorUTF16 == 0
             let prefixIndent = (isStart && shouldIndentFirst) ? "　　" : ""
-            let remainingString = substringUTF16(fullPlain, from: cursorUTF16, length: utf16Total - cursorUTF16)
-            let candidateString = prefixIndent + remainingString
-
-            let ctAttr = makeCoreTextAttributedString(
-                text: candidateString,
-                fontSize: fontSize,
-                bold: isHeading,
-                italic: isQuote,
-                fontID: spec.fontID,
-                lineSpacing: spec.lineSpacing
-            )
-            let framesetter = CTFramesetterCreateWithAttributedString(ctAttr)
-            let boxHeight = max(lineHeight * 1.2, (currentItems.isEmpty ? spec.contentHeight : available) - 4)
-            let path = CGPath(rect: CGRect(x: 0, y: 0, width: effectiveWidth, height: boxHeight), transform: nil)
-            let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
+            let remaining = sliceSegments(runs: block.runs, fromUTF16: cursorUTF16, toUTF16: utf16Total, prependIndent: prefixIndent)
+            let ctAttr = attributedText(remaining, size: fontSize, font: spec.fontID, lineSpacing: spec.lineSpacing,
+                                        heading: isHeading, quote: isQuote)
+            let boxHeight = max(1, available - 6 - commentBadgeExtra)
+            let frame = textFrame(ctAttr, size: CGSize(width: effectiveWidth, height: boxHeight))
             let lines = CTFrameGetLines(frame) as? [CTLine] ?? []
 
             if lines.isEmpty {
@@ -624,7 +606,7 @@ public enum NovelPaginator {
                     continue
                 }
                 // Force at least one character progress to guarantee termination
-                let step = min(utf16Total - cursorUTF16, max(1, Int(effectiveWidth / max(12, fontSize))))
+                let step = (fullPlain as NSString).rangeOfComposedCharacterSequence(at: cursorUTF16).length
                 let forcedText = substringUTF16(fullPlain, from: cursorUTF16, length: step)
                 let nextCursor = cursorUTF16 + step
                 let isEnd = nextCursor >= utf16Total
@@ -652,43 +634,19 @@ public enum NovelPaginator {
                 continue
             }
 
-            // Determine how many lines fit (reserving commentBadgeExtra if the whole remainder fits)
-            let lastLineRange = CTLineGetStringRange(lines[lines.count - 1])
-            let consumedInCandidate = Int(lastLineRange.location + lastLineRange.length)
-            let candidateTotalUTF16 = candidateString.utf16.count
-            var linesToUse = lines.count
-
-            var fitsAll = consumedInCandidate >= candidateTotalUTF16
-            var measured = measureLinesHeight(
-                framesetter: framesetter,
-                charLength: consumedInCandidate,
-                width: effectiveWidth,
-                fallbackLines: linesToUse,
-                lineHeight: lineHeight
-            )
-
-            if fitsAll && commentBadgeExtra > 0 && (measured + commentBadgeExtra > boxHeight) && linesToUse > 1 {
-                linesToUse -= 1
-                fitsAll = false
-            }
-
-            let actualConsumedCandidate: Int
-            if fitsAll {
-                actualConsumedCandidate = candidateTotalUTF16
-            } else {
-                let lastFitRange = CTLineGetStringRange(lines[linesToUse - 1])
-                actualConsumedCandidate = Int(lastFitRange.location + lastFitRange.length)
-                measured = measureLinesHeight(
-                    framesetter: framesetter,
-                    charLength: actualConsumedCandidate,
-                    width: effectiveWidth,
-                    fallbackLines: linesToUse,
-                    lineHeight: lineHeight
-                )
-            }
+            let last = CTLineGetStringRange(lines[lines.count - 1])
+            let actualConsumedCandidate = last.location + last.length
+            // The final line's descent, not the default font's nominal line height,
+            // determines how much room mixed scripts and emoji actually need.
+            var origins = Array(repeating: CGPoint.zero, count: lines.count)
+            CTFrameGetLineOrigins(frame, CFRange(location: 0, length: 0), &origins)
+            var descent: CGFloat = 0
+            _ = CTLineGetTypographicBounds(lines[lines.count - 1], nil, &descent, nil)
+            let measured = min(boxHeight + 6, ceil(boxHeight - origins[lines.count - 1].y + descent) + 4)
 
             let indentUTF16 = prefixIndent.utf16.count
-            let consumedOriginal = max(1, min(utf16Total - cursorUTF16, actualConsumedCandidate - indentUTF16))
+            let firstLength = (fullPlain as NSString).rangeOfComposedCharacterSequence(at: cursorUTF16).length
+            let consumedOriginal = max(firstLength, min(utf16Total - cursorUTF16, actualConsumedCandidate - indentUTF16))
             let nextCursor = cursorUTF16 + consumedOriginal
             let isEnd = nextCursor >= utf16Total
             let slicePlain = prefixIndent + substringUTF16(fullPlain, from: cursorUTF16, length: consumedOriginal)
@@ -698,7 +656,7 @@ public enum NovelPaginator {
                 toUTF16: nextCursor,
                 prependIndent: prefixIndent
             )
-            let itemHeight = measured + (isEnd ? commentBadgeExtra : 0) + (isQuote ? 8 : 0)
+            let itemHeight = measured + (isEnd ? commentBadgeExtra : 0)
             let effectiveSpacing = currentItems.isEmpty ? 0 : spec.paragraphGap
 
             currentItems.append(
@@ -730,6 +688,14 @@ public enum NovelPaginator {
         }
     }
 
+    static func titleHeight(_ title: String, spec: NovelPaginationSpec) -> CGFloat {
+        let measured = measureSingleBlockHeight(
+            text: title, fontSize: spec.fontSize * 1.28, bold: true,
+            fontID: spec.fontID, lineSpacing: spec.lineSpacing, width: spec.contentWidth
+        )
+        return min(spec.contentHeight * 0.45, measured + 12)
+    }
+
     private static func measureSingleBlockHeight(
         text: String,
         fontSize: CGFloat,
@@ -757,21 +723,39 @@ public enum NovelPaginator {
         return ceil(suggested.height) + 4
     }
 
-    private static func measureLinesHeight(
-        framesetter: CTFramesetter,
-        charLength: Int,
-        width: CGFloat,
-        fallbackLines: Int,
-        lineHeight: CGFloat
-    ) -> CGFloat {
-        let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
-            framesetter,
-            CFRange(location: 0, length: max(1, charLength)),
-            nil,
-            CGSize(width: width, height: 10_000),
-            nil
-        )
-        return max(CGFloat(fallbackLines) * lineHeight * 0.92, ceil(suggested.height) + 2)
+    static func attributedText(
+        _ segments: [NovelStyledSegment], size: CGFloat, font: InkReaderFontID, lineSpacing: CGFloat,
+        heading: Bool, quote: Bool, foreground: CGColor? = nil, uniform: Bool = false
+    ) -> NSAttributedString {
+        let result = NSMutableAttributedString(string: "")
+        for segment in segments {
+            let marks = segment.marks
+            let face = marks?.font.flatMap(InkReaderFontID.init(rawValue:)) ?? font
+            let text = makeCoreTextAttributedString(text: segment.text, fontSize: size,
+                bold: heading || marks?.bold == true, italic: quote || marks?.italic == true,
+                fontID: face, lineSpacing: lineSpacing) as NSAttributedString
+            let range = NSRange(location: result.length, length: text.length)
+            result.append(text)
+            if marks?.underline == true {
+                result.addAttribute(.init(kCTUnderlineStyleAttributeName as String), value: 1, range: range)
+            }
+            if marks?.strike == true {
+                result.addAttribute(.init("NSStrikethrough"), value: 1, range: range)
+            }
+            var ink = foreground
+            if !uniform, let raw = marks?.color?.trimmingCharacters(in: CharacterSet(charactersIn: "#")),
+               raw.count == 6, let rgb = UInt32(raw, radix: 16) {
+                ink = CGColor(red: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                              blue: CGFloat(rgb & 255) / 255, alpha: 1)
+            }
+            if let ink { result.addAttribute(.init(kCTForegroundColorAttributeName as String), value: ink, range: range) }
+        }
+        return result
+    }
+
+    static func textFrame(_ text: NSAttributedString, size: CGSize) -> CTFrame {
+        let path = CGPath(rect: CGRect(origin: .zero, size: size), transform: nil)
+        return CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(text), CFRange(), path, nil)
     }
 
     private static func makeCoreTextAttributedString(
@@ -789,7 +773,7 @@ public enum NovelPaginator {
         case .kai:
             fontName = "STKaiti" as CFString
         case .mono:
-            fontName = "Menlo" as CFString
+            fontName = "Menlo-Regular" as CFString
         case .sans:
             fontName = ".AppleSystemUIFont" as CFString
         }

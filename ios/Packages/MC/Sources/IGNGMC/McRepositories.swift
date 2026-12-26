@@ -31,7 +31,7 @@ public enum McCacheKeys {
     public static func ticketsList(relation: String, includeClosed: Bool, query: String) -> String {
         "mc_tickets_\(relation)_\(includeClosed)_\(query)"
     }
-    public static func ticketDetail(_ id: Int) -> String { "mc_ticket_\(id)" }
+    public static func ticketDetail(_ id: Int, context: McTicketContext) -> String { "mc_ticket_\(context.rawValue)_\(id)" }
     public static let adminTickets = "mc_admin_tickets"
     public static let adminTicketOverview = "mc_admin_ticket_overview"
     public static func adminPunishments(_ q: String) -> String { "mc_admin_punishments_\(q)" }
@@ -57,6 +57,7 @@ public enum McCacheTags {
 
 public final class McLocalStore: @unchecked Sendable {
     private let defaults: UserDefaults
+    private static let draftLock = NSLock()
     private let lock = NSLock()
 
     private let lastServerKey = "mc_last_selected_server_key"
@@ -81,17 +82,23 @@ public final class McLocalStore: @unchecked Sendable {
     // Ticket Draft
     public func saveTicketDraft(_ draft: McTicketDraft) {
         guard let data = try? JSONEncoder().encode(draft) else { return }
-        lock.withLock { defaults.set(data, forKey: ticketDraftKey) }
+        Self.draftLock.withLock { defaults.set(data, forKey: ticketDraftKey) }
     }
 
     public func readTicketDraft() -> McTicketDraft? {
-        let data = lock.withLock { defaults.data(forKey: ticketDraftKey) }
+        let data = Self.draftLock.withLock { defaults.data(forKey: ticketDraftKey) }
         guard let data else { return nil }
         return try? JSONDecoder().decode(McTicketDraft.self, from: data)
     }
 
-    public func clearTicketDraft() {
-        lock.withLock { defaults.removeObject(forKey: ticketDraftKey) }
+    @discardableResult
+    public func clearTicketDraft(ifMatching submitted: McTicketDraft) -> Bool {
+        Self.draftLock.withLock {
+            guard let data = defaults.data(forKey: ticketDraftKey),
+                  (try? JSONDecoder().decode(McTicketDraft.self, from: data)) == submitted else { return false }
+            defaults.removeObject(forKey: ticketDraftKey)
+            return true
+        }
     }
 
     // Wiki Bookmarks & Recents & Progress
@@ -183,16 +190,10 @@ public final class McExploreRepository: Sendable {
             scope: .public,
             policy: .static,
             tags: [McCacheTags.servers],
-            force: force
+            force: force,
+            diskKey: McCacheKeys.servers
         ) {
             let resp: McHomeServersResponse = try await self.http.get("/mc/servers", requireAuth: false)
-            await self.swrCache.putCodable(
-                key: McCacheKeys.servers,
-                data: resp.families,
-                scope: .public,
-                tags: [McCacheTags.servers],
-                diskKey: McCacheKeys.servers
-            )
             return resp.families
         }
     }
@@ -273,16 +274,10 @@ public final class McStatusRepository: Sendable {
             scope: .public,
             policy: .realtime,
             tags: [McCacheTags.status],
-            force: force
+            force: force,
+            diskKey: McCacheKeys.status
         ) {
             let resp: McPublicStatusResponse = try await self.http.get("/mc/status", requireAuth: false)
-            await self.swrCache.putCodable(
-                key: McCacheKeys.status,
-                data: resp,
-                scope: .public,
-                tags: [McCacheTags.status],
-                diskKey: McCacheKeys.status
-            )
             return resp
         }
     }
@@ -331,16 +326,10 @@ public final class McChatRepository: Sendable {
             scope: .sessionAware,
             policy: IgngFreshnessPolicy(freshTTL: 20),
             tags: [McCacheTags.chatSources],
-            force: force
+            force: force,
+            diskKey: McCacheKeys.chatSources
         ) {
             let resp: McChatSourcesResponse = try await self.http.get("/chat/sources", requireAuth: false)
-            await self.swrCache.putCodable(
-                key: McCacheKeys.chatSources,
-                data: resp,
-                scope: .sessionAware,
-                tags: [McCacheTags.chatSources],
-                diskKey: McCacheKeys.chatSources
-            )
             return resp
         }
     }
@@ -415,10 +404,10 @@ public final class McWikiRepository: Sendable {
             scope: .public,
             policy: .static,
             tags: [McCacheTags.wiki],
-            force: force
+            force: force,
+            diskKey: key
         ) {
             let resp: McWikiCatalogResponse = try await self.http.get("/wiki/catalog", query: ["kb": kb], requireAuth: false)
-            await self.swrCache.putCodable(key: key, data: resp, scope: .public, tags: [McCacheTags.wiki], diskKey: key)
             return resp
         }
     }
@@ -439,10 +428,10 @@ public final class McWikiRepository: Sendable {
             scope: .public,
             policy: .static,
             tags: [McCacheTags.wiki],
-            force: force
+            force: force,
+            diskKey: key
         ) {
             let resp: McWikiPageResponse = try await self.http.get("/wiki/pages/\(pageID)", query: ["kb": kb], requireAuth: false)
-            await self.swrCache.putCodable(key: key, data: resp.page, scope: .public, tags: [McCacheTags.wiki], diskKey: key)
             return resp.page
         }
     }
@@ -686,7 +675,6 @@ public final class McTicketRepository: Sendable {
 
     public func createTicket(_ payload: McCreateTicketPayload) async throws -> McTicketDetailDTO {
         let detail: McTicketDetailDTO = try await http.post("/tickets", body: payload)
-        store.clearTicketDraft()
         await swrCache.markStale(tags: McCacheTags.tickets, McCacheTags.hall, McCacheTags.admin)
         return detail
     }

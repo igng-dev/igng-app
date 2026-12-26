@@ -63,6 +63,7 @@ public struct BBSReadingCache: Codable, Equatable, Sendable {
             let prior = next.queue[priorIndex]
             let sameDay = prior.op.readAt?.prefix(10) == op.readAt?.prefix(10)
             if prior.op.action == "read", !prior.sent, prior.epoch == item.epoch,
+               prior.op.postVersion == op.postVersion,
                prior.op.seconds + op.seconds <= 180, sameDay {
                 let merged = BBSReadingOp(
                     action: op.action,
@@ -163,18 +164,43 @@ public struct BBSReadingCache: Codable, Equatable, Sendable {
     }
 }
 
+protocol BBSHistoryTransport: Sendable {
+    func history(status: String, query: String, cursor: String?) async throws -> BBSReadingPageDTO
+    func syncHistory(_ batch: BBSReadingBatch) async throws -> BBSReadingReceiptDTO
+}
+
+extension IgngHttpClient: BBSHistoryTransport {
+    func history(status: String, query: String, cursor: String?) async throws -> BBSReadingPageDTO {
+        try await get(
+            "/bbs/me/history",
+            query: ["status": status, "q": query.isEmpty ? nil : query, "cursor": cursor],
+            requireAuth: true
+        )
+    }
+
+    func syncHistory(_ batch: BBSReadingBatch) async throws -> BBSReadingReceiptDTO {
+        try await post("/bbs/me/history/sync", body: batch)
+    }
+}
+
 public actor BBSReadingSyncStore {
-    private let http: IgngHttpClient
+    private let transport: any BBSHistoryTransport
     private let defaults: UserDefaults
     private var isSyncing = false
+    private var controlGeneration = UUID()
+    private var controlling = false
 
     public init(http: IgngHttpClient, defaults: UserDefaults = .standard) {
-        self.http = http
+        self.init(transport: http, defaults: defaults)
+    }
+
+    init(transport: any BBSHistoryTransport, defaults: UserDefaults) {
+        self.transport = transport
         self.defaults = defaults
     }
 
     private func storageKey(userID: Int64?) -> String {
-        userID.map { "bbs.reading.sync.u\($0)" } ?? "bbs.reading.sync.guest"
+        userID.map { "bbs.reading.sync.u\($0)" } ?? "bbs.reading.sync.guest.v2"
     }
 
     public func loadCache(userID: Int64?) -> BBSReadingCache {
@@ -193,11 +219,7 @@ public actor BBSReadingSyncStore {
 
     public func fetchRemotePage(userID: Int64, status: String = "all", query: String = "", cursor: String? = nil) async -> BBSReadingPageDTO? {
         do {
-            let page: BBSReadingPageDTO = try await http.get(
-                "/bbs/me/history",
-                query: ["status": status, "q": query.isEmpty ? nil : query, "cursor": cursor],
-                requireAuth: true
-            )
+            let page = try await transport.history(status: status, query: query, cursor: cursor)
             return page.accountId == "usr_\(userID)" ? page : nil
         } catch {
             return nil
@@ -211,10 +233,19 @@ public actor BBSReadingSyncStore {
         seconds: Int,
         visit: Bool
     ) {
-        if let userID, let state, state.accountId != "usr_\(userID)" { return }
+        // An optional-auth fallback is not a guest visit. Reject the reverse
+        // mismatch too, so state captured before logout cannot enter guest history.
+        guard state?.accountId == userID.map({ "usr_\($0)" }) else { return }
         var cache = loadCache(userID: userID)
+        if let state {
+            guard state.epoch >= cache.epoch else { return }
+            if state.epoch > cache.epoch {
+                // A clear on another device invalidates all older pending reads.
+                cache = BBSReadingCache(epoch: state.epoch, paused: state.paused)
+                saveCache(cache, userID: userID)
+            }
+        }
         if cache.paused || state?.paused == true { return }
-        if let state, cache.epoch > state.epoch { return }
         if cache.conflicts.contains(where: { $0.local.postId == entry.postId }) { return }
         if cache.queue.contains(where: { $0.op.action == "remove" && $0.op.postId == entry.postId }) { return }
 
@@ -227,9 +258,18 @@ public actor BBSReadingSyncStore {
         }
         var saved = entry
         saved.revision = max(trustedRevision, entry.revision)
+        if let existing, existing.postVersion == entry.postVersion {
+            if existing.progressRatio > saved.progressRatio ||
+                (existing.progressRatio == saved.progressRatio && saved.anchor == nil) {
+                saved.progressRatio = existing.progressRatio
+                saved.anchor = existing.anchor
+            }
+            saved.maxPercent = max(existing.maxPercent, saved.maxPercent)
+            saved.completed = existing.completed || saved.completed
+        }
         cache.entries = Array(([saved] + cache.entries.filter { $0.postId != entry.postId }).prefix(100))
 
-        if let userID, let state {
+        if let state {
             cache.epoch = state.epoch
             let iso = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(entry.visitedAtEpochMs) / 1000))
             let op = BBSReadingOp(
@@ -238,27 +278,29 @@ public actor BBSReadingSyncStore {
                 revision: saved.revision,
                 postVersion: state.postVersion,
                 readAt: iso,
-                percent: Int((entry.progressRatio * 100).rounded()),
-                maxPercent: entry.maxPercent,
-                anchor: entry.anchor,
+                percent: Int((saved.progressRatio * 100).rounded()),
+                maxPercent: saved.maxPercent,
+                anchor: saved.anchor,
                 seconds: seconds,
-                completed: entry.completed,
+                completed: saved.completed,
                 visit: visit
             )
             cache = cache.enqueue(BBSPendingRead(epoch: state.epoch, op: op))
-            saveCache(cache, userID: userID)
-        } else {
-            saveCache(cache, userID: nil)
         }
+        saveCache(cache, userID: userID)
     }
 
     public func synchronize(userID: Int64) async -> BBSReadingCache {
-        guard !isSyncing else { return loadCache(userID: userID) }
+        guard !isSyncing, !controlling else { return loadCache(userID: userID) }
         isSyncing = true
         defer { isSyncing = false }
 
-        let drained = await drain(userID: userID)
-        guard drained, let page = await fetchRemotePage(userID: userID) else {
+        let generation = controlGeneration
+        let drained = await drain(userID: userID, generation: generation)
+        guard generation == controlGeneration else { return loadCache(userID: userID) }
+        let page = drained ? await fetchRemotePage(userID: userID) : nil
+        guard generation == controlGeneration else { return loadCache(userID: userID) }
+        guard let page else {
             var offlineCache = loadCache(userID: userID)
             offlineCache.offline = true
             saveCache(offlineCache, userID: userID)
@@ -267,6 +309,7 @@ public actor BBSReadingSyncStore {
 
         let fresh = page.items.compactMap { $0.toLocalEntry() }
         var current = loadCache(userID: userID)
+        guard page.epoch >= current.epoch else { return current }
         let pending = current.queue.filter { $0.epoch == page.epoch }
         let pendingIds = Set(pending.compactMap { $0.op.postId })
         let keptLocal = current.entries.filter { pendingIds.contains($0.postId) }
@@ -318,12 +361,17 @@ public actor BBSReadingSyncStore {
             saveCache(cache, userID: nil)
             return true
         }
-        guard let userID else { return false }
+        guard let userID, !controlling else { return false }
+        controlGeneration = UUID()
+        controlling = true
+        defer { controlling = false }
         var cache = loadCache(userID: userID)
         guard cache.epoch >= 0 else { return false }
         let op = BBSReadingOp(action: action)
-        if let receipt = await send(userID: userID, epoch: cache.epoch, ops: [op]),
-           receipt.items.first?.status == "saved" {
+        let receipt = await send(userID: userID, epoch: cache.epoch, ops: [op])
+        cache = loadCache(userID: userID)
+        if let receipt, receipt.epoch >= cache.epoch,
+           receipt.items.contains(where: { $0.opId == op.opId && $0.status == "saved" }) {
             cache.epoch = receipt.epoch
             cache.paused = receipt.paused
             cache.queue = []
@@ -366,8 +414,9 @@ public actor BBSReadingSyncStore {
         saveCache(cache, userID: userID)
     }
 
-    private func drain(userID: Int64) async -> Bool {
+    private func drain(userID: Int64, generation: UUID) async -> Bool {
         for _ in 0..<8 {
+            guard generation == controlGeneration else { return false }
             var cache = loadCache(userID: userID)
             let batch = cache.nextBatch()
             if batch.isEmpty { return true }
@@ -382,7 +431,9 @@ public actor BBSReadingSyncStore {
             guard let receipt = await send(userID: userID, epoch: batch[0].epoch, ops: batch.map(\.op)) else {
                 return false
             }
-            cache = loadCache(userID: userID).acknowledge(batch: batch, result: receipt)
+            cache = loadCache(userID: userID)
+            guard generation == controlGeneration, receipt.epoch >= cache.epoch else { return false }
+            cache = cache.acknowledge(batch: batch, result: receipt)
             saveCache(cache, userID: userID)
         }
         return true
@@ -390,15 +441,61 @@ public actor BBSReadingSyncStore {
 
     private func send(userID: Int64, epoch: Int, ops: [BBSReadingOp]) async -> BBSReadingReceiptDTO? {
         do {
-            let receipt: BBSReadingReceiptDTO = try await http.post(
-                "/bbs/me/history/sync",
-                body: BBSReadingBatch(accountId: "usr_\(userID)", epoch: epoch, items: ops)
+            let receipt = try await transport.syncHistory(
+                BBSReadingBatch(accountId: "usr_\(userID)", epoch: epoch, items: ops)
             )
             let allAcked = ops.allSatisfy { op in receipt.items.contains { $0.opId == op.opId } }
             return allAcked ? receipt : nil
         } catch {
             return nil
         }
+    }
+}
+
+/// Accumulate only time when Markdown intersects the foreground viewport.
+/// The first layout alone never advances an existing locator.
+struct BBSReadingVisit {
+    private var started: TimeInterval?
+    private var elapsed: TimeInterval = 0
+    private var firstTop: CGFloat?
+    private var furthest = 0
+    private var reachedEnd = false
+    private var endVisibleSince: TimeInterval?
+
+    mutating func observe(frame: CGRect, height: CGFloat, active: Bool, now: TimeInterval) {
+        if let started { elapsed += max(0, now - started) }
+        // A temporary placeholder during layout can fit on screen for one frame.
+        // Confirm that the end stayed visible before recording completion.
+        if let endVisibleSince, now - endVisibleSince >= 0.5 {
+            reachedEnd = true
+            furthest = 100
+        }
+        started = nil
+        guard active, height > 0, frame.height > 0, frame.minY < height, frame.maxY > 0 else {
+            endVisibleSince = nil
+            return
+        }
+        started = now
+        if firstTop == nil { firstTop = frame.minY }
+        if frame.maxY <= height {
+            if endVisibleSince == nil { endVisibleSince = now }
+            return
+        }
+        endVisibleSince = nil
+        if frame.minY < (firstTop ?? frame.minY) - 1 {
+            furthest = max(furthest, min(99, Int((height - frame.minY) / frame.height * 100)))
+        }
+    }
+
+    mutating func finish(previous: BBSReadingProgressDTO?, now: TimeInterval) -> BBSReadingProgressDTO? {
+        observe(frame: .zero, height: 0, active: false, now: now)
+        defer { self = Self() }
+        guard elapsed >= 1 else { return nil }
+        let prior = previous?.percent ?? 0
+        let percent = max(prior, furthest)
+        return .init(percent: percent, maxPercent: max(percent, previous?.maxPercent ?? 0),
+                     anchor: percent == prior ? previous?.anchor : nil,
+                     seconds: min(Int(elapsed), 180), completed: reachedEnd || previous?.completed == true)
     }
 }
 
@@ -418,6 +515,7 @@ public struct BBSLocalDraft: Codable, Equatable, Identifiable, Sendable {
     public var commentsEnabled: Bool
     public var visibility: String
     public var updatedAt: Date
+    private(set) var editRevision: UUID?
 
     public init(
         id: String = UUID().uuidString,
@@ -450,9 +548,65 @@ public struct BBSLocalDraft: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var isEmpty: Bool {
+        remotePostId == nil && summary.isEmpty && tags.isEmpty && coverMediaId == nil &&
+        commentsEnabled && visibility == "public" && columnId == nil &&
         title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+
+    func sameEdits(as other: Self) -> Bool {
+        var copy = self
+        copy.updatedAt = other.updatedAt
+        copy.editRevision = other.editRevision
+        copy.remotePostId = other.remotePostId
+        copy.expectedVersion = other.expectedVersion
+        return copy == other
+    }
+
+    mutating func markEdited() {
+        editRevision = UUID()
+        updatedAt = Date()
+    }
+
+    /// Creation does not support cover or comment settings. Persist the link
+    /// before the versioned PATCH, so a retry never creates a second draft.
+    @MainActor
+    func saveRemote(
+        create: (BBSCreateCreatorPostRequest) async throws -> BBSCreatorPostDetailDTO,
+        update: (String, BBSUpdateCreatorPostRequest) async throws -> BBSCreatorPostDetailDTO,
+        linked: (BBSCreatorPostDetailDTO) -> Void
+    ) async throws -> BBSCreatorPostDetailDTO {
+        guard let categoryId else { throw DraftError.missingCategory }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var target = remotePostId
+        var version = expectedVersion
+        if target == nil {
+            let created = try await create(.init(
+                categoryId: categoryId, title: trimmed, content: content,
+                summary: summary.isEmpty ? nil : summary, tags: tags,
+                visibility: visibility, columnId: columnId, saveAsDraft: true
+            ))
+            guard !created.id.isEmpty else { throw DraftError.invalidResponse }
+            target = created.id
+            version = created.workspaceVersion
+            linked(created)
+        }
+        guard let target, let version else { throw DraftError.invalidResponse }
+        let result = try await update(target, .init(
+            expectedVersion: version, coverMediaId: coverMediaId, commentsEnabled: commentsEnabled,
+            title: trimmed, content: content, summary: summary.isEmpty ? nil : summary,
+            tags: tags, format: "markdown", categoryId: categoryId, columnId: columnId, visibility: visibility
+        ))
+        guard result.id == target, result.workspaceVersion >= version else { throw DraftError.invalidResponse }
+        linked(result)
+        guard result.commentsEnabled == commentsEnabled,
+              coverMediaId == nil || (result.draft?.coverMediaId ?? result.coverMediaId) == coverMediaId
+        else { throw DraftError.invalidResponse }
+        return result
+    }
+
+    enum DraftError: Error { case missingCategory, invalidResponse }
+
 }
 
 @MainActor
@@ -478,8 +632,25 @@ public final class BBSDraftStore {
     }
 
     public func save(_ draft: BBSLocalDraft) {
+        reload()
         var updated = draft
-        updated.updatedAt = Date()
+        let prior = self.draft(id: draft.id)
+        if let prior, prior.sameEdits(as: draft) {
+            updated = prior
+            updated.remotePostId = draft.remotePostId
+            updated.expectedVersion = draft.expectedVersion
+        } else {
+            updated.markEdited()
+        }
+        // A reopened editor can still hold the pre-create snapshot when
+        // another instance receives the link or PATCH acknowledgement.
+        if let prior, let post = prior.remotePostId {
+            guard draft.remotePostId == nil || draft.remotePostId == post else { return }
+            updated.remotePostId = post
+            if let version = prior.expectedVersion, (updated.expectedVersion ?? -1) < version {
+                updated.expectedVersion = version
+            }
+        }
         if updated.isEmpty {
             delete(id: updated.id)
             return
@@ -493,6 +664,35 @@ public final class BBSDraftStore {
         persist()
     }
 
+    /// Re-read after the GET. A pending save or a second window may have
+    /// updated this draft while the editor was loading.
+    func localForReload(id: String, detail: BBSCreatorPostDetailDTO) -> BBSLocalDraft? {
+        reload()
+        if let local = draft(id: id), local.remotePostId == detail.id { return local }
+        return draft(remotePostId: detail.id)
+    }
+
+    /// A late acknowledgement updates the remote base only. Never restore
+    /// the submitted text over newer edits or resurrect a discarded draft.
+    func link(_ detail: BBSCreatorPostDetailDTO, to id: String) {
+        reload()
+        guard let i = drafts.firstIndex(where: { $0.id == id }),
+              drafts[i].remotePostId == nil || drafts[i].remotePostId == detail.id,
+              (drafts[i].expectedVersion ?? 0) <= detail.workspaceVersion else { return }
+        drafts[i].remotePostId = detail.id
+        drafts[i].expectedVersion = detail.workspaceVersion
+        persist()
+    }
+
+    func deleteSubmitted(_ revision: BBSLocalDraft) -> Bool {
+        reload()
+        guard let saved = draft(id: revision.id), saved.editRevision == revision.editRevision,
+              saved.sameEdits(as: revision), saved.remotePostId == revision.remotePostId,
+              saved.expectedVersion == revision.expectedVersion else { return false }
+        delete(id: revision.id)
+        return true
+    }
+
     public func draft(id: String) -> BBSLocalDraft? {
         drafts.first { $0.id == id }
     }
@@ -502,6 +702,7 @@ public final class BBSDraftStore {
     }
 
     public func delete(id: String) {
+        reload()
         drafts.removeAll { $0.id == id }
         persist()
     }

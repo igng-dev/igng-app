@@ -639,7 +639,10 @@ struct InkAppSettingsView: View {
                         "仅在 Wi-Fi 下自动下载",
                         isOn: Binding(
                             get: { prefs.downloadWifiOnly },
-                            set: { v in context.localStore.updatePreferences { $0.downloadWifiOnly = v } }
+                            set: { v in
+                                context.localStore.updatePreferences { $0.downloadWifiOnly = v }
+                                context.downloadManager.networkPolicyChanged()
+                            }
                         )
                     )
                     Text("开启后在移动网络点击下载时会弹窗提示，避免误耗流量。")
@@ -965,6 +968,7 @@ struct InkCreatorTabView: View {
     @State private var comicUploadPhotos: [PhotosPickerItem] = []
 
     // Node editor state
+    @State private var acknowledgedDraft: InkNodeDraft?
     @State private var editingNodeID = ""
     @State private var editingNodeBaseVersion = 1
     @State private var editingNode: InkJSONObject = [:]
@@ -1001,7 +1005,7 @@ struct InkCreatorTabView: View {
     @State private var accessAllowDownload = false
 
     private var ownerID: Int64? {
-        context.activeUserID
+        context.isCurrentAccount ? context.activeUserID : nil
     }
 
     private var activeWorkID: Int {
@@ -1124,7 +1128,16 @@ struct InkCreatorTabView: View {
             break
         case .edit:
             Task {
-                await persistLocalNodeBackup()
+                guard !busy, let current = draftSnapshot else { return }
+                busy = true
+                defer { busy = false }
+                do {
+                    try await persistLocalNodeBackup(current, acknowledged: acknowledgedDraft)
+                } catch {
+                    noticeMessage = "本机草稿保存失败，仍可继续编辑。\(error.localizedDescription)"
+                    return
+                }
+                guard current == draftSnapshot else { return }
                 panel = .book
                 if activeWorkID > 0 {
                     await openWorkDraft(workID: activeWorkID, targetPanel: .book)
@@ -1237,6 +1250,7 @@ struct InkCreatorTabView: View {
                             Button("继续编辑 · \(String((lastNode.str("name").nilIfBlank ?? "章节").prefix(16)))") {
                                 Task {
                                     await openWorkDraft(workID: wid, targetPanel: .book)
+                                    guard activeWorkID == wid, panel == .book else { return }
                                     if isGal {
                                         currentFolderID = lastID
                                     } else {
@@ -1704,6 +1718,7 @@ struct InkCreatorTabView: View {
                             .background(palette.tileSoft.color, in: RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .disabled(busy)
                 }
             }
         } content: {
@@ -1740,6 +1755,7 @@ struct InkCreatorTabView: View {
                             .bentoType(.caption)
                         } else {
                             let textVal = blk.rows("runs").map { $0.str("text") }.joined()
+                            let supportsEditing = InkNodeDraft.supportsEditing(blk)
                             let curStyle = blk.str("style").nilIfBlank ?? "paragraph"
                             HStack {
                                 Picker(
@@ -1759,6 +1775,7 @@ struct InkCreatorTabView: View {
                                     Text("引用").tag("quote")
                                 }
                                 .pickerStyle(.segmented)
+                                .disabled(!supportsEditing)
 
                                 if blocks.count > 1 {
                                     Button {
@@ -1780,7 +1797,7 @@ struct InkCreatorTabView: View {
                                         updateEditorBlock(
                                             at: idx,
                                             block: blk.changing([
-                                                "runs": .array([.object(["text": .string(nextText)])])
+                                                "runs": .array(InkNodeDraft.editing(blk.rows("runs"), text: nextText).map(InkJSONValue.object))
                                             ])
                                         )
                                     }
@@ -1788,7 +1805,11 @@ struct InkCreatorTabView: View {
                                 axis: .vertical
                             )
                             .lineLimit(3...24)
+                            .disabled(!supportsEditing)
                             .bentoType(.body)
+                            if !supportsEditing {
+                                Text("此段包含暂不支持的格式，仅可阅读。").bentoType(.caption)
+                            }
                         }
                     }
                 }
@@ -1843,23 +1864,27 @@ struct InkCreatorTabView: View {
             }
         }
         .task(id: inlineImagePhoto) {
-            guard let item = inlineImagePhoto, let uid = ownerID else { return }
-            inlineImagePhoto = nil
+            guard let item = inlineImagePhoto, !busy, let source = draftSnapshot else { return }
             busy = true
-            defer { busy = false }
+            defer {
+                if inlineImagePhoto == item { inlineImagePhoto = nil }
+                busy = false
+            }
             guard let raw = try? await item.loadTransferable(type: Data.self),
                   let jpeg = await InkImageUploadHelper.prepareJPEG(from: raw, maxDimension: 1400) else {
                 noticeMessage = "插图读取失败"
                 return
             }
+            guard !Task.isCancelled, let current = draftSnapshot, source.matchesEditor(current) else { return }
             do {
                 let uploaded = try await context.creatorRepository.uploadImage(
-                    ownerID: uid,
+                    ownerID: source.owner,
                     fileName: "illustration.jpg",
                     mimeType: "image/jpeg",
                     data: jpeg,
-                    fields: ["work": "\(activeWorkID)"]
+                    fields: ["work": "\(source.work)"]
                 )
+                guard !Task.isCancelled, let live = draftSnapshot, source.matchesEditor(live) else { return }
                 let mid = uploaded.str("mediaId").nilIfBlank ?? uploaded.str("id")
                 if !mid.isEmpty {
                     appendEditorBlock([
@@ -2405,7 +2430,7 @@ struct InkCreatorTabView: View {
             nextCursor = res.str("nextCursor")
             isOfflineCopy = false
             if canCache {
-                await context.creatorDraftShelf.put(
+                try await context.creatorDraftShelf.put(
                     ownerID: uid,
                     key: "works",
                     value: ["works": .array(works.map(InkJSONValue.object))]
@@ -2465,7 +2490,7 @@ struct InkCreatorTabView: View {
             let draft = try await context.creatorRepository.query(ownerID: uid, op: "draft", workID: workID)
             book = draft
             isOfflineCopy = false
-            await context.creatorDraftShelf.put(ownerID: uid, key: shelfKey, value: draft)
+            try await context.creatorDraftShelf.put(ownerID: uid, key: shelfKey, value: draft)
             panel = targetPanel
         } catch {
             if let cached = await context.creatorDraftShelf.read(ownerID: uid, key: shelfKey) {
@@ -2637,22 +2662,26 @@ struct InkCreatorTabView: View {
     }
 
     private func openNodeEditor(nodeID: String) async {
-        guard let uid = ownerID, activeWorkID > 0 else { return }
+        guard !busy, let uid = ownerID, activeWorkID > 0 else { return }
+        let workID = activeWorkID
         busy = true
         noticeMessage = nil
         remoteConflictNode = nil
+        acknowledgedDraft = nil
         defer { busy = false }
 
         let localKey = "node_\(activeWorkID)_\(nodeID)"
         let localSaved = await context.creatorDraftShelf.read(ownerID: uid, key: localKey)
 
+        guard ownerID == uid, activeWorkID == workID else { return }
         do {
             let remote = try await context.creatorRepository.query(
                 ownerID: uid,
                 op: "node",
-                workID: activeWorkID,
+                workID: workID,
                 id: nodeID
             )
+            guard ownerID == uid, activeWorkID == workID else { return }
             let remoteVer = max(1, remote.num("version"))
             var remoteNode = remote.sub("node")
             if remoteNode.str("kind") == "CHAPTER" && remoteNode.rows("blocks").isEmpty {
@@ -2672,7 +2701,9 @@ struct InkCreatorTabView: View {
                 editingNodeBaseVersion = remoteVer
             }
             panel = .edit
+            if localSaved?.flag("dirty") != true { acknowledgedDraft = draftSnapshot }
         } catch {
+            guard ownerID == uid, activeWorkID == workID else { return }
             if let localSaved {
                 editingNodeID = nodeID
                 editingNode = localSaved.sub("node")
@@ -2683,40 +2714,54 @@ struct InkCreatorTabView: View {
         }
     }
 
+    private var draftSnapshot: InkNodeDraft? {
+        guard context.isCurrentAccount, let uid = ownerID, activeWorkID > 0,
+              !editingNodeID.isEmpty, panel == .edit else { return nil }
+        return InkNodeDraft(owner: uid, generation: context.session.sessionGeneration,
+                            work: activeWorkID, nodeID: editingNodeID,
+                            version: editingNodeBaseVersion, node: editingNode)
+    }
+
     private func saveEditingNodeToCloud() async {
-        guard let uid = ownerID, activeWorkID > 0, !editingNodeID.isEmpty else { return }
+        guard !busy, let submitted = draftSnapshot else { return }
         busy = true
         noticeMessage = nil
         defer { busy = false }
-
-        await persistLocalNodeBackup(dirty: true)
         do {
+            try await persistLocalNodeBackup(submitted)
+            guard let current = draftSnapshot, submitted.matchesEditor(current) else { return }
             let saved = try await context.creatorRepository.saveNode(
-                ownerID: uid,
-                workID: activeWorkID,
-                nodeID: editingNodeID,
-                baseVersion: editingNodeBaseVersion,
-                node: editingNode.changing(["formatVersion": .int(2)])
+                ownerID: submitted.owner,
+                workID: submitted.work,
+                nodeID: submitted.nodeID,
+                baseVersion: submitted.version,
+                node: submitted.node.changing(["formatVersion": .int(2)])
             )
-            editingNodeBaseVersion = max(editingNodeBaseVersion + 1, saved.num("version"))
-            await persistLocalNodeBackup(dirty: false)
-            nav.showToast("章节已同步至云端草稿", kind: .success)
+            guard let live = draftSnapshot, submitted.matchesEditor(live), submitted.version == live.version else { return }
+            editingNodeBaseVersion = max(submitted.version + 1, saved.num("version"))
+            let acknowledged = InkNodeDraft(owner: submitted.owner, generation: submitted.generation,
+                work: submitted.work, nodeID: submitted.nodeID, version: editingNodeBaseVersion, node: submitted.node)
+            acknowledgedDraft = acknowledged
+            while let next = draftSnapshot, acknowledged.matchesEditor(next) {
+                try await persistLocalNodeBackup(next, acknowledged: acknowledged)
+                guard next == draftSnapshot else { continue }
+                if next == acknowledged {
+                    nav.showToast("章节已同步至云端草稿", kind: .success)
+                } else {
+                    noticeMessage = "保存期间产生的新编辑已暂存到本机，请再次同步。"
+                }
+                break
+            }
         } catch {
             noticeMessage = InkErrorMapper.describe(error)
         }
     }
 
-    private func persistLocalNodeBackup(dirty: Bool = true) async {
-        guard let uid = ownerID, activeWorkID > 0, !editingNodeID.isEmpty else { return }
-        let localKey = "node_\(activeWorkID)_\(editingNodeID)"
-        await context.creatorDraftShelf.put(
-            ownerID: uid,
-            key: localKey,
-            value: [
-                "dirty": .bool(dirty),
-                "baseVersion": .int(Int64(editingNodeBaseVersion)),
-                "node": .object(editingNode)
-            ]
+    private func persistLocalNodeBackup(_ snapshot: InkNodeDraft, acknowledged: InkNodeDraft? = nil) async throws {
+        try await context.creatorDraftShelf.put(
+            ownerID: snapshot.owner,
+            key: "node_\(snapshot.work)_\(snapshot.nodeID)",
+            value: snapshot.backup(acknowledged: acknowledged)
         )
     }
 

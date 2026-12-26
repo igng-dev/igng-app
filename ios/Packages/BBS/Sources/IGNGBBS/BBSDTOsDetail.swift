@@ -656,7 +656,7 @@ public struct BBSColumnSubscriptionResponseDTO: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         columnId = try c.decodeIfPresent(String.self, forKey: .columnId) ?? ""
-        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "approved"
+        status = try c.decode(String.self, forKey: .status)
     }
 }
 

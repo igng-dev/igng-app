@@ -53,18 +53,20 @@ public struct OAuthConfiguration: Sendable {
 public struct OAuthRequest {
     public let configuration: OAuthConfiguration
     public let state = UUID().uuidString
+    private let started: Date
     private let expires: Date
     private var active = true
 
     public init(configuration: OAuthConfiguration, now: Date = Date()) {
         self.configuration = configuration
-        expires = now.addingTimeInterval(300)
+        started = now
+        expires = now.addingTimeInterval(TimeInterval(OAuthPendingRequest.lifetime))
     }
 
     public mutating func cancel() { active = false }
 
     public mutating func consume(_ url: URL, now: Date = Date()) -> OAuthConfiguration.Result? {
-        guard active, now < expires,
+        guard active, started <= now, now < expires,
               let result = configuration.parse(url, expectedState: state) else { return nil }
         active = false
         return result

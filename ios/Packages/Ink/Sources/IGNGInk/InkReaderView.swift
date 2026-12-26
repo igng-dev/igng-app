@@ -2,6 +2,7 @@
 import IGNGCore
 import SwiftUI
 import UIKit
+import CoreText
 
 // MARK: - Full-Screen Modal Host (Preserves Reader State Across Pushed Subpages)
 
@@ -47,7 +48,77 @@ struct InkReaderModalHost: View {
 
 // MARK: - Unified Immersive Novel & Comic Reader View
 
+@MainActor
+private enum ReaderDeviceLease {
+    private static var owners: [UUID: Bool] = [:]
+    private static var battery = false
+    private static var idle = false
+
+    static func set(_ id: UUID, awake: Bool?) {
+        if owners.isEmpty {
+            guard awake != nil else { return }
+            battery = UIDevice.current.isBatteryMonitoringEnabled
+            idle = UIApplication.shared.isIdleTimerDisabled
+        }
+        owners[id] = awake
+        UIDevice.current.isBatteryMonitoringEnabled = battery || !owners.isEmpty
+        UIApplication.shared.isIdleTimerDisabled = idle || owners.values.contains(true)
+    }
+}
+
+private struct ReaderViewport: PreferenceKey {
+    struct Unit: Equatable {
+        let id: String
+        let index: Int
+        let frame: CGRect
+    }
+    static var defaultValue: [Unit] { [] }
+    static func reduce(value: inout [Unit], nextValue: () -> [Unit]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+private extension View {
+    func readerUnit(_ id: String, _ index: Int) -> some View {
+        background {
+            GeometryReader { proxy in
+                let frame = proxy.frame(in: .scrollView)
+                let height = proxy.bounds(of: .scrollView)?.height ?? 0
+                if frame.minY < height && frame.maxY > 1 {
+                    Color.clear.preference(key: ReaderViewport.self,
+                        value: [.init(id: id, index: index, frame: frame)])
+                }
+            }
+        }
+    }
+}
+
 struct InkReaderView: View {
+    @State private var leaseID = UUID()
+    private struct ReportTarget: Identifiable {
+        let id: String
+        let title: String
+    }
+
+    private var visibleEpisode: InkNodeDetailDTO? {
+        InkReaderEpisode.resolve(active: activeNodeID, episodes: scrollEpisodes, primary: currentChapter)
+    }
+
+    private func updateViewport(_ units: [ReaderViewport.Unit]) {
+        guard let top = units.min(by: { $0.frame.minY < $1.frame.minY }),
+              let episode = scrollEpisodes.first(where: { $0.node.id == top.id }) else { return }
+        let index = top.index
+        if isGallery, episode.pages.indices.contains(index) {
+            guard activeNodeID != top.id || activeComicPageIndex != index else { return }
+            recordComicProgress(episode: episode, page: episode.pages[index], pageIndex: index)
+        } else if !isGallery, episode.node.blocks.indices.contains(index) {
+            let bid = episode.node.blocks[index].id.nilIfBlank ?? "blk_\(index)"
+            guard activeNodeID != top.id || activeBlockID != bid else { return }
+            let count = episode.node.blocks.count
+            recordNovelScrollProgress(episode: episode, blockID: bid, chapterRatio: Double(index + 1) / Double(count), atEnd: index == count - 1)
+        }
+    }
+
     private struct DiscussionTarget: Identifiable {
         let id = UUID()
         let targetType: String
@@ -143,7 +214,8 @@ struct InkReaderView: View {
     @State private var showSupplementalSheet = false
     @State private var showSettingsSheet = false
     @State private var showDownloadSheet = false
-    @State private var showReportSheet = false
+    @State private var reportTarget: ReportTarget?
+    @State private var retryChapter: (id: String, end: Bool, preserve: Bool, target: InkResolvedReaderTarget?)?
     @State private var discussionTarget: DiscussionTarget?
     @State private var lightboxTarget: LightboxTarget?
     @State private var bookmarkBusy = false
@@ -253,7 +325,7 @@ struct InkReaderView: View {
                 blockID: activeBlockID,
                 charOffset: activeCharOffset,
                 progressRatio: activeChapterProgress,
-                excerpt: currentChapter.map { InkFormatters.displayNodeTitle($0.node) } ?? ""
+                excerpt: visibleEpisode.map { InkFormatters.displayNodeTitle($0.node) } ?? ""
             )
         }
     }
@@ -368,9 +440,8 @@ struct InkReaderView: View {
         .statusBarHidden(prefs.hideStatusBarInReader && !chromeVisible)
         .preferredColorScheme(isNight ? .dark : .light)
         .task {
-            UIDevice.current.isBatteryMonitoringEnabled = true
+            ReaderDeviceLease.set(leaseID, awake: prefs.keepScreenAwake)
             batteryLevel = UIDevice.current.batteryLevel
-            UIApplication.shared.isIdleTimerDisabled = prefs.keepScreenAwake
             await bootstrapReader(force: false)
         }
         .task {
@@ -406,7 +477,7 @@ struct InkReaderView: View {
             if oldMode == .scroll && isGallery { restoreVisibleEpisode() }
         }
         .onChange(of: prefs.keepScreenAwake) { _, awake in
-            UIApplication.shared.isIdleTimerDisabled = awake
+            ReaderDeviceLease.set(leaseID, awake: awake)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
@@ -415,13 +486,13 @@ struct InkReaderView: View {
             }
         }
         .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
+            ReaderDeviceLease.set(leaseID, awake: nil)
         }
         .sheet(isPresented: $showTocSheet) {
             if let work {
                 InkTocAndBookmarksSheet(
                     work: work,
-                    currentNodeID: currentChapter?.node.id ?? activeNodeID,
+                    currentNodeID: visibleEpisode?.node.id ?? activeNodeID,
                     bookmarks: mergedBookmarks,
                     downloadedNodeIDs: context.downloadManager.completedNodesByWork[workID] ?? [],
                     onSelectNode: { node in
@@ -466,15 +537,15 @@ struct InkReaderView: View {
             InkSupplementalDrawerSheet(
                 context: context,
                 workID: workID,
-                currentNodeID: currentChapter?.node.id ?? activeNodeID,
-                currentNodeTitle: currentChapter.map { InkFormatters.displayNodeTitle($0.node) },
+                currentNodeID: visibleEpisode?.node.id ?? activeNodeID,
+                currentNodeTitle: visibleEpisode.map { InkFormatters.displayNodeTitle($0.node) },
                 onOpenCharacterDiscussion: { ch in
                     showSupplementalSheet = false
                     discussionTarget = DiscussionTarget(
                         targetType: "CHARACTER",
                         title: "角色讨论 · \(ch.name)",
                         subtitle: work?.title,
-                        nodeID: currentChapter?.node.id,
+                        nodeID: visibleEpisode?.node.id,
                         blockID: nil,
                         characterID: ch.id
                     )
@@ -494,7 +565,7 @@ struct InkReaderView: View {
                 InkOfflineDownloadSheet(
                     context: context,
                     work: work,
-                    currentNodeID: currentChapter?.node.id ?? activeNodeID,
+                    currentNodeID: visibleEpisode?.node.id ?? activeNodeID,
                     onOpenDownloads: {
                         chromeVisible = false
                         onPushRoute(.downloads)
@@ -508,7 +579,7 @@ struct InkReaderView: View {
             InkDiscussionSheet(
                 context: context,
                 workID: workID,
-                editionVersion: currentChapter?.editionVersion ?? work?.editionVersion ?? 1,
+                editionVersion: scrollEpisodes.first(where: { $0.node.id == target.nodeID })?.editionVersion ?? work?.editionVersion ?? 1,
                 targetType: target.targetType,
                 title: target.title,
                 subtitle: target.subtitle,
@@ -522,10 +593,13 @@ struct InkReaderView: View {
                     Task { await context.session.signIn() }
                 },
                 onPosted: {
-                    if let nid = currentChapter?.node.id {
+                    if let nid = target.nodeID {
                         Task {
                             if let refreshed = try? await context.workRepository.getNode(workID: workID, nodeID: nid, force: true) {
-                                currentChapter = refreshed
+                                if currentChapter?.node.id == nid { currentChapter = refreshed }
+                                if let i = scrollEpisodes.firstIndex(where: { $0.node.id == nid }) {
+                                    scrollEpisodes[i] = refreshed
+                                }
                             }
                         }
                     }
@@ -533,26 +607,21 @@ struct InkReaderView: View {
                 onDismiss: { discussionTarget = nil }
             )
         }
-        .sheet(isPresented: $showReportSheet) {
-            if let chapter = currentChapter {
-                InkReportSheet(
-                    title: "举报章节「\(InkFormatters.displayNodeTitle(chapter.node))」",
-                    reasons: context.bootstrap?.reportReasons ?? [],
-                    onSubmit: { code, detail in
-                        _ = try await context.workRepository.submitReport(
-                            workID: workID,
-                            request: InkCreateReportRequest(
-                                targetType: "NODE",
-                                targetID: chapter.node.id,
-                                reason: detail,
-                                reasonCode: code
-                            )
+        .sheet(item: $reportTarget) { target in
+            InkReportSheet(
+                title: "举报章节「\(target.title)」",
+                reasons: context.bootstrap?.reportReasons ?? [],
+                onSubmit: { code, detail in
+                    _ = try await context.workRepository.submitReport(
+                        workID: workID,
+                        request: InkCreateReportRequest(
+                            targetType: "NODE", targetID: target.id, reason: detail, reasonCode: code
                         )
-                        showBanner("举报已提交，感谢你的反馈")
-                    },
-                    onDismiss: { showReportSheet = false }
-                )
-            }
+                    )
+                    showBanner("举报已提交，感谢你的反馈")
+                },
+                onDismiss: { reportTarget = nil }
+            )
         }
         .fullScreenCover(item: $lightboxTarget) { item in
             InkImageLightbox(
@@ -577,8 +646,8 @@ struct InkReaderView: View {
         let headerReserve: CGFloat = 34
         let footerReserve: CGFloat = 36
         let pageBodySize = CGSize(
-            width: max(220, viewportSize.width),
-            height: max(240, viewportSize.height - headerReserve - footerReserve)
+            width: max(180, viewportSize.width),
+            height: max(140, viewportSize.height - headerReserve - footerReserve)
         )
         let spec = NovelPaginationSpec(viewportSize: pageBodySize, preferences: prefs)
 
@@ -744,16 +813,7 @@ struct InkReaderView: View {
                                     theme: theme
                                 )
                                 .id("blk_\(ep.node.id)_\(bid)")
-                                .onAppear {
-                                    let totalBlocks = max(1, ep.node.blocks.count)
-                                    let ratio = Double(idx + 1) / Double(totalBlocks)
-                                    recordNovelScrollProgress(
-                                        episode: ep,
-                                        blockID: bid,
-                                        chapterRatio: ratio,
-                                        atEnd: idx >= totalBlocks - 1
-                                    )
-                                }
+                                .readerUnit(ep.node.id, idx)
                             }
 
                             ForEach(trailing) { essay in
@@ -821,6 +881,9 @@ struct InkReaderView: View {
                         tracker.recordUserInteraction()
                         chromeVisible.toggle()
                     }
+                }
+                .onPreferenceChange(ReaderViewport.self) { units in
+                    updateViewport(units)
                 }
                 .onChange(of: scrollJump, initial: true) { _, _ in
                     if let bid = activeBlockID?.nilIfBlank {
@@ -980,7 +1043,7 @@ struct InkReaderView: View {
     private func comicStripScrollStage(chapter: InkNodeDetailDTO, viewportSize: CGSize) -> some View {
         let episodes = scrollEpisodes.isEmpty ? [chapter] : scrollEpisodes
         let hasNext = episodes.last.flatMap { resolveNeighborID(from: $0, direction: 1) } != nil
-        let pagesCount = max(1, chapter.pages.count)
+        let pagesCount = max(1, visibleEpisode?.pages.count ?? chapter.pages.count)
         let bookSnap = bookProgressIndex.computeComicPage(
             episodeNodeID: activeNodeID ?? chapter.node.id,
             episodeIndex: currentChapterIndex,
@@ -1078,9 +1141,7 @@ struct InkReaderView: View {
                                     .padding(10)
                                 }
                                 .id("comic_pg_\(ep.node.id)_\(page.id.nilIfBlank ?? "\(pIdx)")")
-                                .onAppear {
-                                    recordComicProgress(episode: ep, page: page, pageIndex: pIdx)
-                                }
+                                .readerUnit(ep.node.id, pIdx)
                             }
 
                             HStack {
@@ -1121,6 +1182,9 @@ struct InkReaderView: View {
                                 .padding(.vertical, 20)
                         }
                     }
+                }
+                .onPreferenceChange(ReaderViewport.self) { units in
+                    updateViewport(units)
                 }
                 .onChange(of: scrollJump, initial: true) { _, _ in
                     if let targetPID = activeComicPageID?.nilIfBlank {
@@ -1248,9 +1312,9 @@ struct InkReaderView: View {
         let barBg = isNight ? Color(red: 0.09, green: 0.10, blue: 0.12).opacity(0.96) : Color(red: 0.99, green: 0.98, blue: 0.96).opacity(0.96)
         let ink = isNight ? Color(white: 0.92) : Color(white: 0.13)
         let muted = isNight ? Color(white: 0.60) : Color(white: 0.43)
-        let chapterTitle = currentChapter.map { InkFormatters.displayNodeTitle($0.node) } ?? ""
+        let chapterTitle = visibleEpisode.map { InkFormatters.displayNodeTitle($0.node) } ?? ""
         let isBookmarked = !matchingCurrentBookmarks.isEmpty
-        let chapterComments = currentChapter?.commentCounts.chapter ?? 0
+        let chapterComments = visibleEpisode?.commentCounts.chapter ?? 0
 
         return VStack(spacing: 0) {
             HStack(spacing: 6) {
@@ -1281,7 +1345,7 @@ struct InkReaderView: View {
                 Spacer(minLength: 4)
 
                 Button {
-                    if let ch = currentChapter {
+                    if let ch = visibleEpisode {
                         discussionTarget = DiscussionTarget(
                             targetType: "CHAPTER",
                             title: "\(isGallery ? "本话" : "本章")讨论 · \(chapterTitle)",
@@ -1312,7 +1376,7 @@ struct InkReaderView: View {
 
                 Menu {
                     Button(chapterComments > 0 ? "\(isGallery ? "本话" : "本章")讨论（\(chapterComments)）" : "\(isGallery ? "本话" : "本章")讨论") {
-                        if let ch = currentChapter {
+                        if let ch = visibleEpisode {
                             discussionTarget = DiscussionTarget(
                                 targetType: "CHAPTER",
                                 title: "\(isGallery ? "本话" : "本章")讨论 · \(chapterTitle)",
@@ -1337,7 +1401,7 @@ struct InkReaderView: View {
                         showDownloadSheet = true
                     }
                     Button("重新加载本章") {
-                        if let nid = currentChapter?.node.id {
+                        if let nid = visibleEpisode?.node.id {
                             Task { await loadChapter(nodeID: nid, startFromEnd: false, forceNetwork: true) }
                         }
                     }
@@ -1350,7 +1414,9 @@ struct InkReaderView: View {
                     }
                     Button("举报本章内容", role: .destructive) {
                         if context.session.isSignedIn {
-                            showReportSheet = true
+                            if let episode = visibleEpisode {
+                                reportTarget = ReportTarget(id: episode.node.id, title: chapterTitle)
+                            }
                         } else {
                             Task { await context.session.signIn() }
                         }
@@ -1516,8 +1582,9 @@ struct InkReaderView: View {
                     .foregroundStyle(palette.danger.color)
                     .lineLimit(1)
                 Button("重试") {
-                    if let nid = activeNodeID {
-                        Task { await loadChapter(nodeID: nid, startFromEnd: startFromChapterEnd, forceNetwork: true) }
+                    if let retry = retryChapter {
+                        Task { await loadChapter(nodeID: retry.id, startFromEnd: retry.end, forceNetwork: true,
+                                                 preserveAnchors: retry.preserve, target: retry.target) }
                     }
                 }
                 .font(.caption.weight(.semibold))
@@ -1820,26 +1887,37 @@ struct InkReaderView: View {
         nodeID: String,
         startFromEnd: Bool,
         forceNetwork: Bool = false,
-        preserveAnchors: Bool = false
+        preserveAnchors: Bool = false,
+        target: InkResolvedReaderTarget? = nil
     ) async {
         guard let cleanID = nodeID.nilIfBlank else { return }
         chapterRequest += 1
         let request = chapterRequest
         loadingTransition = true
         transitionError = nil
-        startFromChapterEnd = startFromEnd
-        activeNodeID = cleanID
-        if !preserveAnchors {
-            activeBlockID = nil
-            activeCharOffset = 0
-            activeComicPageID = nil
-            activeComicPageIndex = 0
-            activeChapterProgress = startFromEnd ? 1.0 : 0.0
+        retryChapter = nil
+
+        func commit(_ chapter: InkNodeDetailDTO) {
+            startFromChapterEnd = startFromEnd
+            if let target {
+                activeBlockID = target.blockID
+                activeCharOffset = target.charOffset
+                activeComicPageID = target.comicPageID
+                activeComicPageIndex = target.pageIndex ?? 0
+                activeChapterProgress = target.chapterProgress
+            } else if !preserveAnchors {
+                activeBlockID = nil
+                activeCharOffset = 0
+                activeComicPageID = nil
+                activeComicPageIndex = 0
+                activeChapterProgress = startFromEnd ? 1.0 : 0.0
+            }
+            applyLoadedPrimaryChapter(chapter)
         }
 
         if !forceNetwork, let hydrated = await context.workRepository.hydrateNode(workID: workID, nodeID: cleanID) {
             guard chapterRequest == request else { return }
-            applyLoadedPrimaryChapter(hydrated)
+            commit(hydrated)
             loadingTransition = false
             await prefetchNeighbors(around: hydrated)
             return
@@ -1851,19 +1929,18 @@ struct InkReaderView: View {
             if let redirect = loaded.redirectNodeID?.nilIfBlank, redirect != cleanID {
                 let redirected = try await context.workRepository.getNode(workID: workID, nodeID: redirect, force: forceNetwork)
                 guard chapterRequest == request else { return }
-                activeNodeID = redirected.node.id
-                applyLoadedPrimaryChapter(redirected)
+                commit(redirected)
                 loadingTransition = false
                 await prefetchNeighbors(around: redirected)
                 return
             }
-            applyLoadedPrimaryChapter(loaded)
+            commit(loaded)
             loadingTransition = false
             await prefetchNeighbors(around: loaded)
         } catch {
             guard chapterRequest == request else { return }
             loadingTransition = false
-            activeNodeID = currentChapter?.node.id
+            retryChapter = (cleanID, startFromEnd, preserveAnchors, target)
             let msg = InkErrorMapper.describe(error)
             if currentChapter == nil {
                 fatalError = msg
@@ -2070,7 +2147,7 @@ struct InkReaderView: View {
     }
 
     private func stepNeighborChapter(direction: Int, startFromEnd: Bool) async {
-        guard let cur = currentChapter else { return }
+        guard let cur = visibleEpisode else { return }
         guard let neighborID = resolveNeighborID(from: cur, direction: direction) else {
             let unit = isGallery ? "话" : "章"
             showBanner(direction < 0 ? "已经是第一\(unit)" : "已读至最新一\(unit)")
@@ -2095,8 +2172,9 @@ struct InkReaderView: View {
            nextNode.review.level == "PASSED" || context.localStore.isLimitedConfirmed(workID: workID, nodeID: nextID) {
             var updated = scrollEpisodes.isEmpty ? [tail] : scrollEpisodes
             updated.append(nextNode)
-            if updated.count > 5 {
-                updated.removeFirst(updated.count - 5)
+            // The oldest chapter can still be visible when several short chapters fit.
+            while updated.count > 5, updated.first?.node.id != activeNodeID {
+                updated.removeFirst()
             }
             scrollEpisodes = updated
         }
@@ -2105,6 +2183,10 @@ struct InkReaderView: View {
 
     private func jumpToTarget(_ target: InkResolvedReaderTarget) async {
         guard let epID = target.episodeNodeID?.nilIfBlank else { return }
+        guard currentChapter?.node.id == epID, scrollEpisodes.contains(where: { $0.node.id == epID }) else {
+            await loadChapter(nodeID: epID, startFromEnd: false, preserveAnchors: true, target: target)
+            return
+        }
         activeNodeID = epID
         activeBlockID = target.blockID
         activeCharOffset = target.charOffset
@@ -2134,8 +2216,6 @@ struct InkReaderView: View {
                 }
             }
             scrollJump += 1
-        } else {
-            await loadChapter(nodeID: epID, startFromEnd: false, preserveAnchors: true)
         }
     }
 
@@ -2325,7 +2405,7 @@ struct InkReaderView: View {
             }
             showBanner("已移除当前位置书签")
         } else {
-            let chTitle = currentChapter.map { InkFormatters.displayNodeTitle($0.node) } ?? ""
+            let chTitle = visibleEpisode.map { InkFormatters.displayNodeTitle($0.node) } ?? ""
             let result = await context.createBookmark(
                 workID: workID,
                 snapshot: snap,
@@ -2342,7 +2422,7 @@ struct InkReaderView: View {
     }
 
     private func saveUndoSnapshot() {
-        guard let nid = currentChapter?.node.id ?? activeNodeID else { return }
+        guard let nid = visibleEpisode?.node.id ?? activeNodeID else { return }
         undoAnchor = ReaderUndoAnchor(
             nodeID: nid,
             blockID: activeBlockID,
@@ -2539,6 +2619,7 @@ struct NovelPageCanvasView: View {
                                 .foregroundStyle(ink)
                                 .padding(.top, 4)
                                 .padding(.bottom, 6)
+                                .frame(height: NovelPaginator.titleHeight(title, spec: spec))
                                 .allowsHitTesting(false)
 
                         case .divider:
@@ -2573,6 +2654,7 @@ struct NovelPageCanvasView: View {
                                         .font(.caption)
                                         .foregroundStyle(muted)
                                         .lineLimit(1)
+                                        .frame(height: 22)
                                 }
                             }
 
@@ -2584,22 +2666,29 @@ struct NovelPageCanvasView: View {
                             }
                             .buttonStyle(.plain)
 
-                        case .textFragment(_, let blockID, let style, let level, let segments, let plainText, _, _, _, _, _, let commentCount, _):
+                        case .textFragment(_, let blockID, let style, let level, let segments, let plainText, _, _, _, _, _, let commentCount, let measuredHeight):
                             let isHeading = style == "heading"
                             let isQuote = style == "quote"
                             let scale: Double = isHeading ? ((level ?? 2) <= 2 ? 1.20 : 1.10) : 1.0
 
                             VStack(alignment: .leading, spacing: 3) {
-                                NovelStyledTextView(
-                                    segments: segments,
-                                    fontSize: Double(spec.fontSize) * scale,
-                                    fontID: spec.fontID,
-                                    lineSpacing: spec.lineSpacing,
-                                    isHeading: isHeading,
-                                    isQuote: isQuote,
-                                    uniformTextColor: uniformTextColor,
-                                    theme: theme
-                                )
+                                Canvas { context, size in
+                                    let color = NovelSinglePageViewController.uiColor(from: isQuote ? theme.mutedHex : theme.inkHex)
+                                    let text = NovelPaginator.attributedText(
+                                        segments, size: spec.fontSize * scale, font: spec.fontID,
+                                        lineSpacing: spec.lineSpacing, heading: isHeading, quote: isQuote,
+                                        foreground: color.cgColor, uniform: uniformTextColor)
+                                    context.withCGContext { cg in
+                                        cg.textMatrix = .identity
+                                        cg.translateBy(x: 0, y: size.height)
+                                        cg.scaleBy(x: 1, y: -1)
+                                        CTFrameDraw(NovelPaginator.textFrame(text, size: size), cg)
+                                    }
+                                }
+                                .frame(width: spec.contentWidth - (isQuote ? 14 : 0),
+                                       height: measuredHeight - (commentCount > 0 ? 24 : 0))
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(plainText)
                                 .allowsHitTesting(false)
 
                                 if commentCount > 0 {
@@ -2734,6 +2823,8 @@ final class NovelPagerHostController: UIViewController {
         }
 
         if let old = pageViewController {
+            old.delegate = nil
+            old.dataSource = nil
             old.willMove(toParent: nil)
             old.view.removeFromSuperview()
             old.removeFromParent()
@@ -2817,6 +2908,7 @@ struct NovelPagerRepresentable: UIViewControllerRepresentable {
         private var displayedKey: NovelVirtualPageKey?
         private var isAnimatingTransition = false
         private var lastHandledStepNonce = 0
+        private var swipeOrigin: (key: NovelVirtualPageKey, spec: NovelPaginationSpec)?
 
         init(parent: NovelPagerRepresentable) {
             self.parent = parent
@@ -2835,6 +2927,13 @@ struct NovelPagerRepresentable: UIViewControllerRepresentable {
                 theme: parent.theme
             )
 
+            if recreated {
+                isAnimatingTransition = false
+                displayedKey = nil
+                swipeOrigin = nil
+                controllerCache.removeAll()
+                cacheOrder.removeAll()
+            }
             // Update all cached controllers in place (instant theme / uniformColor / slice refresh)
             var staleKeys: [NovelVirtualPageKey] = []
             for (key, vc) in controllerCache {
@@ -2881,25 +2980,46 @@ struct NovelPagerRepresentable: UIViewControllerRepresentable {
             }
             let nextTarget = delta < 0 ? previousKey(before: curKey) : nextKey(after: curKey)
             guard let nextTarget,
-                  let resolved = resolveSlice(for: nextTarget),
                   let nextVC = controller(for: nextTarget) else {
                 parent.onBoundaryReached(delta < 0)
                 return
             }
 
-            let animated = parent.effectiveFlipMode != .instant
+            // UIKit cancels animated curls before the host is attached to a window.
+            let animated = parent.effectiveFlipMode != .instant && pvc.viewIfLoaded?.window != nil
             let dir: UIPageViewController.NavigationDirection = delta < 0 ? .reverse : .forward
-            displayedKey = nextTarget
-
-            isAnimatingTransition = animated
+            if !animated {
+                pvc.setViewControllers([nextVC], direction: dir, animated: false)
+                guard pvc.viewControllers?.first === nextVC, let latest = resolveSlice(for: nextTarget) else {
+                    displayedKey = nil
+                    if let host { syncHostState(host: host) }
+                    return
+                }
+                displayedKey = nextTarget
+                parent.onPageChanged(nextTarget.nodeID, nextTarget.pageIndex, latest.slice)
+                return
+            }
+            let startingChapter = parent.currentChapter.nodeID
+            let startingSpec = parent.currentChapter.spec
+            let startingPage = parent.activePageIndex
+            isAnimatingTransition = true
             var faces: [UIViewController] = [nextVC]
-            if animated && pvc.isDoubleSided {
+            if pvc.isDoubleSided {
                 let before = delta < 0 ? nextTarget : curKey
                 faces.append(NovelCurlBacksideViewController(beforeKey: before, theme: parent.theme))
             }
-            pvc.setViewControllers(faces, direction: dir, animated: animated) { [weak self] _ in
-                self?.isAnimatingTransition = false
-                self?.parent.onPageChanged(nextTarget.nodeID, nextTarget.pageIndex, resolved.slice)
+            pvc.setViewControllers(faces, direction: dir, animated: true) { [weak self, weak pvc] finished in
+                guard let self, let host = self.host, let pvc, pvc === host.pageViewController else { return }
+                self.isAnimatingTransition = false
+                guard finished, self.parent.currentChapter.spec == startingSpec,
+                      self.parent.currentChapter.nodeID == startingChapter, self.parent.activePageIndex == startingPage,
+                      let latest = self.resolveSlice(for: nextTarget) else {
+                    self.displayedKey = nil
+                    self.syncHostState(host: host)
+                    return
+                }
+                self.displayedKey = nextTarget
+                self.parent.onPageChanged(nextTarget.nodeID, nextTarget.pageIndex, latest.slice)
             }
         }
 
@@ -2951,6 +3071,8 @@ struct NovelPagerRepresentable: UIViewControllerRepresentable {
             _ pageViewController: UIPageViewController,
             willTransitionTo pendingViewControllers: [UIViewController]
         ) {
+            guard pageViewController === host?.pageViewController, !isAnimatingTransition, let displayedKey else { return }
+            swipeOrigin = (displayedKey, parent.currentChapter.spec)
             isAnimatingTransition = true
         }
 
@@ -2960,10 +3082,15 @@ struct NovelPagerRepresentable: UIViewControllerRepresentable {
             previousViewControllers: [UIViewController],
             transitionCompleted completed: Bool
         ) {
+            guard let host, pageViewController === host.pageViewController, let origin = swipeOrigin else { return }
+            swipeOrigin = nil
             isAnimatingTransition = false
-            guard completed,
+            guard finished, completed, origin.spec == parent.currentChapter.spec,
+                  origin.key.nodeID == parent.currentChapter.nodeID, origin.key.pageIndex == parent.activePageIndex,
                   let visible = pageViewController.viewControllers?.first as? NovelSinglePageViewController,
                   let resolved = resolveSlice(for: visible.pageKey) else {
+                displayedKey = nil
+                syncHostState(host: host)
                 return
             }
             displayedKey = visible.pageKey

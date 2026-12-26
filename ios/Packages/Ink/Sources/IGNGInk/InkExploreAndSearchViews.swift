@@ -26,6 +26,9 @@ struct InkExploreTabView: View {
     @State private var errorMessage: String?
     @State private var isOfflineBanner = false
     @State private var initialized = false
+    @State private var generation = 0
+    @State private var loadedQuery: [String] = []
+    private var query: [String] { [workType, selectedTag, sortBy, String(includeAiFull)] }
 
     private var isGallery: Bool { workType == "GALLERY" }
     private var titleText: String { isGallery ? "漫画" : "小说" }
@@ -426,6 +429,12 @@ struct InkExploreTabView: View {
     }
 
     private func reloadWorksOnly(force: Bool) async {
+        generation += 1
+        let request = generation
+        let filters = query
+        loadingMore = false
+        nextCursor = nil
+        if loadedQuery != filters { works = [] }
         loading = works.isEmpty
         errorMessage = nil
         isOfflineBanner = !context.downloadManager.isNetworkConnected()
@@ -437,16 +446,21 @@ struct InkExploreTabView: View {
                 includeAiFull: includeAiFull,
                 force: force
             )
+            guard request == generation, filters == query else { return }
+            loadedQuery = filters
             works = res.works
             nextCursor = res.nextCursor
         } catch {
+            guard request == generation, filters == query else { return }
             errorMessage = InkErrorMapper.describe(error)
         }
         loading = false
     }
 
     private func loadMore(cursor: String) async {
-        guard !loadingMore else { return }
+        guard !loadingMore, loadedQuery == query, cursor == nextCursor else { return }
+        let request = generation
+        defer { if request == generation { loadingMore = false } }
         loadingMore = true
         if let res = try? await context.discoverRepository.listWorks(
             type: workType,
@@ -455,12 +469,12 @@ struct InkExploreTabView: View {
             includeAiFull: includeAiFull,
             cursor: cursor
         ) {
+            guard request == generation, loadedQuery == query, cursor == nextCursor else { return }
             let existingIDs = Set(works.map(\.id))
             let appended = res.works.filter { !existingIDs.contains($0.id) }
             works.append(contentsOf: appended)
             nextCursor = res.nextCursor
         }
-        loadingMore = false
     }
 }
 

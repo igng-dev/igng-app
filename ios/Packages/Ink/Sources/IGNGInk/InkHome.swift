@@ -92,6 +92,7 @@ public struct InkHome: View {
     public var body: some View {
         InkSessionHost(session: session)
             .id(session.isSignedIn ? session.activeAccount?.userID : nil)
+            .id(session.sessionGeneration)
     }
 }
 

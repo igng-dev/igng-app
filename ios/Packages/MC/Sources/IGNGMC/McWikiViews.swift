@@ -20,7 +20,7 @@ public struct McWikiCatalogView: View {
     }
 
     private var pagesByID: [Int: McWikiPageSummary] {
-        Dictionary(uniqueKeysWithValues: (catalog?.pages ?? []).map { ($0.id, $0) })
+        Dictionary((catalog?.pages ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
     public var body: some View {
@@ -211,6 +211,8 @@ public struct McWikiArticleView: View {
     let pageID: Int
 
     @State private var activePageID: Int
+    @State private var requestID = UUID()
+    @State private var resumeProgress: Bool
     @State private var detail: McWikiPageDetail?
     @State private var catalog: McWikiCatalogResponse?
     @State private var isBookmarked = false
@@ -219,7 +221,8 @@ public struct McWikiArticleView: View {
     @State private var loading = true
     @State private var errorMessage: String?
 
-    public init(services: McServices, pageID: Int) {
+    public init(services: McServices, pageID: Int, resumeProgress: Bool = false) {
+        _resumeProgress = State(initialValue: resumeProgress)
         self.services = services
         self.pageID = pageID
         _activePageID = State(initialValue: pageID)
@@ -234,6 +237,12 @@ public struct McWikiArticleView: View {
     }
 
     public var body: some View {
+        ScrollViewReader { proxy in
+            article(proxy)
+        }
+    }
+
+    private func article(_ proxy: ScrollViewProxy) -> some View {
         McSubpageScaffold(
             title: detail?.title ?? "百科文章",
             subtitle: detail?.updatedAt.map { "更新于 \(IgngFormatters.shortDateTime($0)) · v\(detail?.currentVersion ?? 1)" },
@@ -267,6 +276,7 @@ public struct McWikiArticleView: View {
                             .frame(width: 34, height: 34)
                             .background(palette.tile.color, in: Circle())
                     }
+                    .disabled(detail?.id != activePageID)
                     .accessibilityLabel(isBookmarked ? "取消收藏" : "收藏文章")
                 }
             }
@@ -279,8 +289,22 @@ public struct McWikiArticleView: View {
                 BentoCard {
                     BentoMarkdownView(detail.content, endpoints: services.wiki.http.endpoints)
                 }
+                .id(detail.id)
                 .onAppear {
-                    services.localStore.saveWikiProgress(pageID: activePageID, ratio: 1.0)
+                    guard resumeProgress, detail.id == pageID else { return }
+                    let ratio = services.localStore.wikiProgressMap()[pageID]?.progressRatio ?? 0
+                    proxy.scrollTo(pageID, anchor: UnitPoint(x: 0.5, y: ratio))
+                    resumeProgress = false
+                }
+                .onGeometryChange(for: Int?.self) { geometry in
+                    guard let viewport = geometry.bounds(of: .scrollView) else { return nil }
+                    let extent = geometry.size.height - viewport.height
+                    guard extent > 0 else { return nil }
+                    return Int((100 * min(1, max(0, viewport.minY / extent))).rounded())
+                } action: { percent in
+                    if let percent, percent > 0, activePageID == detail.id {
+                        services.localStore.saveWikiProgress(pageID: detail.id, ratio: Double(percent) / 100)
+                    }
                 }
 
                 if let pages = catalog?.pages,
@@ -289,14 +313,14 @@ public struct McWikiArticleView: View {
                         if idx > 0 {
                             let prev = pages[idx - 1]
                             Button("← \(prev.title)") {
-                                activePageID = prev.id
+                                navigate(to: prev.id)
                             }
                             .buttonStyle(BentoSecondaryButtonStyle())
                         }
                         if idx + 1 < pages.count {
                             let next = pages[idx + 1]
                             Button("\(next.title) →") {
-                                activePageID = next.id
+                                navigate(to: next.id)
                             }
                             .buttonStyle(BentoSecondaryButtonStyle())
                         }
@@ -305,8 +329,6 @@ public struct McWikiArticleView: View {
             }
         }
         .task(id: activePageID) {
-            _ = services.localStore.recordWikiVisit(activePageID)
-            isBookmarked = services.localStore.bookmarkedWikiIDs().contains(activePageID)
             await load(force: false)
         }
         .sheet(isPresented: $showTocSheet) {
@@ -331,7 +353,7 @@ public struct McWikiArticleView: View {
                             Text(group.title).bentoType(.sectionLabel).foregroundStyle(palette.textSecondary.color)
                             ForEach(group.pages) { page in
                                 Button {
-                                    activePageID = page.id
+                                    navigate(to: page.id)
                                     showDirectorySheet = false
                                 } label: {
                                     BentoCard(soft: page.id != activePageID) {
@@ -362,19 +384,40 @@ public struct McWikiArticleView: View {
         }
     }
 
-    private func load(force: Bool) async {
-        loading = detail == nil || detail?.id != activePageID
+    private func navigate(to id: Int) {
+        guard id != activePageID else { return }
+        detail = nil
+        isBookmarked = false
+        resumeProgress = false
         errorMessage = nil
+        loading = true
+        requestID = UUID()
+        activePageID = id
+    }
+
+    private func load(force: Bool) async {
+        let id = activePageID
+        let request = UUID()
+        requestID = request
+        loading = detail == nil
+        errorMessage = nil
+        defer { if request == requestID { loading = false } }
         do {
             let kb = services.bootstrapStore.bootstrap?.features.wikiDefaultKb ?? "IGNGmc"
-            async let pageTask = services.wiki.fetchPage(pageID: activePageID, kb: kb, force: force)
+            async let pageTask = services.wiki.fetchPage(pageID: id, kb: kb, force: force)
             async let catTask = services.wiki.fetchCatalog(kb: kb, force: false)
-            detail = try await pageTask
-            catalog = try? await catTask
+            let page = try await pageTask
+            guard requestID == request, id == activePageID else { return }
+            guard page.id == id else { throw URLError(.badServerResponse) }
+            detail = page
+            isBookmarked = services.localStore.bookmarkedWikiIDs().contains(id)
+            services.localStore.recordWikiVisit(id)
+            let nextCatalog = try? await catTask
+            if requestID == request, let nextCatalog { catalog = nextCatalog }
         } catch {
+            guard requestID == request, id == activePageID else { return }
             errorMessage = McErrorMapper.message(for: error)
         }
-        loading = false
     }
 }
 #endif

@@ -350,10 +350,13 @@ public struct McChatConversationView: View {
     let personaLabel: String?
     let personaDescription: String?
 
-    @State private var messages: [McChatMessageDTO] = []
-    @State private var senderProfiles: [String: McChatSenderProfileDTO] = [:]
+    @State private var history = McChatHistory()
+    @State private var queryGeneration = UUID()
+    @State private var latestRequest = UUID()
+    @State private var appliedQuery = ""
+    @State private var appliedAtAll = false
+    private var messages: [McChatMessageDTO] { history.messages }
     @State private var yunyingStatus: McChatYunyingStatusDTO?
-    @State private var hasMore = false
     @State private var loading = true
     @State private var loadingOlder = false
     @State private var errorMessage: String?
@@ -367,6 +370,12 @@ public struct McChatConversationView: View {
     @State private var showYunyingSheet = false
 
     public var body: some View {
+        ScrollViewReader { proxy in
+            conversation(proxy)
+        }
+    }
+
+    private func conversation(_ proxy: ScrollViewProxy) -> some View {
         McSubpageScaffold(
             title: title.isEmpty ? "聊天记录" : title,
             subtitle: source == "server" ? "MC 服内同步消息" : "\(platform.uppercased()) 归档会话",
@@ -434,9 +443,9 @@ public struct McChatConversationView: View {
             } else if messages.isEmpty {
                 BentoEmptyState(symbol: "bubble.left", title: "暂无聊天消息", message: "当前筛选条件下没有消息记录。")
             } else {
-                if hasMore {
+                if history.hasMore {
                     Button {
-                        Task { await loadOlder() }
+                        Task { await loadOlder(proxy) }
                     } label: {
                         Text(loadingOlder ? "加载更早消息中…" : "加载更早消息")
                             .frame(maxWidth: .infinity)
@@ -470,7 +479,7 @@ public struct McChatConversationView: View {
 
     @ViewBuilder
     private func chatMessageCard(_ msg: McChatMessageDTO) -> some View {
-        let profile = msg.senderID.flatMap { senderProfiles[$0] }
+        let profile = msg.profile(in: history.profiles)
         BentoCard {
             HStack(alignment: .top, spacing: BentoSpacing.small) {
                 let avatarStr = profile?.igngAvatarURL ?? profile?.avatarURL ?? msg.senderAvatar
@@ -638,6 +647,15 @@ public struct McChatConversationView: View {
     }
 
     private func loadLatest() async {
+        if appliedQuery != searchQuery || appliedAtAll != atAllOnly {
+            queryGeneration = UUID()
+            history = .init()
+            loadingOlder = false
+            appliedQuery = searchQuery
+            appliedAtAll = atAllOnly
+        }
+        let request = UUID()
+        latestRequest = request
         loading = messages.isEmpty
         errorMessage = nil
         do {
@@ -648,20 +666,22 @@ public struct McChatConversationView: View {
                 query: searchQuery,
                 atAll: atAllOnly
             )
-            messages = resp.messages
-            senderProfiles = resp.senderProfiles
+            guard latestRequest == request else { return }
+            history.merge(resp, older: false)
             yunyingStatus = resp.yunyingStatus
-            hasMore = resp.hasMore
         } catch {
+            guard latestRequest == request else { return }
             errorMessage = McErrorMapper.message(for: error)
         }
         loading = false
     }
 
-    private func loadOlder() async {
-        guard let oldestID = messages.first?.id, !loadingOlder else { return }
+    private func loadOlder(_ proxy: ScrollViewProxy) async {
+        guard let oldestID = messages.first?.id, !loadingOlder,
+              appliedQuery == searchQuery, appliedAtAll == atAllOnly else { return }
+        let generation = queryGeneration
         loadingOlder = true
-        defer { loadingOlder = false }
+        defer { if generation == queryGeneration { loadingOlder = false } }
         if let resp = try? await services.chat.fetchMessages(
             source: source,
             serverID: source == "server" ? Int(targetID) : nil,
@@ -670,11 +690,11 @@ public struct McChatConversationView: View {
             atAll: atAllOnly,
             beforeID: oldestID
         ) {
-            let existingIDs = Set(messages.map(\.id))
-            let prepended = resp.messages.filter { !existingIDs.contains($0.id) }
-            messages.insert(contentsOf: prepended, at: 0)
-            for (k, v) in resp.senderProfiles { senderProfiles[k] = v }
-            hasMore = resp.hasMore
+            guard generation == queryGeneration, messages.first?.id == oldestID else { return }
+            history.merge(resp, older: true)
+            if messages.first?.id != oldestID {
+                proxy.scrollTo(oldestID, anchor: .top)
+            }
         }
     }
 }

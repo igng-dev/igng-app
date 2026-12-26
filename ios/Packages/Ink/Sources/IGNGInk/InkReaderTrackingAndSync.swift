@@ -392,8 +392,9 @@ public final class InkReaderSessionTracker {
     private(set) var mutationSeq: Int64 = 0
     private var localChanged = false
     private var localIntent = "LINEAR_READ"
-    private var localActiveMsAccum: Int64 = 0
-    private var localPageTurnsAccum: Int = 0
+    // Position changes and batch acknowledgements both update the durable outbox.
+    // Only the interval since the last durable snapshot is kept separately.
+    private var unpersistedActiveMs: Int64 = 0
     private var pendingActiveSeconds: Double = 0
     private var pendingOpID: String?
     private var lastInteractionAtMs: Int64
@@ -401,7 +402,6 @@ public final class InkReaderSessionTracker {
     private var syncEventSeq: Int64 = 0
     private var syncingNow = false
 
-    private var chapterDeltas: [String: InkLocalChapterDelta] = [:]
     private var visibleRanges: [String: (Double, Double)] = [:]
     private var visibleOrder: [String] = []
     private var pendingTelemetry: [InkTelemetryEventRequest] = []
@@ -459,18 +459,7 @@ public final class InkReaderSessionTracker {
             if let furthest = localRecord.furthestLocator { furthestLocator = furthest }
             if localRecord.pendingSync {
                 localChanged = localChanged || localRecord.localChanged
-                localActiveMsAccum += localRecord.localActiveMs
-                localPageTurnsAccum += localRecord.localPageTurns
                 if pendingOpID == nil { pendingOpID = localRecord.pendingOpID }
-                for delta in localRecord.chapterDeltas {
-                    let prev = chapterDeltas[delta.nodeID]
-                    chapterDeltas[delta.nodeID] = InkLocalChapterDelta(
-                        nodeID: delta.nodeID,
-                        maxCoverage: max(prev?.maxCoverage ?? 0, delta.maxCoverage),
-                        activeSeconds: (prev?.activeSeconds ?? 0) + delta.activeSeconds,
-                        completed: (prev?.completed ?? false) || delta.completed
-                    )
-                }
                 syncStatusLabel = "离线暂存"
             }
             if localRecord.conflictPending, let conflict = localRecord.pendingConflict {
@@ -567,22 +556,12 @@ public final class InkReaderSessionTracker {
         currentPosition = position
         mutationSeq += 1
         localChanged = true
-        if countedPageTurn { localPageTurnsAccum += 1 }
         if elapsedSec > 0 {
-            localActiveMsAccum += Int64(elapsedSec) * 1000
             pendingActiveSeconds += Double(elapsedSec)
         }
         pendingOpID = UUID().uuidString
 
         let coveragePct = min(100, max(1, Int((position.chapterProgress * 100.0).rounded())))
-        let prevDelta = chapterDeltas[position.episodeNodeID]
-        chapterDeltas[position.episodeNodeID] = InkLocalChapterDelta(
-            nodeID: position.episodeNodeID,
-            maxCoverage: max(prevDelta?.maxCoverage ?? 0, coveragePct),
-            activeSeconds: (prevDelta?.activeSeconds ?? 0) + elapsedSec,
-            completed: (prevDelta?.completed ?? false) || coveragePct >= 98
-        )
-
         for unitID in visibleUnitIDs where !unitID.isEmpty {
             if visibleRanges[unitID] == nil {
                 visibleOrder.append(unitID)
@@ -634,7 +613,7 @@ public final class InkReaderSessionTracker {
             furthestLocator: furthestLocator,
             localChanged: true,
             localIntent: localIntent,
-            localActiveMs: Int64(elapsedSec) * 1000,
+            localActiveMs: Int64(elapsedSec) * 1000 + unpersistedActiveMs,
             localPageTurns: countedPageTurn ? 1 : 0,
             chapterDeltas: [InkLocalChapterDelta(
                 nodeID: position.episodeNodeID, maxCoverage: coveragePct,
@@ -642,6 +621,7 @@ public final class InkReaderSessionTracker {
             )],
             pendingOpID: pendingOpID
         )
+        unpersistedActiveMs = 0
         context.localStore.saveLocalReadProgress(
             record,
             secondsDelta: elapsedSec,
@@ -697,7 +677,7 @@ public final class InkReaderSessionTracker {
             if deltaSec > 0 {
                 lastTickAtMs = nowMs
                 pendingActiveSeconds += Double(deltaSec)
-                localActiveMsAccum += Int64(deltaSec) * 1000
+                unpersistedActiveMs += Int64(deltaSec) * 1000
             }
         } else {
             lastTickAtMs = nowMs
@@ -727,10 +707,13 @@ public final class InkReaderSessionTracker {
         defer { syncingNow = false }
 
         let sentMutation = mutationSeq
+        guard var sent = context.localStore.localReadHistory(userID: uid).first(where: { $0.workID == workID }),
+              sent.pendingOpID == pendingOpID, sent.mutationSeq == sentMutation else { return }
+        sent.localActiveMs += unpersistedActiveMs
         let opID = pendingOpID ?? UUID().uuidString
         let deviceID = context.session.sessionStore.getOrCreateDeviceID()
         let locator = pos.toCanonicalLocator(isGallery: isGallery)
-        let deltas = chapterDeltas.values.map {
+        let deltas = sent.chapterDeltas.map {
             InkChapterDeltaRequest(
                 nodeID: $0.nodeID,
                 maxCoverage: $0.maxCoverage,
@@ -753,17 +736,25 @@ public final class InkReaderSessionTracker {
             locator: locator,
             furthestLocator: furthestLocator ?? locator,
             metrics: InkReadingSyncMetricsRequest(
-                activeMs: localActiveMsAccum,
-                pageTurns: localPageTurnsAccum,
+                activeMs: sent.localActiveMs,
+                pageTurns: sent.localPageTurns,
                 offline: false
             ),
             timing: context.clockCalibrator.timing(),
             chapterDeltas: deltas
         )
 
-        let startedMs = context.localStore.nextTimestampMs()
+        guard context.localStore.beginProgressSync(sent, userID: uid, opID: opID, locator: locator) else { return }
+        unpersistedActiveMs = 0
+        defer { context.localStore.finishProgressSync(workID: workID) }
+        let startedMs = sent.updatedAtMs
         do {
             let res = try await context.workRepository.syncReadingProgress(workID: workID, request: req)
+            guard res.workID == 0 || res.workID == workID,
+                  ["ACCEPTED", "FAST_FORWARD", "AUTO_MERGED", "STALE_IGNORED", "HISTORY_CLEARED", "CONFLICT"].contains(res.status) else {
+                syncStatusLabel = "离线暂存"
+                return
+            }
             context.localStore.applyServerSyncOutcome(
                 workID: workID,
                 syncedAtMs: startedMs,
@@ -777,13 +768,6 @@ public final class InkReaderSessionTracker {
                 knownServerCursorSeq = max(knownServerCursorSeq, res.cursorSeq)
                 readingEpoch = max(readingEpoch, res.readingEpoch)
                 baseLocator = res.activeLocator ?? locator
-                localActiveMsAccum = max(0, localActiveMsAccum - req.metrics.activeMs)
-                localPageTurnsAccum = max(0, localPageTurnsAccum - req.metrics.pageTurns)
-                for delta in deltas {
-                    guard var pending = chapterDeltas[delta.nodeID] else { continue }
-                    pending.activeSeconds = max(0, pending.activeSeconds - delta.activeSeconds)
-                    chapterDeltas[delta.nodeID] = pending
-                }
             } else {
                 applySyncResponse(res, fallbackLocalLocator: locator)
             }
@@ -942,10 +926,7 @@ public final class InkReaderSessionTracker {
             baseLocator = res.activeLocator ?? baseLocator
             furthestLocator = res.furthestLocator ?? furthestLocator
             localChanged = false
-            localActiveMsAccum = 0
-            localPageTurnsAccum = 0
             localIntent = "LINEAR_READ"
-            chapterDeltas.removeAll()
             pendingOpID = nil
             syncStatusLabel = "已同步"
 
@@ -969,10 +950,7 @@ public final class InkReaderSessionTracker {
             furthestLocator = res.furthestLocator ?? furthestLocator
             if let pos = res.position { lastConfirmedServerPos = pos }
             localChanged = false
-            localActiveMsAccum = 0
-            localPageTurnsAccum = 0
             localIntent = "LINEAR_READ"
-            chapterDeltas.removeAll()
             pendingOpID = nil
             syncStatusLabel = "已同步"
         }

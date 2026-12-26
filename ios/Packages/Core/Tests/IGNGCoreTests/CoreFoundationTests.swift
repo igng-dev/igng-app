@@ -431,7 +431,7 @@ private final class ValueBox<T: Sendable>: @unchecked Sendable {
     #expect(fetches.get() == 2)
 
     // Public entry survives session switch; session-aware entry is evicted
-    await cache.put(key: "pub", data: "rules", scope: .public)
+    await cache.put(owner: cache.owner(), key: "pub", data: "rules", scope: .public)
     await cache.updateSessionStamp("u42:active")
     #expect(await cache.peek(key: "feed", as: String.self, scope: .sessionAware) == nil)
     #expect(await cache.peek(key: "pub", as: String.self, scope: .public)?.data == "rules")
@@ -472,4 +472,26 @@ private final class ValueBox<T: Sendable>: @unchecked Sendable {
         .image(alt: "cover", url: "/api/v1/media/med_1/content"),
         .divider,
     ])
+}
+
+@Test func logoutKeysBothAuthenticationPaths() async {
+    let id = UUID().uuidString
+    defer { MockURLProtocol.unregister(id: id) }
+    let requests = ArrayBox<URLRequest>()
+    MockURLProtocol.register(id: id) { request in
+        requests.append(request)
+        return (HTTPURLResponse(url: request.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+    }
+    let client = IgngOAuthClient(
+        config: .init(configuration: .init(clientID: "test", scheme: "example")),
+        sessionStore: .init(backing: InMemorySessionBacking()),
+        sessionConfiguration: makeMockSessionConfig(mockID: id)
+    )
+    #expect(await client.logout(refreshToken: UUID().uuidString))
+    #expect(await client.logout(accessToken: UUID().uuidString))
+    let calls = requests.get()
+    #expect(calls.count == 2)
+    #expect(calls.allSatisfy { $0.value(forHTTPHeaderField: "Idempotency-Key")?.isEmpty == false })
+    #expect(calls.first?.value(forHTTPHeaderField: "Authorization") == nil)
+    #expect(calls.last?.value(forHTTPHeaderField: "Authorization") != nil)
 }

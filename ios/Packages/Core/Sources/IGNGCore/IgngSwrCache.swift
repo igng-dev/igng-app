@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public enum IgngCacheScope: String, Sendable {
     case `public`
@@ -188,6 +189,30 @@ public actor IgngSwrCache {
     private var entries: [String: StoredEntry] = [:]
     private var accessCounter: UInt64 = 0
     private var sessionStamp: String = IgngSwrCache.defaultStamp
+    public struct Owner: Equatable, Sendable {
+        fileprivate let stamp: String
+        fileprivate let generation: UInt64
+    }
+
+    private var generation: UInt64 = 0
+    private var managerGeneration = -1
+    private var lastEndedGeneration = -1
+    private nonisolated let session = OSAllocatedUnfairLock<SessionSnapshotBox?>(initialState: nil)
+
+    nonisolated func bind(to box: SessionSnapshotBox) {
+        session.withLock { $0 = box }
+    }
+
+    // The main actor can change credentials before its cache message runs. Consult
+    // the same snapshot used by HTTP at every scoped read and commit, even at launch.
+    public func owner() -> Owner {
+        if let snapshot = session.withLock({ $0?.snapshot() }), snapshot.generation > managerGeneration {
+            let stamp = snapshot.userID.map { "u\($0):active" } ?? Self.defaultStamp
+            updateSessionStamp(stamp, generation: snapshot.generation)
+        }
+        return Owner(stamp: sessionStamp, generation: generation)
+    }
+
     private var inFlight: [String: Task<Result<any Sendable, Error>, Never>] = [:]
     private var tagInvalidatedAt: [String: Date] = [:]
     private var rateLimitBackoffUntil: Date = .distantPast
@@ -202,12 +227,17 @@ public actor IgngSwrCache {
         self.clock = clock
     }
 
-    public func currentSessionStamp() -> String { sessionStamp }
+    public func currentSessionStamp() -> String { owner().stamp }
 
-    public func updateSessionStamp(_ newStamp: String) {
+    public func updateSessionStamp(_ newStamp: String, generation newGeneration: Int? = nil) {
+        if let newGeneration {
+            guard newGeneration > managerGeneration else { return }
+            managerGeneration = newGeneration
+        }
         let normalized = newStamp.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = normalized.isEmpty ? Self.defaultStamp : normalized
-        guard sessionStamp != target else { return }
+        guard newGeneration != nil || sessionStamp != target else { return }
+        generation &+= 1
         sessionStamp = target
         entries = entries.filter { _, entry in entry.scope == .public }
     }
@@ -217,8 +247,9 @@ public actor IgngSwrCache {
         as type: T.Type = T.self,
         scope: IgngCacheScope = .sessionAware
     ) -> IgngCacheEntry<T>? {
+        let current = owner()
         guard var entry = entries[key],
-              isValid(entry, scope: scope, currentStamp: sessionStamp),
+              isValid(entry, scope: scope, currentStamp: current.stamp),
               let typed = entry.value as? T else {
             return nil
         }
@@ -238,6 +269,7 @@ public actor IgngSwrCache {
     }
 
     public func put<T: Sendable>(
+        owner expected: Owner,
         key: String,
         data: T,
         scope: IgngCacheScope = .sessionAware,
@@ -245,6 +277,7 @@ public actor IgngSwrCache {
         fetchedAt: Date? = nil,
         etag: String? = nil
     ) {
+        guard scope == .public || expected == owner() else { return }
         let timestamp = fetchedAt ?? clock()
         let stamp = scope == .public ? Self.publicStamp : sessionStamp
         accessCounter += 1
@@ -263,6 +296,7 @@ public actor IgngSwrCache {
     }
 
     public func putCodable<T: Codable & Sendable>(
+        owner expected: Owner,
         key: String,
         data: T,
         scope: IgngCacheScope = .sessionAware,
@@ -271,11 +305,13 @@ public actor IgngSwrCache {
         etag: String? = nil,
         diskKey: String? = nil,
         allowUserOnlyDisk: Bool = false
-    ) async {
+    ) async throws {
+        try validate(expected, scope: scope)
         let timestamp = fetchedAt ?? clock()
-        put(key: key, data: data, scope: scope, tags: tags, fetchedAt: timestamp, etag: etag)
-        if let diskKey, let diskCache, canUseDisk(scope: scope, allowUserOnlyDisk: allowUserOnlyDisk, stamp: sessionStamp) {
-            await diskCache.write(key: scopedDiskKey(diskKey, scope: scope, stamp: sessionStamp), value: data, fetchedAt: timestamp, etag: etag)
+        put(owner: expected, key: key, data: data, scope: scope, tags: tags, fetchedAt: timestamp, etag: etag)
+        if let diskKey, let diskCache, canUseDisk(scope: scope, allowUserOnlyDisk: allowUserOnlyDisk, stamp: expected.stamp) {
+            await diskCache.write(key: scopedDiskKey(diskKey, scope: scope, stamp: expected.stamp), value: data, fetchedAt: timestamp, etag: etag)
+            try validate(expected, scope: scope)
         }
     }
 
@@ -290,14 +326,16 @@ public actor IgngSwrCache {
         if let mem = peek(key: key, as: type, scope: scope) {
             return mem
         }
-        let stampAtStart = sessionStamp
+        let expected = owner()
+        let stampAtStart = expected.stamp
         guard let diskCache, canUseDisk(scope: scope, allowUserOnlyDisk: allowUserOnlyDisk, stamp: stampAtStart) else {
             return nil
         }
         guard let loaded = await diskCache.read(key: scopedDiskKey(diskKey, scope: scope, stamp: stampAtStart), as: type) else {
             return nil
         }
-        guard scope == .public || sessionStamp == stampAtStart else { return nil }
+        guard scope == .public || owner() == expected else { return nil }
+        if let current = peek(key: key, as: type, scope: scope) { return current }
         let dirtyByTag = tags.contains { tag in
             guard let invalidated = tagInvalidatedAt[tag] else { return false }
             return invalidated >= loaded.fetchedAt
@@ -328,12 +366,14 @@ public actor IgngSwrCache {
         )
     }
 
-    public func fetch<T: Sendable>(
+    public func fetch<T: Codable & Sendable>(
         key: String,
         scope: IgngCacheScope = .sessionAware,
         policy: IgngFreshnessPolicy = .standard,
         tags: Set<String> = [],
         force: Bool = false,
+        diskKey: String? = nil,
+        allowUserOnlyDisk: Bool = false,
         fetcher: @escaping @Sendable () async throws -> T
     ) async throws -> T {
         try await fetchConditional(
@@ -341,80 +381,79 @@ public actor IgngSwrCache {
             scope: scope,
             policy: policy,
             tags: tags,
-            force: force
+            force: force,
+            diskKey: diskKey,
+            allowUserOnlyDisk: allowUserOnlyDisk
         ) { _ in
             let value = try await fetcher()
             return .modified(value, etag: nil)
         }
     }
 
-    public func fetchConditional<T: Sendable>(
+    public func fetchConditional<T: Codable & Sendable>(
         key: String,
         scope: IgngCacheScope = .sessionAware,
         policy: IgngFreshnessPolicy = .standard,
         tags: Set<String> = [],
         force: Bool = false,
+        diskKey: String? = nil,
+        allowUserOnlyDisk: Bool = false,
         fetcher: @escaping @Sendable (String?) async throws -> IgngConditionalFetchResult<T>
     ) async throws -> T {
-        let stampAtStart = sessionStamp
+        let expected = owner()
         let existing = peek(key: key, as: T.self, scope: scope)
         if !force, let existing, existing.isFresh(now: clock(), policy: policy) {
             return existing.data
         }
-        let flightKey = scope == .public ? "\(key)|public" : "\(key)|\(stampAtStart)"
+        // Share the resolved body, including an unconditional retry and the commit.
+        let flightKey = "\(key)|\(scope.rawValue)|\(scope == .public ? 0 : expected.generation)"
+        let task: Task<Result<any Sendable, Error>, Never>
         if let active = inFlight[flightKey] {
-            let result = await active.value
-            if scope != .public && sessionStamp != stampAtStart {
-                throw ApiError(statusCode: 409, errorCode: "client.session_changed")
-            }
-            return try unwrap(result, as: T.self)
-        }
-
-        let etagToSend = existing?.etag
-        let task = Task<Result<any Sendable, Error>, Never> {
-            do {
-                let outcome = try await fetcher(etagToSend)
-                return .success(outcome)
-            } catch {
-                return .failure(error)
-            }
-        }
-        inFlight[flightKey] = task
-        let outcomeResult = await task.value
-        inFlight.removeValue(forKey: flightKey)
-
-        guard scope == .public || sessionStamp == stampAtStart else {
-            throw ApiError(statusCode: 409, errorCode: "client.session_changed")
-        }
-
-        switch outcomeResult {
-        case .failure(let error):
-            if let apiError = error as? ApiError, apiError.isRateLimited {
-                recordRateLimited()
-            }
-            throw error
-        case .success(let boxed):
-            guard let conditional = boxed as? IgngConditionalFetchResult<T> else {
-                throw ApiError(statusCode: 500, errorCode: "client.cache_type_mismatch")
-            }
-            switch conditional {
-            case .notModified(let newETag):
-                guard let preserved = existing else {
-                    // Retry once unconditionally when local base disappeared.
-                    let fresh = try await fetcher(nil)
-                    if case .modified(let value, let etag) = fresh {
-                        put(key: key, data: value, scope: scope, tags: tags, fetchedAt: clock(), etag: etag)
-                        return value
+            task = active
+        } else {
+            task = Task {
+                defer { inFlight.removeValue(forKey: flightKey) }
+                do {
+                    var result = try await fetcher(existing?.etag)
+                    try validate(expected, scope: scope)
+                    if case .notModified = result, existing == nil {
+                        result = try await fetcher(nil)
                     }
-                    throw ApiError(statusCode: 304, errorCode: "client.cache_miss_on_304", serverMessage: "缓存已失效，请重试")
+                    let value: T
+                    let etag: String?
+                    switch result {
+                    case .modified(let body, let tag):
+                        (value, etag) = (body, tag)
+                    case .notModified(let tag):
+                        guard let existing else {
+                            throw ApiError(statusCode: 304, errorCode: "client.cache_miss_on_304")
+                        }
+                        (value, etag) = (existing.data, tag ?? existing.etag)
+                    }
+                    try await putCodable(
+                        owner: expected, key: key, data: value, scope: scope,
+                        tags: tags.isEmpty ? existing?.tags ?? [] : tags, etag: etag,
+                        diskKey: diskKey, allowUserOnlyDisk: allowUserOnlyDisk
+                    )
+                    return .success(value)
+                } catch {
+                    if (error as? ApiError)?.isRateLimited == true { recordRateLimited() }
+                    return .failure(error)
                 }
-                let effectiveETag = newETag ?? preserved.etag
-                put(key: key, data: preserved.data, scope: scope, tags: tags.isEmpty ? preserved.tags : tags, fetchedAt: clock(), etag: effectiveETag)
-                return preserved.data
-            case .modified(let value, let newETag):
-                put(key: key, data: value, scope: scope, tags: tags, fetchedAt: clock(), etag: newETag)
-                return value
             }
+            inFlight[flightKey] = task
+        }
+        let result = await task.value
+        try validate(expected, scope: scope)
+        guard let value = try result.get() as? T else {
+            throw ApiError(statusCode: 500, errorCode: "client.cache_type_mismatch")
+        }
+        return value
+    }
+
+    private func validate(_ expected: Owner, scope: IgngCacheScope) throws {
+        guard scope == .public || owner() == expected else {
+            throw ApiError(statusCode: 409, errorCode: "client.session_changed")
         }
     }
 
@@ -435,8 +474,8 @@ public actor IgngSwrCache {
         entries[key] = entry
     }
 
-    public func patch<T: Sendable>(key: String, as type: T.Type = T.self, transform: (T) -> T) {
-        guard let entry = entries[key], let current = entry.value as? T else { return }
+    public func patch<T: Sendable>(owner expected: Owner, key: String, as type: T.Type = T.self, transform: (T) -> T) {
+        guard expected == owner(), let entry = entries[key], let current = entry.value as? T else { return }
         let updated = transform(current)
         entries[key] = StoredEntry(
             value: updated,
@@ -469,6 +508,16 @@ public actor IgngSwrCache {
         await diskCache?.clearAll()
     }
 
+    func endSession(next: String, generation: Int, removing userID: Int64?) async {
+        // A read may already have observed this generation through the binding.
+        _ = owner()
+        guard generation >= managerGeneration, generation > lastEndedGeneration else { return }
+        lastEndedGeneration = generation
+        updateSessionStamp(next, generation: generation)
+        let prefix = userID.map { "s_u\($0)_" } ?? "s_"
+        await diskCache?.deleteByPrefix(prefix)
+    }
+
     public func clearSessionDiskCache() async {
         await diskCache?.deleteByPrefix("s_")
     }
@@ -482,7 +531,8 @@ public actor IgngSwrCache {
     }
 
     private func isValid(_ entry: StoredEntry, scope: IgngCacheScope, currentStamp: String) -> Bool {
-        if scope == .public || entry.scope == .public { return true }
+        guard scope == entry.scope else { return false }
+        if scope == .public { return true }
         return entry.sessionStamp == currentStamp
     }
 
@@ -512,25 +562,6 @@ public actor IgngSwrCache {
             .map(\.key)
         for key in victimKeys {
             entries.removeValue(forKey: key)
-        }
-    }
-
-    private func unwrap<T: Sendable>(_ result: Result<any Sendable, Error>, as type: T.Type) throws -> T {
-        switch result {
-        case .failure(let error):
-            throw error
-        case .success(let boxed):
-            if let conditional = boxed as? IgngConditionalFetchResult<T> {
-                switch conditional {
-                case .modified(let value, _): return value
-                case .notModified:
-                    throw ApiError(statusCode: 304, errorCode: "client.cache_miss_on_304")
-                }
-            }
-            guard let typed = boxed as? T else {
-                throw ApiError(statusCode: 500, errorCode: "client.cache_type_mismatch")
-            }
-            return typed
         }
     }
 }

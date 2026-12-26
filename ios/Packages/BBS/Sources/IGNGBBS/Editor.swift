@@ -39,7 +39,11 @@ struct Editor: View {
     @State private var mediaUrls: [String: String] = [:]
 
     @State private var mode: EditorMode = .compose
-    @State private var isLoading = false
+    @State private var isLoading = true
+    @State private var initialized = false
+    @State private var finished = false
+    @State private var conflict: BBSCreatorPostDetailDTO?
+    @State private var showConflict = false
     @State private var isSaving = false
     @State private var isUploadingMedia = false
     @State private var photo: PhotosPickerItem?
@@ -115,6 +119,7 @@ struct Editor: View {
                     Image(systemName: "slider.horizontal.3")
                 }
                 .accessibilityLabel("文章设置")
+                .disabled(isLoading)
 
                 if remotePostId != nil {
                     Button {
@@ -123,6 +128,7 @@ struct Editor: View {
                         Image(systemName: "clock.arrow.circlepath")
                     }
                     .accessibilityLabel("版本历史")
+                    .disabled(isLoading || isSaving)
                 }
 
                 Menu {
@@ -133,6 +139,7 @@ struct Editor: View {
                     }
                     if remotePostId == nil {
                         Button("丢弃本机草稿", role: .destructive) {
+                            finished = true
                             bbs.draftStore.delete(id: draftId)
                             dismiss()
                         }
@@ -141,12 +148,31 @@ struct Editor: View {
                     Text(isSaving ? "处理中…" : "发布")
                         .fontWeight(.semibold)
                 }
-                .disabled(isSaving)
+                .disabled(isLoading || isSaving || isUploadingMedia || photo != nil || coverPhoto != nil)
             }
 
             ToolbarItemGroup(placement: .keyboard) {
                 keyboardToolbar
             }
+        }
+        .confirmationDialog("云端草稿已更新", isPresented: $showConflict, titleVisibility: .visible) {
+            if let conflict {
+                Button("继续编辑本机版本") {
+                    expectedVersion = conflict.workspaceVersion
+                    self.conflict = nil
+                    errorMessage = nil
+                    persistLocalDraft()
+                }
+                Button("用云端版本替换本机草稿", role: .destructive) {
+                    applyRemoteDetail(conflict)
+                    self.conflict = nil
+                    errorMessage = nil
+                    persistLocalDraft()
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("继续编辑本机版本后，再次保存将以本机内容覆盖云端草稿。")
         }
         .sheet(isPresented: $showMetadata) {
             metadataSheet
@@ -154,7 +180,9 @@ struct Editor: View {
         .sheet(isPresented: $showVersions) {
             if let remotePostId {
                 BBSVersionHistorySheet(postId: remotePostId, expectedVersion: expectedVersion) { restored in
+                    conflict = nil
                     applyRemoteDetail(restored)
+                    persistLocalDraft()
                     bbs.showToast("已恢复到所选版本", kind: .success)
                 }
             }
@@ -172,10 +200,11 @@ struct Editor: View {
             defer { self.coverPhoto = nil }
             await uploadSelectedImage(coverPhoto, asCover: true)
         }
-        .onChange(of: title) { _, _ in persistLocalDraft() }
-        .onChange(of: content) { _, _ in persistLocalDraft() }
-        .onChange(of: summary) { _, _ in persistLocalDraft() }
-        .onChange(of: tagsText) { _, _ in persistLocalDraft() }
+        .onChange(of: draftSnapshot) { before, after in
+            // Acknowledgements already persist their link. An old editor must
+            // never save its entire snapshot just because the version changed.
+            if !before.sameEdits(as: after) { persistLocalDraft() }
+        }
     }
 
     private var composeBody: some View {
@@ -199,10 +228,10 @@ struct Editor: View {
                         BBSBadge(text: status, tone: moderationStatus == "rejected" ? .danger : .warning)
                     }
                     Spacer()
-                    PhotosPicker(selection: $photo, matching: .images) {
+                    PhotosPicker(selection: $photo, matching: .images) { [accent = palette.accent.color] in
                         Label("插图", systemImage: "photo.badge.plus")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(palette.accent.color)
+                            .foregroundStyle(accent)
                     }
                     .disabled(isUploadingMedia)
                 }
@@ -288,8 +317,8 @@ struct Editor: View {
 
                 BentoCard {
                     Text("封面与选项").bentoType(.sectionLabel)
-                    PhotosPicker(selection: $coverPhoto, matching: .images) {
-                        Label(coverMediaId == nil ? "上传封面图" : "更换封面图", systemImage: "photo")
+                    PhotosPicker(selection: $coverPhoto, matching: .images) { [hasCover = coverMediaId != nil] in
+                        Label(hasCover ? "更换封面图" : "上传封面图", systemImage: "photo")
                     }
                     .disabled(isUploadingMedia)
                     BentoDivider()
@@ -341,30 +370,37 @@ struct Editor: View {
     // MARK: - Lifecycle & Persistence
 
     private func initializeEditor() async {
-        if bbs.categories.isEmpty {
-            await bbs.loadBootstrap(force: false)
-        }
+        guard !initialized else { return }
+        initialized = true
+        defer { isLoading = false }
+        bbs.draftStore.reload()
+        let local = initialDraftId.flatMap { bbs.draftStore.draft(id: $0) }
+            ?? existingPostId.flatMap { bbs.draftStore.draft(remotePostId: $0) }
+        if let local { applyLocalDraft(local) }
+
+        if bbs.categories.isEmpty { await bbs.loadBootstrap(force: false) }
         if selectedCategoryId.isEmpty, let first = bbs.categories.first?.id {
             selectedCategoryId = first
         }
         if session.isSignedIn {
             myColumns = (try? await bbs.creator.listColumns().data) ?? []
         }
-
-        // Restore local draft first if present
-        if let initialDraftId, let draft = bbs.draftStore.draft(id: initialDraftId) {
-            applyLocalDraft(draft)
-        } else if let existingPostId, let draft = bbs.draftStore.draft(remotePostId: existingPostId) {
-            applyLocalDraft(draft)
-        }
-
-        // Hydrate from server when editing an existing remote post
-        if let existingPostId, session.isSignedIn {
-            isLoading = true
-            defer { isLoading = false }
+        if let remotePostId, session.isSignedIn {
             do {
-                let detail = try await bbs.creator.getPostDetail(existingPostId)
-                applyRemoteDetail(detail)
+                let detail = try await bbs.creator.getPostDetail(remotePostId)
+                guard detail.id == remotePostId else { throw BBSLocalDraft.DraftError.invalidResponse }
+                if let latest = bbs.draftStore.localForReload(id: draftId, detail: detail) {
+                    applyLocalDraft(latest)
+                    guard (latest.expectedVersion ?? -1) <= detail.workspaceVersion else { return }
+                    mediaUrls = detail.mediaUrls
+                    moderationStatus = detail.moderationStatus
+                    if latest.expectedVersion != detail.workspaceVersion {
+                        conflict = detail
+                        errorMessage = "云端版本与本机不同。已保留本机草稿，保存前请选择版本。"
+                    }
+                } else if local == nil {
+                    applyRemoteDetail(detail)
+                }
             } catch {
                 errorMessage = BBSErrorMapper.friendlyMessage(for: error)
             }
@@ -372,6 +408,7 @@ struct Editor: View {
     }
 
     private func applyLocalDraft(_ draft: BBSLocalDraft) {
+        draftId = draft.id
         remotePostId = draft.remotePostId
         expectedVersion = draft.expectedVersion
         title = draft.title
@@ -379,7 +416,7 @@ struct Editor: View {
         summary = draft.summary
         tagsText = draft.tags.joined(separator: ", ")
         if let cat = draft.categoryId, !cat.isEmpty { selectedCategoryId = cat }
-        if let col = draft.columnId { selectedColumnId = col }
+        selectedColumnId = draft.columnId
         coverMediaId = draft.coverMediaId
         commentsEnabled = draft.commentsEnabled
         visibility = draft.visibility
@@ -396,30 +433,28 @@ struct Editor: View {
         if let cat = detail.draft?.categoryId ?? detail.category?.id, !cat.isEmpty {
             selectedCategoryId = cat
         }
-        selectedColumnId = detail.column?.id ?? selectedColumnId
+        selectedColumnId = detail.column?.id
         coverMediaId = detail.draft?.coverMediaId ?? detail.coverMediaId
         commentsEnabled = detail.commentsEnabled
         visibility = detail.visibility
         mediaUrls = detail.mediaUrls
     }
 
-    private func persistLocalDraft() {
-        bbs.draftStore.save(
-            BBSLocalDraft(
-                id: draftId,
-                remotePostId: remotePostId,
-                expectedVersion: expectedVersion,
-                title: title,
-                content: content,
-                summary: summary,
-                tags: parsedTags,
-                categoryId: selectedCategoryId.isEmpty ? nil : selectedCategoryId,
-                columnId: selectedColumnId,
-                coverMediaId: coverMediaId,
-                commentsEnabled: commentsEnabled,
-                visibility: visibility
-            )
+    private var draftSnapshot: BBSLocalDraft {
+        BBSLocalDraft(
+            id: draftId, remotePostId: remotePostId, expectedVersion: expectedVersion,
+            title: title, content: content, summary: summary, tags: parsedTags,
+            categoryId: selectedCategoryId.isEmpty ? nil : selectedCategoryId,
+            columnId: selectedColumnId, coverMediaId: coverMediaId,
+            commentsEnabled: commentsEnabled, visibility: visibility,
+            updatedAt: .distantPast
         )
+    }
+
+    private func persistLocalDraft() {
+        guard !isLoading, !finished else { return }
+        if remotePostId != nil, expectedVersion == nil, title.isEmpty, content.isEmpty { return }
+        bbs.draftStore.save(draftSnapshot)
     }
 
     // MARK: - Off-MainActor Image Processing & Real Upload
@@ -487,19 +522,25 @@ struct Editor: View {
     // MARK: - Save / Submit / Withdraw
 
     @discardableResult
-    private func saveDraft(showFeedback: Bool) async -> BBSCreatorPostDetailDTO? {
+    private func saveDraft(showFeedback: Bool) async -> BBSLocalDraft? {
+        guard !isSaving, !isLoading else { return nil }
         persistLocalDraft()
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard session.isSignedIn else {
             if showFeedback { bbs.showToast("已保存到本机草稿", kind: .success) }
             return nil
         }
+        if conflict != nil {
+            showConflict = true
+            return nil
+        }
+        guard session.signedInUserID == bbs.currentUserID else { return nil }
+        let generation = session.sessionGeneration
         guard !trimmedTitle.isEmpty else {
             errorMessage = "请先填写文章标题。"
             return nil
         }
-        let categoryId = selectedCategoryId.isEmpty ? (bbs.categories.first?.id ?? "") : selectedCategoryId
-        guard !categoryId.isEmpty else {
+        guard let submitted = bbs.draftStore.draft(id: draftId), submitted.categoryId != nil else {
             errorMessage = "未能加载社区分区，请稍后重试。"
             return nil
         }
@@ -507,43 +548,31 @@ struct Editor: View {
         errorMessage = nil
         defer { isSaving = false }
         do {
-            let result: BBSCreatorPostDetailDTO
-            if let existing = remotePostId {
-                result = try await bbs.creator.updatePost(
-                    existing,
-                    request: BBSUpdateCreatorPostRequest(
-                        expectedVersion: expectedVersion,
-                        coverMediaId: coverMediaId,
-                        commentsEnabled: commentsEnabled,
-                        title: trimmedTitle,
-                        content: content,
-                        summary: summary.isEmpty ? nil : summary,
-                        tags: parsedTags,
-                        format: "markdown",
-                        categoryId: categoryId,
-                        columnId: selectedColumnId,
-                        visibility: visibility
-                    )
-                )
-            } else {
-                result = try await bbs.creator.createPost(
-                    BBSCreateCreatorPostRequest(
-                        categoryId: categoryId,
-                        title: trimmedTitle,
-                        content: content,
-                        summary: summary.isEmpty ? nil : summary,
-                        tags: parsedTags,
-                        format: "markdown",
-                        visibility: visibility,
-                        columnId: selectedColumnId,
-                        saveAsDraft: true
-                    )
-                )
+            let result = try await submitted.saveRemote(
+                create: { try await bbs.creator.createPost($0) },
+                update: { id, request in
+                    guard session.signedInUserID == bbs.currentUserID,
+                          generation == session.sessionGeneration else { throw CancellationError() }
+                    return try await bbs.creator.updatePost(id, request: request)
+                },
+                linked: { detail in
+                    bbs.draftStore.link(detail, to: submitted.id)
+                    remotePostId = detail.id
+                    expectedVersion = detail.workspaceVersion
+                    moderationStatus = detail.moderationStatus
+                    mediaUrls.merge(detail.mediaUrls) { _, new in new }
+                }
+            )
+            guard generation == session.sessionGeneration,
+                  submitted.sameEdits(as: draftSnapshot),
+                  let current = bbs.draftStore.draft(id: submitted.id),
+                  current.remotePostId == result.id, current.expectedVersion == result.workspaceVersion,
+                  current.editRevision == submitted.editRevision else {
+                errorMessage = "保存期间有新编辑，请再次保存后提交。"
+                return nil
             }
-            applyRemoteDetail(result)
-            persistLocalDraft()
             if showFeedback { bbs.showToast("草稿已保存", kind: .success) }
-            return result
+            return current
         } catch {
             errorMessage = BBSErrorMapper.friendlyMessage(for: error)
             return nil
@@ -559,22 +588,35 @@ struct Editor: View {
             errorMessage = "请先填写文章正文。"
             return
         }
-        guard let saved = await saveDraft(showFeedback: false) else { return }
+        let generation = session.sessionGeneration
+        guard let saved = await saveDraft(showFeedback: false), let postID = saved.remotePostId,
+              generation == session.sessionGeneration, session.signedInUserID == bbs.currentUserID,
+              saved.sameEdits(as: draftSnapshot) else { return }
         isSaving = true
         defer { isSaving = false }
         do {
             let res = try await bbs.creator.submitPost(
-                saved.id,
+                postID,
                 request: BBSSubmitCreatorPostRequest(
-                    title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-                    content: content,
-                    summary: summary.isEmpty ? nil : summary,
-                    tags: parsedTags,
-                    format: "markdown"
+                    title: saved.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                    content: saved.content, summary: saved.summary.isEmpty ? nil : saved.summary,
+                    tags: saved.tags, format: "markdown"
                 )
             )
+            guard generation == session.sessionGeneration, res.postId == postID else {
+                errorMessage = "未确认发布结果，已保留本机草稿。"
+                return
+            }
             moderationStatus = res.moderationStatus
-            bbs.draftStore.delete(id: draftId)
+            guard !res.rejected, res.moderationStatus != "rejected" else {
+                errorMessage = "发布未通过，已保留本机草稿。"
+                return
+            }
+            guard saved.sameEdits(as: draftSnapshot), bbs.draftStore.deleteSubmitted(saved) else {
+                errorMessage = "上一版本已提交，已保留后续编辑。"
+                return
+            }
+            finished = true
             if res.moderationStatus == "approved" || res.provisional {
                 bbs.showToast("已提交发布", kind: .success)
             } else {

@@ -35,6 +35,7 @@ IOS_POLICY_PATHS = (
     "ios/scripts/build-unsigned-ipa.sh",
     "ios/scripts/check-boundaries.py",
     "ios/scripts/probe.py",
+    "ios/scripts/run-tests.py",
     "ios/scripts/sync-design.py",
     "ios/scripts/test-summary.py",
     "ios/scripts/verify-ipa.py",
@@ -514,10 +515,12 @@ def ios_test_tokens(mode, schemes):
         families = ("iPhone", "iPad")
     else:
         families = ("iPhone", "iPad") if set(scheme_list) == set(IOS_SCHEMES) else ("iPhone",)
-    tokens = ["core"]
+    tokens = ["core", *(f"{scheme}-package" for scheme in scheme_list)]
     for scheme in scheme_list:
         for family in families:
             tokens.append(f"{scheme}-{family}")
+        if scheme == "Ink":
+            tokens.append("Ink-UIKit")
     return tokens
 
 
@@ -971,7 +974,14 @@ def _cmd_ios_preflight():
         force_var=_env("FORCE_SELF_HOSTED"),
         fallback_var=_env("FALLBACK_ENABLED"),
     )
-    outputs(**result)
+    # Separate cold builds, but reuse DerivedData for each app's device pair.
+    tokens = result["tests"].split(",")
+    shards = {}
+    for token in tokens:
+        name = token if token == "core" or token.endswith("-package") else token.split("-")[0]
+        shards.setdefault(name, []).append(token)
+    outputs(**result, shards=[{"name": name, "tests": ",".join(groups)}
+                              for name, groups in shards.items()])
     print(json.dumps(result, ensure_ascii=False))
 
 

@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import Foundation
 import IGNGCore
 import Testing
@@ -674,12 +675,20 @@ func preservesVisiblePageWhenThemeOrMotionChanges() async throws {
     #expect(host.pageViewController === original)
     #expect(original.viewControllers?.first === front)
 
+    coordinator.pageViewController(original, willTransitionTo: [front])
     coordinator.parent = pager(.night, .instant)
     coordinator.syncHostState(host: host)
+    coordinator.pageViewController(original, didFinishAnimating: true, previousViewControllers: [front], transitionCompleted: false)
     let replacement = try #require(host.pageViewController)
     #expect(replacement.transitionStyle == .scroll)
     let visible = try #require(replacement.viewControllers?.first as? NovelSinglePageViewController)
     #expect(visible.pageKey == front.pageKey)
+
+    coordinator.pageViewController(replacement, willTransitionTo: [visible])
+    coordinator.stepPage(delta: -1)
+    coordinator.pageViewController(replacement, didFinishAnimating: false, previousViewControllers: [visible], transitionCompleted: false)
+    #expect(completedPage == nil)
+    #expect((replacement.viewControllers?.first as? NovelSinglePageViewController)?.pageKey == visible.pageKey)
 
     coordinator.parent = pager(.sepia, .curl)
     coordinator.syncHostState(host: host)
@@ -693,3 +702,253 @@ func preservesVisiblePageWhenThemeOrMotionChanges() async throws {
     #expect(turned.pageKey.pageIndex == 0)
 }
 #endif
+
+@Test
+func creatorSaveMatchesOnlyExactRevisionAndReportsDiskFailure() async throws {
+    func snapshot(_ value: String, user: Int64 = 1, generation: Int = 1, id: String = "A") -> InkNodeDraft {
+        InkNodeDraft(owner: user, generation: generation, work: 7, nodeID: id, version: 4, node: ["name": .string(value)])
+    }
+    let sent = snapshot("before")
+    let typed = snapshot("after")
+    #expect(sent.matchesEditor(typed))
+    #expect(typed.backup(acknowledged: sent).flag("dirty"))
+    #expect(!sent.backup(acknowledged: sent).flag("dirty"))
+    #expect(!sent.matchesEditor(snapshot("before", generation: 3)))
+    #expect(!sent.matchesEditor(snapshot("before", user: 2)))
+    #expect(!sent.matchesEditor(snapshot("before", id: "B")))
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data().write(to: file)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let shelf = InkCreatorDraftShelf(baseDirectory: file)
+    await #expect(throws: (any Error).self) {
+        try await shelf.put(ownerID: 1, key: "node", value: typed.backup())
+    }
+}
+
+@Test
+func editingRunsPreservesCreatorMarksAndEmoji() throws {
+    let raw = #"[{"text":"海风吹过。","marks":{"bold":true}},{"text":"🌊","marks":{"font":"mono","custom":5}}]"#
+    let runs = try IgngJSON.makeDecoder().decode([InkJSONObject].self, from: Data(raw.utf8))
+    let single = InkNodeDraft.editing([runs[0]], text: "海风吹过。！")
+    #expect(single.first?.sub("marks").flag("bold") == true)
+    let changed = InkNodeDraft.editing(runs, text: "海风吹过。🌊！")
+    let decoded = try IgngJSON.makeDecoder().decode([InkJSONObject].self, from: IgngJSON.makeEncoder().encode(changed))
+    #expect(decoded.map { $0.str("text") }.joined() == "海风吹过。🌊！")
+    #expect(decoded.map { $0.sub("marks") } == runs.map { $0.sub("marks") })
+    let replaced = InkNodeDraft.editing(runs, text: "海👩🏽‍💻过。🌊")
+    #expect(replaced.map { $0.str("text") } == ["海👩🏽‍💻过。", "🌊"])
+    #expect(replaced.map { $0.sub("marks") } == runs.map { $0.sub("marks") })
+    let splitEmoji: InkJSONObject = [
+        "type": .string("text"),
+        "runs": .array([.object(["text": .string("👩")]), .object(["text": .string("🏽")])])
+    ]
+    #expect(!InkNodeDraft.supportsEditing(splitEmoji))
+}
+
+@Test
+func scrollActionsFollowVisibleEpisode() {
+    for kind in ["CHAPTER", "FOLDER"] {
+        let first = InkNodeDetailDTO(node: .init(id: "a", kind: kind), next: "b")
+        let second = InkNodeDetailDTO(node: .init(id: "b", kind: kind, name: "B"), next: "c")
+        let visible = InkReaderEpisode.resolve(active: "b", episodes: [first, second], primary: first)
+        #expect(visible?.node.id == "b")
+        #expect(visible?.node.name == "B")
+        #expect(visible?.next == "c")
+    }
+}
+
+@Test
+func paginatedMixedRunsFitTheDrawingFrame() throws {
+    let block = InkBodyBlockDTO(id: "p", style: "quote", runs: [
+        .init(text: "开头 🌊 ", marks: .init(bold: true)),
+        .init(text: String(repeating: "iiii ", count: 140), marks: .init(italic: true, font: "mono")),
+        .init(text: "👩🏽‍💻 end", marks: .init(font: "serif"))
+    ])
+    let detail = InkNodeDetailDTO(node: .init(id: "n", blocks: [block]))
+    for size in [CGSize(width: 270, height: 410), CGSize(width: 410, height: 270)] {
+        var preferences = InkReaderPreferences()
+        preferences.fontSizePt = 29
+        let spec = NovelPaginationSpec(viewportSize: size, preferences: preferences)
+        let chapter = NovelPaginator.paginate(workID: 2, nodeDetail: detail, chapterTitle: "Test", spec: spec)
+        var offset = 0
+        var rendered = ""
+        for page in chapter.pages {
+            for item in page.items {
+                guard case let .textFragment(_, _, _, _, segments, text, start, end, _, _, _, _, height) = item else { continue }
+                #expect(start == offset)
+                #expect(height <= spec.contentHeight)
+                let attr = NovelPaginator.attributedText(segments, size: spec.fontSize, font: spec.fontID,
+                                                        lineSpacing: spec.lineSpacing, heading: false, quote: true)
+                let frame = NovelPaginator.textFrame(attr, size: CGSize(width: spec.contentWidth - 14, height: height))
+                #expect(CTFrameGetVisibleStringRange(frame).length == text.utf16.count)
+                let lines = try #require(CTFrameGetLines(frame) as? [CTLine])
+                let last = try #require(lines.last)
+                var point = CGPoint.zero
+                var descent: CGFloat = 0
+                CTFrameGetLineOrigins(frame, CFRange(location: lines.count - 1, length: 1), &point)
+                _ = CTLineGetTypographicBounds(last, nil, &descent, nil)
+                #expect(point.y >= descent)
+                rendered += attr.string
+                offset = end
+            }
+        }
+        #expect(rendered == block.plainText())
+    }
+}
+
+@Test @MainActor
+func acknowledgementRebasesDurableOutboxExactlyOnce() throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = InkLocalStore(defaults: defaults)
+    let sent = InkLocalReadRecord(workID: 1, title: "test", nodeID: "one", updatedAtMs: 100, pendingSync: true,
+                                  mutationSeq: 1, localActiveMs: 2000, localPageTurns: 1,
+                                  chapterDeltas: [.init(nodeID: "one", activeSeconds: 2)], pendingOpID: "a")
+    store.saveLocalReadProgress(sent, userID: 2, nowMs: 100)
+    #expect(store.beginProgressSync(sent, userID: 2))
+    let next = InkLocalReadRecord(workID: 1, title: "test", nodeID: "two", pendingSync: true, mutationSeq: 2,
+                                  localActiveMs: 3000, localPageTurns: 1,
+                                  chapterDeltas: [.init(nodeID: "two", activeSeconds: 3)], pendingOpID: "b")
+    store.saveLocalReadProgress(next, userID: 2, nowMs: 200)
+    for _ in 0..<2 {
+        InkLocalStore(defaults: defaults).applyServerSyncOutcome(
+            workID: 1, syncedAtMs: 100, response: .init(workID: 1, status: "ACCEPTED", cursorSeq: 2), userID: 2
+        )
+    }
+    let reopened = try #require(InkLocalStore(defaults: defaults).localReadHistory(userID: 2).first)
+    #expect(reopened.pendingOpID == "b")
+    #expect(reopened.baseLocator?.nodeID == "one")
+    #expect(reopened.localActiveMs == 3000)
+    #expect(reopened.localPageTurns == 1)
+    #expect(reopened.chapterDeltas == next.chapterDeltas)
+
+    let resumed = InkLocalStore(defaults: defaults)
+    #expect(resumed.beginProgressSync(reopened, userID: 2))
+    #expect(!resumed.beginProgressSync(reopened, userID: 2))
+    let newest = InkLocalReadRecord(workID: 1, title: "test", nodeID: "two", pendingSync: true, mutationSeq: 3,
+                                    localActiveMs: 1000, localPageTurns: 1,
+                                    chapterDeltas: [.init(nodeID: "two", activeSeconds: 1)], pendingOpID: "c")
+    resumed.saveLocalReadProgress(newest, userID: 2, nowMs: 300)
+    resumed.applyServerSyncOutcome(workID: 1, syncedAtMs: 100,
+                                   response: .init(workID: 1, status: "ACCEPTED", cursorSeq: 2), userID: 2)
+    let during = try #require(resumed.localReadHistory(userID: 2).first)
+    #expect(during.sentProgress?.opID == "b")
+    #expect(during.sentProgress?.mutation == 2)
+    #expect(during.localActiveMs == 4000)
+    resumed.applyServerSyncOutcome(workID: 1, syncedAtMs: 200,
+                                   response: .init(workID: 1, status: "ACCEPTED", cursorSeq: 3), userID: 2)
+    let final = try #require(InkLocalStore(defaults: defaults).localReadHistory(userID: 2).first)
+    #expect(final.pendingOpID == "c")
+    #expect(final.localActiveMs == 1000)
+    #expect(final.localPageTurns == 1)
+    #expect(final.chapterDeltas == newest.chapterDeltas)
+}
+
+private struct DownloadNetwork: InkNetworkInspecting {
+    func isConnected() -> Bool { true }
+    func isMetered() -> Bool { false }
+}
+
+@MainActor private final class QueueProbe {
+    var reads = 0
+    var paused = false
+    func owner() -> Int64? {
+        reads += 1
+        return reads > 100 ? 2 : 1
+    }
+}
+
+@Test @MainActor
+func pausingCoverDownloadDoesNotReselectStoppedWork() async throws {
+    let id = UUID().uuidString
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+    let probe = QueueProbe()
+    let manager = InkOfflineDownloadManager(
+        storage: InkOfflineStorage(rootDirectory: dir), http: makeTestHTTPClient(testID: id),
+        network: DownloadNetwork(), wifiOnlyProvider: { true }, activeUserIDProvider: { probe.owner() }
+    )
+    let cover = String(repeating: "c", count: 32)
+    let work = InkWorkDetailDTO(
+        id: 202, type: "MANUSCRIPT", editionVersion: 3, revisionID: 3,
+        metadata: .init(title: "test", coverID: cover),
+        nodes: [.init(id: "ch_1", space: "BODY", kind: "CHAPTER", name: "test", order: 1, chars: 500)],
+        readingSequence: ["ch_1"], coverURL: "/api/v1/ink/works/202/media/\(cover)"
+    )
+    let data = try JSONEncoder().encode(work)
+    InkTestURLProtocol.register(id: id) { req in
+        let url = try #require(req.url)
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        if url.path.hasSuffix("/works/202") { return (response, data) }
+        Task { @MainActor in
+            probe.paused = true
+            manager.pauseDownload(workID: 202)
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+        return (response, Data([1, 2, 3]))
+    }
+    defer {
+        InkTestURLProtocol.unregister(id: id)
+        try? FileManager.default.removeItem(at: dir)
+    }
+    manager.enqueueDownload(workID: 202, workTitle: "test", workType: "MANUSCRIPT", nodeIDs: ["ch_1"])
+    for _ in 0..<100 where !probe.paused { try await Task.sleep(for: .milliseconds(25)) }
+    try await Task.sleep(for: .milliseconds(250))
+    #expect(probe.paused)
+    #expect(probe.reads < 100)
+    #expect(manager.tasks[202]?.status == .paused)
+
+    manager.cancelDownload(workID: 202)
+    manager.enqueueDownload(workID: 202, workTitle: "replacement", workType: "MANUSCRIPT", nodeIDs: ["ch_2"])
+    manager.pauseDownload(workID: 202)
+    await manager.runPendingQueue()
+    #expect(manager.tasks[202]?.targetNodeIDs == ["ch_2"])
+    #expect(manager.tasks[202]?.status == .paused)
+    #expect(probe.reads < 100)
+}
+
+private final class ChangingNetwork: InkNetworkInspecting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var metered = true
+    private var notify: (@Sendable () -> Void)?
+    func isConnected() -> Bool { true }
+    func isMetered() -> Bool { lock.withLock { metered } }
+    func observeChanges(_ callback: @escaping @Sendable () -> Void) {
+        lock.withLock { notify = callback }
+    }
+
+    func switchToWiFi() {
+        let callback = lock.withLock {
+            metered = false
+            return notify
+        }
+        callback?()
+    }
+}
+
+@Test @MainActor
+func wifiPolicyWakesOneWaitingWorkerAndRestrictsRequests() async throws {
+    let id = UUID().uuidString
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+    let network = ChangingNetwork()
+    let manager = InkOfflineDownloadManager(
+        storage: InkOfflineStorage(rootDirectory: dir), http: makeTestHTTPClient(testID: id),
+        network: network, wifiOnlyProvider: { true }, activeUserIDProvider: { 1 }
+    )
+    InkTestURLProtocol.register(id: id) { request in
+        #expect(!request.allowsCellularAccess)
+        throw URLError(.cannotConnectToHost)
+    }
+    defer {
+        InkTestURLProtocol.unregister(id: id)
+        try? FileManager.default.removeItem(at: dir)
+    }
+    manager.enqueueDownload(workID: 1, workTitle: "test", workType: "MANUSCRIPT", nodeIDs: ["ch"])
+    await manager.runPendingQueue()
+    #expect(manager.tasks[1]?.status == .waitingWifi)
+    network.switchToWiFi()
+    for _ in 0..<100 where manager.tasks[1]?.status != .partialFailed {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(manager.tasks[1]?.status == .partialFailed)
+}

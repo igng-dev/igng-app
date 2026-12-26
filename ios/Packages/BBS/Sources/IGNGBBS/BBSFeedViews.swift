@@ -2,6 +2,11 @@
 import IGNGCore
 import SwiftUI
 
+private enum BBSFeedRoute: Hashable {
+    case post(String)
+    case search
+}
+
 struct BBSFeedTab: View {
     @Environment(BBSService.self) private var bbs
     @Environment(\.bentoPalette) private var palette
@@ -15,11 +20,14 @@ struct BBSFeedTab: View {
     @State private var selectedCategorySlug: String? = nil
     @State private var isLoading = false
     @State private var isLoadingMore = false
+    @State private var requestID = UUID()
+    @State private var loadedFilter: [String?] = []
     @State private var errorMessage: String?
     @State private var isOffline = false
     @State private var loadMoreError: String?
     @State private var selectedPostID: String?
     @State private var didLoadInitial = false
+    @State private var homeRequest = UUID()
 
     private let sortOptions: [(id: String, label: String)] = [
         ("latest", "最新"),
@@ -28,29 +36,31 @@ struct BBSFeedTab: View {
     ]
 
     var body: some View {
-        Group {
-            if sizeClass == .regular {
-                // iPad two-pane reading workspace matching Android BbsPostPanes.kt
-                HStack(spacing: 0) {
-                    feedList(isTwoPane: true)
-                        .frame(width: 390)
-                    palette.line.color.frame(width: BentoStroke.hairline)
-                    if let selectedPostID {
-                        BBSPostDetailView(postId: selectedPostID, embedded: true)
-                            .id(selectedPostID)
-                    } else {
-                        BentoEmptyState(
-                            symbol: "doc.text",
-                            title: "选择一篇文章开始阅读",
-                            message: "从左侧列表中点击任意帖子即可在此处阅读与参与讨论。"
-                        )
-                        .padding(BentoSpacing.section)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(palette.canvas.color)
-                    }
+        let wide = sizeClass == .regular
+        HStack(spacing: 0) {
+            feedList(isTwoPane: wide)
+                .frame(width: wide ? 390 : nil)
+            if wide {
+                palette.line.color.frame(width: BentoStroke.hairline)
+                if let selectedPostID {
+                    BBSPostDetailView(postId: selectedPostID, embedded: true)
+                        .id(selectedPostID)
+                } else {
+                    BentoEmptyState(
+                        symbol: "doc.text",
+                        title: "选择一篇文章开始阅读",
+                        message: "从左侧列表中点击任意帖子即可在此处阅读与参与讨论。"
+                    )
+                    .padding(BentoSpacing.section)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.canvas.color)
                 }
-            } else {
-                feedList(isTwoPane: false)
+            }
+        }
+        .navigationDestination(for: BBSFeedRoute.self) { route in
+            switch route {
+            case .post(let id): BBSPostDetailView(postId: id)
+            case .search: BBSSearchView()
             }
         }
         .task {
@@ -75,9 +85,7 @@ struct BBSFeedTab: View {
         ) {
             // Top quick actions row
             HStack(spacing: BentoSpacing.small) {
-                NavigationLink {
-                    BBSSearchView()
-                } label: {
+                NavigationLink(value: BBSFeedRoute.search) {
                     HStack(spacing: BentoSpacing.small) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(palette.textMuted.color)
@@ -261,9 +269,7 @@ struct BBSFeedTab: View {
             }
             .buttonStyle(BentoCardButtonStyle())
         } else {
-            NavigationLink {
-                BBSPostDetailView(postId: post.id)
-            } label: {
+            NavigationLink(value: BBSFeedRoute.post(post.id)) {
                 BBSPostCard(post: post, endpoints: bbs.endpoints, reasonBadge: reasonBadge)
             }
             .buttonStyle(BentoCardButtonStyle())
@@ -271,11 +277,14 @@ struct BBSFeedTab: View {
     }
 
     private func loadAll(force: Bool) async {
+        let request = UUID()
+        homeRequest = request
         isOffline = false
         async let bootstrapTask: Void = bbs.loadBootstrap(force: force)
         async let homeTask: BBSHomeDTO? = try? bbs.feed.fetchHome(force: force)
         let fetchedHome = await homeTask
         _ = await bootstrapTask
+        guard request == homeRequest, !Task.isCancelled else { return }
         if let fetchedHome {
             home = fetchedHome
             if posts.isEmpty && selectedCategorySlug == nil && sort == "latest" {
@@ -286,21 +295,29 @@ struct BBSFeedTab: View {
     }
 
     private func loadPosts(reset: Bool) async {
+        let filter: [String?] = [sort, selectedCategorySlug]
         if reset {
+            if loadedFilter != filter { posts = [] }
+            loadedFilter = filter
+            isLoadingMore = false
+            hasMore = false
             isLoading = true
             errorMessage = nil
             loadMoreError = nil
             page = 1
         } else {
-            guard !isLoadingMore && hasMore else { return }
+            guard !isLoading, !isLoadingMore, hasMore, filter == loadedFilter else { return }
             isLoadingMore = true
             loadMoreError = nil
         }
+        let request = UUID()
+        requestID = request
         defer {
-            isLoading = false
-            isLoadingMore = false
+            if requestID == request {
+                isLoading = false
+                isLoadingMore = false
+            }
         }
-
         let targetPage = reset ? 1 : page + 1
         let apiSort = sort == "recommended" ? "hot" : sort
         do {
@@ -311,6 +328,7 @@ struct BBSFeedTab: View {
                 category: selectedCategorySlug,
                 excludeSeries: false
             )
+            guard request == requestID, filter == [sort, selectedCategorySlug], !Task.isCancelled else { return }
             if reset {
                 posts = res.data
             } else {
@@ -321,6 +339,7 @@ struct BBSFeedTab: View {
             hasMore = res.pagination.hasMore
             isOffline = false
         } catch {
+            guard request == requestID, filter == [sort, selectedCategorySlug], !Task.isCancelled else { return }
             if let api = error as? ApiError, api.isOffline {
                 isOffline = true
             }
@@ -348,6 +367,8 @@ struct BBSFilteredPostsView: View {
     @State private var hasMore = false
     @State private var isLoading = false
     @State private var isLoadingMore = false
+    @State private var requestID = UUID()
+    @State private var loadedFilter: [String?] = []
     @State private var errorMessage: String?
 
     var body: some View {
@@ -390,13 +411,25 @@ struct BBSFilteredPostsView: View {
     }
 
     private func load(reset: Bool) async {
+        let filter: [String?] = [sort, categorySlug, tag]
         if reset {
+            if loadedFilter != filter { posts = [] }
+            loadedFilter = filter
+            isLoadingMore = false
+            hasMore = false
             isLoading = true; errorMessage = nil; page = 1
         } else {
-            guard !isLoadingMore && hasMore else { return }
+            guard !isLoading, !isLoadingMore, hasMore, filter == loadedFilter else { return }
             isLoadingMore = true
         }
-        defer { isLoading = false; isLoadingMore = false }
+        let request = UUID()
+        requestID = request
+        defer {
+            if requestID == request {
+                isLoading = false
+                isLoadingMore = false
+            }
+        }
         do {
             let res = try await bbs.feed.listPosts(
                 page: reset ? 1 : page + 1,
@@ -405,6 +438,7 @@ struct BBSFilteredPostsView: View {
                 category: categorySlug,
                 tag: tag
             )
+            guard request == requestID, filter == [sort, categorySlug, tag], !Task.isCancelled else { return }
             if reset { posts = res.data } else {
                 let ids = Set(posts.map(\.id))
                 posts.append(contentsOf: res.data.filter { !ids.contains($0.id) })
@@ -412,6 +446,7 @@ struct BBSFilteredPostsView: View {
             page = res.pagination.page
             hasMore = res.pagination.hasMore
         } catch {
+            guard request == requestID, filter == [sort, categorySlug, tag], !Task.isCancelled else { return }
             if reset && posts.isEmpty { errorMessage = BBSErrorMapper.friendlyMessage(for: error) }
         }
     }
@@ -423,7 +458,7 @@ struct BBSSearchView: View {
     @Environment(BBSService.self) private var bbs
     @Environment(\.bentoPalette) private var palette
     @State private var query = ""
-    @State private var submittedQuery = ""
+    @State private var searchRequest = UUID()
     @State private var result: BBSSearchResponseDTO?
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -510,13 +545,18 @@ struct BBSSearchView: View {
     private func runSearch() async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        submittedQuery = trimmed
+        let request = UUID()
+        searchRequest = request
+        result = nil
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer { if request == searchRequest { isLoading = false } }
         do {
-            result = try await bbs.feed.search(query: submittedQuery)
+            let response = try await bbs.feed.search(query: trimmed)
+            guard request == searchRequest else { return }
+            result = response
         } catch {
+            guard request == searchRequest else { return }
             errorMessage = BBSErrorMapper.friendlyMessage(for: error)
         }
     }

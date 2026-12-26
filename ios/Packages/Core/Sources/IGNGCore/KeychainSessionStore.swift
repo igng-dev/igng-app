@@ -3,9 +3,13 @@ import Security
 
 /// Abstract backing storage for `KeychainSessionStore` so tests run cleanly without entitlements.
 public protocol SessionStorageBacking: Sendable {
-    func read(key: String) -> Data?
-    func write(key: String, data: Data)
-    func remove(key: String)
+    func read(key: String) throws -> Data?
+    func write(key: String, data: Data) throws
+    func remove(key: String) throws
+}
+
+public struct SessionStorageError: Error {
+    public let status: OSStatus
 }
 
 /// Per-app Keychain storage using `SecItem*`.
@@ -18,7 +22,7 @@ public final class SystemKeychainBacking: SessionStorageBacking, @unchecked Send
         self.service = service
     }
 
-    public func read(key: String) -> Data? {
+    public func read(key: String) throws -> Data? {
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
@@ -28,11 +32,13 @@ public final class SystemKeychainBacking: SessionStorageBacking, @unchecked Send
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess else { return nil }
-        return item as? Data
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw SessionStorageError(status: status) }
+        guard let data = item as? Data else { throw SessionStorageError(status: errSecDecode) }
+        return data
     }
 
-    public func write(key: String, data: Data) {
+    public func write(key: String, data: Data) throws {
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
@@ -42,21 +48,25 @@ public final class SystemKeychainBacking: SessionStorageBacking, @unchecked Send
             kSecValueData: data,
             kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
             var newItem = query
             for (k, v) in attributes { newItem[k] = v }
-            SecItemAdd(newItem as CFDictionary, nil)
+            status = SecItemAdd(newItem as CFDictionary, nil)
         }
+        guard status == errSecSuccess else { throw SessionStorageError(status: status) }
     }
 
-    public func remove(key: String) {
+    public func remove(key: String) throws {
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
             kSecAttrAccount: key,
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw SessionStorageError(status: status)
+        }
     }
 }
 
@@ -99,158 +109,188 @@ public final class KeychainSessionStore: @unchecked Sendable {
         self.backing = backing
     }
 
+
+    // Keep the selected subject and credentials in a single atomic Keychain item.
+    private struct Vault: Codable {
+        var accounts: [SavedAccount] = []
+        var selected: Int64?
+        var active: SavedAccount? {
+            accounts.first { $0.userID == selected } ?? accounts.first
+        }
+    }
+
+    private var pendingWrite: Vault?
+    private var rotating: [Int64: SavedAccount] = [:]
+    private var rotationSnapshot: Vault?
+    private var deviceID: String?
+
+    private func writeVerified(_ data: Data?, key: String) throws {
+        if let data { try backing.write(key: key, data: data) }
+        else { try backing.remove(key: key) }
+        guard try backing.read(key: key) == data else { throw SessionStorageError(status: errSecIO) }
+    }
+
+    private func persist(_ vault: Vault) throws {
+        var disk = vault
+        // A crash after the server consumes the token must require reauthentication.
+        for i in disk.accounts.indices where rotating[disk.accounts[i].userID] != nil {
+            disk.accounts[i].refreshToken = nil
+        }
+        try writeVerified(disk.accounts.isEmpty ? nil : encoder.encode(disk), key: accountsKey)
+        rotationSnapshot = rotating.isEmpty ? nil : vault
+        pendingWrite = nil
+    }
+
+    private func load() throws -> Vault {
+        if let pendingWrite {
+            try? persist(pendingWrite)
+            return pendingWrite
+        }
+        if let rotationSnapshot { return rotationSnapshot }
+        guard let data = try backing.read(key: accountsKey) else { return Vault() }
+        if let current = try? decoder.decode(Vault.self, from: data) { return current }
+        let legacy = try decoder.decode([SavedAccount].self, from: data)
+        let id = try backing.read(key: activeUserKey).flatMap { Int64(String(decoding: $0, as: UTF8.self)) }
+        return Vault(accounts: legacy, selected: id)
+    }
+
     public func getOrCreateDeviceID() -> String {
         lock.withLock {
-            if let data = backing.read(key: deviceIDKey),
-               let existing = String(data: data, encoding: .utf8),
-               !existing.isEmpty {
-                return existing
-            }
-            let raw = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(20)
-            let created = "dev_\(raw)"
-            if let data = created.data(using: .utf8) {
-                backing.write(key: deviceIDKey, data: data)
-            }
-            return created
+            if let deviceID { return deviceID }
+            do {
+                if let data = try backing.read(key: deviceIDKey), let id = String(data: data, encoding: .utf8), !id.isEmpty {
+                    deviceID = id
+                    return id
+                }
+                let raw = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(20)
+                let created = "dev_\(raw)"
+                try writeVerified(Data(created.utf8), key: deviceIDKey)
+                deviceID = created
+                return created
+            } catch { return "" }
         }
     }
 
-    public func loadAccounts() -> [SavedAccount] {
-        lock.withLock {
-            loadAccountsLocked()
+    func readAccounts() throws -> (accounts: [SavedAccount], active: SavedAccount?) {
+        try lock.withLock {
+            let vault = try load()
+            return (vault.accounts, vault.active)
         }
     }
 
-    public func activeUserID() -> Int64? {
+    public func loadAccounts() -> [SavedAccount] { lock.withLock { (try? load().accounts) ?? [] } }
+    public func activeUserID() -> Int64? { activeAccount()?.userID }
+    public func activeAccount() -> SavedAccount? { lock.withLock { try? load().active } }
+    public func currentAccessToken() -> String? { activeAccount()?.accessToken }
+
+    @discardableResult
+    public func saveOrUpdateAccount(_ account: SavedAccount, makeActive: Bool = true) -> Bool {
         lock.withLock {
-            activeUserIDLocked()
+            do {
+                var vault = try load()
+                if let i = vault.accounts.firstIndex(where: { $0.userID == account.userID }) {
+                    if !makeActive && (vault.accounts[i].accessToken != account.accessToken ||
+                                       vault.accounts[i].refreshToken != account.refreshToken) { return false }
+                    vault.accounts[i] = account
+                } else {
+                    vault.accounts.append(account)
+                }
+                if makeActive { vault.selected = account.userID }
+                let rotation = rotating[account.userID]
+                if rotation?.accessToken != account.accessToken { rotating[account.userID] = nil }
+                do { try persist(vault) }
+                catch { rotating[account.userID] = rotation; throw error }
+                return true
+            } catch { return false }
         }
     }
 
-    public func activeAccount() -> SavedAccount? {
+    // Remove the single-use secret durably before handing it to the network.
+    func beginRotation(_ old: SavedAccount) -> Bool {
         lock.withLock {
-            let accounts = loadAccountsLocked()
-            guard !accounts.isEmpty else { return nil }
-            if let id = activeUserIDLocked(), let match = accounts.first(where: { $0.userID == id }) {
-                return match
-            }
-            return accounts.first
+            guard rotating[old.userID] == nil, let vault = try? load(), vault.active == old else { return false }
+            rotating[old.userID] = old
+            do { try persist(vault); return true }
+            catch { rotating[old.userID] = nil; return false }
         }
     }
 
-    public func currentAccessToken() -> String? {
-        activeAccount()?.accessToken
+    func invalidateRotation(_ old: SavedAccount) {
+        var expired = old
+        expired.refreshToken = nil
+        _ = finishRotation(expired, replacing: old)
     }
 
-    public func saveOrUpdateAccount(_ account: SavedAccount, makeActive: Bool = true) {
+    func finishRotation(_ account: SavedAccount, replacing old: SavedAccount) -> (active: Bool, persisted: Bool) {
         lock.withLock {
-            var accounts = loadAccountsLocked()
-            if let idx = accounts.firstIndex(where: { $0.userID == account.userID }) {
-                accounts[idx] = account
-            } else {
-                accounts.append(account)
-            }
-            saveAccountsLocked(accounts)
-            if makeActive {
-                saveActiveUserIDLocked(account.userID)
+            guard account.userID == old.userID, var vault = try? load(),
+                  let i = vault.accounts.firstIndex(where: { $0.userID == old.userID }),
+                  vault.accounts[i].accessToken == old.accessToken,
+                  vault.accounts[i].refreshToken == old.refreshToken else { return (false, false) }
+            rotating[old.userID] = nil
+            vault.accounts[i] = account
+            let active = vault.active?.userID == account.userID
+            do { try persist(vault); return (active, true) }
+            catch {
+                pendingWrite = vault
+                return (active, false)
             }
         }
     }
 
     public func setActiveUser(userID: Int64) -> SavedAccount? {
         lock.withLock {
-            let accounts = loadAccountsLocked()
-            guard let match = accounts.first(where: { $0.userID == userID }) else { return nil }
-            saveActiveUserIDLocked(userID)
-            return match
+            guard var vault = try? load(), let account = vault.accounts.first(where: { $0.userID == userID }) else { return nil }
+            vault.selected = userID
+            do { try persist(vault); return account } catch { return nil }
+        }
+    }
+
+    func removeVerified(userID: Int64) throws -> SavedAccount? {
+        try lock.withLock {
+            var vault = try load()
+            vault.accounts.removeAll { $0.userID == userID }
+            vault.selected = vault.active?.userID
+            try persist(vault)
+            rotating[userID] = nil
+            if rotating.isEmpty { rotationSnapshot = nil }
+            return vault.active
         }
     }
 
     public func removeAccount(userID: Int64) -> SavedAccount? {
+        try? removeVerified(userID: userID)
+    }
+
+    @discardableResult
+    public func clearAllAccounts() -> Bool {
         lock.withLock {
-            var accounts = loadAccountsLocked()
-            accounts.removeAll { $0.userID == userID }
-            saveAccountsLocked(accounts)
-            if activeUserIDLocked() == userID {
-                if let next = accounts.first {
-                    saveActiveUserIDLocked(next.userID)
-                    return next
-                } else {
-                    backing.remove(key: activeUserKey)
-                    return nil
-                }
-            }
-            return activeUserIDLocked().flatMap { id in accounts.first(where: { $0.userID == id }) } ?? accounts.first
+            do {
+                try writeVerified(nil, key: pendingOAuthKey)
+                try writeVerified(nil, key: activeUserKey)
+                try persist(Vault())
+                rotating.removeAll()
+                rotationSnapshot = nil
+                return true
+            } catch { return false }
         }
     }
 
-    public func clearAllAccounts() {
+    @discardableResult
+    public func savePendingOAuth(_ request: OAuthPendingRequest) -> Bool {
         lock.withLock {
-            backing.remove(key: accountsKey)
-            backing.remove(key: activeUserKey)
-            backing.remove(key: pendingOAuthKey)
-        }
-    }
-
-    public func savePendingOAuth(_ request: OAuthPendingRequest) {
-        lock.withLock {
-            if let data = try? encoder.encode(request) {
-                backing.write(key: pendingOAuthKey, data: data)
-            }
+            do { try writeVerified(encoder.encode(request), key: pendingOAuthKey); return true }
+            catch { return false }
         }
     }
 
     public func consumePendingOAuth(state: String, nowEpochSec: Int64 = Int64(Date().timeIntervalSince1970)) -> OAuthPendingRequest? {
         lock.withLock {
-            guard let data = backing.read(key: pendingOAuthKey),
-                  let pending = try? decoder.decode(OAuthPendingRequest.self, from: data) else {
-                return nil
-            }
-            guard !pending.isExpired(nowEpochSec: nowEpochSec) else {
-                backing.remove(key: pendingOAuthKey)
-                return nil
-            }
-            guard pending.state == state else {
-                return nil
-            }
-            backing.remove(key: pendingOAuthKey)
-            return pending
-        }
-    }
-
-    public func clearPendingOAuth() {
-        lock.withLock {
-            backing.remove(key: pendingOAuthKey)
-        }
-    }
-
-    private func loadAccountsLocked() -> [SavedAccount] {
-        guard let data = backing.read(key: accountsKey),
-              let accounts = try? decoder.decode([SavedAccount].self, from: data) else {
-            return []
-        }
-        return accounts
-    }
-
-    private func saveAccountsLocked(_ accounts: [SavedAccount]) {
-        if accounts.isEmpty {
-            backing.remove(key: accountsKey)
-        } else if let data = try? encoder.encode(accounts) {
-            backing.write(key: accountsKey, data: data)
-        }
-    }
-
-    private func activeUserIDLocked() -> Int64? {
-        guard let data = backing.read(key: activeUserKey),
-              let raw = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        return Int64(raw)
-    }
-
-    private func saveActiveUserIDLocked(_ userID: Int64) {
-        if let data = String(userID).data(using: .utf8) {
-            backing.write(key: activeUserKey, data: data)
+            guard let data = try? backing.read(key: pendingOAuthKey),
+                  let pending = try? decoder.decode(OAuthPendingRequest.self, from: data),
+                  pending.state == state else { return nil }
+            do { try writeVerified(nil, key: pendingOAuthKey) } catch { return nil }
+            return pending.isExpired(nowEpochSec: nowEpochSec) ? nil : pending
         }
     }
 }

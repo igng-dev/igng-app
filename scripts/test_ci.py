@@ -318,15 +318,17 @@ class ProofAndGateTest(unittest.TestCase):
             ci.parse_ios_xcconfig("MARKETING_VERSION = 3.26.3\n")
 
     def test_ios_test_tokens_and_families(self):
-        self.assertEqual(ci.ios_test_tokens("verify", ["BBS"]), ["core", "BBS-iPhone"])
+        self.assertEqual(ci.ios_test_tokens("verify", ["BBS"]), ["core", "BBS-package", "BBS-iPhone"])
         self.assertEqual(ci.ios_test_families("verify", ["BBS"]), "iPhone")
         self.assertEqual(ci.ios_test_tokens("verify", "BBS,MC,Ink"),
-                         ["core", "BBS-iPhone", "BBS-iPad", "MC-iPhone", "MC-iPad",
-                          "Ink-iPhone", "Ink-iPad"])
+                         ["core", "BBS-package", "MC-package", "Ink-package",
+                          "BBS-iPhone", "BBS-iPad", "MC-iPhone", "MC-iPad",
+                          "Ink-iPhone", "Ink-iPad", "Ink-UIKit"])
         self.assertEqual(ci.ios_test_families("verify", ["BBS", "MC", "Ink"]), "iPhone,iPad")
         self.assertEqual(ci.ios_test_tokens("regression", "BBS,MC,Ink"),
-                         ["core", "BBS-iPhone", "BBS-iPad", "MC-iPhone", "MC-iPad",
-                          "Ink-iPhone", "Ink-iPad"])
+                         ["core", "BBS-package", "MC-package", "Ink-package",
+                          "BBS-iPhone", "BBS-iPad", "MC-iPhone", "MC-iPad",
+                          "Ink-iPhone", "Ink-iPad", "Ink-UIKit"])
         self.assertEqual(ci.ios_test_tokens("package", "BBS,MC,Ink"), ["package"])
         self.assertEqual(ci.ios_test_families("package", "BBS,MC,Ink"), "")
         with self.assertRaises(ValueError):
@@ -349,7 +351,7 @@ class ProofAndGateTest(unittest.TestCase):
         self.assertEqual(pr["force"], "false")
         self.assertEqual(pr["eligible"], "false")
         self.assertEqual(pr["run_official"], "true")
-        self.assertEqual(pr["tests"], "core,BBS-iPhone")
+        self.assertEqual(pr["tests"], "core,BBS-package,BBS-iPhone")
         self.assertEqual(pr["families"], "iPhone")
 
         main_kwargs = dict(kwargs, event="push", ref="refs/heads/main",

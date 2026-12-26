@@ -294,6 +294,11 @@ private struct McSnapshotMapCanvas: View {
                         .frame(width: viewport.width, height: viewport.height)
                         .scaleEffect(zoom)
                         .offset(offset)
+                        .onChange(of: viewport) { _, size in
+                            offset = McMapViewportMath.clampedOffset(offset, scale: zoom, viewportSize: size, imageSize: image.size)
+                            isDragging = false
+                            isPinching = false
+                        }
                         .clipped()
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) {
@@ -317,7 +322,7 @@ private struct McSnapshotMapCanvas: View {
                                         width: dragBase.width + value.translation.width,
                                         height: dragBase.height + value.translation.height
                                     )
-                                    offset = McMapViewportMath.clampedOffset(proposed, scale: zoom, viewportSize: viewport)
+                                    offset = McMapViewportMath.clampedOffset(proposed, scale: zoom, viewportSize: viewport, imageSize: image.size)
                                 }
                                 .onEnded { _ in
                                     isDragging = false
@@ -340,7 +345,8 @@ private struct McSnapshotMapCanvas: View {
                                         currentOffset: pinchStartOffset,
                                         pinchScale: value.magnification,
                                         anchor: anchor,
-                                        viewportSize: viewport
+                                        viewportSize: viewport,
+                                        imageSize: image.size
                                     )
                                     zoom = updated.zoom
                                     offset = updated.offset
@@ -382,6 +388,8 @@ private struct McSnapshotMapCanvas: View {
                     data = bytes
                 }
                 if let uiImage = UIImage(data: data) {
+                    zoom = 1
+                    offset = .zero
                     cachedImage = uiImage
                     loading = false
                     return
@@ -401,14 +409,18 @@ private struct McLiveMapWebView: View {
     let url: URL
     let reloadTick: Int
     @State private var isLoading = true
+    @State private var failed = false
+    @State private var retry = 0
 
     var body: some View {
         ZStack {
-            MapWebViewRepresentable(url: url, reloadTick: reloadTick, isLoading: $isLoading)
+            MapWebViewRepresentable(url: url, reloadTick: reloadTick + retry, isLoading: $isLoading, failed: $failed)
                 .ignoresSafeArea(edges: .bottom)
             if isLoading {
                 BentoLoadingView("正在加载实时地图…")
                     .allowsHitTesting(false)
+            } else if failed {
+                BentoErrorState(message: "实时地图加载失败") { retry += 1 }
             }
         }
     }
@@ -418,9 +430,10 @@ private struct MapWebViewRepresentable: UIViewRepresentable {
     let url: URL
     let reloadTick: Int
     @Binding var isLoading: Bool
+    @Binding var failed: Bool
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(isLoading: $isLoading)
+        Coordinator(isLoading: $isLoading, failed: $failed)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -429,38 +442,54 @@ private struct MapWebViewRepresentable: UIViewRepresentable {
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.navigationDelegate = context.coordinator
-        context.coordinator.lastReloadTick = reloadTick
-        webView.load(URLRequest(url: url))
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        if webView.url?.absoluteString != url.absoluteString || context.coordinator.lastReloadTick != reloadTick {
-            context.coordinator.lastReloadTick = reloadTick
-            webView.load(URLRequest(url: url))
-        }
+        context.coordinator.load(webView, url: url, tick: reloadTick)
     }
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
         @Binding var isLoading: Bool
-        var lastReloadTick: Int = 0
+        @Binding var failed: Bool
+        private var requestedURL: URL?
+        private var lastTick: Int?
+        private var active: WKNavigation?
 
-        init(isLoading: Binding<Bool>) {
+        init(isLoading: Binding<Bool>, failed: Binding<Bool>) {
             _isLoading = isLoading
+            _failed = failed
+        }
+
+        func load(_ webView: WKWebView, url: URL, tick: Int) {
+            guard requestedURL != url || lastTick != tick else { return }
+            requestedURL = url
+            lastTick = tick
+            active = webView.load(URLRequest(url: url))
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            guard active === navigation else { return }
+            failed = false
             isLoading = true
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard active === navigation else { return }
+            failed = false
             isLoading = false
             let cssScript = "(function(){var s=document.createElement('style');s.innerHTML='.igng-sh,.igng-map-island--snapshot,.igng-map-island{display:none!important;}';document.head.appendChild(s);})();"
             webView.evaluateJavaScript(cssScript, completionHandler: nil)
         }
 
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            self.webView(webView, didFail: navigation, withError: error)
+        }
+
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            guard active === navigation else { return }
+            failed = true
             isLoading = false
         }
 

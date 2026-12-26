@@ -1873,6 +1873,10 @@ public struct McUpdateTicketPayload: Codable, Equatable, Sendable {
 }
 
 public struct McTicketDraft: Codable, Equatable, Sendable {
+    // Optional for drafts persisted before revisions and attachments were tracked.
+    public var draftID: UUID? = UUID()
+    public var revision: UUID? = UUID()
+    public var attachments: [McUploadedMediaDTO]?
     public var title: String
     public var content: String
     public var type: String

@@ -157,7 +157,9 @@ internal func inkSwrFetchConditional<T: Codable & Sendable>(
             scope: scope,
             policy: policy,
             tags: tags,
-            force: force
+            force: force,
+            diskKey: diskKey,
+            allowUserOnlyDisk: allowUserOnlyDisk
         ) { etag in
             let response = try await fetcher(etag)
             switch response {
@@ -166,19 +168,6 @@ internal func inkSwrFetchConditional<T: Codable & Sendable>(
             case .notModified(let newETag):
                 return .notModified(etag: newETag)
             }
-        }
-        if let diskKey {
-            let entry = await cache.peek(key: key, as: T.self, scope: scope)
-            await cache.putCodable(
-                key: key,
-                data: value,
-                scope: scope,
-                tags: tags,
-                fetchedAt: entry?.fetchedAt,
-                etag: entry?.etag,
-                diskKey: diskKey,
-                allowUserOnlyDisk: allowUserOnlyDisk
-            )
         }
         return value
     } catch {
@@ -374,13 +363,14 @@ public struct InkDiscoverRepository: Sendable {
     }
 
     public func toggleFollowAuthor(authorID: Int, follow: Bool) async throws -> InkFollowToggleResponseDTO {
+        let cacheOwner = await swrCache.owner()
         do {
             let res: InkFollowToggleResponseDTO = try await http.post(
                 "ink/authors/\(authorID)/follow",
                 body: InkFollowAuthorRequest(follow: follow),
                 requireAuth: true
             )
-            await swrCache.patch(key: InkCacheKeys.authorPage(authorID), as: InkAuthorPageDTO.self) { current in
+            await swrCache.patch(owner: cacheOwner, key: InkCacheKeys.authorPage(authorID), as: InkAuthorPageDTO.self) { current in
                 var copy = current
                 let delta = (current.following == res.following) ? 0 : (res.following ? 1 : -1)
                 copy.following = res.following
@@ -388,7 +378,7 @@ public struct InkDiscoverRepository: Sendable {
                 return copy
             }
             if !res.following {
-                await swrCache.patch(key: InkCacheKeys.followingAuthors, as: InkFollowingAuthorsDTO.self) { current in
+                await swrCache.patch(owner: cacheOwner, key: InkCacheKeys.followingAuthors, as: InkFollowingAuthorsDTO.self) { current in
                     var copy = current
                     copy.authors.removeAll { $0.id == authorID }
                     return copy
@@ -522,13 +512,14 @@ public struct InkLibraryRepository: Sendable {
     }
 
     public func removeHistoryItem(workID: Int) async throws {
+        let cacheOwner = await swrCache.owner()
         do {
             try await http.deleteNoContent(
                 "ink/library/history",
                 query: ["work_id": "\(workID)"],
                 requireAuth: true
             )
-            await swrCache.patch(key: InkCacheKeys.library, as: InkLibraryDTO.self) { lib in
+            await swrCache.patch(owner: cacheOwner, key: InkCacheKeys.library, as: InkLibraryDTO.self) { lib in
                 var copy = lib
                 copy.progress.removeAll { $0.work.id == workID }
                 return copy
@@ -540,9 +531,10 @@ public struct InkLibraryRepository: Sendable {
     }
 
     public func clearAllHistory() async throws {
+        let cacheOwner = await swrCache.owner()
         do {
             try await http.deleteNoContent("ink/library/history", requireAuth: true)
-            await swrCache.patch(key: InkCacheKeys.library, as: InkLibraryDTO.self) { lib in
+            await swrCache.patch(owner: cacheOwner, key: InkCacheKeys.library, as: InkLibraryDTO.self) { lib in
                 var copy = lib
                 copy.progress = []
                 return copy
@@ -554,6 +546,7 @@ public struct InkLibraryRepository: Sendable {
     }
 
     public func setFavorite(workID: Int, favorite: Bool) async throws -> InkFavoriteResponseDTO {
+        let cacheOwner = await swrCache.owner()
         do {
             let res: InkFavoriteResponseDTO = try await http.post(
                 "ink/works/\(workID)/favorite",
@@ -561,13 +554,13 @@ public struct InkLibraryRepository: Sendable {
                 requireAuth: true
             )
             if !res.favorite {
-                await swrCache.patch(key: InkCacheKeys.library, as: InkLibraryDTO.self) { lib in
+                await swrCache.patch(owner: cacheOwner, key: InkCacheKeys.library, as: InkLibraryDTO.self) { lib in
                     var copy = lib
                     copy.favorites.removeAll { $0.id == workID }
                     return copy
                 }
             }
-            await swrCache.patch(key: InkCacheKeys.workDetail(workID), as: InkWorkDetailDTO.self) { detail in
+            await swrCache.patch(owner: cacheOwner, key: InkCacheKeys.workDetail(workID), as: InkWorkDetailDTO.self) { detail in
                 var copy = detail
                 copy.favorite = res.favorite
                 return copy
@@ -581,7 +574,8 @@ public struct InkLibraryRepository: Sendable {
 
     @discardableResult
     public func markSeen(workID: Int) async throws -> InkOkResponseDTO {
-        await swrCache.patch(key: InkCacheKeys.library, as: InkLibraryDTO.self) { lib in
+        let cacheOwner = await swrCache.owner()
+        await swrCache.patch(owner: cacheOwner, key: InkCacheKeys.library, as: InkLibraryDTO.self) { lib in
             var copy = lib
             copy.favorites = copy.favorites.map { fav in
                 guard fav.id == workID else { return fav }
@@ -617,6 +611,7 @@ public struct InkLibraryRepository: Sendable {
     }
 
     public func createBookmark(workID: Int, request: InkCreateBookmarkRequest) async throws -> InkCreateBookmarkResponseDTO {
+        let cacheOwner = await swrCache.owner()
         do {
             let res: InkCreateBookmarkResponseDTO = try await http.post(
                 "ink/works/\(workID)/bookmarks",
@@ -625,13 +620,14 @@ public struct InkLibraryRepository: Sendable {
             )
             let key = InkCacheKeys.bookmarks(workID)
             if await swrCache.peek(key: key, as: InkBookmarksResponseDTO.self, scope: .userOnly) != nil {
-                await swrCache.patch(key: key, as: InkBookmarksResponseDTO.self) { cur in
+                await swrCache.patch(owner: cacheOwner, key: key, as: InkBookmarksResponseDTO.self) { cur in
                     var copy = cur
                     copy.bookmarks = Array(([res.bookmark] + cur.bookmarks.filter { $0.id != res.bookmark.id }).prefix(200))
                     return copy
                 }
             } else {
                 await swrCache.put(
+                    owner: cacheOwner,
                     key: key,
                     data: InkBookmarksResponseDTO(bookmarks: [res.bookmark]),
                     scope: .userOnly,
@@ -646,10 +642,11 @@ public struct InkLibraryRepository: Sendable {
     }
 
     public func deleteBookmark(workID: Int, bookmarkID: Int64) async throws {
+        let cacheOwner = await swrCache.owner()
         do {
             try await http.deleteNoContent("ink/works/\(workID)/bookmarks/\(bookmarkID)", requireAuth: true)
             let key = InkCacheKeys.bookmarks(workID)
-            await swrCache.patch(key: key, as: InkBookmarksResponseDTO.self) { cur in
+            await swrCache.patch(owner: cacheOwner, key: key, as: InkBookmarksResponseDTO.self) { cur in
                 var copy = cur
                 copy.bookmarks.removeAll { $0.id == bookmarkID }
                 return copy
@@ -679,10 +676,11 @@ public struct InkLibraryRepository: Sendable {
         activeLocator: InkCanonicalLocatorDTO? = nil,
         furthestLocator: InkCanonicalLocatorDTO? = nil
     ) async {
+        let cacheOwner = await swrCache.owner()
         let canonicalNodeID = positionNodeID?.nilIfBlank ?? nodeID
         let nowISO = ISO8601DateFormatter().string(from: Date())
 
-        await swrCache.patch(key: InkCacheKeys.library, as: InkLibraryDTO.self) { lib in
+        await swrCache.patch(owner: cacheOwner, key: InkCacheKeys.library, as: InkLibraryDTO.self) { lib in
             var copy = lib
             let existingProgress = copy.progress.first { $0.work.id == workID }
             let existingFav = copy.favorites.first { $0.id == workID }
@@ -747,7 +745,7 @@ public struct InkLibraryRepository: Sendable {
             return copy
         }
 
-        await swrCache.patch(key: InkCacheKeys.workDetail(workID), as: InkWorkDetailDTO.self) { detail in
+        await swrCache.patch(owner: cacheOwner, key: InkCacheKeys.workDetail(workID), as: InkWorkDetailDTO.self) { detail in
             var copy = detail
             copy.cursorSeq = max(detail.cursorSeq, cursorSeq ?? 0)
             if let readingEpoch { copy.readingEpoch = readingEpoch }
@@ -790,6 +788,7 @@ public struct InkWorkRepository: Sendable {
         atNode: String? = nil,
         force: Bool = false
     ) async throws -> InkWorkDetailDTO {
+        let cacheOwner = await swrCache.owner()
         let key = InkCacheKeys.workDetail(workID, atNode: atNode)
         let query: [String: String?] = (atNode?.nilIfBlank != nil) ? ["at_node": atNode] : [:]
         do {
@@ -817,6 +816,7 @@ public struct InkWorkRepository: Sendable {
             if atNode?.nilIfBlank == nil, mapped.isNetworkOrServer,
                let offlineWork = await offlineStorage?.readWorkDetail(workID: workID) {
                 await swrCache.put(
+                    owner: cacheOwner,
                     key: key,
                     data: offlineWork,
                     scope: .sessionAware,
@@ -833,6 +833,7 @@ public struct InkWorkRepository: Sendable {
         nodeID: String? = nil,
         includeBookmarks: Bool = false
     ) async throws -> InkReaderBundleDTO {
+        let cacheOwner = await swrCache.owner()
         var query: [String: String?] = [:]
         if let nid = nodeID?.nilIfBlank { query["node_id"] = nid }
         if includeBookmarks { query["include_bookmarks"] = "1" }
@@ -844,7 +845,8 @@ public struct InkWorkRepository: Sendable {
                 requireAuth: false
             )
             let workKey = InkCacheKeys.workDetail(workID)
-            await swrCache.putCodable(
+            try await swrCache.putCodable(
+                owner: cacheOwner,
                 key: workKey,
                 data: bundle.work,
                 scope: .sessionAware,
@@ -855,7 +857,8 @@ public struct InkWorkRepository: Sendable {
                 let actualNodeID = bundleNode.node.id.nilIfBlank ?? bundle.resolvedNodeID
                 if let actualNodeID {
                     let nodeKey = InkCacheKeys.nodeDetail(workID, nodeID: actualNodeID)
-                    await swrCache.putCodable(
+                    try await swrCache.putCodable(
+                        owner: cacheOwner,
                         key: nodeKey,
                         data: bundleNode,
                         scope: .sessionAware,
@@ -866,7 +869,8 @@ public struct InkWorkRepository: Sendable {
             }
             if includeBookmarks {
                 let bmKey = InkCacheKeys.bookmarks(workID)
-                await swrCache.putCodable(
+                try await swrCache.putCodable(
+                    owner: cacheOwner,
                     key: bmKey,
                     data: InkBookmarksResponseDTO(bookmarks: bundle.bookmarks),
                     scope: .userOnly,
@@ -902,6 +906,7 @@ public struct InkWorkRepository: Sendable {
     }
 
     public func hydrateNode(workID: Int, nodeID: String) async -> InkNodeDetailDTO? {
+        let cacheOwner = await swrCache.owner()
         guard let cleanID = nodeID.nilIfBlank else { return nil }
         let key = InkCacheKeys.nodeDetail(workID, nodeID: cleanID)
         if let mem = await swrCache.peek(key: key, as: InkNodeDetailDTO.self, scope: .sessionAware) {
@@ -909,6 +914,7 @@ public struct InkWorkRepository: Sendable {
         }
         if let offline = await offlineStorage?.readNode(workID: workID, nodeID: cleanID) {
             await swrCache.put(
+                owner: cacheOwner,
                 key: key,
                 data: offline,
                 scope: .sessionAware,
@@ -926,10 +932,12 @@ public struct InkWorkRepository: Sendable {
     }
 
     public func getNode(workID: Int, nodeID: String, force: Bool = false) async throws -> InkNodeDetailDTO {
+        let cacheOwner = await swrCache.owner()
         let cleanID = nodeID.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = InkCacheKeys.nodeDetail(workID, nodeID: cleanID)
         if !force, let offlineNode = await offlineStorage?.readNode(workID: workID, nodeID: cleanID) {
             await swrCache.put(
+                owner: cacheOwner,
                 key: key,
                 data: offlineNode,
                 scope: .sessionAware,
@@ -970,6 +978,7 @@ public struct InkWorkRepository: Sendable {
             if mapped.isNetworkOrServer,
                let offlineNode = await offlineStorage?.readNode(workID: workID, nodeID: cleanID) {
                 await swrCache.put(
+                    owner: cacheOwner,
                     key: key,
                     data: offlineNode,
                     scope: .sessionAware,
@@ -1002,6 +1011,7 @@ public struct InkWorkRepository: Sendable {
 
     @discardableResult
     public func prefetchNodes(workID: Int, nodeIDs: [String]) async -> Bool {
+        let cacheOwner = await swrCache.owner()
         guard await swrCache.isPrefetchAllowed() else { return false }
         var seen = Set<String>()
         var candidates: [String] = []
@@ -1038,7 +1048,8 @@ public struct InkWorkRepository: Sendable {
                 if payload.mediaDelivery.isEmpty && !batch.mediaDelivery.isEmpty { payload.mediaDelivery = batch.mediaDelivery }
                 if payload.mediaURLs.isEmpty && !batch.mediaURLs.isEmpty { payload.mediaURLs = batch.mediaURLs }
                 let key = InkCacheKeys.nodeDetail(workID, nodeID: nid)
-                await swrCache.putCodable(
+                try await swrCache.putCodable(
+                    owner: cacheOwner,
                     key: key,
                     data: payload,
                     scope: .sessionAware,
@@ -1268,19 +1279,13 @@ public struct InkWorkRepository: Sendable {
                 scope: .sessionAware,
                 policy: InkCachePolicies.materialTree,
                 tags: [InkCacheTags.materialRepo, InkCacheTags.work(workID)],
-                force: forceRefresh
+                force: forceRefresh,
+                diskKey: InkCacheKeys.diskKey(key)
             ) {
                 var query: [String: String?] = ["action": "tree"]
                 if forceRefresh { query["refresh"] = "true" }
                 return try await http.get("ink/works/\(workID)/material-repo", query: query, requireAuth: false)
             }
-            await swrCache.putCodable(
-                key: key,
-                data: tree,
-                scope: .sessionAware,
-                tags: [InkCacheTags.materialRepo, InkCacheTags.work(workID)],
-                diskKey: InkCacheKeys.diskKey(key)
-            )
             return tree
         } catch {
             throw InkErrorMapper.wrap(error)
@@ -1304,7 +1309,8 @@ public struct InkWorkRepository: Sendable {
                 scope: .sessionAware,
                 policy: InkCachePolicies.materialFile,
                 tags: [InkCacheTags.materialRepo, InkCacheTags.work(workID)],
-                force: forceRefresh
+                force: forceRefresh,
+                diskKey: InkCacheKeys.diskKey(key)
             ) {
                 try await http.get(
                     "ink/works/\(workID)/material-repo",
@@ -1312,13 +1318,6 @@ public struct InkWorkRepository: Sendable {
                     requireAuth: false
                 )
             }
-            await swrCache.putCodable(
-                key: key,
-                data: file,
-                scope: .sessionAware,
-                tags: [InkCacheTags.materialRepo, InkCacheTags.work(workID)],
-                diskKey: InkCacheKeys.diskKey(key)
-            )
             return file
         } catch {
             throw InkErrorMapper.wrap(error)
@@ -1544,11 +1543,11 @@ public actor InkCreatorDraftShelf {
         return try? IgngJSON.makeDecoder().decode(InkJSONObject.self, from: data)
     }
 
-    public func put(ownerID: Int64, key: String, value: InkJSONObject) {
+    public func put(ownerID: Int64, key: String, value: InkJSONObject) throws {
         let url = fileURL(ownerID: ownerID, key: key)
-        try? fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard let data = try? IgngJSON.makeEncoder().encode(value) else { return }
-        try? data.write(to: url, options: [.atomic])
+        try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try IgngJSON.makeEncoder().encode(value)
+        try data.write(to: url, options: [.atomic])
     }
 
     public func delete(ownerID: Int64, key: String) {
@@ -1605,7 +1604,8 @@ public final class InkAppContext {
     private let ownerID: Int64?
     private var mergingGuestProgress = false
 
-    var isCurrentAccount: Bool { ownerID == activeUserID }
+    private let ownerGeneration: Int
+    var isCurrentAccount: Bool { ownerID == activeUserID && ownerGeneration == session.sessionGeneration }
 
     public var activeUserID: Int64? {
         session.isSignedIn ? session.activeAccount?.userID : nil
@@ -1620,6 +1620,7 @@ public final class InkAppContext {
         self.session = session
         let store = localStore ?? InkLocalStore()
         self.localStore = store
+        ownerGeneration = session.sessionGeneration
         ownerID = session.isSignedIn ? session.activeAccount?.userID : nil
         let storage = offlineStorage ?? InkOfflineStorage(ownerID: ownerID)
         self.offlineStorage = storage
@@ -1748,13 +1749,19 @@ public final class InkAppContext {
         }
 
         for start in stride(from: 0, to: items.count, by: 20) {
-            let batch = Array(items[start...].prefix(20))
-            guard activeUserID == uid,
+            let batch = items[start...].prefix(20).filter { item in
+                guard let record = records.first(where: { $0.workID == item.workID }) else { return false }
+                return localStore.beginProgressSync(record, userID: uid, opID: item.opID)
+            }
+            guard !batch.isEmpty else { continue }
+            defer { for item in batch { localStore.finishProgressSync(workID: item.workID) } }
+            guard isCurrentAccount, activeUserID == uid,
                   let response = try? await libraryRepository.syncReadingProgressBatch(
                       InkReadingSyncBatchRequest(deviceID: deviceID, deviceName: "iOS", platform: "ios", items: batch)
                   ), activeUserID == uid else { return }
             for result in response.results {
-                guard let record = records.first(where: { $0.workID == result.workID }) else { continue }
+                guard batch.contains(where: { $0.workID == result.workID }),
+                      let record = records.first(where: { $0.workID == result.workID }) else { continue }
                 localStore.applyServerSyncOutcome(
                     workID: result.workID,
                     syncedAtMs: record.updatedAtMs,

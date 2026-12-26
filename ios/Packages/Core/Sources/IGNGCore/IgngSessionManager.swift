@@ -12,11 +12,12 @@ public enum AuthUIState: Equatable, Sendable {
 final class SessionSnapshotBox: @unchecked Sendable {
     private let lock = NSLock()
     private var generation = 0
+    private var userID: Int64?
     private var accessToken: String?
     private var invalidatedTokens: Set<String> = []
 
     func snapshot() -> RequestSession {
-        lock.withLock { RequestSession(generation: generation, accessToken: accessToken) }
+        lock.withLock { RequestSession(generation: generation, accessToken: accessToken, userID: userID) }
     }
 
     func currentToken() -> String? {
@@ -34,9 +35,17 @@ final class SessionSnapshotBox: @unchecked Sendable {
         }
     }
 
-    func update(token: String?, bumpGeneration: Bool) {
+    // A legacy or interrupted rotation has no durable refresh token. Never
+    // authenticate guest-scoped requests with its leftover access token.
+    func activate(_ account: SavedAccount?, bumpGeneration: Bool = true) {
+        let usable = account?.refreshToken?.isEmpty == false ? account : nil
+        update(token: usable?.accessToken, bumpGeneration: bumpGeneration, userID: usable?.userID)
+    }
+
+    func update(token: String?, bumpGeneration: Bool, userID: Int64? = nil) {
         lock.withLock {
             if bumpGeneration { generation += 1 }
+            if bumpGeneration || userID != nil { self.userID = userID }
             accessToken = token
             if let token, invalidatedTokens.contains(token) {
                 // Keep explicit invalidation marker until token changes.
@@ -50,17 +59,14 @@ final class SessionSnapshotBox: @unchecked Sendable {
     // may still need its single-use refresh token replaced while inactive.
     @MainActor
     func commitRotation(_ rotated: SavedAccount, replacing old: SavedAccount, store: KeychainSessionStore) -> TokenRefreshResult {
-        guard rotated.userID == old.userID,
-              let saved = store.loadAccounts().first(where: { $0.userID == old.userID }),
-              saved.accessToken == old.accessToken, saved.refreshToken == old.refreshToken else {
-            return .transientFailure
-        }
-        store.saveOrUpdateAccount(rotated, makeActive: false)
-        guard store.activeAccount()?.userID == old.userID, currentToken() == old.accessToken else {
+        // Selection and the verified write must use one vault snapshot. A second
+        // Keychain read can fail independently after a successful rotation.
+        let result = store.finishRotation(rotated, replacing: old)
+        guard result.active, currentToken() == old.accessToken else {
             return .transientFailure
         }
         update(token: rotated.accessToken, bumpGeneration: false)
-        return .refreshed(rotated.accessToken)
+        return result.persisted ? .refreshed(rotated.accessToken) : .transientFailure
     }
 
     func markInvalidated(_ token: String) {
@@ -114,6 +120,9 @@ public final class IgngSessionManager {
     private var onSessionInvalidated: (@MainActor () -> Void)?
     private let expirationTask = TaskBox()
 
+    public var sessionGeneration: Int { snapshotBox.snapshot().generation }
+    public private(set) var expiration: SessionExpiredEvent?
+
     public var signedInUserID: Int64? { isSignedIn ? activeAccount?.userID : nil }
 
     public var isSignedIn: Bool {
@@ -137,20 +146,21 @@ public final class IgngSessionManager {
         self.sessionStore = store
         let oauthClient = IgngOAuthClient(config: oauthConfig, sessionStore: store)
         self.oauthClient = oauthClient
-        let notifier = SessionExpiredNotifier()
+        let box = self.snapshotBox
+        let notifier = SessionExpiredNotifier { box.snapshot() }
         self.sessionExpiredNotifier = notifier
         self.swrCache = swrCache ?? IgngSwrCache()
         self.enrichAccount = enrichAccount
         self.onSessionInvalidated = onSessionInvalidated
 
-        let loadedAccounts = store.loadAccounts()
-        let active = store.activeAccount()
-        self.accounts = loadedAccounts
+        let stored = try? store.readAccounts()
+        let active = stored?.active
+        self.accounts = stored?.accounts ?? []
         self.activeAccount = active
         self.authStatus = Self.computeAuthStatus(for: active, invalidated: false)
 
-        let box = self.snapshotBox
-        box.update(token: active?.accessToken, bumpGeneration: false)
+        box.activate(active, bumpGeneration: false)
+        self.swrCache.bind(to: box)
 
         let refresher = SingleFlightTokenRefresher(
             currentTokenProvider: { box.currentToken() },
@@ -165,22 +175,24 @@ public final class IgngSessionManager {
                     box.markInvalidated(failedAccessToken)
                     return .invalidated
                 }
+                guard store.beginRotation(currentAccount) else { return .transientFailure }
                 do {
                     guard let rotated = try await oauthClient.refreshSession(currentAccount) else {
+                        store.invalidateRotation(currentAccount)
                         box.markInvalidated(failedAccessToken)
                         return .invalidated
                     }
                     return await box.commitRotation(rotated, replacing: currentAccount, store: store)
                 } catch let apiError as ApiError {
-                    if apiError.isNetworkOrServer || apiError.isRateLimited {
-                        return .transientFailure
-                    }
                     if [400, 401, 403].contains(apiError.statusCode) {
+                        store.invalidateRotation(currentAccount)
                         box.markInvalidated(failedAccessToken)
                         return .invalidated
                     }
+                    _ = store.finishRotation(currentAccount, replacing: currentAccount)
                     return .transientFailure
                 } catch {
+                    _ = store.finishRotation(currentAccount, replacing: currentAccount)
                     return .transientFailure
                 }
             }
@@ -205,9 +217,7 @@ public final class IgngSessionManager {
         self.httpClient = http
         self.accountRepository = IgngAccountRepository(http: http)
 
-        let cache = self.swrCache
-        let stamp = Self.sessionStamp(account: active, status: self.authStatus)
-        Task { await cache.updateSessionStamp(stamp) }
+        if stored == nil { authState = .error("无法读取钥匙串，请解锁设备后重试") }
         listenForSessionExpiration()
     }
 
@@ -237,53 +247,68 @@ public final class IgngSessionManager {
     }
 
     public func switchAccount(userID: Int64) async {
-        guard let next = sessionStore.setActiveUser(userID: userID) else { return }
+        guard let next = sessionStore.setActiveUser(userID: userID) else {
+            authState = .error("无法从钥匙串切换账号，请重试")
+            return
+        }
+        expiration = nil
         snapshotBox.clearInvalidation()
-        snapshotBox.update(token: next.accessToken, bumpGeneration: true)
+        snapshotBox.activate(next)
         accounts = sessionStore.loadAccounts()
         activeAccount = next
         authStatus = Self.computeAuthStatus(for: next, invalidated: false)
         authState = .idle
-        await swrCache.updateSessionStamp(Self.sessionStamp(account: next, status: authStatus))
+        await swrCache.updateSessionStamp(Self.sessionStamp(account: next, status: authStatus), generation: sessionGeneration)
     }
 
     public func signOut(removeFromVault: Bool = true) async {
-        guard let current = sessionStore.activeAccount(), current.userID == activeAccount?.userID else { return }
+        guard let current = sessionStore.activeAccount(), current.userID == activeAccount?.userID else {
+            authState = .error("无法读取本机登录凭据，请重试")
+            return
+        }
         let oldAccess = current.accessToken
         let oldRefresh = current.refreshToken
         let nextAccount: SavedAccount?
         if removeFromVault {
-            nextAccount = sessionStore.removeAccount(userID: current.userID)
+            do { nextAccount = try sessionStore.removeVerified(userID: current.userID) }
+            catch { authState = .error("无法从钥匙串移除账号，请重试"); return }
         } else {
             nextAccount = nil
         }
+        expiration = nil
         snapshotBox.clearInvalidation()
-        snapshotBox.update(token: nextAccount?.accessToken, bumpGeneration: true)
+        snapshotBox.activate(nextAccount)
         accounts = sessionStore.loadAccounts()
         activeAccount = nextAccount
         authStatus = Self.computeAuthStatus(for: nextAccount, invalidated: false)
         authState = .idle
-        await swrCache.clearUserDiskCache(userID: current.userID)
-        await swrCache.updateSessionStamp(Self.sessionStamp(account: nextAccount, status: authStatus))
-        Task.detached(priority: .utility) { [oauthClient] in
-            await oauthClient.logout(accessToken: oldAccess, refreshToken: oldRefresh)
+        let generation = sessionGeneration
+        await swrCache.endSession(next: Self.sessionStamp(account: nextAccount, status: authStatus),
+                                  generation: generation, removing: current.userID)
+        if !(await oauthClient.logout(accessToken: oldAccess, refreshToken: oldRefresh)), generation == sessionGeneration {
+            authState = .error("已在本机退出，未能确认远端会话已撤销")
         }
     }
 
     public func signOutAll() async {
-        let oldAccounts = sessionStore.loadAccounts()
-        sessionStore.clearAllAccounts()
+        guard let oldAccounts = try? sessionStore.readAccounts().accounts,
+              sessionStore.clearAllAccounts() else {
+            authState = .error("无法清空钥匙串，请重试")
+            return
+        }
+        expiration = nil
         snapshotBox.clearInvalidation()
         snapshotBox.update(token: nil, bumpGeneration: true)
         accounts = []
         activeAccount = nil
         authStatus = .signedOut
         authState = .idle
-        await swrCache.clearSessionDiskCache()
-        await swrCache.updateSessionStamp(Self.sessionStamp(account: nil, status: .signedOut))
-        Task.detached(priority: .utility) { [oauthClient] in
-            for account in oldAccounts {
-                await oauthClient.logout(accessToken: account.accessToken, refreshToken: account.refreshToken)
+        let generation = sessionGeneration
+        await swrCache.endSession(next: "guest", generation: generation, removing: nil)
+        for account in oldAccounts {
+            if !(await oauthClient.logout(accessToken: account.accessToken, refreshToken: account.refreshToken)),
+               generation == sessionGeneration {
+                authState = .error("已在本机退出，未能确认所有远端会话已撤销")
             }
         }
     }
@@ -307,20 +332,24 @@ public final class IgngSessionManager {
     }
 
     public func updateCachedAccount(_ account: SavedAccount) {
-        sessionStore.saveOrUpdateAccount(account, makeActive: activeAccount?.userID == account.userID)
+        guard sessionStore.saveOrUpdateAccount(account, makeActive: false) else { return }
         accounts = sessionStore.loadAccounts()
         if activeAccount?.userID == account.userID {
             activeAccount = account
-            snapshotBox.update(token: account.accessToken, bumpGeneration: false)
-            authStatus = Self.computeAuthStatus(for: account, invalidated: snapshotBox.hasInvalidated())
         }
     }
 
     /// Re-syncs observable state from `sessionStore` after a background token rotation.
     public func syncFromStore() {
-        accounts = sessionStore.loadAccounts()
-        activeAccount = sessionStore.activeAccount()
-        authStatus = Self.computeAuthStatus(for: activeAccount, invalidated: snapshotBox.hasInvalidated())
+        guard let stored = try? sessionStore.readAccounts() else {
+            authState = .error("无法读取钥匙串，请解锁设备后重试")
+            return
+        }
+        accounts = stored.accounts
+        // A background rotation can update credentials, never select another
+        // subject or reactivate a generation that already expired.
+        guard stored.active?.userID == activeAccount?.userID, isSignedIn else { return }
+        activeAccount = stored.active
     }
 
     private func applyCallbackResult(_ result: OAuthCallbackResult) async {
@@ -329,14 +358,19 @@ public final class IgngSessionManager {
             if let enrichAccount {
                 account = await enrichAccount(account)
             }
-            sessionStore.saveOrUpdateAccount(account, makeActive: true)
+            guard account.refreshToken?.isEmpty == false,
+                  sessionStore.saveOrUpdateAccount(account, makeActive: true) else {
+                authState = .error("无法安全保存登录凭据，请重试")
+                return
+            }
+            expiration = nil
             snapshotBox.clearInvalidation()
-            snapshotBox.update(token: account.accessToken, bumpGeneration: true)
+            snapshotBox.activate(account)
             accounts = sessionStore.loadAccounts()
             activeAccount = account
             authStatus = .active
             authState = .idle
-            await swrCache.updateSessionStamp(Self.sessionStamp(account: account, status: .active))
+            await swrCache.updateSessionStamp(Self.sessionStamp(account: account, status: .active), generation: sessionGeneration)
         case .cancelled:
             authState = .idle
         case .error(let message):
@@ -349,11 +383,16 @@ public final class IgngSessionManager {
     private func listenForSessionExpiration() {
         let stream = sessionExpiredNotifier.events()
         expirationTask.set(Task { [weak self] in
-            for await _ in stream {
+            for await event in stream {
                 guard let self else { break }
-                self.syncFromStore()
+                guard let id = self.signedInUserID, event.userID == id,
+                      event.generation == self.sessionGeneration else { continue }
                 self.authStatus = .expired
-                await self.swrCache.updateSessionStamp(Self.sessionStamp(account: self.activeAccount, status: .expired))
+                self.expiration = event
+                self.snapshotBox.update(token: nil, bumpGeneration: true)
+                let generation = self.sessionGeneration
+                await self.swrCache.updateSessionStamp("guest", generation: generation)
+                guard self.sessionGeneration == generation else { continue }
                 self.onSessionInvalidated?()
             }
         })

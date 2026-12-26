@@ -1050,13 +1050,23 @@ public actor InkOfflineStorage {
 public protocol InkNetworkInspecting: Sendable {
     func isConnected() -> Bool
     func isMetered() -> Bool
+    func observeChanges(_ callback: @escaping @Sendable () -> Void)
+}
+
+public extension InkNetworkInspecting {
+    func observeChanges(_ callback: @escaping @Sendable () -> Void) {}
 }
 
 public final class SystemInkNetworkInspector: InkNetworkInspecting, @unchecked Sendable {
     private let lock = NSLock()
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "net.igng.ink.network-inspector")
-    private var connected = true
+    private var connected = false
+    private var notify: (@Sendable () -> Void)?
+
+    public func observeChanges(_ callback: @escaping @Sendable () -> Void) {
+        lock.withLock { notify = callback }
+    }
     private var metered = false
 
     public init() {
@@ -1064,10 +1074,12 @@ public final class SystemInkNetworkInspector: InkNetworkInspecting, @unchecked S
             guard let self else { return }
             let isConn = path.status == .satisfied
             let isExpensive = path.isExpensive || path.isConstrained || path.usesInterfaceType(.cellular)
-            self.lock.withLock {
+            let notify = self.lock.withLock {
                 self.connected = isConn
                 self.metered = isExpensive
+                return self.notify
             }
+            notify?()
         }
         monitor.start(queue: queue)
     }
@@ -1103,6 +1115,9 @@ public final class InkOfflineDownloadManager {
     public private(set) var completedNodesByWork: [Int: Set<String>] = [:]
     public private(set) var tasks: [Int: InkDownloadTaskState] = [:]
 
+    private var revisions: [Int: Int] = [:]
+    private var running = false
+    private var queueWrite: Task<Void, Never>?
     private var pausedWorkIDs: Set<Int> = []
     private var canceledWorkIDs: Set<Int> = []
     private let ownerID: Int64?
@@ -1123,6 +1138,9 @@ public final class InkOfflineDownloadManager {
         self.wifiOnlyProvider = wifiOnlyProvider
         self.activeUserIDProvider = activeUserIDProvider
         self.ownerID = activeUserIDProvider()
+        network.observeChanges { [weak self] in
+            Task { @MainActor in self?.networkPolicyChanged() }
+        }
     }
 
     public func bootstrap() async {
@@ -1131,14 +1149,16 @@ public final class InkOfflineDownloadManager {
         completedNodesByWork = hydrated.completed
 
         let persisted = await storage.readQueueSnapshot()
-        var restored: [Int: InkDownloadTaskState] = [:]
-        for var item in persisted where item.status != .canceled {
+        var restored = tasks
+        // A user may enqueue, pause or cancel while the cold snapshot is loading.
+        for var item in persisted where item.status != .canceled && revisions[item.workID] == nil {
             if item.status == .downloading || item.status == .preparing {
                 item.status = .queued
             }
             restored[item.workID] = item
         }
         tasks = restored
+        if !revisions.isEmpty { persistQueue() }
         if restored.values.contains(where: \.isActive) {
             scheduleRunner()
         }
@@ -1172,6 +1192,7 @@ public final class InkOfflineDownloadManager {
         }
         guard workID > 0, !cleanIDs.isEmpty else { return }
 
+        revisions[workID, default: 0] += 1
         pausedWorkIDs.remove(workID)
         canceledWorkIDs.remove(workID)
 
@@ -1212,9 +1233,14 @@ public final class InkOfflineDownloadManager {
         allowMeteredOnce: Bool = false,
         includeRevisions: Bool = false
     ) async throws -> Int {
-        let detail: InkWorkDetailDTO = try await http.get("ink/works/\(workID)", requireAuth: false)
+        let version = revisions[workID, default: 0]
+        guard activeUserIDProvider() == ownerID else { throw CancellationError() }
+        let detail: InkWorkDetailDTO = try await IgngHttpClient.$unmeteredOnly.withValue(wifiOnlyProvider() && !allowMeteredOnce) {
+            try await http.get("ink/works/\(workID)", requireAuth: false)
+        }
         let readable = detail.readableDirectoryNodes().filter { detail.reviews[$0.id]?.level != "BANNED" }
         let existingManifest = await storage.readManifest(workID: workID)
+        guard revisions[workID, default: 0] == version, activeUserIDProvider() == ownerID else { throw CancellationError() }
         let existingNodes = existingManifest?.nodes ?? [:]
         let targets = readable.filter { node in
             guard let rec = existingNodes[node.id], rec.complete else { return true }
@@ -1224,7 +1250,7 @@ public final class InkOfflineDownloadManager {
         if targets.isEmpty {
             _ = try? await storage.saveWorkDetailSnapshot(
                 work: detail,
-                downloadedByUserID: activeUserIDProvider(),
+                downloadedByUserID: ownerID,
                 coverMediaID: InkOfflineMediaCollector.collectCoverTarget(work: detail, endpoints: endpoints)?.mediaID,
                 supplementalMediaIDs: InkOfflineMediaCollector.collectSupplementalMediaTargets(work: detail, endpoints: endpoints).map(\.mediaID)
             )
@@ -1244,6 +1270,7 @@ public final class InkOfflineDownloadManager {
     }
 
     public func pauseDownload(workID: Int) {
+        revisions[workID, default: 0] += 1
         pausedWorkIDs.insert(workID)
         if var cur = tasks[workID], !cur.isTerminal {
             cur.status = .paused
@@ -1256,6 +1283,7 @@ public final class InkOfflineDownloadManager {
 
     public func resumeDownload(workID: Int, allowMeteredOnce: Bool = false) {
         guard var cur = tasks[workID] else { return }
+        revisions[workID, default: 0] += 1
         pausedWorkIDs.remove(workID)
         canceledWorkIDs.remove(workID)
         cur.status = .queued
@@ -1269,6 +1297,7 @@ public final class InkOfflineDownloadManager {
     }
 
     public func cancelDownload(workID: Int) {
+        revisions[workID, default: 0] += 1
         canceledWorkIDs.insert(workID)
         pausedWorkIDs.remove(workID)
         tasks.removeValue(forKey: workID)
@@ -1293,26 +1322,39 @@ public final class InkOfflineDownloadManager {
         await refreshFromStorage()
     }
 
+    public func networkPolicyChanged() {
+        if hasActiveDownloads { scheduleRunner() }
+    }
+
     public func runPendingQueue() async {
-        let wifiOnly = wifiOnlyProvider()
+        guard !running else { return }
+        running = true
+        defer { running = false }
         while !Task.isCancelled && activeUserIDProvider() == ownerID {
             let candidates = tasks.values
-                .filter(\.isActive)
+                .filter { $0.isActive && !pausedWorkIDs.contains($0.workID) && !canceledWorkIDs.contains($0.workID) }
                 .sorted { $0.updatedAtMs < $1.updatedAtMs }
-            guard let next = candidates.first(where: { task in
-                !(wifiOnly && !task.allowMeteredOnce && network.isConnected() && network.isMetered())
-            }) else {
-                for var waiting in candidates where wifiOnly && !waiting.allowMeteredOnce && network.isMetered() {
+            guard let next = candidates.first(where: canTransfer) else {
+                for var waiting in candidates {
                     waiting.status = .waitingWifi
-                    waiting.errorMessage = "等待连接 Wi-Fi 后继续下载"
-                    waiting.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    waiting.errorMessage = network.isConnected() ? "等待连接 Wi-Fi 后继续下载" : "等待网络连接"
                     tasks[waiting.workID] = waiting
                 }
                 persistQueue()
                 break
             }
-            await executeWorkTask(workID: next.workID)
+            let version = revisions[next.workID, default: 0]
+            let limited = wifiOnlyProvider() && !next.allowMeteredOnce
+            await IgngHttpClient.$unmeteredOnly.withValue(limited) {
+                await executeWorkTask(workID: next.workID, revision: version)
+            }
+            if revisions[next.workID, default: 0] == version,
+               tasks[next.workID] == next, canTransfer(next) { break }
         }
+    }
+
+    private func canTransfer(_ task: InkDownloadTaskState) -> Bool {
+        network.isConnected() && (!wifiOnlyProvider() || task.allowMeteredOnce || !network.isMetered())
     }
 
     private func scheduleRunner() {
@@ -1326,31 +1368,20 @@ public final class InkOfflineDownloadManager {
 
     private func persistQueue() {
         let list = Array(tasks.values)
-        Task { await storage.saveQueueSnapshot(list) }
+        let previous = queueWrite
+        queueWrite = Task { [storage] in
+            await previous?.value
+            await storage.saveQueueSnapshot(list)
+        }
     }
 
-    private func executeWorkTask(workID: Int) async {
+    private func executeWorkTask(workID: Int, revision: Int) async {
         guard !pausedWorkIDs.contains(workID), !canceledWorkIDs.contains(workID),
               var task = tasks[workID] else {
             return
         }
-        guard network.isConnected() else {
-            task.status = .paused
-            task.errorMessage = "当前无网络连接，联网后可继续下载"
-            task.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-            tasks[workID] = task
-            persistQueue()
-            return
-        }
-        if wifiOnlyProvider() && !task.allowMeteredOnce && network.isMetered() {
-            task.status = .waitingWifi
-            task.errorMessage = "当前为移动网络，等待 Wi-Fi 后继续"
-            task.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-            tasks[workID] = task
-            persistQueue()
-            return
-        }
         let avail = await storage.availableDeviceBytes()
+        guard !isStopped(workID, revision) else { return }
         if avail > 0 && avail < Self.minFreeDiskBytes {
             task.status = .paused
             task.errorMessage = "设备剩余存储空间不足（需预留 \(InkFormatters.formatStorageSize(Self.minFreeDiskBytes))）"
@@ -1372,6 +1403,7 @@ public final class InkOfflineDownloadManager {
             if let cached = await storage.readWorkDetail(workID: workID) {
                 workDetail = cached
             } else {
+                guard !isStopped(workID, revision) else { return }
                 var failed = tasks[workID] ?? task
                 failed.status = .partialFailed
                 failed.failedNodeIDs = failed.targetNodeIDs
@@ -1383,28 +1415,30 @@ public final class InkOfflineDownloadManager {
             }
         }
 
-        guard !isStopped(workID) else { return }
+        guard !isStopped(workID, revision) else { return }
 
         let coverTarget = InkOfflineMediaCollector.collectCoverTarget(work: workDetail, endpoints: endpoints)
         let suppTargets = InkOfflineMediaCollector.collectSupplementalMediaTargets(work: workDetail, endpoints: endpoints)
         var downloadedBytes = task.downloadedBytes
 
         for target in ([coverTarget].compactMap { $0 } + suppTargets) {
-            if isStopped(workID) { return }
-            if let bytes = try? await fetchAndStoreMedia(workID: workID, target: target) {
+            if isStopped(workID, revision) { return }
+            if let bytes = try? await fetchAndStoreMedia(workID: workID, revision: revision, target: target) {
                 downloadedBytes += bytes
             }
         }
 
+        guard !isStopped(workID, revision) else { return }
         _ = try? await storage.saveWorkDetailSnapshot(
             work: workDetail,
-            downloadedByUserID: activeUserIDProvider(),
+            downloadedByUserID: ownerID,
             coverMediaID: coverTarget?.mediaID,
             supplementalMediaIDs: suppTargets.map(\.mediaID)
         )
         await refreshFromStorage()
 
         let existingManifest = await storage.readManifest(workID: workID)
+        guard !isStopped(workID, revision) else { return }
         let existingNodes = existingManifest?.nodes ?? [:]
         let nodeDirMap = Dictionary(workDetail.nodes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
 
@@ -1461,7 +1495,7 @@ public final class InkOfflineDownloadManager {
         var lastError: String?
         var idx = 0
         while idx < pendingIDs.count {
-            if isStopped(workID) { return }
+            if isStopped(workID, revision) { return }
             let end = min(pendingIDs.count, idx + chunkSize)
             let chunk = Array(pendingIDs[idx..<end])
             idx = end
@@ -1481,7 +1515,7 @@ public final class InkOfflineDownloadManager {
             }
 
             for nid in chunk {
-                if isStopped(workID) { return }
+                if isStopped(workID, revision) { return }
                 let nodePayload: InkNodeDetailDTO
                 if let batched = fetchedNodes[nid] {
                     nodePayload = batched
@@ -1506,9 +1540,9 @@ public final class InkOfflineDownloadManager {
 
                 var mediaFailed = false
                 for target in mediaTargets {
-                    if isStopped(workID) { return }
+                    if isStopped(workID, revision) { return }
                     do {
-                        let bytes = try await fetchAndStoreMedia(workID: workID, target: target)
+                        let bytes = try await fetchAndStoreMedia(workID: workID, revision: revision, target: target)
                         downloadedBytes += bytes
                         completedMediaCount += 1
                     } catch {
@@ -1523,6 +1557,7 @@ public final class InkOfflineDownloadManager {
                     continue
                 }
 
+                guard !isStopped(workID, revision) else { return }
                 let title = nodeDirMap[nid].map(InkFormatters.displayNodeTitle)
                     ?? InkFormatters.displayNodeTitle(nodePayload.node)
                 do {
@@ -1538,6 +1573,7 @@ public final class InkOfflineDownloadManager {
                     lastError = InkErrorMapper.describe(error)
                 }
 
+                guard !isStopped(workID, revision) else { return }
                 if var prog = tasks[workID] {
                     prog.completedNodeIDs = Array(completedSet)
                     prog.skippedNodeIDs = Array(skippedSet)
@@ -1549,10 +1585,11 @@ public final class InkOfflineDownloadManager {
                     tasks[workID] = prog
                 }
             }
+            guard !isStopped(workID, revision) else { return }
             await refreshFromStorage()
         }
 
-        guard !isStopped(workID), var finalTask = tasks[workID] else { return }
+        guard !isStopped(workID, revision), var finalTask = tasks[workID] else { return }
         finalTask.completedNodeIDs = Array(completedSet)
         finalTask.skippedNodeIDs = Array(skippedSet)
         finalTask.failedNodeIDs = failedIDs
@@ -1572,7 +1609,7 @@ public final class InkOfflineDownloadManager {
         await refreshFromStorage()
     }
 
-    private func fetchAndStoreMedia(workID: Int, target: InkOfflineMediaTarget) async throws -> Int64 {
+    private func fetchAndStoreMedia(workID: Int, revision: Int, target: InkOfflineMediaTarget) async throws -> Int64 {
         if await storage.hasValidMedia(workID: workID, mediaID: target.mediaID) {
             return 0
         }
@@ -1580,7 +1617,9 @@ public final class InkOfflineDownloadManager {
         var lastError: Error?
         for url in urls {
             do {
+                guard !isStopped(workID, revision) else { throw CancellationError() }
                 let data = try await http.mediaData(url: url, allowAnonymousFallback: true)
+                guard !isStopped(workID, revision) else { throw CancellationError() }
                 _ = try await storage.writeMediaDataAtomic(workID: workID, mediaID: target.mediaID, data: data)
                 return Int64(data.count)
             } catch {
@@ -1590,7 +1629,9 @@ public final class InkOfflineDownloadManager {
         throw lastError ?? ApiError(statusCode: 0, errorCode: "network.offline", serverMessage: "图片下载失败")
     }
 
-    private func isStopped(_ workID: Int) -> Bool {
-        activeUserIDProvider() != ownerID || Task.isCancelled || pausedWorkIDs.contains(workID) || canceledWorkIDs.contains(workID)
+    private func isStopped(_ workID: Int, _ revision: Int) -> Bool {
+        guard let task = tasks[workID], task.isActive, revisions[workID, default: 0] == revision else { return true }
+        return activeUserIDProvider() != ownerID || Task.isCancelled || !canTransfer(task)
+            || (wifiOnlyProvider() && !task.allowMeteredOnce && !IgngHttpClient.unmeteredOnly)
     }
 }

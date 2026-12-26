@@ -19,6 +19,59 @@ private enum McTicketPhotoHelper {
     }
 }
 
+private struct McTicketPhotoPicker: View {
+    let repository: McTicketRepository
+    @Binding var upload: McTicketUpload<PhotosPickerItem>
+    @Binding var attachments: [McUploadedMediaDTO]
+
+    var body: some View {
+        let label = upload.attempt == nil ? "添加图片 (\(attachments.count))" : "上传中…"
+        VStack(alignment: .leading) {
+            PhotosPicker(selection: Binding(
+                get: { upload.item },
+                set: { if let item = $0 { upload.select(item) } }
+            ), matching: .images) {
+                Label(label, systemImage: "photo.badge.plus")
+                    .font(.caption.weight(.medium))
+            }
+            .disabled(!upload.canSubmit)
+
+            if upload.canSubmit, !attachments.isEmpty {
+                Button("移除最后一张") { _ = attachments.popLast() }
+                    .font(.caption)
+            }
+            if let error = upload.error, let item = upload.item {
+                Text(error).bentoType(.caption)
+                HStack {
+                    Button("重试") { upload.select(item) }
+                    Button("移除") { upload = .init() }
+                }
+            }
+        }
+        .task(id: upload.attempt) { [attempt = upload.attempt] in
+            guard let attempt, attempt == upload.attempt, let item = upload.item else { return }
+            do {
+                guard let raw = try await item.loadTransferable(type: Data.self) else {
+                    throw URLError(.cannotDecodeRawData)
+                }
+                let compressed = await Task.detached(priority: .userInitiated) {
+                    McTicketPhotoHelper.downsampleJPEG(raw)
+                }.value
+                guard let jpeg = compressed else { throw URLError(.cannotDecodeContentData) }
+                try Task.checkCancellation()
+                let result = try await repository.uploadAttachment(
+                    fileName: "ticket_\(attempt.uuidString).jpg", mimeType: "image/jpeg", data: jpeg
+                )
+                try Task.checkCancellation()
+                guard !result.id.isEmpty else { throw URLError(.badServerResponse) }
+                if upload.finish(attempt) { attachments.append(result) }
+            } catch {
+                upload.fail(attempt, message: Task.isCancelled ? "上传已取消" : McErrorMapper.message(for: error))
+            }
+        }
+    }
+}
+
 private enum McTicketRelationFilter: String, CaseIterable, Identifiable {
     case all = "all"
     case mine = "mine"
@@ -99,7 +152,7 @@ public struct McTicketsListView: View {
                 )
             } else {
                 ForEach(tickets) { t in
-                    McRouteLink(route: .ticketDetail(ticketID: t.id)) {
+                    McRouteLink(route: .ticketDetail(ticketID: t.id, context: .personal)) {
                         BentoCard {
                             HStack {
                                 Text("#\(t.id) \(t.title)").bentoType(.cardTitle).lineLimit(1)
@@ -141,15 +194,20 @@ public struct McTicketDetailView: View {
     @Environment(\.bentoPalette) private var palette
     let services: McServices
     let ticketID: Int
+    let context: McTicketContext
+
+    private var operations: McTicketOperations {
+        McTicketOperations(id: ticketID, context: context, explore: services.explore,
+                           personal: services.ticket, admin: services.admin)
+    }
 
     @State private var detail: McTicketDetailDTO?
     @State private var loading = true
     @State private var errorMessage: String?
 
     @State private var replyText = ""
-    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var upload = McTicketUpload<PhotosPickerItem>()
     @State private var pendingAttachments: [McUploadedMediaDTO] = []
-    @State private var uploadingMedia = false
     @State private var sendingReply = false
     @State private var actionFeedback: String?
 
@@ -163,7 +221,7 @@ public struct McTicketDetailView: View {
             subtitle: detail.map { "\($0.typeLabel) · \($0.statusLabel)" },
             onRefresh: { await load() },
             trailing: {
-                if let detail, detail.canEdit {
+                if context == .personal, let detail, detail.canEdit {
                     Button("编辑") {
                         editTitle = detail.title
                         editType = detail.type
@@ -197,17 +255,17 @@ public struct McTicketDetailView: View {
                             .bentoType(.caption)
                             .foregroundStyle(palette.textSecondary.color)
                     }
-                    if detail.canClose || detail.canReopen {
+                    if context.canRespond, detail.canClose || detail.canReopen {
                         HStack {
                             if detail.canClose && !detail.isClosed {
                                 Button("结单") {
-                                    Task { await closeTicket() }
+                                    Task { await setClosed(true) }
                                 }
                                 .buttonStyle(BentoSecondaryButtonStyle(compact: true))
                             }
                             if detail.canReopen && detail.isClosed {
                                 Button("重新开启") {
-                                    Task { await reopenTicket() }
+                                    Task { await setClosed(false) }
                                 }
                                 .buttonStyle(BentoSecondaryButtonStyle(compact: true))
                             }
@@ -238,10 +296,11 @@ public struct McTicketDetailView: View {
                     }
                 }
 
-                if detail.canReply {
+                if context.canRespond, detail.canReply {
                     BentoCard {
                         Text("回复工单").bentoType(.cardTitle)
                         TextEditor(text: $replyText)
+                            .disabled(sendingReply)
                             .frame(minHeight: 84)
                             .padding(6)
                             .background(palette.tileSoft.color, in: RoundedRectangle(cornerRadius: BentoRadius.inner, style: .continuous))
@@ -253,28 +312,23 @@ public struct McTicketDetailView: View {
                         }
 
                         HStack {
-                            PhotosPicker(selection: $selectedPhoto, matching: .images) {
-                                Label(uploadingMedia ? "上传中…" : "添加图片", systemImage: "photo.badge.plus")
-                                    .font(.caption.weight(.medium))
+                            if context.supportsAttachments {
+                                McTicketPhotoPicker(repository: services.ticket, upload: $upload, attachments: $pendingAttachments)
+                                    .disabled(sendingReply)
                             }
-                            .disabled(uploadingMedia)
-
                             Spacer()
 
                             Button(sendingReply ? "发送中…" : "发送回复") {
                                 Task { await sendReply() }
                             }
                             .buttonStyle(BentoButtonStyle(compact: true))
-                            .disabled(sendingReply || replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(sendingReply || !upload.canSubmit || replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
                 }
             }
         }
         .task { await load() }
-        .task(id: selectedPhoto) {
-            await handlePhotoSelection()
-        }
         .sheet(isPresented: $showEditSheet) {
             NavigationStack {
                 Form {
@@ -307,42 +361,13 @@ public struct McTicketDetailView: View {
         }
     }
 
-    private func handlePhotoSelection() async {
-        guard let item = selectedPhoto else { return }
-        selectedPhoto = nil
-        uploadingMedia = true
-        defer { uploadingMedia = false }
-        do {
-            guard let raw = try await item.loadTransferable(type: Data.self) else { return }
-            let compressed = await Task.detached(priority: .userInitiated) {
-                McTicketPhotoHelper.downsampleJPEG(raw)
-            }.value
-            guard let jpegData = compressed else {
-                actionFeedback = "图片读取失败"
-                return
-            }
-            let uploaded = try await services.ticket.uploadAttachment(
-                fileName: "attachment_\(Int(Date().timeIntervalSince1970)).jpg",
-                mimeType: "image/jpeg",
-                data: jpegData
-            )
-            pendingAttachments.append(uploaded)
-        } catch {
-            actionFeedback = McErrorMapper.message(for: error)
-        }
-    }
-
     private func sendReply() async {
         let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard context.canRespond, !sendingReply, upload.canSubmit, !trimmed.isEmpty else { return }
         sendingReply = true
         defer { sendingReply = false }
         do {
-            try await services.ticket.reply(
-                id: ticketID,
-                content: trimmed,
-                attachmentMediaIDs: pendingAttachments.map(\.id)
-            )
+            try await operations.reply(trimmed, attachments: pendingAttachments.map(\.id))
             replyText = ""
             pendingAttachments = []
             await load()
@@ -351,17 +376,9 @@ public struct McTicketDetailView: View {
         }
     }
 
-    private func closeTicket() async {
+    private func setClosed(_ closed: Bool) async {
         do {
-            detail = try await services.ticket.close(id: ticketID)
-        } catch {
-            actionFeedback = McErrorMapper.message(for: error)
-        }
-    }
-
-    private func reopenTicket() async {
-        do {
-            detail = try await services.ticket.reopen(id: ticketID)
+            detail = try await operations.setClosed(closed)
         } catch {
             actionFeedback = McErrorMapper.message(for: error)
         }
@@ -371,7 +388,7 @@ public struct McTicketDetailView: View {
         loading = detail == nil
         errorMessage = nil
         do {
-            detail = try await services.ticket.fetchDetail(id: ticketID)
+            detail = try await operations.detail()
         } catch {
             errorMessage = McErrorMapper.message(for: error)
         }
@@ -389,18 +406,24 @@ public struct McCreateTicketView: View {
     let initialServerID: Int?
 
     @State private var options: McTicketOptionsResponse?
-    @State private var title = ""
-    @State private var content = ""
-    @State private var ticketType = "feedback"
-    @State private var serverScope = "all"
-    @State private var selectedServerID: String?
-    @State private var targets: [String] = []
+    @State private var draft = McTicketDraft()
+
+    private var edits: Binding<McTicketDraft> {
+        Binding(get: { draft }, set: { updated in
+            guard restored, draft != updated else { return }
+            draft = updated
+            draft.revision = UUID()
+            draft.savedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            draft.serverScope = draft.serverID == nil ? "all" : "specific"
+            services.localStore.saveTicketDraft(draft)
+        })
+    }
+
+    @State private var restored = false
     @State private var playerQuery = ""
     @State private var playerSuggestions: [McTicketPlayerOption] = []
 
-    @State private var selectedPhoto: PhotosPickerItem?
-    @State private var attachments: [McUploadedMediaDTO] = []
-    @State private var uploadingMedia = false
+    @State private var upload = McTicketUpload<PhotosPickerItem>()
     @State private var submitting = false
     @State private var errorMessage: String?
 
@@ -413,7 +436,7 @@ public struct McCreateTicketView: View {
             BentoCard {
                 Text("工单类型与服务器").bentoType(.cardTitle)
                 let types = options?.typesList ?? ["feedback", "report", "appeal"]
-                Picker("类型", selection: $ticketType) {
+                Picker("类型", selection: edits.type) {
                     ForEach(types, id: \.self) { t in
                         Text(McTicketLabels.typeLabel(t)).tag(t)
                     }
@@ -421,25 +444,22 @@ public struct McCreateTicketView: View {
                 .pickerStyle(.segmented)
 
                 if let servers = options?.servers, !servers.isEmpty {
-                    Picker("关联服务器", selection: $selectedServerID) {
+                    Picker("关联服务器", selection: edits.serverID) {
                         Text("全服").tag(Optional<String>.none)
                         ForEach(servers) { srv in
                             Text(srv.name).tag(Optional(srv.v1ID))
                         }
-                    }
-                    .onChange(of: selectedServerID) { _, next in
-                        serverScope = next == nil ? "all" : "specific"
                     }
                 }
             }
 
             BentoCard {
                 Text("标题与内容").bentoType(.cardTitle)
-                TextField("简明描述问题或诉求", text: $title)
+                TextField("简明描述问题或诉求", text: edits.title)
                     .padding(10)
                     .background(palette.tileSoft.color, in: RoundedRectangle(cornerRadius: BentoRadius.inner, style: .continuous))
 
-                TextEditor(text: $content)
+                TextEditor(text: edits.content)
                     .frame(minHeight: 140)
                     .padding(6)
                     .background(palette.tileSoft.color, in: RoundedRectangle(cornerRadius: BentoRadius.inner, style: .continuous))
@@ -450,14 +470,14 @@ public struct McCreateTicketView: View {
                 McSearchField($playerQuery, placeholder: "输入玩家名添加关联…")
                 ForEach(playerSuggestions) { p in
                     Button("+ \(p.username)") {
-                        if !targets.contains(p.username) { targets.append(p.username) }
+                        if !draft.targets.contains(p.username) { edits.wrappedValue.targets.append(p.username) }
                         playerQuery = ""
                         playerSuggestions = []
                     }
                     .bentoType(.caption)
                 }
-                if !targets.isEmpty {
-                    Text("已添加：\(targets.joined(separator: "、"))")
+                if !draft.targets.isEmpty {
+                    Text("已添加：\(draft.targets.joined(separator: "、"))")
                         .bentoType(.caption)
                         .foregroundStyle(palette.accent.color)
                 }
@@ -465,93 +485,78 @@ public struct McCreateTicketView: View {
 
             BentoCard {
                 HStack {
-                    PhotosPicker(selection: $selectedPhoto, matching: .images) {
-                        Label(uploadingMedia ? "上传图片中…" : "上传截图附件 (\(attachments.count))", systemImage: "photo.badge.plus")
-                            .font(.caption.weight(.medium))
-                    }
-                    .disabled(uploadingMedia)
+                    McTicketPhotoPicker(
+                        repository: services.ticket,
+                        upload: $upload,
+                        attachments: Binding(get: { draft.attachments ?? [] }, set: { edits.wrappedValue.attachments = $0 })
+                    )
+                    .disabled(submitting)
                     Spacer()
                     Button(submitting ? "提交中…" : "提交工单") {
                         Task { await submit() }
                     }
                     .buttonStyle(BentoButtonStyle(compact: true))
-                    .disabled(submitting || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canSubmit)
                 }
             }
         }
         .task {
-            if let draft = services.localStore.readTicketDraft() {
-                title = draft.title
-                content = draft.content
-                ticketType = draft.type.isEmpty ? "feedback" : draft.type
-                serverScope = draft.serverScope
-                selectedServerID = draft.serverID
-                targets = draft.targets
-            }
-            if let initialServerID {
-                selectedServerID = V1ID.format(prefix: "srv", id: initialServerID)
-                serverScope = "specific"
+            if !restored {
+                restored = true
+                if let saved = services.localStore.readTicketDraft() {
+                    draft = saved
+                    if draft.draftID == nil { draft.draftID = UUID() }
+                } else if let initialServerID {
+                    draft.serverID = V1ID.format(prefix: "srv", id: initialServerID)
+                    draft.serverScope = "specific"
+                }
             }
             options = try? await services.ticket.fetchOptions()
-        }
-        .onChange(of: "\(title)|\(content)|\(ticketType)|\(selectedServerID ?? "")") { _, _ in
-            services.localStore.saveTicketDraft(
-                McTicketDraft(
-                    title: title,
-                    content: content,
-                    type: ticketType,
-                    serverScope: serverScope,
-                    serverID: selectedServerID,
-                    targets: targets
-                )
-            )
         }
         .task(id: playerQuery) {
             guard playerQuery.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2 else {
                 playerSuggestions = []
                 return
             }
+            let query = playerQuery
             try? await Task.sleep(for: .milliseconds(250))
-            playerSuggestions = (try? await services.ticket.searchPlayers(query: playerQuery)) ?? []
-        }
-        .task(id: selectedPhoto) {
-            guard let item = selectedPhoto else { return }
-            selectedPhoto = nil
-            uploadingMedia = true
-            defer { uploadingMedia = false }
-            if let raw = try? await item.loadTransferable(type: Data.self) {
-                let jpeg = await Task.detached(priority: .userInitiated) {
-                    McTicketPhotoHelper.downsampleJPEG(raw)
-                }.value
-                if let jpeg,
-                   let uploaded = try? await services.ticket.uploadAttachment(
-                    fileName: "ticket_\(Int(Date().timeIntervalSince1970)).jpg",
-                    mimeType: "image/jpeg",
-                    data: jpeg
-                   ) {
-                    attachments.append(uploaded)
-                }
-            }
+            guard !Task.isCancelled else { return }
+            let results = (try? await services.ticket.searchPlayers(query: query)) ?? []
+            if !Task.isCancelled, playerQuery == query { playerSuggestions = results }
         }
     }
 
+    private var canSubmit: Bool {
+        restored && !submitting && upload.canSubmit
+            && !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !draft.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private func submit() async {
+        guard canSubmit else { return }
+        let submitted = draft
+        services.localStore.saveTicketDraft(submitted)
         submitting = true
         errorMessage = nil
         defer { submitting = false }
         do {
             _ = try await services.ticket.createTicket(
                 McCreateTicketPayload(
-                    title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-                    content: content.trimmingCharacters(in: .whitespacesAndNewlines),
-                    ticketType: ticketType,
-                    serverScope: selectedServerID == nil ? "all" : "specific",
-                    serverID: selectedServerID,
-                    targets: targets,
-                    attachmentIDs: attachments.map(\.id)
+                    title: submitted.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                    content: submitted.content.trimmingCharacters(in: .whitespacesAndNewlines),
+                    ticketType: submitted.type,
+                    serverScope: submitted.serverID == nil ? "all" : "specific",
+                    serverID: submitted.serverID,
+                    targets: submitted.targets,
+                    attachmentIDs: submitted.attachments?.map(\.id) ?? []
                 )
             )
-            dismiss()
+            if draft == submitted {
+                services.localStore.clearTicketDraft(ifMatching: submitted)
+                dismiss()
+            } else {
+                errorMessage = "已提交先前版本，当前编辑仍保留为草稿。"
+            }
         } catch {
             errorMessage = McErrorMapper.message(for: error)
         }
@@ -624,7 +629,7 @@ public struct McAdminConsoleView: View {
                         BentoEmptyState(symbol: "ticket", title: "当前没有待处理工单")
                     } else {
                         ForEach(adminTickets) { t in
-                            McRouteLink(route: .ticketDetail(ticketID: t.id)) {
+                            McRouteLink(route: .ticketDetail(ticketID: t.id, context: .admin)) {
                                 BentoCard {
                                     HStack {
                                         Text("#\(t.id) \(t.title)").bentoType(.cardTitle).lineLimit(1)

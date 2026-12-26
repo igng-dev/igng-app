@@ -819,6 +819,14 @@ public struct McPublicStatusResponse: Codable, Equatable, Sendable {
     }
 }
 
+extension McPublicStatusResponse {
+    var byServerID: [Int: McPublicServerStatusDTO] {
+        servers.reduce(into: [:]) { index, server in
+            if server.id > 0 { index[server.id] = server }
+        }
+    }
+}
+
 public enum McStatusRangePreset: String, CaseIterable, Identifiable, Sendable {
     case h1 = "1h"
     case h6 = "6h"

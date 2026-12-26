@@ -1,4 +1,6 @@
 import importlib.util
+import json
+import os
 import plistlib
 import stat
 import struct
@@ -7,6 +9,7 @@ import unittest
 import warnings
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,6 +24,7 @@ def _load(name, relative):
 verify_ipa = _load("verify_ipa", "ios/scripts/verify-ipa.py")
 write_evidence = _load("write_evidence", "ios/scripts/write-evidence.py")
 probe_module = _load("ios_probe", "ios/scripts/probe.py")
+runner = _load("ios_runner", "ios/scripts/run-tests.py")
 test_summary = _load("test_summary", "ios/scripts/test-summary.py")
 
 BUNDLES = {"BBS": "net.igng.bbs", "MC": "net.igng.mcstatus", "Ink": "net.igng.ink"}
@@ -256,6 +260,40 @@ class IosCiHelpersTest(unittest.TestCase):
         ):
             self.assertEqual(probe_module.classify_probe_failure(text), "infra_retryable")
         self.assertEqual(probe_module.classify_probe_failure("CompileSwift failed"), "hard")
+
+    def test_swift_final_run_counts_not_cases(self):
+        parse = test_summary.parse_counts
+        self.assertEqual(parse("✔ Test run with 0 tests in 0 suites passed"), (0, 0))
+        self.assertEqual(parse("✔ Test run with 1 test in 1 suite passed"), (1, 0))
+        self.assertEqual(parse("✘ Test run with 2 tests in 0 suites failed"), (2, 1))
+        self.assertEqual(parse("✔ Test one passed after 1s\n✔ Test run with 0 tests passed"), (0, 0))
+        self.assertEqual(parse("Executed 1 test, with 0 failures\n✔ Test run with 0 tests passed"), (1, 0))
+        self.assertEqual(parse("Executed 0 tests, with 0 failures\n✔ Test run with 3 tests passed"), (3, 0))
+        self.assertEqual(parse("✔ Test one passed after 1s\n✘ Test two failed after 1s"), (2, 1))
+
+    def test_shard_proof_requires_positive_unique_matching_groups(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "SOURCE_SHA": "a" * 40, "TREE": "b" * 40, "IOS_TOOLCHAIN": "xcode", "IOS_SDK": "sdk"
+        }):
+            root = Path(tmp)
+            out = root / "out"
+            source = root / "source.json"
+            source.write_text(json.dumps(runner.provenance()))
+            path = root / "test-summary.json"
+            for tests, failures in ((0, 0), (1, 1)):
+                test_summary.update_summary(root, "core", tests, failures)
+                with self.assertRaises(ValueError):
+                    runner.collect([path], out, ["core"])
+            test_summary.update_summary(root, "core", 3, 0)
+            for paths, groups in (([path], ["core", "Ink-UIKit"]), ([path, path], ["core"]),
+                                  ([path], ["other"])):
+                with self.assertRaises(ValueError):
+                    runner.collect(paths, out, groups)
+            runner.collect([path], out, ["core"])
+            self.assertEqual((out / "tests.txt").read_text().strip(), "core")
+            source.write_text(json.dumps(dict(runner.provenance(), TREE="c" * 40)))
+            with self.assertRaises(ValueError):
+                runner.collect([path], out, ["core"])
 
     def test_test_summary_counts_and_sanitizes(self):
         xctest_log = (

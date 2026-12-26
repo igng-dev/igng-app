@@ -86,9 +86,9 @@ public struct BentoRoot<Content: View>: View {
             if session.isSignedIn {
                 await session.refreshProfile()
             }
-            for await event in session.sessionExpiredNotifier.events() {
-                toast = BentoToastMessage(event.message, kind: .warning)
-            }
+        }
+        .onChange(of: session.expiration, initial: true) { _, event in
+            toast = event.map { BentoToastMessage($0.message, kind: .warning) }
         }
     }
 }
@@ -276,16 +276,12 @@ public struct BentoTabs<Content: View>: View {
 
     public var body: some View {
         let isWide = sizeClass == .regular
-        Group {
-            if isWide {
-                HStack(spacing: 0) {
-                    rail
-                    tabStack
+        HStack(spacing: 0) {
+            if isWide { rail }
+            tabStack
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if !isWide { dock.padding(.top, 4) }
                 }
-            } else {
-                tabStack
-                    .safeAreaInset(edge: .bottom, spacing: 4) { dock }
-            }
         }
         .environment(router)
         .sensoryFeedback(.selection, trigger: router.selection) { _, _ in haptics }

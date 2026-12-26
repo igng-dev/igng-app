@@ -1060,9 +1060,16 @@ public struct McLoginDevicesView: View {
     @State private var errorMessage: String?
     @State private var renameTarget: CoreDeviceSessionDTO?
     @State private var newDeviceName = ""
+    @State private var changingID: String?
+    @State private var success: String?
+    @State private var requestID = UUID()
 
     public var body: some View {
         McSubpageScaffold(title: "登录设备管理", onRefresh: { await load() }) {
+            if let success { Text(success).bentoType(.caption) }
+            if let errorMessage, !devices.isEmpty {
+                BentoErrorBanner(message: errorMessage, onDismiss: { self.errorMessage = nil })
+            }
             if loading && devices.isEmpty {
                 BentoSkeletonCard(lines: 2)
             } else if let errorMessage, devices.isEmpty {
@@ -1080,10 +1087,12 @@ public struct McLoginDevicesView: View {
                                     .foregroundStyle(palette.textSecondary.color)
                             }
                             Spacer()
+                            if changingID == dev.id { ProgressView() }
                             if dev.isCurrent { McBadge("当前设备", tone: .success) }
                         }
                         HStack(spacing: BentoSpacing.small) {
                             Button("重命名") {
+                                errorMessage = nil
                                 renameTarget = dev
                                 newDeviceName = dev.deviceName
                             }
@@ -1091,14 +1100,14 @@ public struct McLoginDevicesView: View {
                             if !dev.isCurrent {
                                 Button("下线") {
                                     Task {
-                                        try? await session.accountRepository.revokeDevice(deviceID: dev.id)
-                                        await load()
+                                        await mutate(device: dev, name: nil)
                                     }
                                 }
                                 .buttonStyle(BentoSecondaryButtonStyle(compact: true))
                             }
                         }
                     }
+                    .disabled(changingID != nil)
                 }
             }
         }
@@ -1106,7 +1115,8 @@ public struct McLoginDevicesView: View {
         .sheet(item: $renameTarget) { dev in
             NavigationStack {
                 Form {
-                    TextField("设备名称", text: $newDeviceName)
+                    if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
+                    TextField("设备名称", text: $newDeviceName).disabled(changingID != nil)
                 }
                 .navigationTitle("重命名设备")
                 .navigationBarTitleDisplayMode(.inline)
@@ -1115,23 +1125,50 @@ public struct McLoginDevicesView: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("保存") {
                             Task {
-                                _ = try? await session.accountRepository.renameDevice(deviceID: dev.id, newName: newDeviceName)
-                                renameTarget = nil
-                                await load()
+                                await mutate(device: dev, name: newDeviceName)
                             }
                         }
+                        .disabled(changingID != nil)
                     }
                 }
             }
         }
     }
 
+    private func mutate(device: CoreDeviceSessionDTO, name: String?) async {
+        guard changingID == nil else { return }
+        changingID = device.id
+        defer { changingID = nil }
+        success = nil
+        errorMessage = nil
+        do {
+            if let name {
+                let renamed = try await session.accountRepository.renameDevice(deviceID: device.id, newName: name)
+                devices = devices.map { $0.id == device.id ? renamed : $0 }
+                renameTarget = nil
+                success = "已重命名设备"
+            } else {
+                try await session.accountRepository.revokeDevice(deviceID: device.id)
+                devices.removeAll { $0.id == device.id }
+                success = "设备已下线"
+            }
+            await load()
+        } catch {
+            errorMessage = McErrorMapper.message(for: error)
+        }
+    }
+
     private func load() async {
+        let request = UUID()
+        requestID = request
         loading = devices.isEmpty
         errorMessage = nil
         do {
-            devices = try await session.accountRepository.listDevices().data
+            let refreshed = try await session.accountRepository.listDevices().data
+            guard request == requestID else { return }
+            devices = refreshed
         } catch {
+            guard request == requestID else { return }
             errorMessage = McErrorMapper.message(for: error)
         }
         loading = false

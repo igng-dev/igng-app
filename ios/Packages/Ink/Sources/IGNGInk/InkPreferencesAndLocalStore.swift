@@ -331,6 +331,26 @@ public struct InkLocalChapterDelta: Codable, Equatable, Sendable {
     }
 }
 
+struct InkSentProgress: Codable, Equatable, Sendable {
+    let timestamp: Int64
+    let opID: String?
+    let mutation: Int64
+    let locator: InkCanonicalLocatorDTO?
+    let activeMs: Int64
+    let turns: Int
+    let chapters: [InkLocalChapterDelta]
+
+    init(_ record: InkLocalReadRecord, locator: InkCanonicalLocatorDTO? = nil) {
+        timestamp = record.updatedAtMs
+        opID = record.pendingOpID
+        mutation = record.mutationSeq
+        self.locator = locator ?? record.toCanonicalLocator()
+        activeMs = record.localActiveMs
+        turns = record.localPageTurns
+        chapters = record.chapterDeltas
+    }
+}
+
 public struct InkLocalReadRecord: Codable, Equatable, Identifiable, Sendable {
     public var workID: Int
     public var title: String
@@ -366,6 +386,8 @@ public struct InkLocalReadRecord: Codable, Equatable, Identifiable, Sendable {
     public var localPageTurns: Int
     public var chapterDeltas: [InkLocalChapterDelta]
     public var pendingOpID: String?
+    var sentProgress: InkSentProgress?
+    var acknowledgedAtMs: Int64?
     public var conflictPending: Bool
     public var pendingConflict: InkReadingConflictDTO?
 
@@ -547,7 +569,7 @@ public enum InkLocalReadHistoryLogic {
         let resolvedTitle = record.title.nilIfBlank ?? prev?.title ?? "作品 #\(record.workID)"
         let resolvedType = record.type.nilIfBlank ?? prev?.type ?? "MANUSCRIPT"
 
-        let merged = InkLocalReadRecord(
+        var merged = InkLocalReadRecord(
             workID: record.workID,
             title: resolvedTitle,
             type: resolvedType,
@@ -585,6 +607,10 @@ public enum InkLocalReadHistoryLogic {
             conflictPending: record.conflictPending,
             pendingConflict: record.conflictPending ? (record.pendingConflict ?? prev?.pendingConflict) : nil
         )
+        merged.acknowledgedAtMs = prev?.acknowledgedAtMs
+        if let prev, prev.pendingSync {
+            merged.sentProgress = prev.sentProgress ?? InkSentProgress(prev)
+        }
         let filtered = existing.filter { $0.workID != record.workID }
         return Array(([merged] + filtered).prefix(maxEntries))
     }
@@ -625,6 +651,9 @@ public enum InkLocalReadHistoryLogic {
     ) -> [InkLocalReadRecord] {
         existing.map { item in
             guard item.workID == workID else { return item }
+            guard response.workID == 0 || response.workID == workID else { return item }
+            if let acknowledged = item.acknowledgedAtMs, acknowledged >= syncedAtMs { return item }
+            if let sent = item.sentProgress, sent.timestamp > syncedAtMs { return item }
             var next = item
             let nextKnown = max(item.knownServerCursorSeq, response.cursorSeq)
             switch response.status {
@@ -635,9 +664,24 @@ public enum InkLocalReadHistoryLogic {
                 next.pendingConflict = response.conflict
                 return next
             case "ACCEPTED", "FAST_FORWARD", "AUTO_MERGED", "HISTORY_CLEARED", "STALE_IGNORED":
+                next.acknowledgedAtMs = syncedAtMs
+                next.sentProgress = nil
                 let newerLocalWrite = item.updatedAtMs > syncedAtMs
                 let adopted = response.activeLocator
                 if newerLocalWrite {
+                    if let sent = item.sentProgress, sent.timestamp == syncedAtMs {
+                        next.baseLocator = adopted ?? sent.locator
+                        next.localActiveMs = max(0, item.localActiveMs - sent.activeMs)
+                        next.localPageTurns = max(0, item.localPageTurns - sent.turns)
+                        next.chapterDeltas = item.chapterDeltas.compactMap { delta in
+                            guard let old = sent.chapters.first(where: { $0.nodeID == delta.nodeID }) else { return delta }
+                            var remaining = delta
+                            remaining.activeSeconds = max(0, delta.activeSeconds - old.activeSeconds)
+                            if remaining.activeSeconds == 0 && delta.maxCoverage <= old.maxCoverage &&
+                                (!delta.completed || old.completed) { return nil }
+                            return remaining
+                        }
+                    }
                     next.baseCursorSeq = max(item.baseCursorSeq, response.cursorSeq)
                     next.knownServerCursorSeq = nextKnown
                     next.readingEpoch = max(item.readingEpoch, response.readingEpoch)
@@ -655,6 +699,7 @@ public enum InkLocalReadHistoryLogic {
                         next.bookProgress = adopted.bookProgress
                         next.baseLocator = adopted
                     }
+                    next.baseLocator = adopted ?? item.sentProgress?.locator ?? item.toCanonicalLocator()
                     next.baseCursorSeq = response.cursorSeq
                     next.knownServerCursorSeq = nextKnown
                     next.readingEpoch = response.readingEpoch
@@ -739,6 +784,7 @@ public final class InkLocalStore {
     private let defaults: UserDefaults
     private let prefix: String
     private var lastTimestampMs: Int64 = 0
+    private var syncingWorkIDs: Set<Int> = []
 
     public var preferences: InkReaderPreferences {
         didSet { persist(preferences, forKey: key("preferences_v1")) }
@@ -837,6 +883,27 @@ public final class InkLocalStore {
             persist(next, forKey: storageKey)
             revision += 1
         }
+    }
+
+    /// Freeze the exact outbox payload before suspending for a single or batch POST.
+    func beginProgressSync(
+        _ record: InkLocalReadRecord, userID: Int64, opID: String? = nil, locator: InkCanonicalLocatorDTO? = nil
+    ) -> Bool {
+        let storageKey = key(InkLocalReadHistoryLogic.storageKeyName(userID: userID))
+        var history = localReadHistory(userID: userID)
+        guard let i = history.firstIndex(where: { $0.workID == record.workID }),
+              history[i].pendingSync, history[i].updatedAtMs == record.updatedAtMs,
+              history[i].mutationSeq == record.mutationSeq, history[i].pendingOpID == record.pendingOpID else { return false }
+        guard syncingWorkIDs.insert(record.workID).inserted else { return false }
+        history[i].pendingOpID = record.pendingOpID ?? opID
+        history[i].localActiveMs = record.localActiveMs
+        history[i].sentProgress = InkSentProgress(history[i], locator: locator)
+        persist(history, forKey: storageKey)
+        return true
+    }
+
+    func finishProgressSync(workID: Int) {
+        syncingWorkIDs.remove(workID)
     }
 
     public func applyServerSyncOutcome(

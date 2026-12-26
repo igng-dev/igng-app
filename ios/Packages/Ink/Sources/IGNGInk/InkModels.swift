@@ -4263,3 +4263,66 @@ internal extension String {
         return trimmed.isEmpty ? nil : trimmed
     }
 }
+
+/// A node's content is its revision. Compare the entire snapshot so metadata edits also count.
+struct InkNodeDraft: Equatable {
+    let owner: Int64
+    let generation: Int
+    let work: Int
+    let nodeID: String
+    let version: Int
+    let node: InkJSONObject
+
+    func matchesEditor(_ other: Self) -> Bool {
+        owner == other.owner && generation == other.generation && work == other.work && nodeID == other.nodeID
+    }
+
+    func backup(acknowledged: Self? = nil) -> InkJSONObject {
+        ["dirty": .bool(self != acknowledged), "baseVersion": .int(Int64(version)), "node": .object(node)]
+    }
+
+    static func supportsEditing(_ block: InkJSONObject) -> Bool {
+        guard block.str("type") == "text", case let .array(raw) = block["runs"] else { return false }
+        var characterCount = 0
+        var text = ""
+        for run in raw {
+            guard case let .string(chunk) = run.objectValue["text"] else { return false }
+            characterCount += chunk.count
+            text += chunk
+        }
+        return text.count == characterCount
+    }
+
+    /// Keep the common prefix and suffix in their original runs. Inserted graphemes
+    /// inherit the attributes at the edit point, including unknown server fields.
+    static func editing(_ runs: [InkJSONObject], text: String) -> [InkJSONObject] {
+        let old = runs.map { $0.str("text") }.joined()
+        guard old != text else { return runs }
+        guard !runs.isEmpty else { return [["text": .string(text)]] }
+        let prefix = zip(old, text).prefix(while: ==).count
+        let suffix = zip(old.dropFirst(prefix).reversed(), text.dropFirst(prefix).reversed()).prefix(while: ==).count
+        let insertion = text.dropFirst(prefix).dropLast(suffix)
+        let end = old.count - suffix
+        var offset = 0
+        var inserted = false
+        return runs.compactMap { run in
+            let original = run.str("text")
+            let start = offset
+            offset += original.count
+            var value = String(original.prefix(max(0, prefix - start)))
+            if !inserted && (offset > prefix || offset == old.count) {
+                value += insertion
+                inserted = true
+            }
+            value += original.dropFirst(max(0, end - start))
+            guard !value.isEmpty || text.isEmpty else { return nil }
+            return run.changing(["text": .string(value)])
+        }
+    }
+}
+
+enum InkReaderEpisode {
+    static func resolve(active: String?, episodes: [InkNodeDetailDTO], primary: InkNodeDetailDTO?) -> InkNodeDetailDTO? {
+        episodes.first { $0.node.id == active } ?? primary
+    }
+}

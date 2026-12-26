@@ -26,7 +26,11 @@ struct BBSPostDetailView: View {
     @State private var isSubmittingComment = false
     @State private var showReportSheet = false
     @State private var reportTarget: (type: String, id: String)?
-    @State private var readingStartedAt = Date()
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.bentoTabActive) private var tabActive
+    @State private var visit = BBSReadingVisit()
+    @State private var articleFrame = CGRect.zero
+    @State private var viewportHeight: CGFloat = 0
     @State private var didRecordView = false
 
     var body: some View {
@@ -39,6 +43,13 @@ struct BBSPostDetailView: View {
                     Task { await loadDetail(force: true) }
                 }
             } else if let post {
+                if embedded {
+                    HStack(spacing: BentoSpacing.gap) {
+                        Spacer()
+                        detailActions(post)
+                    }
+                    .font(.title3)
+                }
                 headerCard(post)
                 bodyCard(post)
                 if let series = post.series {
@@ -74,31 +85,9 @@ struct BBSPostDetailView: View {
         .navigationTitle(post?.title ?? "帖子详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if let post {
+            if !embedded, let post {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if post.viewerState.canEdit {
-                        NavigationLink {
-                            Editor(existingPostId: post.id)
-                        } label: {
-                            Image(systemName: "square.and.pencil")
-                        }
-                        .accessibilityLabel("编辑帖子")
-                    }
-                    Menu {
-                        if let web = post.webUrl, let url = URL(string: web) {
-                            ShareLink(item: url) {
-                                Label("分享链接", systemImage: "square.and.arrow.up")
-                            }
-                        }
-                        Button(role: .destructive) {
-                            reportTarget = ("post", post.id)
-                            showReportSheet = true
-                        } label: {
-                            Label("举报内容", systemImage: "flag")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
+                    detailActions(post)
                 }
             }
         }
@@ -109,16 +98,50 @@ struct BBSPostDetailView: View {
         }
         .sensoryFeedback(.impact(weight: .light), trigger: post?.viewerState.isLiked) { _, _ in haptics }
         .task(id: postId) {
-            readingStartedAt = Date()
             await loadDetail(force: false)
         }
         .onChange(of: commentSort) { _, _ in
             Task { await loadComments(reset: true) }
         }
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+            viewportHeight = height
+            updateVisit()
+        }
+        .onAppear { updateVisit() }
+        .onChange(of: scenePhase) { _, _ in updateVisit() }
+        .onChange(of: tabActive) { _, _ in updateVisit() }
+        .onChange(of: showReportSheet) { _, _ in updateVisit() }
         .onDisappear {
             recordReadingProgressOnExit()
         }
         return content
+    }
+
+    @ViewBuilder
+    private func detailActions(_ post: BBSPostDetailDTO) -> some View {
+        if post.viewerState.canEdit {
+            NavigationLink {
+                Editor(existingPostId: post.id)
+            } label: {
+                Image(systemName: "square.and.pencil")
+            }
+            .accessibilityLabel("编辑帖子")
+        }
+        Menu {
+            if let web = post.webUrl, let url = URL(string: web) {
+                ShareLink(item: url) {
+                    Label("分享链接", systemImage: "square.and.arrow.up")
+                }
+            }
+            Button(role: .destructive) {
+                reportTarget = ("post", post.id)
+                showReportSheet = true
+            } label: {
+                Label("举报内容", systemImage: "flag")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
     }
 
     @ViewBuilder
@@ -198,6 +221,14 @@ struct BBSPostDetailView: View {
                 endpoints: bbs.endpoints
             )
             BentoMarkdownView(resolvedMarkdown, endpoints: bbs.endpoints)
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .scrollView) }) { frame in
+                    articleFrame = frame
+                    updateVisit()
+                }
+                .onDisappear {
+                    articleFrame = .zero
+                    updateVisit()
+                }
 
             if !post.tags.isEmpty || post.category != nil || post.column != nil {
                 BentoDivider()
@@ -573,21 +604,31 @@ struct BBSPostDetailView: View {
         }
     }
 
+    private func updateVisit() {
+        visit.observe(
+            frame: articleFrame, height: viewportHeight,
+            active: scenePhase == .active && tabActive && !showReportSheet,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
     private func recordReadingProgressOnExit() {
-        guard let post else { return }
-        let seconds = max(0, min(180, Int(Date().timeIntervalSince(readingStartedAt))))
+        guard let post, let progress = visit.finish(
+            previous: post.readingProgress, now: ProcessInfo.processInfo.systemUptime
+        ) else { return }
         let entry = BBSLocalReadingEntry(
             postId: post.id,
             numericId: post.numericId,
             title: post.title,
             authorName: post.author?.displayName ?? "匿名用户",
             categoryName: post.category?.name,
-            progressRatio: post.readingProgress.map { Float($0.percent) / 100 } ?? 1.0,
+            progressRatio: Float(progress.percent) / 100,
             visitedAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000),
+            anchor: progress.anchor,
             revision: post.readingState?.revision ?? 0,
             postVersion: post.readingState?.postVersion ?? 0,
-            completed: true,
-            maxPercent: 100,
+            completed: progress.completed,
+            maxPercent: progress.maxPercent,
             series: post.series?.name,
             nextPost: post.series?.nextPost
         )
@@ -595,7 +636,7 @@ struct BBSPostDetailView: View {
         let state = post.readingState
         let store = bbs.readingStore
         Task {
-            await store.record(userID: uid, state: state, entry: entry, seconds: seconds, visit: true)
+            await store.record(userID: uid, state: state, entry: entry, seconds: progress.seconds, visit: true)
             if let uid, uid == bbs.session.signedInUserID { _ = await store.synchronize(userID: uid) }
         }
     }

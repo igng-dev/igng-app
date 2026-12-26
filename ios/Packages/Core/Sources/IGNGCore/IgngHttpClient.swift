@@ -114,6 +114,8 @@ private final class TrustedHostRedirectDelegate: NSObject, URLSessionTaskDelegat
 /// - Single-flight 401 refresh via `SingleFlightTokenRefresher` with session-generation safety
 /// - Isolated `apiSession` and `mediaSession` pools so heavy image loads never starve API calls
 public final class IgngHttpClient: @unchecked Sendable {
+    @TaskLocal public static var unmeteredOnly = false
+
     public typealias ErrorMessageMapper = @Sendable (_ statusCode: Int, _ errorCode: String, _ serverMessage: String) -> String?
 
     public let config: IgngClientConfig
@@ -780,7 +782,7 @@ public final class IgngHttpClient: @unchecked Sendable {
                     return retry
                 }
                 if retryError.isSessionAuthFailure && !suppressAuthNotify && tokenRefresher.isCurrent(session) {
-                    sessionExpiredNotifier?.notify(url: retryURL, message: retryError.message)
+                    sessionExpiredNotifier?.notify(url: retryURL, message: retryError.message, session: session)
                 }
                 if allowAnonymousFallback && retryError.isAuthDependencyUnavailable {
                     return await executeCall(build(nil, true), useMediaSession: useMediaSession, session: nil, skipAuth: true)
@@ -799,7 +801,7 @@ public final class IgngHttpClient: @unchecked Sendable {
 
         if isSessionAuthError && !refreshTransientFailure && !suppressAuthNotify &&
             (!(sentBearer?.isEmpty ?? true) || hasInvalidatedSession()) {
-            sessionExpiredNotifier?.notify(url: url, message: firstError.message)
+            sessionExpiredNotifier?.notify(url: url, message: firstError.message, session: session)
         }
 
         if allowAnonymousFallback,
@@ -826,6 +828,11 @@ public final class IgngHttpClient: @unchecked Sendable {
         session: RequestSession?
     ) -> URLRequest {
         var request = URLRequest(url: url)
+        if Self.unmeteredOnly {
+            request.allowsCellularAccess = false
+            request.allowsExpensiveNetworkAccess = false
+            request.allowsConstrainedNetworkAccess = false
+        }
         request.httpMethod = method
         request.httpBody = body
         request.setValue(config.userAgent, forHTTPHeaderField: "User-Agent")

@@ -218,8 +218,9 @@ public struct BBSPostRepository: Sendable {
     }
 
     public func toggleLike(_ postId: String) async throws -> BBSPostLikeResponseDTO {
+        let cacheOwner = await swrCache.owner()
         let res: BBSPostLikeResponseDTO = try await http.postEmpty("/bbs/posts/\(postId)/like")
-        await swrCache.patch(key: BBSCacheKeys.postDetail(postId), as: BBSPostDetailDTO.self) { cur in
+        await swrCache.patch(owner: cacheOwner, key: BBSCacheKeys.postDetail(postId), as: BBSPostDetailDTO.self) { cur in
             var copy = cur
             copy.likeCount = res.likeCount
             copy.viewerState.isLiked = res.liked
@@ -230,8 +231,9 @@ public struct BBSPostRepository: Sendable {
     }
 
     public func toggleFavorite(_ postId: String) async throws -> BBSPostFavoriteResponseDTO {
+        let cacheOwner = await swrCache.owner()
         let res: BBSPostFavoriteResponseDTO = try await http.postEmpty("/bbs/posts/\(postId)/favorite")
-        await swrCache.patch(key: BBSCacheKeys.postDetail(postId), as: BBSPostDetailDTO.self) { cur in
+        await swrCache.patch(owner: cacheOwner, key: BBSCacheKeys.postDetail(postId), as: BBSPostDetailDTO.self) { cur in
             var copy = cur
             copy.viewerState.isFavorited = res.favorited
             return copy
@@ -261,9 +263,10 @@ public struct BBSPostRepository: Sendable {
     }
 
     public func createComment(postId: String, request: BBSCreateCommentRequest) async throws -> BBSCommentCreateResponseDTO {
+        let cacheOwner = await swrCache.owner()
         let res: BBSCommentCreateResponseDTO = try await http.post("/bbs/posts/\(postId)/comments", body: request)
         if !res.reviewPending && request.reEditCommentId == nil {
-            await swrCache.patch(key: BBSCacheKeys.postDetail(postId), as: BBSPostDetailDTO.self) { cur in
+            await swrCache.patch(owner: cacheOwner, key: BBSCacheKeys.postDetail(postId), as: BBSPostDetailDTO.self) { cur in
                 var copy = cur
                 copy.commentCount += 1
                 return copy
@@ -341,6 +344,33 @@ public struct BBSInboxRepository: Sendable {
     }
 }
 
+/// A public profile may be anonymous, cached or missing viewer flags. Only a
+/// fresh, authenticated response with both flags can authorize a rule change.
+struct BBSBlockState: Decodable, Sendable {
+    struct Flags: Decodable, Sendable {
+        let blockFollow: Bool
+        let blockView: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case blockFollow = "block_follow"
+            case blockView = "block_view"
+        }
+    }
+
+    let user: BBSUserBriefDTO
+    let flags: Flags
+
+    enum CodingKeys: String, CodingKey {
+        case user
+        case flags = "viewer_state"
+    }
+
+    func settingViewBlock(_ enabled: Bool) -> BBSUpsertBlockRuleRequest? {
+        guard flags.blockFollow || enabled else { return nil }
+        return .init(targetUserId: user.id, blockFollow: flags.blockFollow, blockView: enabled)
+    }
+}
+
 public struct BBSProfileRepository: Sendable {
     public let http: IgngHttpClient
     public let swrCache: IgngSwrCache
@@ -348,6 +378,10 @@ public struct BBSProfileRepository: Sendable {
     public init(http: IgngHttpClient, swrCache: IgngSwrCache) {
         self.http = http
         self.swrCache = swrCache
+    }
+
+    func blockState(_ userID: String) async throws -> BBSBlockState {
+        try await http.get("/bbs/users/\(userID)/profile", requireAuth: true)
     }
 
     public func getUserProfile(_ userIdOrUsername: String, force: Bool = false) async throws -> BBSUserProfileDTO {
@@ -363,8 +397,9 @@ public struct BBSProfileRepository: Sendable {
     }
 
     public func toggleFollow(_ userId: String) async throws -> BBSFollowResponseDTO {
+        let cacheOwner = await swrCache.owner()
         let res: BBSFollowResponseDTO = try await http.postEmpty("/bbs/users/\(userId)/follow")
-        await swrCache.patch(key: BBSCacheKeys.userProfile(userId), as: BBSUserProfileDTO.self) { cur in
+        await swrCache.patch(owner: cacheOwner, key: BBSCacheKeys.userProfile(userId), as: BBSUserProfileDTO.self) { cur in
             var copy = cur
             copy.viewerState.isFollowing = res.following
             copy.stats.followers = res.followerCount
@@ -395,8 +430,9 @@ public struct BBSProfileRepository: Sendable {
     }
 
     public func updateMySettings(_ request: BBSUpdateMySettingsRequest) async throws -> BBSUserSettingsDTO {
+        let cacheOwner = await swrCache.owner()
         let res: BBSUserSettingsDTO = try await http.patch("/bbs/me/settings", body: request)
-        await swrCache.put(key: BBSCacheKeys.mySettings, data: res, scope: .userOnly, tags: [BBSCacheTags.settings])
+        await swrCache.put(owner: cacheOwner, key: BBSCacheKeys.mySettings, data: res, scope: .userOnly, tags: [BBSCacheTags.settings])
         await swrCache.markStale(tags: BBSCacheTags.feed, BBSCacheTags.home, BBSCacheTags.userProfiles)
         return res
     }

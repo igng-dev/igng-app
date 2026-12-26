@@ -310,7 +310,13 @@ private final class AuthHeaderSpy: @unchecked Sendable {
     #expect(McLocalStore(userID: 2, defaults: defaults).readTicketDraft() == nil)
     #expect(McLocalStore(userID: nil, defaults: defaults).readTicketDraft() == nil)
     #expect(McLocalStore(userID: 1, defaults: defaults).readTicketDraft() == draft)
-    store.clearTicketDraft()
+    var newer = draft
+    newer.targets.append("Alex")
+    newer.revision = UUID()
+    store.saveTicketDraft(newer)
+    #expect(!store.clearTicketDraft(ifMatching: draft))
+    #expect(store.readTicketDraft() == newer)
+    #expect(store.clearTicketDraft(ifMatching: newer))
     #expect(store.readTicketDraft() == nil)
 
     store.saveWikiProgress(pageID: 11, ratio: 0.75)
@@ -324,4 +330,123 @@ private final class AuthHeaderSpy: @unchecked Sendable {
     #expect(McErrorMapper.message(for: err).contains("原游戏密码"))
     #expect(McFormatters.playTime(seconds: 3660) == "1小时 1分")
     #expect(McFormatters.coordinates(x: 10.2, y: 64.0, z: -25.7) == "10, 64, -26")
+}
+
+@Test func ticketAuthoritySelectsDetailAndActions() async throws {
+    let mockID = UUID().uuidString
+    let paths = AuthHeaderSpy()
+    let auth = AuthHeaderSpy()
+    McMockURLProtocol.register(id: mockID) { request in
+        let url = try #require(request.url)
+        paths.append(url.path)
+        auth.append(request.value(forHTTPHeaderField: "Authorization"))
+        return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                Data(#"{"id":"tk_42","can_reply":true,"can_edit":true}"#.utf8))
+    }
+    defer { McMockURLProtocol.unregister(id: mockID) }
+
+    let contexts: [McTicketContext] = [.hall, .personal, .admin]
+    #expect(Set(contexts.map { McCacheKeys.ticketDetail(42, context: $0) }).count == 3)
+    #expect(contexts.map(\.canRespond) == [false, true, true])
+    #expect(contexts.map(\.supportsAttachments) == [false, true, false])
+    let cache = IgngSwrCache(diskCache: nil)
+    for context in contexts {
+        let http = IgngHttpClient(
+            config: IgngClientConfig(clientID: "igng_mc_ios", clientVersion: "3.27.0", userAgent: "IGNGMC/3.27.0"),
+            deviceIDProvider: { "dev_test" },
+            tokenProvider: { context == .hall ? nil : "test" },
+            apiSessionConfiguration: makeMockSessionConfig(mockID: mockID)
+        )
+        let personal = McTicketRepository(http: http, swrCache: cache, store: McLocalStore(userID: nil))
+        let operations = McTicketOperations(
+            id: 42, context: context, explore: McExploreRepository(http: http, swrCache: cache),
+            personal: personal, admin: McAdminRepository(http: http, swrCache: cache)
+        )
+        let ticket = try await operations.detail()
+        #expect(ticket.id == 42)
+        if context == .hall {
+            await #expect(throws: McTicketOperations.ActionError.readOnly) {
+                try await operations.reply("blocked", attachments: [])
+            }
+            await #expect(throws: McTicketOperations.ActionError.readOnly) {
+                try await operations.setClosed(true)
+            }
+        } else {
+            try await operations.reply("ok", attachments: [])
+            _ = try await operations.setClosed(true)
+            _ = try await operations.setClosed(false)
+        }
+    }
+    let expected = ["/api/v1/mc/hall/tickets/tk_42"] + ["/api/v1/tickets", "/api/v1/mc/admin/tickets"].flatMap { base in
+        ["", "/messages", "/close", "/reopen"].map { "\(base)/tk_42\($0)" }
+    }
+    #expect(paths.all() == expected)
+    #expect(auth.all() == [nil] + Array(repeating: "Bearer test", count: 8))
+}
+
+@Test func ticketSelectionRetainedUntilMatchingUploadFinishes() throws {
+    var upload = McTicketUpload<String>()
+    #expect(upload.canSubmit)
+    upload.select("photo")
+    let first = try #require(upload.attempt)
+    #expect(!upload.canSubmit)
+    upload.fail(first, message: "cancelled")
+    #expect(upload.error == "cancelled")
+    #expect(upload.item == "photo")
+    #expect(!upload.canSubmit)
+    upload.select("photo")
+    let retry = try #require(upload.attempt)
+    #expect(first != retry)
+    let stale = upload.finish(first)
+    #expect(!stale)
+    #expect(!upload.canSubmit)
+    let completed = upload.finish(retry)
+    #expect(completed)
+    #expect(upload.canSubmit)
+    upload.select("photo")
+    #expect(upload.attempt != retry)
+    #expect(!upload.canSubmit)
+}
+
+@Test func chatRefreshPreservesOlderCursorAndQualifiedSenders() throws {
+    func decode(_ value: String) throws -> McChatLogsResponse {
+        try IgngJSON.makeDecoder().decode(McChatLogsResponse.self, from: Data(value.utf8))
+    }
+    let first = try decode("""
+        {"messages":[{"id":"b","source":"qq","platform":"qq","sender_id":"10001"}],
+         "has_more":true,"sender_profiles":{"qq:10001":{"igng_id":1024},"wechat:10001":{"igng_id":2048}}}
+        """)
+    let old = try decode("""
+        {"messages":[{"id":"a","source":"server","sender_name":"Alice_CN"}],
+         "has_more":false,"sender_profiles":{"player:alice_cn":{"igng_id":123}}}
+        """)
+    let refreshed = try decode("""
+        {"messages":[{"id":"b","source":"qq","platform":"qq","sender_id":"10001","is_recalled":true},
+                     {"id":"c","platform":"wechat","sender_id":"10001"}],"has_more":true}
+        """)
+    var history = McChatHistory()
+    history.merge(first, older: false)
+    history.merge(old, older: true)
+    history.merge(refreshed, older: false)
+    #expect(history.messages.map(\.id) == ["a", "b", "c"])
+    #expect(!history.hasMore)
+    #expect(history.messages[1].isRecalled)
+    #expect(history.messages.map { $0.profile(in: history.profiles)?.igngID } == [123, 1024, 2048])
+}
+
+@Test func fittedMapClampsPortraitLandscapeAndPanorama() {
+    let offset = CGSize(width: 4000, height: 4000)
+    let square = CGSize(width: 100, height: 100)
+    let portrait = CGSize(width: 400, height: 800)
+    let landscape = CGSize(width: 800, height: 400)
+    #expect(McMapViewportMath.clampedOffset(offset, scale: 6, viewportSize: portrait, imageSize: square) == CGSize(width: 1000, height: 800))
+    #expect(McMapViewportMath.clampedOffset(offset, scale: 6, viewportSize: landscape, imageSize: square) == CGSize(width: 800, height: 1000))
+    #expect(McMapViewportMath.clampedOffset(offset, scale: 6, viewportSize: portrait, imageSize: CGSize(width: 1000, height: 100)).height == 0)
+}
+
+@Test func statusIndexRejectsMissingAndResolvesDuplicateIDs() throws {
+    let json = #"{"servers":[{},{},{"id":"srv_3"},{"numeric_id":3,"name":"latest"}]}"#
+    let status = try IgngJSON.makeDecoder().decode(McPublicStatusResponse.self, from: Data(json.utf8))
+    #expect(status.byServerID.count == 1)
+    #expect(status.byServerID[3]?.name == "latest")
 }

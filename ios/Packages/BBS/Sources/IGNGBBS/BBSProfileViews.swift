@@ -159,15 +159,19 @@ struct BBSUserProfileView: View {
         isUpdating = true
         defer { isUpdating = false }
         do {
-            if current.viewerState.blockView {
-                try await bbs.profile.deleteBlockRule(current.user.id)
-                bbs.showToast("已取消屏蔽", kind: .success)
-            } else {
-                _ = try await bbs.profile.upsertBlockRule(
-                    BBSUpsertBlockRuleRequest(targetUserId: current.user.id, blockFollow: false, blockView: true)
-                )
-                bbs.showToast("已屏蔽该用户内容", kind: .success)
+            let generation = session.sessionGeneration
+            let latest = try await bbs.profile.blockState(current.user.id)
+            guard session.sessionGeneration == generation, session.signedInUserID == bbs.currentUserID,
+                  !current.user.id.isEmpty, latest.user.id == current.user.id else { throw CancellationError() }
+            let enabled = !current.viewerState.blockView
+            if latest.flags.blockView != enabled {
+                if let rule = latest.settingViewBlock(enabled) {
+                    _ = try await bbs.profile.upsertBlockRule(rule)
+                } else {
+                    try await bbs.profile.deleteBlockRule(current.user.id)
+                }
             }
+            bbs.showToast(current.viewerState.blockView ? "已取消屏蔽" : "已屏蔽该用户内容", kind: .success)
             await load(force: true)
         } catch {
             bbs.showError(error)
@@ -322,9 +326,9 @@ struct BBSReadingHistoryView: View {
                     BentoDivider()
                     Button("清空全部记录", role: .destructive) {
                         Task {
-                            _ = await bbs.readingStore.control(userID: bbs.currentUserID, action: "clear")
+                            let cleared = await bbs.readingStore.control(userID: bbs.currentUserID, action: "clear")
                             await reloadLocal()
-                            bbs.showToast("已清空阅读历史", kind: .success)
+                            bbs.showToast(cleared ? "已清空阅读历史" : "清空失败，请检查网络后重试", kind: cleared ? .success : .warning)
                         }
                     }
                     .bentoType(.caption)

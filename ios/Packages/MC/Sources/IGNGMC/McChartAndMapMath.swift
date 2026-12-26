@@ -60,13 +60,17 @@ public enum McMapViewportMath {
     public static func clampedOffset(
         _ offset: CGSize,
         scale: CGFloat,
-        viewportSize: CGSize
+        viewportSize: CGSize,
+        imageSize: CGSize? = nil
     ) -> CGSize {
         guard scale > 1.01, viewportSize.width > 0, viewportSize.height > 0 else {
             return .zero
         }
-        let maxX = (viewportSize.width * (scale - 1)) / 2
-        let maxY = (viewportSize.height * (scale - 1)) / 2
+        let image = imageSize ?? viewportSize
+        guard image.width > 0, image.height > 0 else { return .zero }
+        let fit = min(viewportSize.width / image.width, viewportSize.height / image.height)
+        let maxX = max(0, (image.width * fit * scale - viewportSize.width) / 2)
+        let maxY = max(0, (image.height * fit * scale - viewportSize.height) / 2)
         return CGSize(
             width: min(maxX, max(-maxX, offset.width)),
             height: min(maxY, max(-maxY, offset.height))
@@ -80,6 +84,7 @@ public enum McMapViewportMath {
         pinchScale: CGFloat,
         anchor: CGPoint,
         viewportSize: CGSize,
+        imageSize: CGSize? = nil,
         minScale: CGFloat = 1,
         maxScale: CGFloat = 6
     ) -> (zoom: CGFloat, offset: CGSize) {
@@ -97,6 +102,6 @@ public enum McMapViewportMath {
             width: (currentOffset.width - deltaFromCenterX) * ratio + deltaFromCenterX,
             height: (currentOffset.height - deltaFromCenterY) * ratio + deltaFromCenterY
         )
-        return (nextZoom, clampedOffset(nextOffset, scale: nextZoom, viewportSize: viewportSize))
+        return (nextZoom, clampedOffset(nextOffset, scale: nextZoom, viewportSize: viewportSize, imageSize: imageSize))
     }
 }

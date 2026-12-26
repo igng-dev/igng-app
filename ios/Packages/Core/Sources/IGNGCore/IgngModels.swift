@@ -109,8 +109,11 @@ public struct OAuthPendingRequest: Codable, Equatable, Sendable {
         self.forceSwitchAccount = forceSwitchAccount
     }
 
-    public func isExpired(nowEpochSec: Int64 = Int64(Date().timeIntervalSince1970), ttlSec: Int64 = 900) -> Bool {
-        nowEpochSec - createdAtEpochSec > ttlSec
+    public static let lifetime: Int64 = 300
+
+    public func isExpired(nowEpochSec: Int64 = Int64(Date().timeIntervalSince1970), ttlSec: Int64 = Self.lifetime) -> Bool {
+        let age = nowEpochSec.subtractingReportingOverflow(createdAtEpochSec)
+        return age.overflow || age.partialValue < 0 || age.partialValue >= ttlSec
     }
 }
 

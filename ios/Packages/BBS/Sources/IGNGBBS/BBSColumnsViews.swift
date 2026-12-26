@@ -195,6 +195,7 @@ struct BBSColumnDetailView: View {
     let columnIdOrSlug: String
 
     @State private var detail: BBSColumnDetailDTO?
+    @State private var subscriptionInput = ""
     @State private var isLoading = false
     @State private var isUpdating = false
     @State private var errorMessage: String?
@@ -336,11 +337,19 @@ struct BBSColumnDetailView: View {
         } else if subStatus == "pending" {
             BBSBadge(text: "订阅审核中", tone: .warning)
         } else if detail.subscriptionMode != "closed" {
-            Button("订阅更新") {
-                Task { await toggleSubscription(detail, active: false) }
+            VStack {
+                if detail.subscriptionMode == "verification" {
+                    SecureField("验证口令", text: $subscriptionInput)
+                } else if !["direct", "open"].contains(detail.subscriptionMode) {
+                    TextField("订阅附言", text: $subscriptionInput)
+                }
+                Button("订阅更新") {
+                    Task { await toggleSubscription(detail, active: false) }
+                }
+                .buttonStyle(BentoSecondaryButtonStyle(compact: true))
+                .disabled(isUpdating || (detail.subscriptionMode == "verification" &&
+                    subscriptionInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             }
-            .buttonStyle(BentoSecondaryButtonStyle(compact: true))
-            .disabled(isUpdating)
         }
     }
 
@@ -388,8 +397,19 @@ struct BBSColumnDetailView: View {
                 try await bbs.columns.unsubscribeColumn(detail.id)
                 bbs.showToast("已取消订阅", kind: .success)
             } else {
-                _ = try await bbs.columns.subscribeColumn(detail.id)
-                bbs.showToast("已订阅专栏", kind: .success)
+                let input = subscriptionInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                let response = try await bbs.columns.subscribeColumn(
+                    detail.id,
+                    verification: detail.subscriptionMode == "verification" ? input : nil,
+                    message: ["verification", "direct", "open"].contains(detail.subscriptionMode) ? nil : input
+                )
+                subscriptionInput = ""
+                switch response.status {
+                case "active", "approved": bbs.showToast("已订阅专栏", kind: .success)
+                case "pending": bbs.showToast("订阅申请已提交，等待审核")
+                case "rejected": bbs.showToast("订阅申请未通过", kind: .warning)
+                default: bbs.showToast("订阅状态未确认，请刷新后重试", kind: .warning)
+                }
             }
             await load(force: true)
         } catch {

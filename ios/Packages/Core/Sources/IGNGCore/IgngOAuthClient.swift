@@ -188,13 +188,13 @@ public final class IgngOAuthClient: @unchecked Sendable {
         guard let url = buildAuthorizeURL(pkce: pkce, forceSwitchAccount: forceSwitchAccount) else {
             return nil
         }
-        sessionStore.savePendingOAuth(
+        guard sessionStore.savePendingOAuth(
             OAuthPendingRequest(
                 state: pkce.state,
                 codeVerifier: pkce.verifier,
                 forceSwitchAccount: forceSwitchAccount
             )
-        )
+        ) else { return nil }
         return (pkce, url)
     }
 
@@ -225,7 +225,7 @@ public final class IgngOAuthClient: @unchecked Sendable {
         }
         switch parsed {
         case .denied:
-            sessionStore.clearPendingOAuth()
+            guard sessionStore.consumePendingOAuth(state: state) != nil else { return .ignored }
             return .cancelled
         case .authorized(let code):
             guard let pending = sessionStore.consumePendingOAuth(state: state) else {
@@ -381,7 +381,7 @@ public final class IgngOAuthClient: @unchecked Sendable {
             }
         }
         guard let callbackURL else {
-            sessionStore.clearPendingOAuth()
+            guard sessionStore.consumePendingOAuth(state: pending.pkce.state) != nil else { return .ignored }
             return .cancelled
         }
         return await handleCallbackURL(callbackURL)
@@ -399,9 +399,9 @@ public final class IgngOAuthClient: @unchecked Sendable {
         request.setValue(config.clientID, forHTTPHeaderField: "X-Client-Id")
         request.setValue(config.clientVersion, forHTTPHeaderField: "X-Client-Version")
         request.setValue(sessionStore.getOrCreateDeviceID(), forHTTPHeaderField: "X-Device-Id")
+        request.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key")
         if let accessToken {
             request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-            request.setValue(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), forHTTPHeaderField: "Idempotency-Key")
         }
         guard let (_, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse else {

@@ -43,7 +43,7 @@ public enum McRoute: Hashable, Sendable {
 
     // Tickets
     case tickets
-    case ticketDetail(ticketID: Int)
+    case ticketDetail(ticketID: Int, context: McTicketContext)
     case createTicket(initialServerID: Int? = nil)
 
     // Admin Pocket Console

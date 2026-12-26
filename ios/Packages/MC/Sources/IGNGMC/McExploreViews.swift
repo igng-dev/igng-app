@@ -83,7 +83,7 @@ public struct McExploreRootView: View {
     }
 
     private var statusesByServerID: [Int: McPublicServerStatusDTO] {
-        Dictionary(uniqueKeysWithValues: (statusResponse?.servers ?? []).map { ($0.id, $0) })
+        statusResponse?.byServerID ?? [:]
     }
 
     public var body: some View {
@@ -1025,7 +1025,7 @@ public struct McCommunityHallView: View {
                         BentoEmptyState(symbol: "ticket", title: "暂无公开工单")
                     } else {
                         ForEach(tickets) { t in
-                            McRouteLink(route: .ticketDetail(ticketID: t.id)) {
+                            McRouteLink(route: .ticketDetail(ticketID: t.id, context: .hall)) {
                                 BentoCard {
                                     HStack {
                                         Text("#\(t.id) \(t.title)").bentoType(.cardTitle).lineLimit(1)

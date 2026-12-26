@@ -88,8 +88,8 @@ private struct McRouteDestinationView: View {
             McCommunityHallView(services: services, initialServerID: serverID, initialTab: tab)
         case .perfectRoster:
             McPerfectRosterView(services: services)
-        case .wikiArticle(let pageID, _):
-            McWikiArticleView(services: services, pageID: pageID)
+        case .wikiArticle(let pageID, let resumeProgress):
+            McWikiArticleView(services: services, pageID: pageID, resumeProgress: resumeProgress)
         case .communityChannels:
             McCommunityChannelsView(services: services)
         case .chatConversation(let source, let targetID, let platform, let isPrivate, let title, let avatarURL, let isAdminGroup, let isTechGroup, let personaLabel, let personaDescription):
@@ -130,8 +130,8 @@ private struct McRouteDestinationView: View {
             McLoginDevicesView()
         case .tickets:
             McTicketsListView(services: services)
-        case .ticketDetail(let ticketID):
-            McTicketDetailView(services: services, ticketID: ticketID)
+        case .ticketDetail(let ticketID, let context):
+            McTicketDetailView(services: services, ticketID: ticketID, context: context)
         case .createTicket(let serverID):
             McCreateTicketView(services: services, initialServerID: serverID)
         case .adminConsole:
