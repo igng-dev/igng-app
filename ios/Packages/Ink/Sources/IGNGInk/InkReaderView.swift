@@ -2464,7 +2464,7 @@ struct InkReaderView: View {
         case .mono:
             return .system(size: size, weight: weight, design: .monospaced)
         case .kai:
-            return Font.custom("STKaiti", size: size).weight(weight)
+            return Font.custom(NovelPaginator.kaiFontName, size: size).weight(weight)
         case .sans:
             return .system(size: size, weight: weight, design: .default)
         }
@@ -2535,7 +2535,7 @@ struct NovelStyledTextView: View {
         case .mono:
             return .system(size: size, weight: weight, design: .monospaced)
         case .kai:
-            return Font.custom("STKaiti", size: size).weight(weight)
+            return Font.custom(NovelPaginator.kaiFontName, size: size).weight(weight)
         case .sans:
             return .system(size: size, weight: weight, design: .default)
         }
@@ -2739,7 +2739,7 @@ struct NovelPageCanvasView: View {
         switch spec.fontID {
         case .serif: return .system(size: size, weight: .bold, design: .serif)
         case .mono: return .system(size: size, weight: .bold, design: .monospaced)
-        case .kai: return Font.custom("STKaiti", size: size).weight(.bold)
+        case .kai: return Font.custom(NovelPaginator.kaiFontName, size: size).weight(.bold)
         case .sans: return .system(size: size, weight: .bold, design: .default)
         }
     }

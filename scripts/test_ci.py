@@ -334,6 +334,16 @@ class ProofAndGateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci.ios_test_tokens("verify", ["Other"])
 
+    def test_ios_shards_preserve_every_planned_group_once(self):
+        for schemes in ("BBS", "Ink", "BBS,MC", "BBS,MC,Ink"):
+            tokens = ci.ios_test_tokens("verify", schemes)
+            shards = ci.ios_test_shards(tokens)
+            self.assertCountEqual([token for shard in shards for token in shard["tests"].split(",")], tokens)
+            self.assertEqual(len(shards), len({shard["name"] for shard in shards}))
+        self.assertEqual([shard["name"] for shard in shards], ["Ink-package", "Ink", "packages", "BBS", "MC"])
+        self.assertEqual(shards[2]["tests"], "core,BBS-package,MC-package")
+        self.assertEqual(shards[1]["tests"], "Ink-iPhone,Ink-iPad,Ink-UIKit")
+
     def test_validate_ios_plan(self):
         gradle = OLD.replace("3.0.0", "3.26.3").replace("30000", "32603")
         xcconfig = ("MARKETING_VERSION = 3.26.3\nIOS_BUILD_SEQUENCE = 1\n"

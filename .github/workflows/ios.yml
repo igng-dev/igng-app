@@ -101,6 +101,8 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 35
     strategy:
+      # Limit simultaneous macOS requests so queued work stays in the matrix.
+      max-parallel: 3
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.preflight.outputs.shards) }}
@@ -136,7 +138,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && !cancelled() && steps.probe_env.outcome == 'success'
         with:
-          name: ios-tests-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.name }}
+          # A failed-only rerun keeps successful siblings from the same run.
+          # The collector still checks the exact source SHA, tree, SDK and Xcode.
+          name: ios-tests-${{ github.run_id }}-${{ matrix.name }}
+          overwrite: true
           path: ${{ steps.probe_env.outputs.dir }}/reports
           if-no-files-found: error
           retention-days: 1
@@ -184,7 +189,7 @@ jobs:
       - uses: actions/download-artifact@v4
         if: inputs.mode != 'package'
         with:
-          pattern: ios-tests-${{ github.run_id }}-${{ github.run_attempt }}-*
+          pattern: ios-tests-${{ github.run_id }}-*
           path: ${{ runner.temp }}/ios-shards
       - name: 探测 Xcode、SDK 与模拟器并准备隔离目录
         id: probe_env

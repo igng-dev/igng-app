@@ -524,6 +524,22 @@ def ios_test_tokens(mode, schemes):
     return tokens
 
 
+def ios_test_shards(tokens):
+    # Share a runner for the short host builds. Keep Ink's cold build and
+    # simulator workload independent and start them early on constrained pools.
+    groups = {}
+    for token in tokens:
+        if token in ("core", "BBS-package", "MC-package"):
+            name = "packages"
+        elif token == "Ink-package":
+            name = token
+        else:
+            name = token.partition("-")[0]
+        groups.setdefault(name, []).append(token)
+    return [{"name": name, "tests": ",".join(groups[name])}
+            for name in sorted(groups, key=lambda group: not group.startswith("Ink"))]
+
+
 def ios_test_families(mode, schemes):
     scheme_list = normalise_schemes(schemes)
     if mode == "package":
@@ -974,14 +990,7 @@ def _cmd_ios_preflight():
         force_var=_env("FORCE_SELF_HOSTED"),
         fallback_var=_env("FALLBACK_ENABLED"),
     )
-    # Separate cold builds, but reuse DerivedData for each app's device pair.
-    tokens = result["tests"].split(",")
-    shards = {}
-    for token in tokens:
-        name = token if token == "core" or token.endswith("-package") else token.split("-")[0]
-        shards.setdefault(name, []).append(token)
-    outputs(**result, shards=[{"name": name, "tests": ",".join(groups)}
-                              for name, groups in shards.items()])
+    outputs(**result, shards=ios_test_shards(result["tests"].split(",")))
     print(json.dumps(result, ensure_ascii=False))
 
 

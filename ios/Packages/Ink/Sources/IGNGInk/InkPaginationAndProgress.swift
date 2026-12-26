@@ -391,6 +391,13 @@ public struct NovelPreparedChapter: Equatable, Sendable {
 }
 
 public enum NovelPaginator {
+    // STKaiti is optional. Avoid asking the OS to activate an absent font
+    // for every page fragment, including when reading offline.
+    static let kaiFontName: String = {
+        let local = CTFontManagerCopyAvailablePostScriptNames() as? [String] ?? []
+        return local.contains("STKaiti") ? "STKaiti" : "PingFangSC-Regular"
+    }()
+
     public static func paginate(
         workID: Int,
         nodeDetail: InkNodeDetailDTO,
@@ -771,13 +778,13 @@ public enum NovelPaginator {
         case .serif:
             fontName = "Georgia" as CFString
         case .kai:
-            fontName = "STKaiti" as CFString
+            fontName = kaiFontName as CFString
         case .mono:
             fontName = "Menlo-Regular" as CFString
         case .sans:
             fontName = ".AppleSystemUIFont" as CFString
         }
-        var ctFont = CTFontCreateWithName(fontName, fontSize, nil)
+        var ctFont = CTFontCreateWithNameAndOptions(fontName, fontSize, nil, .preventAutoActivation)
         var traits: CTFontSymbolicTraits = []
         if bold { traits.insert(.traitBold) }
         if italic { traits.insert(.traitItalic) }
