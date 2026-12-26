@@ -11,9 +11,9 @@ from pathlib import Path
 CASE_PASSED = re.compile(r"Test Case '.*?' passed")
 CASE_FAILED = re.compile(r"Test Case '.*?' failed")
 EXECUTED = re.compile(r"Executed (\d+) tests?, with (\d+) failures?")
-SWIFT_RUN = re.compile(r"Test run with (\d+) tests? (passed|failed)")
-SWIFT_PASSED = re.compile(r"✔ Test")
-SWIFT_FAILED = re.compile(r"✘ Test")
+SWIFT_RUN = re.compile(r"Test run with (\d+) tests? (?:in \d+ suites? )?(passed|failed)")
+SWIFT_PASSED = re.compile(r"✔ Test (?!run with ).+? passed(?: after|$)", re.MULTILINE)
+SWIFT_FAILED = re.compile(r"✘ Test (?!run with ).+? failed(?: after|$)", re.MULTILINE)
 HOME_USER = re.compile(r"(/(?:Users|home)/)[^/\s]+/")
 
 
@@ -31,7 +31,12 @@ def parse_counts(text):
         if status == "failed":
             failures = max(failures, 1)
     swift_checks = len(SWIFT_PASSED.findall(text))
-    tests = max(case_passed + case_failed, executed_total, swift_total, swift_checks)
+    # XCTest also prints a zero-test preamble for Swift Testing suites.
+    # A final Swift total (including zero) overrides per-case output, which
+    # can include multiple argument variants of one parameterized test.
+    if not SWIFT_RUN.search(text):
+        swift_total = swift_checks + len(SWIFT_FAILED.findall(text))
+    tests = max(case_passed + case_failed, executed_total) + swift_total
     return tests, failures
 
 
@@ -81,9 +86,13 @@ def main(argv=None):
     parser.add_argument("--log", required=True)
     parser.add_argument("--token", required=True)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--exit-code", type=int, default=0)
     args = parser.parse_args(argv)
     text = Path(args.log).read_text(encoding="utf-8", errors="replace")
     tests, failures = parse_counts(text)
+    if args.exit_code:
+        failures = max(1, failures)
+        print(f"{args.token}: process exited {args.exit_code}", file=sys.stderr)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", args.token)

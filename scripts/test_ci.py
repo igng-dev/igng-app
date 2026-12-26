@@ -318,19 +318,31 @@ class ProofAndGateTest(unittest.TestCase):
             ci.parse_ios_xcconfig("MARKETING_VERSION = 3.26.3\n")
 
     def test_ios_test_tokens_and_families(self):
-        self.assertEqual(ci.ios_test_tokens("verify", ["BBS"]), ["core", "BBS-iPhone"])
+        self.assertEqual(ci.ios_test_tokens("verify", ["BBS"]), ["core", "BBS-package", "BBS-iPhone"])
         self.assertEqual(ci.ios_test_families("verify", ["BBS"]), "iPhone")
         self.assertEqual(ci.ios_test_tokens("verify", "BBS,MC,Ink"),
-                         ["core", "BBS-iPhone", "BBS-iPad", "MC-iPhone", "MC-iPad",
-                          "Ink-iPhone", "Ink-iPad"])
+                         ["core", "BBS-package", "MC-package", "Ink-package",
+                          "BBS-iPhone", "BBS-iPad", "MC-iPhone", "MC-iPad",
+                          "Ink-iPhone", "Ink-iPad", "Ink-UIKit"])
         self.assertEqual(ci.ios_test_families("verify", ["BBS", "MC", "Ink"]), "iPhone,iPad")
         self.assertEqual(ci.ios_test_tokens("regression", "BBS,MC,Ink"),
-                         ["core", "BBS-iPhone", "BBS-iPad", "MC-iPhone", "MC-iPad",
-                          "Ink-iPhone", "Ink-iPad"])
+                         ["core", "BBS-package", "MC-package", "Ink-package",
+                          "BBS-iPhone", "BBS-iPad", "MC-iPhone", "MC-iPad",
+                          "Ink-iPhone", "Ink-iPad", "Ink-UIKit"])
         self.assertEqual(ci.ios_test_tokens("package", "BBS,MC,Ink"), ["package"])
         self.assertEqual(ci.ios_test_families("package", "BBS,MC,Ink"), "")
         with self.assertRaises(ValueError):
             ci.ios_test_tokens("verify", ["Other"])
+
+    def test_ios_shards_preserve_every_planned_group_once(self):
+        for schemes in ("BBS", "Ink", "BBS,MC", "BBS,MC,Ink"):
+            tokens = ci.ios_test_tokens("verify", schemes)
+            shards = ci.ios_test_shards(tokens)
+            self.assertCountEqual([token for shard in shards for token in shard["tests"].split(",")], tokens)
+            self.assertEqual(len(shards), len({shard["name"] for shard in shards}))
+        self.assertEqual([shard["name"] for shard in shards], ["Ink-package", "Ink", "packages", "BBS", "MC"])
+        self.assertEqual(shards[2]["tests"], "core,BBS-package,MC-package")
+        self.assertEqual(shards[1]["tests"], "Ink-iPhone,Ink-iPad,Ink-UIKit")
 
     def test_validate_ios_plan(self):
         gradle = OLD.replace("3.0.0", "3.26.3").replace("30000", "32603")
@@ -349,7 +361,7 @@ class ProofAndGateTest(unittest.TestCase):
         self.assertEqual(pr["force"], "false")
         self.assertEqual(pr["eligible"], "false")
         self.assertEqual(pr["run_official"], "true")
-        self.assertEqual(pr["tests"], "core,BBS-iPhone")
+        self.assertEqual(pr["tests"], "core,BBS-package,BBS-iPhone")
         self.assertEqual(pr["families"], "iPhone")
 
         main_kwargs = dict(kwargs, event="push", ref="refs/heads/main",

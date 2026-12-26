@@ -6,7 +6,9 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import sys
 from pathlib import Path
 
@@ -172,10 +174,46 @@ def probe(out_path, families):
     print(f"iOS probe ok: {toolchain} {sdk} {simulator_runtime or 'no simulator tests'}")
 
 
+def prepare_ci(out_path, families):
+    root = Path.home() / ".build" / "igng-app"
+    root.mkdir(parents=True, exist_ok=True)
+    if os.environ["LEG"] == "self-hosted" and shutil.disk_usage(root).free < 20 * 1024**3:
+        raise SystemExit("Self-hosted macOS free disk below 20 GiB")
+    scratch = Path(tempfile.mkdtemp(prefix=os.environ["GITHUB_RUN_ID"] + "-", dir=root))
+    (scratch / "logs").mkdir()
+    reports = scratch / "reports"
+    reports.mkdir()
+    Path(out_path).unlink(missing_ok=True)
+    try:
+        probe(out_path, families)
+    except SystemExit:
+        if not Path(out_path).is_file() or json.loads(Path(out_path).read_text())["status"] != "infra_retryable":
+            raise
+    data = json.loads(Path(out_path).read_text())
+    shards = Path(os.environ["RUNNER_TEMP"]) / "ios-shards"
+    retryable = data["status"] == "infra_retryable" or any(shards.glob("*/infra-retryable"))
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print(f"dir={scratch}", file=out)
+        print(f"ok={str(not retryable).lower()}", file=out)
+        print(f"retryable={str(retryable).lower()}", file=out)
+    if retryable:
+        (reports / "infra-retryable").touch()
+        return
+    with open(os.environ["GITHUB_ENV"], "a") as env:
+        print(f"IOS_SCRATCH={scratch}", file=env)
+        print("DEVELOPER_DIR=" + data["developer_dir"], file=env)
+        for key in ("sdk", "toolchain", "iphone_udid", "ipad_udid", "simulator_runtime"):
+            print(f"IOS_{key.upper()}={data[key]}", file=env)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ci", action="store_true")
     parser.add_argument("--out", required=True)
     parser.add_argument("--families", default="")
     args = parser.parse_args()
     families_list = [item for item in re.split(r"[,\s]+", args.families.strip()) if item]
-    probe(args.out, families_list)
+    if args.ci:
+        prepare_ci(args.out, families_list)
+    else:
+        probe(args.out, families_list)

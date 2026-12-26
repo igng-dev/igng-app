@@ -1,0 +1,954 @@
+import CoreGraphics
+import CoreText
+import Foundation
+import IGNGCore
+import Testing
+@testable import IGNGInk
+
+// MARK: - Thread-Safe URLProtocol Stub for Ink Repository Tests
+
+private final class InkTestURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
+
+    static func register(id: String, handler: @escaping Handler) {
+        lock.withLock { handlers[id] = handler }
+    }
+
+    static func unregister(id: String) {
+        lock.withLock { _ = handlers.removeValue(forKey: id) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let testID = request.value(forHTTPHeaderField: "X-Ink-Test-ID") ?? ""
+        let handler = Self.lock.withLock { Self.handlers[testID] }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if !data.isEmpty {
+                client?.urlProtocol(self, didLoad: data)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private func makeTestHTTPClient(testID: String) -> IgngHttpClient {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [InkTestURLProtocol.self]
+    config.httpAdditionalHeaders = ["X-Ink-Test-ID": testID]
+    return IgngHttpClient(
+        config: IgngClientConfig(
+            clientID: InkSiteEndpoints.iosClientID,
+            clientVersion: "3.27.0",
+            userAgent: "IGNGInkTest/3.27.0 (iOS)"
+        ),
+        deviceIDProvider: { testID },
+        tokenProvider: { nil },
+        errorMessageMapper: InkErrorMapper.map,
+        apiSessionConfiguration: config,
+        mediaSessionConfiguration: config
+    )
+}
+
+// MARK: - 1. Client API v1 DTO Decoding & Endpoint Tests
+
+@Test
+func decodesGoldenV1WorkNovelComicAndLibraryPayloads() throws {
+    let decoder = IgngJSON.makeDecoder()
+
+    let workJSON = """
+    {
+      "id": 101,
+      "type": "MANUSCRIPT",
+      "visibility": "PUBLIC",
+      "is_owner": false,
+      "edition_version": 7,
+      "revision_id": 7,
+      "metadata": {
+        "title": "星海残卷",
+        "description": "在航道彻底崩塌之后的百年间，一名档案整理员发现了尚未熄灭的灯塔坐标。",
+        "cover_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ai_level": "HUMAN",
+        "license": "BY-NC-ND",
+        "material_repo": "https://github.com/igng-dev/sample-lore",
+        "completion": "SERIAL",
+        "tags": ["科幻", "群像"],
+        "characters": [
+          {
+            "id": "char_lin",
+            "name": "林深",
+            "role": "PROTAGONIST",
+            "aliases": ["档案员 07"],
+            "summary": "守夜档案室的最后一位星图修复师。",
+            "illustrations": [{"id": "ill_1", "locked": false, "media_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}],
+            "hidden_entries": [{"id": "hid_1", "locked": false, "body": "幼年曾在旧港灯塔避难。"}, {"id": "hid_2", "locked": true}]
+          }
+        ]
+      },
+      "nodes": [
+        {"id": "vol_1", "space": "BODY", "kind": "VOLUME", "order": 0, "name": "第一卷"},
+        {"id": "ch_001", "space": "BODY", "kind": "CHAPTER", "parent_id": "vol_1", "order": 1, "name": "旧港星图", "chars": 3200},
+        {"id": "ch_002", "space": "BODY", "kind": "CHAPTER", "parent_id": "vol_1", "order": 2, "name": "熄灭的信标", "chars": 4800}
+      ],
+      "reading_sequence": ["ch_001", "ch_002"],
+      "author": {"id": 2048, "username": "star_scribe", "nickname": "星海记书人"},
+      "rating": {"count": 18, "average": 4.7},
+      "stats": {"total_readers": 520, "shelf_count": 132},
+      "favorite": true,
+      "cursor_seq": 12,
+      "reading_epoch": 1,
+      "active_locator": {
+        "schema": 2,
+        "kind": "novel",
+        "node_id": "ch_002",
+        "block_id": "blk_002",
+        "char_offset": 42,
+        "block_fraction": 0.35,
+        "chapter_progress": 0.45,
+        "book_progress": 0.62
+      }
+    }
+    """
+    let work = try decoder.decode(InkWorkDetailDTO.self, from: Data(workJSON.utf8))
+    #expect(work.id == 101)
+    #expect(!work.isGallery)
+    #expect(work.title == "星海残卷")
+    #expect(work.readableDirectoryNodes().map(\.id) == ["ch_001", "ch_002"])
+    #expect(work.metadata.characters.first?.name == "林深")
+    #expect(work.activeLocator?.charOffset == 42)
+    #expect(InkFormatters.formatRating(work.rating) == "4.7")
+
+    let novelNodeJSON = """
+    {
+      "edition_version": 7,
+      "revision_id": 7,
+      "node": {
+        "id": "ch_002",
+        "space": "BODY",
+        "kind": "CHAPTER",
+        "parent_id": "vol_1",
+        "name": "熄灭的信标",
+        "format_version": 2,
+        "publication": {"category": "MAIN", "number": "第 2 章"},
+        "blocks": [
+          {"id": "blk_001", "type": "text", "style": "heading", "level": 2, "runs": [{"text": "一、静默频率"}]},
+          {"id": "blk_002", "type": "text", "runs": [{"text": "监测仪已经七年没有响过，直到"}, {"text": "今夜零点", "marks": {"bold": true, "color": "#2563eb"}}, {"text": "。"}]},
+          {"id": "blk_div", "type": "divider"}
+        ]
+      },
+      "review": {"level": "PASSED"},
+      "units": [{"id": "u_1", "block_id": "blk_001", "weight": 10}, {"id": "u_2", "block_id": "blk_002", "weight": 30}],
+      "comment_counts": {"chapter": 8, "blocks": {"blk_002": 5}}
+    }
+    """
+    let novelNode = try decoder.decode(InkNodeDetailDTO.self, from: Data(novelNodeJSON.utf8))
+    #expect(novelNode.node.id == "ch_002")
+    #expect(novelNode.node.blocks.count == 3)
+    #expect(novelNode.node.blocks[1].plainText() == "监测仪已经七年没有响过，直到今夜零点。")
+    #expect(novelNode.commentCounts.blocks["blk_002"] == 5)
+    #expect(InkFormatters.displayNodeTitle(novelNode.node) == "第 2 章 熄灭的信标")
+
+    let comicNodeJSON = """
+    {
+      "edition_version": 3,
+      "revision_id": 3,
+      "node": {"id": "ep_01", "space": "BODY", "kind": "FOLDER", "name": "屋檐下的纸船", "publication": {"category": "MAIN", "number": "第 1 话"}},
+      "pages": [
+        {"id": "pg_01", "name": "第 1 页", "media_id": "11111111111111111111111111111111", "width": 1080, "height": 1920},
+        {"id": "pg_02", "name": "第 2 页", "media_id": "22222222222222222222222222222222", "width": 1080, "height": 1920}
+      ],
+      "units": [{"id": "u_p1", "node_id": "pg_01", "weight": 15}],
+      "comment_counts": {"chapter": 4, "images": {"pg_01": 3}}
+    }
+    """
+    let comicNode = try decoder.decode(InkNodeDetailDTO.self, from: Data(comicNodeJSON.utf8))
+    #expect(comicNode.pages.count == 2)
+    #expect(comicNode.commentCounts.images["pg_01"] == 3)
+
+    let libraryJSON = """
+    {
+      "progress": [{"work": {"id": 101, "type": "MANUSCRIPT", "title": "星海残卷", "available": true, "node_count": 24, "first_node_id": "ch_001"}, "node_id": "ch_002", "read_node_id": "ch_002", "node_index": 6, "node_total": 24, "seconds": 1840}],
+      "favorites": [{"id": 101, "type": "MANUSCRIPT", "title": "星海残卷", "available": true, "node_count": 24, "read_node_id": "ch_002", "has_progress": true, "has_update": true}],
+      "following_updates": [{"id": 101, "title": "星海残卷", "author": {"id": 2048, "nickname": "星海记书人"}}]
+    }
+    """
+    let library = try decoder.decode(InkLibraryDTO.self, from: Data(libraryJSON.utf8))
+    #expect(library.favorites.count == 1)
+    #expect(library.favorites[0].hasUpdate)
+    #expect(library.progress[0].progressRatio == 0.25)
+    #expect(library.followingUpdates.count == 1)
+}
+
+@Test
+func resolvesMediaEndpointsAndDomainErrors() {
+    let ep = InkSiteEndpoints.production
+    #expect(
+        ep.resolveMediaURLString("/api/ink/works/42/media/med_abcdef123456")
+            == "https://www.igng.net/api/v1/ink/works/42/media/med_abcdef123456"
+    )
+    #expect(
+        ep.resolveMediaURLString("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", workID: 42)
+            == "https://www.igng.net/api/v1/ink/works/42/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    )
+    #expect(
+        ep.resolveMediaURLString("http://thirdqq.qlogo.cn/g?b=oidb&s=100")
+            == "https://thirdqq.qlogo.cn/g?b=oidb&s=100"
+    )
+
+    let sessionErr = ApiError(statusCode: 409, errorCode: "ink.session_replaced", serverMessage: "")
+    #expect(InkErrorMapper.isSessionReplaced(sessionErr))
+    #expect(InkErrorMapper.wrap(sessionErr).message.contains("其他设备"))
+
+    let editionErr = ApiError(statusCode: 409, errorCode: "ink.edition_changed", serverMessage: "")
+    #expect(InkErrorMapper.isEditionChanged(editionErr))
+    #expect(InkErrorMapper.wrap(editionErr).message.contains("新版本"))
+}
+
+// MARK: - 2. CoreText Pagination, Locator Preservation & Book Progress Tests
+
+@Test
+func preservesExactReadingLocatorAcrossFontResizeThemeAndRotation() async {
+    let blocks: [InkBodyBlockDTO] = (1...18).map { idx in
+        let sentence = String(
+            repeating: "第\(idx)段星海航道灯塔记录着远古潮汐与重力波的每一次细微脉动，守夜人在星图室核对坐标。",
+            count: 3
+        )
+        return InkBodyBlockDTO(
+            id: "blk_\(idx)",
+            type: "text",
+            runs: [InkTextRunDTO(text: sentence)]
+        )
+    }
+    let detail = InkNodeDetailDTO(
+        editionVersion: 2,
+        revisionID: 5,
+        node: InkNodePayloadDTO(
+            id: "ch_locator",
+            kind: "CHAPTER",
+            name: "灯塔坐标",
+            formatVersion: 2,
+            blocks: blocks
+        )
+    )
+
+    let cache = NovelPaginationCache(capacity: 4)
+    let smallPrefs = InkReaderPreferences(readerThemeID: .sepia, fontSizePt: 17, lineHeightMultiplier: 1.75)
+    let portraitSmallSpec = NovelPaginationSpec(viewportSize: CGSize(width: 390, height: 680), preferences: smallPrefs)
+
+    let smallPrepared = await cache.prepare(
+        workID: 101,
+        nodeDetail: detail,
+        chapterTitle: "第 3 章 灯塔坐标",
+        spec: portraitSmallSpec
+    )
+    #expect(smallPrepared.pageCount >= 3)
+
+    // Pick a middle page and record its exact canonical (blockID, charOffset) locator
+    let midPageIdx = smallPrepared.pageCount / 2
+    let midSlice = smallPrepared.pages[midPageIdx]
+    let savedBlockID = midSlice.anchorBlockID
+    let savedCharOffset = midSlice.anchorCharOffset
+    #expect(savedBlockID != nil)
+
+    // Now enlarge font to 26pt, switch theme to night, and rotate to landscape viewport
+    let largeNightPrefs = InkReaderPreferences(
+        readerThemeMode: .night,
+        readerThemeID: .night,
+        fontSizePt: 26,
+        fontID: .kai,
+        lineHeightMultiplier: 2.05,
+        horizontalMarginPt: 30
+    )
+    let landscapeLargeSpec = NovelPaginationSpec(viewportSize: CGSize(width: 740, height: 340), preferences: largeNightPrefs)
+    let largePrepared = await cache.prepare(
+        workID: 101,
+        nodeDetail: detail,
+        chapterTitle: "第 3 章 灯塔坐标",
+        spec: landscapeLargeSpec
+    )
+    #expect(largePrepared.pageCount > smallPrepared.pageCount)
+
+    for chapter in [smallPrepared, largePrepared] {
+        for page in chapter.pages where page.anchorBlockID != nil {
+            let index = chapter.resolvePageIndex(blockID: page.anchorBlockID, charOffset: page.anchorCharOffset)
+            #expect(index == page.pageIndex)
+        }
+    }
+
+    let restoredIdx = largePrepared.resolvePageIndex(
+        blockID: savedBlockID,
+        charOffset: savedCharOffset,
+        fallbackProgress: midSlice.chapterProgress
+    )
+    let restoredPage = largePrepared.pages[restoredIdx]
+
+    let containsSavedLocator = restoredPage.items.contains { item in
+        guard case .textFragment(_, let itemBlockID, _, _, _, _, let start, let end, _, _, _, _, _) = item else {
+            return false
+        }
+        return itemBlockID == savedBlockID && savedCharOffset >= start && savedCharOffset <= end
+    }
+    #expect(containsSavedLocator)
+}
+
+@Test
+func computesWeightedBookProgressAndInlineEssaysPlacement() throws {
+    let nodes = [
+        InkDirectoryNodeDTO(id: "vol_1", space: "BODY", kind: "VOLUME", name: "卷一", order: 0),
+        InkDirectoryNodeDTO(id: "ch_1", space: "BODY", kind: "CHAPTER", parentID: "vol_1", name: "第一章", order: 1, chars: 2000),
+        InkDirectoryNodeDTO(id: "ch_2", space: "BODY", kind: "CHAPTER", parentID: "vol_1", name: "第二章", order: 2, chars: 6000)
+    ]
+    let readable = Array(nodes.dropFirst())
+    let progressIndex = BookProgressIndex.fromNodes(allNodes: nodes, readableNodes: readable, isGallery: false)
+
+    let ch1End = progressIndex.computePagedNovel(nodeID: "ch_1", chapterIndex: 0, pageIndex: 3, pageCount: 4, hasNextChapter: true)
+    #expect(ch1End.inSequence)
+    #expect(ch1End.percentText == "25.0%")
+
+    let bookEnd = progressIndex.computePagedNovel(nodeID: "ch_2", chapterIndex: 1, pageIndex: 9, pageCount: 10, hasNextChapter: false)
+    #expect(bookEnd.percentText == "100%")
+
+    let essaysJSON = """
+    {
+      "essays": [
+        {"id": 1, "work_id": 101, "title": "章末札记", "scope": "CHAPTER", "node_id": "ch_1"},
+        {"id": 2, "work_id": 101, "title": "卷一后记", "scope": "VOLUME", "node_id": "vol_1"},
+        {"id": 3, "work_id": 101, "title": "完结感言", "scope": "WORK"}
+      ]
+    }
+    """
+    let essays = try IgngJSON.makeDecoder().decode(InkEssaysResponseDTO.self, from: Data(essaysJSON.utf8)).essays
+    let essayIndex = NovelWorkEssaysIndex.build(work: nil, readableNodes: readable, essays: essays)
+    #expect(essayIndex.resolveForChapter(chapterNodeID: "ch_1", hasNextChapter: true).map(\.id) == [1])
+    #expect(essayIndex.resolveForChapter(chapterNodeID: "ch_2", hasNextChapter: false).map(\.id) == [2, 3])
+}
+
+// MARK: - 3. ETag 304 Conditional GET & Offline Storage Fallback Tests
+
+@Test
+func supportsConditionalETag304RenewalAndOfflineFallback() async throws {
+    let testID = UUID().uuidString
+    defer { InkTestURLProtocol.unregister(id: testID) }
+
+    final class RequestCounter: @unchecked Sendable {
+        let lock = NSLock()
+        var count = 0
+        var seenIfNoneMatch: [String?] = []
+        var simulateOffline = false
+    }
+    let state = RequestCounter()
+
+    InkTestURLProtocol.register(id: testID) { request in
+        let (callIdx, offline) = state.lock.withLock { () -> (Int, Bool) in
+            state.count += 1
+            state.seenIfNoneMatch.append(request.value(forHTTPHeaderField: "If-None-Match"))
+            return (state.count, state.simulateOffline)
+        }
+        if offline {
+            throw URLError(.notConnectedToInternet)
+        }
+        let url = request.url!
+        if callIdx == 1 {
+            let body = #"{"tags":[{"name":"科幻","normalized":"科幻","count":12}]}"#
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json", "ETag": "\"tags-v1\""]
+            )!
+            return (resp, Data(body.utf8))
+        } else {
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 304,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["ETag": "\"tags-v1\""]
+            )!
+            return (resp, Data())
+        }
+    }
+
+    let http = makeTestHTTPClient(testID: testID)
+    let swr = IgngSwrCache(diskCache: nil)
+    let discover = InkDiscoverRepository(http: http, swrCache: swr)
+
+    // 1st call -> 200 OK + ETag cached
+    let first = try await discover.listTags(force: false)
+    #expect(first.tags.first?.name == "科幻")
+
+    // 2nd forced call -> sends If-None-Match: "tags-v1" and renews on 304 Not Modified
+    let second = try await discover.listTags(force: true)
+    #expect(second.tags.first?.count == 12)
+    let recordedETags = state.lock.withLock { state.seenIfNoneMatch }
+    #expect(recordedETags.count == 2)
+    #expect(recordedETags[0] == nil)
+    #expect(recordedETags[1] == "\"tags-v1\"")
+
+    // 3rd forced call while offline -> gracefully returns cached SWR entry
+    state.lock.withLock { state.simulateOffline = true }
+    let offlineFallback = try await discover.listTags(force: true)
+    #expect(offlineFallback.tags.first?.name == "科幻")
+}
+
+@Test
+func persistsAtomicOfflineWorkChapterAndMediaIndex() async throws {
+    let tempRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ink_offline_test_\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+    let storage = InkOfflineStorage(rootDirectory: tempRoot)
+    let work = InkWorkDetailDTO(
+        id: 202,
+        type: "MANUSCRIPT",
+        editionVersion: 3,
+        revisionID: 3,
+        metadata: InkWorkMetadataDTO(title: "潮汐档案", coverID: "cccccccccccccccccccccccccccccccc"),
+        nodes: [
+            InkDirectoryNodeDTO(id: "ch_1", space: "BODY", kind: "CHAPTER", name: "第一章", order: 1, chars: 1500),
+            InkDirectoryNodeDTO(id: "ch_2", space: "BODY", kind: "CHAPTER", name: "第二章", order: 2, chars: 1800)
+        ],
+        readingSequence: ["ch_1", "ch_2"],
+        coverURL: "/api/v1/ink/works/202/media/cccccccccccccccccccccccccccccccc"
+    )
+
+    // Minimal valid 1x1 PNG header + IEND
+    let validPNG = Data([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52
+    ])
+    _ = try await storage.writeMediaDataAtomic(
+        workID: 202,
+        mediaID: "cccccccccccccccccccccccccccccccc",
+        data: validPNG
+    )
+    _ = try await storage.saveWorkDetailSnapshot(
+        work: work,
+        downloadedByUserID: 77,
+        coverMediaID: "cccccccccccccccccccccccccccccccc",
+        supplementalMediaIDs: []
+    )
+    let node = InkNodeDetailDTO(
+        editionVersion: 3,
+        revisionID: 3,
+        node: InkNodePayloadDTO(
+            id: "ch_1",
+            kind: "CHAPTER",
+            name: "第一章",
+            blocks: [InkBodyBlockDTO(id: "b1", type: "text", runs: [InkTextRunDTO(text: "离线正文内容")])]
+        )
+    )
+    _ = try await storage.saveCompleteNode(workID: 202, node: node, nodeTitle: "第一章", mediaIDs: [])
+
+    #expect(await storage.isNodeDownloaded(workID: 202, nodeID: "ch_1"))
+    #expect(!(await storage.isNodeDownloaded(workID: 202, nodeID: "ch_2")))
+    #expect(await storage.readNode(workID: 202, nodeID: "ch_1")?.node.blocks.first?.plainText() == "离线正文内容")
+    #expect(
+        storage.mediaIndex.localFileURL(
+            workID: 202,
+            mediaID: "cccccccccccccccccccccccccccccccc",
+            remoteURL: nil
+        ) != nil
+    )
+
+    // Deleting last downloaded node cleans up work entry
+    await storage.deleteNodes(workID: 202, nodeIDs: ["ch_1"])
+    #expect(!(await storage.hasWork(202)))
+}
+
+// MARK: - 4. Reading Sync, Conflict Arbitration, Bookmarks & Heartbeat Normalization Tests
+
+@Test
+func reconcilesLocalReadOutboxConflictsBookmarksAndHeartbeatNormalization() {
+    let initial = InkLocalReadRecord(
+        workID: 101,
+        title: "星海残卷",
+        type: "MANUSCRIPT",
+        nodeID: "ch_002",
+        episodeNodeID: "ch_002",
+        blockID: "blk_002",
+        offset: 0.3,
+        updatedAtMs: 1_000,
+        pendingSync: true,
+        baseCursorSeq: 10,
+        mutationSeq: 1,
+        charOffset: 24,
+        chapterProgress: 0.4,
+        bookProgress: 0.2,
+        localChanged: true,
+        chapterDeltas: [InkLocalChapterDelta(nodeID: "ch_002", maxCoverage: 40, activeSeconds: 25)]
+    )
+
+    let mergedList = InkLocalReadHistoryLogic.mergeRecord(
+        existing: [initial],
+        record: InkLocalReadRecord(
+            workID: 101,
+            title: "星海残卷",
+            nodeID: "ch_002",
+            blockID: "blk_003",
+            offset: 0.6,
+            pendingSync: true,
+            mutationSeq: 2,
+            charOffset: 56,
+            chapterProgress: 0.75,
+            bookProgress: 0.32,
+            localChanged: true,
+            chapterDeltas: [InkLocalChapterDelta(nodeID: "ch_002", maxCoverage: 75, activeSeconds: 30, completed: false)]
+        ),
+        secondsDelta: 30,
+        nowMs: 2_000
+    )
+    #expect(mergedList.count == 1)
+    #expect(mergedList[0].charOffset == 56)
+    #expect(mergedList[0].chapterDeltas.first?.maxCoverage == 75)
+    #expect(mergedList[0].chapterDeltas.first?.activeSeconds == 55)
+
+    // Conflict response flags conflictPending and retains remote conflict locator
+    let remoteLoc = InkCanonicalLocatorDTO(
+        schema: 2,
+        kind: "novel",
+        nodeID: "ch_008",
+        blockID: "blk_001",
+        charOffset: 10,
+        chapterProgress: 0.2,
+        bookProgress: 0.65
+    )
+    let conflictResp = InkReadingSyncResponseDTO(
+        workID: 101,
+        editionVersion: 7,
+        status: "CONFLICT",
+        cursorSeq: 15,
+        readingEpoch: 1,
+        activeLocator: remoteLoc,
+        conflict: InkReadingConflictDTO(
+            reason: "DIVERGENT_INTENT",
+            local: mergedList[0].toCanonicalLocator(),
+            remote: remoteLoc,
+            remoteDeviceName: "iPad Pro",
+            remoteCursorSeq: 15,
+            remoteEpoch: 1
+        )
+    )
+    let afterConflict = InkLocalReadHistoryLogic.applySyncOutcome(
+        existing: mergedList,
+        workID: 101,
+        syncedAtMs: 2_500,
+        response: conflictResp
+    )
+    #expect(afterConflict[0].conflictPending)
+    #expect(!afterConflict[0].pendingSync)
+    #expect(afterConflict[0].pendingConflict?.remoteDeviceName == "iPad Pro")
+
+    // Accepted response clears outbox when no newer write occurred
+    let acceptedResp = InkReadingSyncResponseDTO(
+        workID: 101,
+        editionVersion: 7,
+        status: "ACCEPTED",
+        cursorSeq: 16,
+        readingEpoch: 1,
+        activeLocator: remoteLoc
+    )
+    let afterAccepted = InkLocalReadHistoryLogic.applySyncOutcome(
+        existing: afterConflict,
+        workID: 101,
+        syncedAtMs: 3_000,
+        response: acceptedResp
+    )
+    #expect(!afterAccepted[0].conflictPending)
+    #expect(!afterAccepted[0].pendingSync)
+    #expect(afterAccepted[0].nodeID == "ch_008")
+    #expect(afterAccepted[0].baseCursorSeq == 16)
+
+    // Bookmark merge deduplicates matching positions and hides pending deletes
+    let cloudBMs = [
+        InkBookmarkDTO(id: 11, workID: 101, nodeID: "ch_1", blockID: "b1", charOffset: 10),
+        InkBookmarkDTO(id: 12, workID: 101, nodeID: "ch_2", blockID: "b2", charOffset: 20)
+    ]
+    let localBMs = [
+        InkBookmarkDTO(id: -1, workID: 101, nodeID: "ch_2", blockID: "b2", charOffset: 20, localOnly: true),
+        InkBookmarkDTO(id: -2, workID: 101, nodeID: "ch_3", blockID: "b5", charOffset: 0, localOnly: true)
+    ]
+    let mergedBMs = InkOfflineBookmarkLogic.mergeBookmarks(
+        cloud: cloudBMs,
+        pendingLocal: localBMs,
+        pendingDeleteIDs: [11]
+    )
+    #expect(mergedBMs.map(\.nodeID) == ["ch_3", "ch_2"])
+
+    // Heartbeat normalization strips invalid divider blockIDs and keeps comic blockID nil
+    let novelPos = InkReadingHeartbeatProtocol.normalizeNovelPosition(
+        chapterNodeID: "ch_1",
+        blockID: "blk_divider",
+        validUnitBlockIDs: ["blk_1", "blk_2"],
+        intraBlockOffset: 0.5,
+        charOffset: 18
+    )
+    #expect(novelPos.blockID == nil)
+    #expect(novelPos.charOffset == 0)
+
+    let comicPos = InkReadingHeartbeatProtocol.normalizeComicPosition(
+        episodeNodeID: "ep_01",
+        pageID: "pg_04",
+        episodeKind: "FOLDER",
+        pageIndex: 3
+    )
+    #expect(comicPos.serverNodeID == "pg_04")
+    #expect(comicPos.episodeNodeID == "ep_01")
+    #expect(comicPos.blockID == nil)
+    #expect(comicPos.canSendToServer)
+}
+
+@Test
+func preservesNewerParagraphStartWhenPreviousSyncReturns() {
+    var previous = InkLocalReadRecord(workID: 1, title: "Test", nodeID: "one", blockID: "a", charOffset: 80)
+    previous.updatedAtMs = 100
+    let current = InkLocalReadRecord(
+        workID: 1, title: "Test", nodeID: "one", blockID: "b", pendingSync: true, charOffset: 0
+    )
+    let history = InkLocalReadHistoryLogic.mergeRecord(
+        existing: [previous], record: current, secondsDelta: 0, nowMs: 200
+    )
+    let acknowledged = InkLocalReadHistoryLogic.applySyncOutcome(
+        existing: history, workID: 1, syncedAtMs: 100,
+        response: InkReadingSyncResponseDTO(workID: 1, status: "ACCEPTED", cursorSeq: 2)
+    )
+    #expect(acknowledged.first?.charOffset == 0)
+    #expect(acknowledged.first?.blockID == "b")
+    #expect(acknowledged.first?.pendingSync == true)
+    #expect(acknowledged.first?.baseCursorSeq == 2)
+}
+
+#if os(iOS)
+import UIKit
+
+@Test @MainActor
+func preservesVisiblePageWhenThemeOrMotionChanges() async throws {
+    let prefs = InkReaderPreferences()
+    let chapter = NovelPaginator.paginate(
+        workID: 7,
+        nodeDetail: InkNodeDetailDTO(
+            node: InkNodePayloadDTO(id: "chapter", kind: "CHAPTER", blocks: [
+                InkBodyBlockDTO(id: "paragraph", type: "text", runs: [
+                    InkTextRunDTO(text: String(repeating: "阅读位置测试。", count: 300))
+                ])
+            ])
+        ),
+        chapterTitle: "Chapter",
+        spec: NovelPaginationSpec(viewportSize: CGSize(width: 320, height: 480), preferences: prefs)
+    )
+    try #require(chapter.pages.count > 1)
+    var completedPage: Int?
+    func pager(_ theme: InkReaderThemeID, _ mode: InkNovelFlipMode) -> NovelPagerRepresentable {
+        NovelPagerRepresentable(
+            workID: 7, prevChapter: nil, currentChapter: chapter, nextChapter: nil,
+            activePageIndex: 1, theme: theme, preferences: prefs, effectiveFlipMode: mode,
+            programmaticStep: (4, 1), mediaIndex: nil,
+            onTapCenter: {}, onBoundaryReached: { _ in }, onPageChanged: { _, index, _ in completedPage = index },
+            onTapBlockComments: { _, _, _ in }, onTapImage: { _, _, _ in }, onTapEssay: { _ in }
+        )
+    }
+
+    let host = NovelPagerHostController()
+    let coordinator = pager(.paper, .curl).makeCoordinator()
+    coordinator.host = host
+    coordinator.syncHostState(host: host)
+    let original = try #require(host.pageViewController)
+    let front = try #require(original.viewControllers?.first as? NovelSinglePageViewController)
+    #expect(front.pageKey.pageIndex == 1)
+    #expect(original.isDoubleSided)
+
+    coordinator.parent = pager(.night, .curl)
+    coordinator.syncHostState(host: host)
+    #expect(host.pageViewController === original)
+    #expect(original.viewControllers?.first === front)
+
+    coordinator.pageViewController(original, willTransitionTo: [front])
+    coordinator.parent = pager(.night, .instant)
+    coordinator.syncHostState(host: host)
+    coordinator.pageViewController(original, didFinishAnimating: true, previousViewControllers: [front], transitionCompleted: false)
+    let replacement = try #require(host.pageViewController)
+    #expect(replacement.transitionStyle == .scroll)
+    let visible = try #require(replacement.viewControllers?.first as? NovelSinglePageViewController)
+    #expect(visible.pageKey == front.pageKey)
+
+    coordinator.pageViewController(replacement, willTransitionTo: [visible])
+    coordinator.stepPage(delta: -1)
+    coordinator.pageViewController(replacement, didFinishAnimating: false, previousViewControllers: [visible], transitionCompleted: false)
+    #expect(completedPage == nil)
+    #expect((replacement.viewControllers?.first as? NovelSinglePageViewController)?.pageKey == visible.pageKey)
+
+    coordinator.parent = pager(.sepia, .curl)
+    coordinator.syncHostState(host: host)
+    coordinator.stepPage(delta: -1)
+    for _ in 0..<100 {
+        if completedPage != nil { break }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(completedPage == 0)
+    let turned = try #require(host.pageViewController?.viewControllers?.first as? NovelSinglePageViewController)
+    #expect(turned.pageKey.pageIndex == 0)
+}
+#endif
+
+@Test
+func creatorSaveMatchesOnlyExactRevisionAndReportsDiskFailure() async throws {
+    func snapshot(_ value: String, user: Int64 = 1, generation: Int = 1, id: String = "A") -> InkNodeDraft {
+        InkNodeDraft(owner: user, generation: generation, work: 7, nodeID: id, version: 4, node: ["name": .string(value)])
+    }
+    let sent = snapshot("before")
+    let typed = snapshot("after")
+    #expect(sent.matchesEditor(typed))
+    #expect(typed.backup(acknowledged: sent).flag("dirty"))
+    #expect(!sent.backup(acknowledged: sent).flag("dirty"))
+    #expect(!sent.matchesEditor(snapshot("before", generation: 3)))
+    #expect(!sent.matchesEditor(snapshot("before", user: 2)))
+    #expect(!sent.matchesEditor(snapshot("before", id: "B")))
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data().write(to: file)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let shelf = InkCreatorDraftShelf(baseDirectory: file)
+    await #expect(throws: (any Error).self) {
+        try await shelf.put(ownerID: 1, key: "node", value: typed.backup())
+    }
+}
+
+@Test
+func editingRunsPreservesCreatorMarksAndEmoji() throws {
+    let raw = #"[{"text":"海风吹过。","marks":{"bold":true}},{"text":"🌊","marks":{"font":"mono","custom":5}}]"#
+    let runs = try IgngJSON.makeDecoder().decode([InkJSONObject].self, from: Data(raw.utf8))
+    let single = InkNodeDraft.editing([runs[0]], text: "海风吹过。！")
+    #expect(single.first?.sub("marks").flag("bold") == true)
+    let changed = InkNodeDraft.editing(runs, text: "海风吹过。🌊！")
+    let decoded = try IgngJSON.makeDecoder().decode([InkJSONObject].self, from: IgngJSON.makeEncoder().encode(changed))
+    #expect(decoded.map { $0.str("text") }.joined() == "海风吹过。🌊！")
+    #expect(decoded.map { $0.sub("marks") } == runs.map { $0.sub("marks") })
+    let replaced = InkNodeDraft.editing(runs, text: "海👩🏽‍💻过。🌊")
+    #expect(replaced.map { $0.str("text") } == ["海👩🏽‍💻过。", "🌊"])
+    #expect(replaced.map { $0.sub("marks") } == runs.map { $0.sub("marks") })
+    let splitEmoji: InkJSONObject = [
+        "type": .string("text"),
+        "runs": .array([.object(["text": .string("👩")]), .object(["text": .string("🏽")])])
+    ]
+    #expect(!InkNodeDraft.supportsEditing(splitEmoji))
+}
+
+@Test
+func scrollActionsFollowVisibleEpisode() {
+    for kind in ["CHAPTER", "FOLDER"] {
+        let first = InkNodeDetailDTO(node: .init(id: "a", kind: kind), next: "b")
+        let second = InkNodeDetailDTO(node: .init(id: "b", kind: kind, name: "B"), next: "c")
+        let visible = InkReaderEpisode.resolve(active: "b", episodes: [first, second], primary: first)
+        #expect(visible?.node.id == "b")
+        #expect(visible?.node.name == "B")
+        #expect(visible?.next == "c")
+    }
+}
+
+@Test
+func paginatedMixedRunsFitTheDrawingFrame() throws {
+    let block = InkBodyBlockDTO(id: "p", style: "quote", runs: [
+        .init(text: "开头 🌊 ", marks: .init(bold: true)),
+        .init(text: String(repeating: "iiii ", count: 140), marks: .init(italic: true, font: "mono")),
+        .init(text: "👩🏽‍💻 end", marks: .init(font: "serif"))
+    ])
+    let detail = InkNodeDetailDTO(node: .init(id: "n", blocks: [block]))
+    for size in [CGSize(width: 270, height: 410), CGSize(width: 410, height: 270)] {
+        var preferences = InkReaderPreferences()
+        preferences.fontSizePt = 29
+        let spec = NovelPaginationSpec(viewportSize: size, preferences: preferences)
+        let chapter = NovelPaginator.paginate(workID: 2, nodeDetail: detail, chapterTitle: "Test", spec: spec)
+        var offset = 0
+        var rendered = ""
+        for page in chapter.pages {
+            for item in page.items {
+                guard case let .textFragment(_, _, _, _, segments, text, start, end, _, _, _, _, height) = item else { continue }
+                #expect(start == offset)
+                #expect(height <= spec.contentHeight)
+                let attr = NovelPaginator.attributedText(segments, size: spec.fontSize, font: spec.fontID,
+                                                        lineSpacing: spec.lineSpacing, heading: false, quote: true)
+                let frame = NovelPaginator.textFrame(attr, size: CGSize(width: spec.contentWidth - 14, height: height))
+                #expect(CTFrameGetVisibleStringRange(frame).length == text.utf16.count)
+                let lines = try #require(CTFrameGetLines(frame) as? [CTLine])
+                let last = try #require(lines.last)
+                var point = CGPoint.zero
+                var descent: CGFloat = 0
+                CTFrameGetLineOrigins(frame, CFRange(location: lines.count - 1, length: 1), &point)
+                _ = CTLineGetTypographicBounds(last, nil, &descent, nil)
+                #expect(point.y >= descent)
+                rendered += attr.string
+                offset = end
+            }
+        }
+        #expect(rendered == block.plainText())
+    }
+}
+
+@Test @MainActor
+func acknowledgementRebasesDurableOutboxExactlyOnce() throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = InkLocalStore(defaults: defaults)
+    let sent = InkLocalReadRecord(workID: 1, title: "test", nodeID: "one", updatedAtMs: 100, pendingSync: true,
+                                  mutationSeq: 1, localActiveMs: 2000, localPageTurns: 1,
+                                  chapterDeltas: [.init(nodeID: "one", activeSeconds: 2)], pendingOpID: "a")
+    store.saveLocalReadProgress(sent, userID: 2, nowMs: 100)
+    #expect(store.beginProgressSync(sent, userID: 2))
+    let next = InkLocalReadRecord(workID: 1, title: "test", nodeID: "two", pendingSync: true, mutationSeq: 2,
+                                  localActiveMs: 3000, localPageTurns: 1,
+                                  chapterDeltas: [.init(nodeID: "two", activeSeconds: 3)], pendingOpID: "b")
+    store.saveLocalReadProgress(next, userID: 2, nowMs: 200)
+    for _ in 0..<2 {
+        InkLocalStore(defaults: defaults).applyServerSyncOutcome(
+            workID: 1, syncedAtMs: 100, response: .init(workID: 1, status: "ACCEPTED", cursorSeq: 2), userID: 2
+        )
+    }
+    let reopened = try #require(InkLocalStore(defaults: defaults).localReadHistory(userID: 2).first)
+    #expect(reopened.pendingOpID == "b")
+    #expect(reopened.baseLocator?.nodeID == "one")
+    #expect(reopened.localActiveMs == 3000)
+    #expect(reopened.localPageTurns == 1)
+    #expect(reopened.chapterDeltas == next.chapterDeltas)
+
+    let resumed = InkLocalStore(defaults: defaults)
+    #expect(resumed.beginProgressSync(reopened, userID: 2))
+    #expect(!resumed.beginProgressSync(reopened, userID: 2))
+    let newest = InkLocalReadRecord(workID: 1, title: "test", nodeID: "two", pendingSync: true, mutationSeq: 3,
+                                    localActiveMs: 1000, localPageTurns: 1,
+                                    chapterDeltas: [.init(nodeID: "two", activeSeconds: 1)], pendingOpID: "c")
+    resumed.saveLocalReadProgress(newest, userID: 2, nowMs: 300)
+    resumed.applyServerSyncOutcome(workID: 1, syncedAtMs: 100,
+                                   response: .init(workID: 1, status: "ACCEPTED", cursorSeq: 2), userID: 2)
+    let during = try #require(resumed.localReadHistory(userID: 2).first)
+    #expect(during.sentProgress?.opID == "b")
+    #expect(during.sentProgress?.mutation == 2)
+    #expect(during.localActiveMs == 4000)
+    resumed.applyServerSyncOutcome(workID: 1, syncedAtMs: 200,
+                                   response: .init(workID: 1, status: "ACCEPTED", cursorSeq: 3), userID: 2)
+    let final = try #require(InkLocalStore(defaults: defaults).localReadHistory(userID: 2).first)
+    #expect(final.pendingOpID == "c")
+    #expect(final.localActiveMs == 1000)
+    #expect(final.localPageTurns == 1)
+    #expect(final.chapterDeltas == newest.chapterDeltas)
+}
+
+private struct DownloadNetwork: InkNetworkInspecting {
+    func isConnected() -> Bool { true }
+    func isMetered() -> Bool { false }
+}
+
+@MainActor private final class QueueProbe {
+    var reads = 0
+    var paused = false
+    func owner() -> Int64? {
+        reads += 1
+        return reads > 100 ? 2 : 1
+    }
+}
+
+@Test @MainActor
+func pausingCoverDownloadDoesNotReselectStoppedWork() async throws {
+    let id = UUID().uuidString
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+    let probe = QueueProbe()
+    let manager = InkOfflineDownloadManager(
+        storage: InkOfflineStorage(rootDirectory: dir), http: makeTestHTTPClient(testID: id),
+        network: DownloadNetwork(), wifiOnlyProvider: { true }, activeUserIDProvider: { probe.owner() }
+    )
+    let cover = String(repeating: "c", count: 32)
+    let work = InkWorkDetailDTO(
+        id: 202, type: "MANUSCRIPT", editionVersion: 3, revisionID: 3,
+        metadata: .init(title: "test", coverID: cover),
+        nodes: [.init(id: "ch_1", space: "BODY", kind: "CHAPTER", name: "test", order: 1, chars: 500)],
+        readingSequence: ["ch_1"], coverURL: "/api/v1/ink/works/202/media/\(cover)"
+    )
+    let data = try JSONEncoder().encode(work)
+    InkTestURLProtocol.register(id: id) { req in
+        let url = try #require(req.url)
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        if url.path.hasSuffix("/works/202") { return (response, data) }
+        Task { @MainActor in
+            probe.paused = true
+            manager.pauseDownload(workID: 202)
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+        return (response, Data([1, 2, 3]))
+    }
+    defer {
+        InkTestURLProtocol.unregister(id: id)
+        try? FileManager.default.removeItem(at: dir)
+    }
+    manager.enqueueDownload(workID: 202, workTitle: "test", workType: "MANUSCRIPT", nodeIDs: ["ch_1"])
+    for _ in 0..<100 where !probe.paused { try await Task.sleep(for: .milliseconds(25)) }
+    try await Task.sleep(for: .milliseconds(250))
+    #expect(probe.paused)
+    #expect(probe.reads < 100)
+    #expect(manager.tasks[202]?.status == .paused)
+
+    manager.cancelDownload(workID: 202)
+    manager.enqueueDownload(workID: 202, workTitle: "replacement", workType: "MANUSCRIPT", nodeIDs: ["ch_2"])
+    manager.pauseDownload(workID: 202)
+    await manager.runPendingQueue()
+    #expect(manager.tasks[202]?.targetNodeIDs == ["ch_2"])
+    #expect(manager.tasks[202]?.status == .paused)
+    #expect(probe.reads < 100)
+}
+
+private final class ChangingNetwork: InkNetworkInspecting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var metered = true
+    private var notify: (@Sendable () -> Void)?
+    func isConnected() -> Bool { true }
+    func isMetered() -> Bool { lock.withLock { metered } }
+    func observeChanges(_ callback: @escaping @Sendable () -> Void) {
+        lock.withLock { notify = callback }
+    }
+
+    func switchToWiFi() {
+        let callback = lock.withLock {
+            metered = false
+            return notify
+        }
+        callback?()
+    }
+}
+
+@Test @MainActor
+func wifiPolicyWakesOneWaitingWorkerAndRestrictsRequests() async throws {
+    let id = UUID().uuidString
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+    let network = ChangingNetwork()
+    let manager = InkOfflineDownloadManager(
+        storage: InkOfflineStorage(rootDirectory: dir), http: makeTestHTTPClient(testID: id),
+        network: network, wifiOnlyProvider: { true }, activeUserIDProvider: { 1 }
+    )
+    InkTestURLProtocol.register(id: id) { request in
+        #expect(!request.allowsCellularAccess)
+        throw URLError(.cannotConnectToHost)
+    }
+    defer {
+        InkTestURLProtocol.unregister(id: id)
+        try? FileManager.default.removeItem(at: dir)
+    }
+    manager.enqueueDownload(workID: 1, workTitle: "test", workType: "MANUSCRIPT", nodeIDs: ["ch"])
+    await manager.runPendingQueue()
+    #expect(manager.tasks[1]?.status == .waitingWifi)
+    network.switchToWiFi()
+    for _ in 0..<100 where manager.tasks[1]?.status != .partialFailed {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(manager.tasks[1]?.status == .partialFailed)
+}

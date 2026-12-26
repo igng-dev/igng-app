@@ -35,6 +35,7 @@ IOS_POLICY_PATHS = (
     "ios/scripts/build-unsigned-ipa.sh",
     "ios/scripts/check-boundaries.py",
     "ios/scripts/probe.py",
+    "ios/scripts/run-tests.py",
     "ios/scripts/sync-design.py",
     "ios/scripts/test-summary.py",
     "ios/scripts/verify-ipa.py",
@@ -514,11 +515,29 @@ def ios_test_tokens(mode, schemes):
         families = ("iPhone", "iPad")
     else:
         families = ("iPhone", "iPad") if set(scheme_list) == set(IOS_SCHEMES) else ("iPhone",)
-    tokens = ["core"]
+    tokens = ["core", *(f"{scheme}-package" for scheme in scheme_list)]
     for scheme in scheme_list:
         for family in families:
             tokens.append(f"{scheme}-{family}")
+        if scheme == "Ink":
+            tokens.append("Ink-UIKit")
     return tokens
+
+
+def ios_test_shards(tokens):
+    # Share a runner for the short host builds. Keep Ink's cold build and
+    # simulator workload independent and start them early on constrained pools.
+    groups = {}
+    for token in tokens:
+        if token in ("core", "BBS-package", "MC-package"):
+            name = "packages"
+        elif token == "Ink-package":
+            name = token
+        else:
+            name = token.partition("-")[0]
+        groups.setdefault(name, []).append(token)
+    return [{"name": name, "tests": ",".join(groups[name])}
+            for name in sorted(groups, key=lambda group: not group.startswith("Ink"))]
 
 
 def ios_test_families(mode, schemes):
@@ -971,7 +990,7 @@ def _cmd_ios_preflight():
         force_var=_env("FORCE_SELF_HOSTED"),
         fallback_var=_env("FALLBACK_ENABLED"),
     )
-    outputs(**result)
+    outputs(**result, shards=ios_test_shards(result["tests"].split(",")))
     print(json.dumps(result, ensure_ascii=False))
 
 
