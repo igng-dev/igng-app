@@ -26,8 +26,73 @@ public enum InkRoute: Hashable, Sendable {
     case essayDetail(workID: Int, essayID: Int)
     case backstage(Int)
     case appeals
+    case creator
+    case appSettings
     case loginDevices
     case exploreTag(workType: String, tag: String)
+}
+
+public struct InkReaderPresentation: Identifiable, Equatable, Sendable {
+    public let id = UUID()
+    public let workID: Int
+    public let nodeID: String?
+    public let explicitNode: Bool
+    public let targetBlockID: String?
+    public let targetCharOffset: Int
+    public let targetPageID: String?
+    public let targetPageIndex: Int?
+
+    public init(
+        workID: Int,
+        nodeID: String? = nil,
+        explicitNode: Bool = false,
+        targetBlockID: String? = nil,
+        targetCharOffset: Int = 0,
+        targetPageID: String? = nil,
+        targetPageIndex: Int? = nil
+    ) {
+        self.workID = workID
+        self.nodeID = nodeID
+        self.explicitNode = explicitNode
+        self.targetBlockID = targetBlockID
+        self.targetCharOffset = targetCharOffset
+        self.targetPageID = targetPageID
+        self.targetPageIndex = targetPageIndex
+    }
+}
+
+@MainActor
+@Observable
+public final class InkNavigationCoordinator {
+    public var activeReader: InkReaderPresentation?
+    public var toast: BentoToastMessage?
+
+    public init() {}
+
+    public func openReader(
+        workID: Int,
+        nodeID: String? = nil,
+        explicitNode: Bool = false,
+        targetBlockID: String? = nil,
+        targetCharOffset: Int = 0,
+        targetPageID: String? = nil,
+        targetPageIndex: Int? = nil
+    ) {
+        activeReader = InkReaderPresentation(
+            workID: workID,
+            nodeID: nodeID,
+            explicitNode: explicitNode,
+            targetBlockID: targetBlockID,
+            targetCharOffset: targetCharOffset,
+            targetPageID: targetPageID,
+            targetPageIndex: targetPageIndex
+        )
+    }
+
+    public func showToast(_ text: String, kind: BentoToastMessage.Kind = .info) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        toast = BentoToastMessage(text, kind: kind)
+    }
 }
 
 // MARK: - Subpage Header & Badges
@@ -94,8 +159,8 @@ struct InkSubpageHeader<Trailing: View>: View {
 }
 
 extension InkSubpageHeader where Trailing == EmptyView {
-    init(_ title: String, subtitle: String? = nil, onBack: (() -> Void)? = nil) {
-        self.init(title, subtitle: subtitle, onBack: onBack, trailing: { EmptyView() })
+    init(_ title: String, subtitle: String? = nil) {
+        self.init(title, subtitle: subtitle, trailing: { EmptyView() })
     }
 }
 
@@ -835,12 +900,13 @@ struct InkDiscussionSheet: View {
     let context: InkAppContext
     let workID: Int
     let editionVersion: Int
-    let targetType: String // WORK | CHAPTER | VOLUME | BLOCK | IMAGE
+    let targetType: String // WORK | CHAPTER | VOLUME | BLOCK | IMAGE | CHARACTER
     let title: String
     let subtitle: String?
-    let nodeID: String?
-    let blockID: String?
-    let qualification: InkReadingQualificationDTO?
+    var nodeID: String? = nil
+    var blockID: String? = nil
+    var characterID: String? = nil
+    var qualification: InkReadingQualificationDTO? = nil
     let isWorkOwner: Bool
     let onRequireLogin: () -> Void
     let onPosted: () -> Void
@@ -1117,12 +1183,10 @@ struct InkDiscussionSheet: View {
                 targetType: targetType,
                 nodeID: nodeID,
                 blockID: blockID,
+                characterID: characterID,
                 includeSpoilers: includeSpoilers
             )
             response = res
-            if let myScore = res.mine?.score, ratingScore == 0 {
-                ratingScore = myScore
-            }
         } catch {
             errorMessage = InkErrorMapper.describe(error)
         }
@@ -1135,6 +1199,7 @@ struct InkDiscussionSheet: View {
             targetType: targetType,
             nodeID: nodeID,
             blockID: blockID,
+            characterID: characterID,
             includeSpoilers: includeSpoilers,
             cursor: cursor
         ) else { return }
@@ -1193,6 +1258,7 @@ struct InkDiscussionSheet: View {
                         targetType: targetType,
                         nodeID: nodeID,
                         blockID: blockID,
+                        characterID: characterID,
                         parentID: replyTarget?.id,
                         editionVersion: editionVersion,
                         text: clean,
@@ -1201,6 +1267,7 @@ struct InkDiscussionSheet: View {
                 )
             }
             draftText = ""
+            ratingScore = 0
             replyTarget = nil
             onPosted()
             await loadComments()
@@ -1302,6 +1369,129 @@ struct InkReportSheet: View {
                 if let first = effectiveReasons.first {
                     selectedCode = first.code
                 }
+            }
+        }
+    }
+}
+
+// MARK: - Offline Per-Chapter Storage Cleanup Sheet
+
+struct InkOfflineManageChaptersSheet: View {
+    @Environment(\.bentoPalette) private var palette
+    let context: InkAppContext
+    let workID: Int
+    let workTitle: String
+    let onShowToast: (String) -> Void
+    let onDismiss: () -> Void
+
+    @State private var manifest: InkOfflineWorkManifest?
+    @State private var selectedNodeIDs: Set<String> = []
+    @State private var busy = false
+
+    private var completedRecords: [InkOfflineNodeRecord] {
+        guard let manifest else { return [] }
+        return manifest.nodes.values
+            .filter(\.complete)
+            .sorted { $0.downloadedAtMs < $1.downloadedAtMs }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if completedRecords.isEmpty {
+                    BentoEmptyState(
+                        symbol: "checkmark.circle",
+                        title: "没有已缓存章节",
+                        message: "该作品暂无可清理的离线章节。"
+                    )
+                    .padding(BentoSpacing.inset)
+                    Spacer()
+                } else {
+                    HStack {
+                        Button(selectedNodeIDs.count == completedRecords.count ? "取消全选" : "全选") {
+                            if selectedNodeIDs.count == completedRecords.count {
+                                selectedNodeIDs.removeAll()
+                            } else {
+                                selectedNodeIDs = Set(completedRecords.map(\.nodeID))
+                            }
+                        }
+                        .buttonStyle(BentoSecondaryButtonStyle(compact: true))
+                        Spacer()
+                        let selectedBytes = completedRecords
+                            .filter { selectedNodeIDs.contains($0.nodeID) }
+                            .reduce(Int64(0)) { $0 + $1.byteSize }
+                        if selectedBytes > 0 {
+                            Text("可释放 \(InkFormatters.formatStorageSize(selectedBytes))")
+                                .bentoType(.caption)
+                                .foregroundStyle(palette.textSecondary.color)
+                        }
+                    }
+                    .padding(BentoSpacing.inset)
+
+                    BentoDivider()
+
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(completedRecords, id: \.nodeID) { rec in
+                                let selected = selectedNodeIDs.contains(rec.nodeID)
+                                Button {
+                                    if selected {
+                                        selectedNodeIDs.remove(rec.nodeID)
+                                    } else {
+                                        selectedNodeIDs.insert(rec.nodeID)
+                                    }
+                                } label: {
+                                    HStack(spacing: BentoSpacing.small) {
+                                        Image(systemName: selected ? "checkmark.square.fill" : "square")
+                                            .foregroundStyle((selected ? palette.danger : palette.textMuted).color)
+                                        Text(rec.title.nilIfBlank ?? rec.nodeID)
+                                            .bentoType(.body)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text(InkFormatters.formatStorageSize(rec.byteSize))
+                                            .bentoType(.meta)
+                                            .foregroundStyle(palette.textMuted.color)
+                                    }
+                                    .padding(.horizontal, BentoSpacing.inset)
+                                    .padding(.vertical, 11)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                BentoDivider()
+                            }
+                        }
+                    }
+
+                    BentoDivider()
+                    Button(busy ? "正在清理…" : "删除所选离线章节（\(selectedNodeIDs.count)）") {
+                        Task {
+                            busy = true
+                            let targets = Array(selectedNodeIDs)
+                            await context.downloadManager.deleteOfflineNodes(workID: workID, nodeIDs: targets)
+                            manifest = await context.offlineStorage.readManifest(workID: workID)
+                            selectedNodeIDs.removeAll()
+                            busy = false
+                            onShowToast("已清理 \(targets.count) 个离线章节")
+                            if manifest == nil || (manifest?.completedNodeIDs().isEmpty == true) {
+                                onDismiss()
+                            }
+                        }
+                    }
+                    .buttonStyle(BentoButtonStyle())
+                    .disabled(busy || selectedNodeIDs.isEmpty)
+                    .padding(BentoSpacing.inset)
+                }
+            }
+            .background(palette.canvas.color)
+            .navigationTitle("管理章节 · \(workTitle)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭", action: onDismiss)
+                }
+            }
+            .task {
+                manifest = await context.offlineStorage.readManifest(workID: workID)
             }
         }
     }

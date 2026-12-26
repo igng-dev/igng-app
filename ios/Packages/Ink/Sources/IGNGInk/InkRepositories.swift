@@ -183,7 +183,7 @@ internal func inkSwrFetchConditional<T: Codable & Sendable>(
         return value
     } catch {
         let mapped = InkErrorMapper.wrap(error)
-        if mapped.isNetworkOrServer,
+        if mapped.isNetworkOrServer || mapped.errorCode == "client.cache_miss_on_304",
            let cached = await cache.peek(key: key, as: T.self, scope: scope) {
             return cached.data
         }
@@ -1602,7 +1602,10 @@ public final class InkAppContext {
 
     public private(set) var bootstrap: InkBootstrapDTO?
     public private(set) var endpoints: InkSiteEndpoints = .production
-    private var lastMergedUserID: Int64?
+    private let ownerID: Int64?
+    private var mergingGuestProgress = false
+
+    var isCurrentAccount: Bool { ownerID == activeUserID }
 
     public var activeUserID: Int64? {
         session.isSignedIn ? session.activeAccount?.userID : nil
@@ -1617,7 +1620,8 @@ public final class InkAppContext {
         self.session = session
         let store = localStore ?? InkLocalStore()
         self.localStore = store
-        let storage = offlineStorage ?? InkOfflineStorage()
+        ownerID = session.isSignedIn ? session.activeAccount?.userID : nil
+        let storage = offlineStorage ?? InkOfflineStorage(ownerID: ownerID)
         self.offlineStorage = storage
         let calibrator = InkClockCalibrator()
         self.clockCalibrator = calibrator
@@ -1646,22 +1650,14 @@ public final class InkAppContext {
             http: session.httpClient,
             network: networkInspector,
             wifiOnlyProvider: { [weak store] in store?.preferences.downloadWifiOnly ?? true },
-            activeUserIDProvider: { [weak session] in session?.activeAccount?.userID }
+            activeUserIDProvider: { [weak session] in session?.isSignedIn == true ? session?.activeAccount?.userID : nil }
         )
     }
 
     public func start() async {
         await downloadManager.bootstrap()
+        guard isCurrentAccount else { return }
         await refreshBootstrap(force: false)
-        if session.isSignedIn {
-            await mergeGuestProgressIfNeeded()
-            await syncPendingLocalProgress()
-            await syncPendingLocalBookmarks()
-        }
-    }
-
-    public func handleSessionTransition() async {
-        await refreshBootstrap(force: true)
         if session.isSignedIn {
             await mergeGuestProgressIfNeeded()
             await syncPendingLocalProgress()
@@ -1682,30 +1678,33 @@ public final class InkAppContext {
     }
 
     public func mergeGuestProgressIfNeeded() async {
-        guard let uid = activeUserID, lastMergedUserID != uid else { return }
-        lastMergedUserID = uid
-        let guestRecords = localStore.localReadHistory(userID: nil)
-        guard !guestRecords.isEmpty else { return }
-        let entries = guestRecords.map { rec in
-            InkLocalProgressMergeEntry(
-                workID: rec.workID,
-                nodeID: rec.nodeID,
-                blockID: rec.blockID,
-                offset: rec.offset,
-                seconds: rec.seconds,
-                updatedAt: rec.updatedAtMs
-            )
-        }
-        if (try? await libraryRepository.mergeLocalProgress(entries: entries)) != nil {
-            for rec in guestRecords {
-                localStore.saveLocalReadProgress(rec, secondsDelta: 0, userID: uid, nowMs: rec.updatedAtMs)
+        guard isCurrentAccount, let uid = activeUserID, !mergingGuestProgress else { return }
+        mergingGuestProgress = true
+        defer { mergingGuestProgress = false }
+        let guests = localStore.localReadHistory(userID: nil).filter { $0.nodeID?.nilIfBlank != nil }
+        for start in stride(from: 0, to: guests.count, by: 50) {
+            let batch = guests[start...].prefix(50)
+            let entries = batch.map { rec in
+                InkLocalProgressMergeEntry(
+                    workID: rec.workID, nodeID: rec.nodeID, blockID: rec.blockID,
+                    offset: rec.offset, seconds: rec.seconds, updatedAt: rec.updatedAtMs
+                )
             }
-            localStore.clearLocalReadHistory(userID: nil)
+            guard activeUserID == uid,
+                  (try? await libraryRepository.mergeLocalProgress(entries: entries)) != nil,
+                  activeUserID == uid else { return }
+            // The server decides the winning position. Preserve any signed-in outbox writes.
+            let remaining = localStore.localReadHistory(userID: nil)
+            for record in batch where remaining.contains(where: {
+                $0.workID == record.workID && $0.updatedAtMs == record.updatedAtMs
+            }) {
+                localStore.removeLocalReadRecord(workID: record.workID, userID: nil)
+            }
         }
     }
 
     public func syncPendingLocalProgress(workIDFilter: Int? = nil) async {
-        guard let uid = activeUserID else { return }
+        guard isCurrentAccount, let uid = activeUserID else { return }
         let records = localStore.localReadHistory(userID: uid).filter { rec in
             guard rec.pendingSync else { return false }
             if let workIDFilter { return rec.workID == workIDFilter }
@@ -1713,7 +1712,6 @@ public final class InkAppContext {
         }
         guard !records.isEmpty else { return }
         let deviceID = session.sessionStore.getOrCreateDeviceID()
-        let syncStartedMs = localStore.nextTimestampMs()
         let timing = clockCalibrator.timing()
 
         let items = records.map { rec in
@@ -1749,13 +1747,17 @@ public final class InkAppContext {
             )
         }
 
-        if let response = try? await libraryRepository.syncReadingProgressBatch(
-            InkReadingSyncBatchRequest(deviceID: deviceID, deviceName: "iOS", platform: "ios", items: items)
-        ) {
+        for start in stride(from: 0, to: items.count, by: 20) {
+            let batch = Array(items[start...].prefix(20))
+            guard activeUserID == uid,
+                  let response = try? await libraryRepository.syncReadingProgressBatch(
+                      InkReadingSyncBatchRequest(deviceID: deviceID, deviceName: "iOS", platform: "ios", items: batch)
+                  ), activeUserID == uid else { return }
             for result in response.results {
+                guard let record = records.first(where: { $0.workID == result.workID }) else { continue }
                 localStore.applyServerSyncOutcome(
                     workID: result.workID,
-                    syncedAtMs: syncStartedMs,
+                    syncedAtMs: record.updatedAtMs,
                     response: result,
                     userID: uid
                 )
@@ -1764,18 +1766,21 @@ public final class InkAppContext {
     }
 
     public func syncPendingLocalBookmarks(workIDFilter: Int? = nil) async {
-        guard let uid = activeUserID else { return }
+        guard isCurrentAccount, let uid = activeUserID else { return }
         let scope = InkOfflineBookmarkLogic.scopeKey(forUserID: uid)
 
         let pendingDeletes = localStore.snapshotPendingBookmarkDeletes(scopeKey: scope, workIDFilter: workIDFilter)
         for item in pendingDeletes {
+            guard activeUserID == uid else { return }
             if (try? await libraryRepository.deleteBookmark(workID: item.workID, bookmarkID: item.bookmarkID)) != nil {
+                guard activeUserID == uid else { return }
                 localStore.removePendingBookmarkDelete(scopeKey: scope, workID: item.workID, bookmarkID: item.bookmarkID)
             }
         }
 
         let pendingAdds = localStore.snapshotLocalBookmarks(scopeKey: scope, workIDFilter: workIDFilter)
         for bm in pendingAdds where bm.localOnly {
+            guard activeUserID == uid else { return }
             let req = InkCreateBookmarkRequest(
                 nodeID: bm.nodeID,
                 blockID: bm.blockID,
@@ -1787,6 +1792,7 @@ public final class InkAppContext {
                 excerpt: bm.excerpt
             )
             if (try? await libraryRepository.createBookmark(workID: bm.workID, request: req)) != nil {
+                guard activeUserID == uid else { return }
                 localStore.removeLocalBookmark(scopeKey: scope, workID: bm.workID, bookmarkID: bm.id)
             }
         }

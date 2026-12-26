@@ -358,17 +358,15 @@ public struct NovelPreparedChapter: Equatable, Sendable {
         guard !pages.isEmpty else { return 0 }
         if let bid = blockID?.nilIfBlank {
             let safeOffset = max(0, charOffset)
-            var firstMatchingBlockPage: Int?
+            var lastMatchingBlockPage: Int?
             for (idx, page) in pages.enumerated() {
                 for item in page.items {
                     switch item {
                     case .textFragment(_, let itemBlockID, _, _, _, _, let start, let end, _, _, _, _, _):
                         guard itemBlockID == bid else { continue }
-                        if firstMatchingBlockPage == nil { firstMatchingBlockPage = idx }
-                        if safeOffset >= start && (safeOffset < end || (safeOffset == end && end == start)) {
-                            return idx
-                        }
-                        if safeOffset <= end {
+                        lastMatchingBlockPage = idx
+                        // End offsets are exclusive. The next fragment owns the boundary.
+                        if safeOffset < end || (start == end && safeOffset == start) {
                             return idx
                         }
                     case .image(_, let itemBlockID, _, _, _, _, _, _),
@@ -379,8 +377,8 @@ public struct NovelPreparedChapter: Equatable, Sendable {
                     }
                 }
             }
-            if let firstMatchingBlockPage {
-                return firstMatchingBlockPage
+            if let lastMatchingBlockPage {
+                return lastMatchingBlockPage
             }
         }
         if fallbackProgress > 0 {
@@ -806,23 +804,15 @@ public enum NovelPaginator {
 
         var spacing = lineSpacing
         var lineBreak = CTLineBreakMode.byWordWrapping
-        let settings: [CTParagraphStyleSetting] = [
-            withUnsafeBytes(of: &spacing) { ptr in
-                CTParagraphStyleSetting(
-                    spec: .lineSpacingAdjustment,
-                    valueSize: MemoryLayout<CGFloat>.size,
-                    value: ptr.baseAddress!
-                )
-            },
-            withUnsafeBytes(of: &lineBreak) { ptr in
-                CTParagraphStyleSetting(
-                    spec: .lineBreakMode,
-                    valueSize: MemoryLayout<CTLineBreakMode>.size,
-                    value: ptr.baseAddress!
-                )
+        let paragraphStyle = withUnsafeBytes(of: &spacing) { spacingBytes in
+            withUnsafeBytes(of: &lineBreak) { breakBytes in
+                let settings = [
+                    CTParagraphStyleSetting(spec: .lineSpacingAdjustment, valueSize: spacingBytes.count, value: spacingBytes.baseAddress!),
+                    CTParagraphStyleSetting(spec: .lineBreakMode, valueSize: breakBytes.count, value: breakBytes.baseAddress!)
+                ]
+                return CTParagraphStyleCreate(settings, settings.count)
             }
-        ]
-        let paragraphStyle = CTParagraphStyleCreate(settings, settings.count)
+        }
         let attrs: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): ctFont,
             NSAttributedString.Key(kCTParagraphStyleAttributeName as String): paragraphStyle
@@ -932,5 +922,80 @@ public actor NovelPaginationCache {
     public func clear() {
         entries.removeAll()
         order.removeAll()
+    }
+}
+
+// MARK: - Novel Inline Essays Index (Chapter / Volume / Book-End Placement)
+
+public struct NovelWorkEssaysIndex: Equatable, Sendable {
+    private let byChapterID: [String: [InkEssaySummaryDTO]]
+    private let byVolumeLastChapterID: [String: [InkEssaySummaryDTO]]
+    private let workEssays: [InkEssaySummaryDTO]
+
+    public static let empty = NovelWorkEssaysIndex(
+        byChapterID: [:],
+        byVolumeLastChapterID: [:],
+        workEssays: []
+    )
+
+    public static func build(
+        work: InkWorkDetailDTO?,
+        readableNodes: [InkDirectoryNodeDTO],
+        essays: [InkEssaySummaryDTO]
+    ) -> NovelWorkEssaysIndex {
+        guard !essays.isEmpty else { return .empty }
+        var chapterMap: [String: [InkEssaySummaryDTO]] = [:]
+        var volumeEssays: [String: [InkEssaySummaryDTO]] = [:]
+        var bookEnd: [InkEssaySummaryDTO] = []
+
+        for essay in essays {
+            switch essay.normalizedScope {
+            case "CHAPTER":
+                if let nid = essay.nodeID?.nilIfBlank {
+                    chapterMap[nid, default: []].append(essay)
+                }
+            case "VOLUME":
+                if let vid = essay.nodeID?.nilIfBlank {
+                    volumeEssays[vid, default: []].append(essay)
+                }
+            default:
+                bookEnd.append(essay)
+            }
+        }
+
+        var lastChapterByVolume: [String: String] = [:]
+        for node in readableNodes {
+            if let parent = node.parentID?.nilIfBlank {
+                lastChapterByVolume[parent] = node.id
+            }
+        }
+        var volumeLastMap: [String: [InkEssaySummaryDTO]] = [:]
+        for (volID, list) in volumeEssays {
+            if let lastChapterID = lastChapterByVolume[volID] {
+                volumeLastMap[lastChapterID, default: []].append(contentsOf: list)
+            } else if let lastOverall = readableNodes.last?.id {
+                volumeLastMap[lastOverall, default: []].append(contentsOf: list)
+            }
+        }
+
+        return NovelWorkEssaysIndex(
+            byChapterID: chapterMap,
+            byVolumeLastChapterID: volumeLastMap,
+            workEssays: bookEnd
+        )
+    }
+
+    public func resolveForChapter(chapterNodeID: String, hasNextChapter: Bool) -> [InkEssaySummaryDTO] {
+        var out: [InkEssaySummaryDTO] = []
+        if let ch = byChapterID[chapterNodeID] {
+            out.append(contentsOf: ch)
+        }
+        if let vol = byVolumeLastChapterID[chapterNodeID] {
+            out.append(contentsOf: vol)
+        }
+        if !hasNextChapter && !workEssays.isEmpty {
+            out.append(contentsOf: workEssays)
+        }
+        return out
     }
 }

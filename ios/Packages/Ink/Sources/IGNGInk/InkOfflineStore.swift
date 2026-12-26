@@ -614,6 +614,7 @@ public actor InkOfflineStorage {
 
     public init(
         rootDirectory: URL? = nil,
+        ownerID: Int64? = nil,
         endpoints: InkSiteEndpoints = .production,
         mediaIndex: InkOfflineMediaIndex = InkOfflineMediaIndex()
     ) {
@@ -623,6 +624,7 @@ public actor InkOfflineStorage {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? FileManager.default.temporaryDirectory
             self.rootDirectory = appSupport.appendingPathComponent("IGNGInkOfflineV1", isDirectory: true)
+                .appendingPathComponent(ownerID.map(String.init) ?? "guest", isDirectory: true)
         }
         self.endpoints = endpoints
         self.mediaIndex = mediaIndex
@@ -1103,6 +1105,7 @@ public final class InkOfflineDownloadManager {
 
     private var pausedWorkIDs: Set<Int> = []
     private var canceledWorkIDs: Set<Int> = []
+    private let ownerID: Int64?
     private var runnerTask: Task<Void, Never>?
 
     public init(
@@ -1119,6 +1122,7 @@ public final class InkOfflineDownloadManager {
         self.network = network
         self.wifiOnlyProvider = wifiOnlyProvider
         self.activeUserIDProvider = activeUserIDProvider
+        self.ownerID = activeUserIDProvider()
     }
 
     public func bootstrap() async {
@@ -1291,7 +1295,7 @@ public final class InkOfflineDownloadManager {
 
     public func runPendingQueue() async {
         let wifiOnly = wifiOnlyProvider()
-        while !Task.isCancelled {
+        while !Task.isCancelled && activeUserIDProvider() == ownerID {
             let candidates = tasks.values
                 .filter(\.isActive)
                 .sorted { $0.updatedAtMs < $1.updatedAtMs }
@@ -1587,6 +1591,6 @@ public final class InkOfflineDownloadManager {
     }
 
     private func isStopped(_ workID: Int) -> Bool {
-        pausedWorkIDs.contains(workID) || canceledWorkIDs.contains(workID)
+        activeUserIDProvider() != ownerID || Task.isCancelled || pausedWorkIDs.contains(workID) || canceledWorkIDs.contains(workID)
     }
 }

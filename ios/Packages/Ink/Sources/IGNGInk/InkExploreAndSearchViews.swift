@@ -472,6 +472,7 @@ struct InkSearchView: View {
     let initialType: String?
 
     @State private var queryText = ""
+    @State private var searchGeneration = 0
     @State private var submittedQuery = ""
     @State private var typeScope = "ALL"
     @State private var results: [InkWorkSummaryDTO] = []
@@ -498,6 +499,7 @@ struct InkSearchView: View {
                         if !queryText.isEmpty {
                             Button {
                                 queryText = ""
+                                searchGeneration += 1
                                 submittedQuery = ""
                                 results = []
                             } label: {
@@ -609,6 +611,9 @@ struct InkSearchView: View {
                             message: "换个关键词或切换「全部」分类试试。"
                         )
                     } else {
+                        if let errorMessage {
+                            Text(errorMessage).foregroundStyle(palette.danger.color)
+                        }
                         ForEach(results) { work in
                             NavigationLink(value: InkRoute.workDetail(work.id)) {
                                 InkWorkListRow(
@@ -651,9 +656,14 @@ struct InkSearchView: View {
 
     private func executeSearch(_ rawTerm: String, scope: String, force: Bool = false) async {
         guard let clean = rawTerm.nilIfBlank else { return }
+        searchGeneration += 1
+        let generation = searchGeneration
+        results = []
+        nextCursor = nil
+        loadingMore = false
         submittedQuery = clean
         context.localStore.recordSearchQuery(clean)
-        loading = results.isEmpty || force
+        loading = true
         errorMessage = nil
         let effectiveType = (scope == "ALL") ? nil : scope
         do {
@@ -663,27 +673,33 @@ struct InkSearchView: View {
                 sortBy: "updated",
                 force: force
             )
+            guard generation == searchGeneration else { return }
             results = res.works
             nextCursor = res.nextCursor
         } catch {
+            guard generation == searchGeneration else { return }
             errorMessage = InkErrorMapper.describe(error)
         }
         loading = false
     }
 
     private func loadMore(cursor: String) async {
-        guard !loadingMore else { return }
+        guard !loadingMore, !loading, cursor == nextCursor else { return }
+        let generation = searchGeneration
+        errorMessage = nil
         loadingMore = true
         let effectiveType = (typeScope == "ALL") ? nil : typeScope
-        if let res = try? await context.discoverRepository.listWorks(
-            type: effectiveType,
-            q: submittedQuery,
-            sortBy: "updated",
-            cursor: cursor
-        ) {
+        do {
+            let res = try await context.discoverRepository.listWorks(
+                type: effectiveType, q: submittedQuery, sortBy: "updated", cursor: cursor
+            )
+            guard generation == searchGeneration else { return }
             let existing = Set(results.map(\.id))
             results.append(contentsOf: res.works.filter { !existing.contains($0.id) })
             nextCursor = res.nextCursor
+        } catch {
+            guard generation == searchGeneration else { return }
+            errorMessage = InkErrorMapper.describe(error)
         }
         loadingMore = false
     }

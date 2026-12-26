@@ -218,12 +218,15 @@ public struct InkReaderPreferences: Codable, Equatable, Sendable {
     public var paragraphGapPt: Double
     public var horizontalMarginPt: Double
     public var firstLineIndent: Bool
+    public var uniformTextColor: Bool
     public var showParagraphComments: Bool
     public var novelFlipMode: InkNovelFlipMode
     public var comicReadMode: InkComicReadMode
     public var leftHandTapMode: Bool
     public var keepScreenAwake: Bool
     public var hideStatusBarInReader: Bool
+    public var followSystemBrightness: Bool
+    public var customBrightness: Double
     public var downloadWifiOnly: Bool
 
     public init(
@@ -239,12 +242,15 @@ public struct InkReaderPreferences: Codable, Equatable, Sendable {
         paragraphGapPt: Double = 14.0,
         horizontalMarginPt: Double = 22.0,
         firstLineIndent: Bool = true,
+        uniformTextColor: Bool = false,
         showParagraphComments: Bool = true,
         novelFlipMode: InkNovelFlipMode = .curl,
         comicReadMode: InkComicReadMode = .scroll,
         leftHandTapMode: Bool = false,
         keepScreenAwake: Bool = false,
         hideStatusBarInReader: Bool = false,
+        followSystemBrightness: Bool = true,
+        customBrightness: Double = 0.75,
         downloadWifiOnly: Bool = true
     ) {
         self.shelfViewMode = shelfViewMode
@@ -259,13 +265,42 @@ public struct InkReaderPreferences: Codable, Equatable, Sendable {
         self.paragraphGapPt = paragraphGapPt
         self.horizontalMarginPt = horizontalMarginPt
         self.firstLineIndent = firstLineIndent
+        self.uniformTextColor = uniformTextColor
         self.showParagraphComments = showParagraphComments
         self.novelFlipMode = novelFlipMode
         self.comicReadMode = comicReadMode
         self.leftHandTapMode = leftHandTapMode
         self.keepScreenAwake = keepScreenAwake
         self.hideStatusBarInReader = hideStatusBarInReader
+        self.followSystemBrightness = followSystemBrightness
+        self.customBrightness = min(1.0, max(0.05, customBrightness))
         self.downloadWifiOnly = downloadWifiOnly
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.shelfViewMode = try c.decodeIfPresent(InkViewMode.self, forKey: .shelfViewMode) ?? .grid
+        self.exploreViewMode = try c.decodeIfPresent(InkViewMode.self, forKey: .exploreViewMode) ?? .grid
+        self.defaultExploreSort = try c.decodeIfPresent(String.self, forKey: .defaultExploreSort) ?? "updated"
+        self.readerThemeMode = try c.decodeIfPresent(InkReaderThemeMode.self, forKey: .readerThemeMode) ?? .auto
+        self.readerThemeID = try c.decodeIfPresent(InkReaderThemeID.self, forKey: .readerThemeID) ?? .sepia
+        self.lastDayThemeID = try c.decodeIfPresent(InkReaderThemeID.self, forKey: .lastDayThemeID) ?? .sepia
+        self.fontSizePt = try c.decodeIfPresent(Double.self, forKey: .fontSizePt) ?? 19.0
+        self.fontID = try c.decodeIfPresent(InkReaderFontID.self, forKey: .fontID) ?? .serif
+        self.lineHeightMultiplier = try c.decodeIfPresent(Double.self, forKey: .lineHeightMultiplier) ?? 1.85
+        self.paragraphGapPt = try c.decodeIfPresent(Double.self, forKey: .paragraphGapPt) ?? 14.0
+        self.horizontalMarginPt = try c.decodeIfPresent(Double.self, forKey: .horizontalMarginPt) ?? 22.0
+        self.firstLineIndent = try c.decodeIfPresent(Bool.self, forKey: .firstLineIndent) ?? true
+        self.uniformTextColor = try c.decodeIfPresent(Bool.self, forKey: .uniformTextColor) ?? false
+        self.showParagraphComments = try c.decodeIfPresent(Bool.self, forKey: .showParagraphComments) ?? true
+        self.novelFlipMode = try c.decodeIfPresent(InkNovelFlipMode.self, forKey: .novelFlipMode) ?? .curl
+        self.comicReadMode = try c.decodeIfPresent(InkComicReadMode.self, forKey: .comicReadMode) ?? .scroll
+        self.leftHandTapMode = try c.decodeIfPresent(Bool.self, forKey: .leftHandTapMode) ?? false
+        self.keepScreenAwake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? false
+        self.hideStatusBarInReader = try c.decodeIfPresent(Bool.self, forKey: .hideStatusBarInReader) ?? false
+        self.followSystemBrightness = try c.decodeIfPresent(Bool.self, forKey: .followSystemBrightness) ?? true
+        self.customBrightness = min(1.0, max(0.05, try c.decodeIfPresent(Double.self, forKey: .customBrightness) ?? 0.75))
+        self.downloadWifiOnly = try c.decodeIfPresent(Bool.self, forKey: .downloadWifiOnly) ?? true
     }
 
     public func resolveReaderTheme(systemDark: Bool) -> InkReaderThemeID {
@@ -533,7 +568,7 @@ public enum InkLocalReadHistoryLogic {
             baseCursorSeq: max(record.baseCursorSeq, prev?.baseCursorSeq ?? 0),
             knownServerCursorSeq: max(record.knownServerCursorSeq, prev?.knownServerCursorSeq ?? 0),
             mutationSeq: max(record.mutationSeq, prev?.mutationSeq ?? 0),
-            charOffset: (record.charOffset > 0 || !sameNode) ? record.charOffset : (prev?.charOffset ?? 0),
+            charOffset: (record.blockID != nil || record.charOffset > 0 || !sameNode) ? record.charOffset : (prev?.charOffset ?? 0),
             pageIndex: record.pageIndex ?? (sameNode ? prev?.pageIndex : nil),
             textQuotePrefix: record.textQuotePrefix ?? (sameNode ? prev?.textQuotePrefix : nil),
             textQuoteExact: record.textQuoteExact ?? (sameNode ? prev?.textQuoteExact : nil),
