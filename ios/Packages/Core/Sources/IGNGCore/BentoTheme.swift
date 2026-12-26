@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 
 public struct ARGB: Equatable, Sendable {
@@ -106,31 +107,83 @@ public enum BentoMotion: String, CaseIterable, Sendable {
         case .full: .interpolatingSpring(mass: 1, stiffness: 460, damping: 2 * sqrt(460))
         }
     }
+
+    public var microAnimation: Animation? {
+        self == .reduced ? nil : .timingCurve(Self.ease, duration: Double(timing.micro) / 1000)
+    }
+
+    public var normalAnimation: Animation? {
+        self == .reduced ? nil : .timingCurve(Self.ease, duration: Double(timing.normal) / 1000)
+    }
+}
+
+/// Consolidated appearance, motion, and haptics preferences store backed by `UserDefaults`,
+/// eliminating duplicate `@AppStorage` observers across the view tree.
+@MainActor
+@Observable
+public final class BentoPreferencesStore {
+    private let defaults: UserDefaults
+    private let appearanceKey = "appearance"
+    private let motionKey = "motion"
+    private let hapticsKey = "haptics"
+
+    public var appearance: BentoAppearance {
+        didSet { defaults.set(appearance.rawValue, forKey: appearanceKey) }
+    }
+
+    public var motion: BentoMotion {
+        didSet { defaults.set(motion.rawValue, forKey: motionKey) }
+    }
+
+    public var haptics: Bool {
+        didSet { defaults.set(haptics, forKey: hapticsKey) }
+    }
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let rawAppearance = defaults.string(forKey: appearanceKey)
+        self.appearance = rawAppearance.flatMap(BentoAppearance.init(rawValue:)) ?? .system
+        let rawMotion = defaults.string(forKey: motionKey)
+        self.motion = rawMotion.flatMap(BentoMotion.init(rawValue:)) ?? .full
+        if defaults.object(forKey: hapticsKey) == nil {
+            self.haptics = true
+        } else {
+            self.haptics = defaults.bool(forKey: hapticsKey)
+        }
+    }
 }
 
 public extension EnvironmentValues {
     @Entry var bentoPalette: BentoPalette = .light
     @Entry var bentoMotion: BentoMotion = .full
     @Entry var bentoHaptics = true
+    @Entry var bentoTabActive = true
+    @Entry var bentoHttpClient: IgngHttpClient? = nil
+    @Entry var bentoPreferences: BentoPreferencesStore? = nil
 }
 
 public struct BentoTheme<Content: View>: View {
     @Environment(\.colorScheme) private var system
     @Environment(\.accessibilityReduceMotion) private var reduced
-    @AppStorage("appearance") private var appearance = BentoAppearance.system
-    @AppStorage("motion") private var motion = BentoMotion.full
-    @AppStorage("haptics") private var haptics = true
+    @State private var ownedPreferences = BentoPreferencesStore()
+    private let externalPreferences: BentoPreferencesStore?
     private let content: Content
 
-    public init(@ViewBuilder content: () -> Content) { self.content = content() }
+    public init(preferences: BentoPreferencesStore? = nil, @ViewBuilder content: () -> Content) {
+        self.externalPreferences = preferences
+        self.content = content()
+    }
 
     public var body: some View {
-        let palette = appearance.palette(system: system)
-        content.environment(\.bentoPalette, palette)
-            .environment(\.bentoMotion, motion.resolved(reduceMotion: reduced))
-            .environment(\.bentoHaptics, haptics)
+        let preferences = externalPreferences ?? ownedPreferences
+        let palette = preferences.appearance.palette(system: system)
+        content
+            .environment(\.bentoPalette, palette)
+            .environment(\.bentoMotion, preferences.motion.resolved(reduceMotion: reduced))
+            .environment(\.bentoHaptics, preferences.haptics)
+            .environment(\.bentoPreferences, preferences)
             .foregroundStyle(palette.textPrimary.color)
             .tint(palette.accent.color)
-            .preferredColorScheme(appearance.scheme)
+            .preferredColorScheme(preferences.appearance.scheme)
     }
 }
