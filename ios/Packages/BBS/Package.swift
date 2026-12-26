@@ -7,6 +7,10 @@ let package = Package(
     products: [.library(name: "IGNGBBS", targets: ["IGNGBBS"])],
     dependencies: [.package(path: "../Core")],
     targets: [
-        .target(name: "IGNGBBS", dependencies: [.product(name: "IGNGCore", package: "Core")])
+        .target(name: "IGNGBBS", dependencies: [.product(name: "IGNGCore", package: "Core")]),
+        .testTarget(
+            name: "IGNGBBSTests",
+            dependencies: ["IGNGBBS", .product(name: "IGNGCore", package: "Core")]
+        )
     ]
 )
