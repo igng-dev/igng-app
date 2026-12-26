@@ -9,7 +9,7 @@ public enum AuthUIState: Equatable, Sendable {
 
 /// Thread-safe snapshot holder bridged into `IgngHttpClient` & `SingleFlightTokenRefresher`
 /// without requiring `@MainActor` hops on background networking tasks.
-private final class SessionSnapshotBox: @unchecked Sendable {
+final class SessionSnapshotBox: @unchecked Sendable {
     private let lock = NSLock()
     private var generation = 0
     private var accessToken: String?
@@ -44,6 +44,23 @@ private final class SessionSnapshotBox: @unchecked Sendable {
                 invalidatedTokens.removeAll()
             }
         }
+    }
+
+    // Serialize credential writes with switchAccount and signOut. The old account
+    // may still need its single-use refresh token replaced while inactive.
+    @MainActor
+    func commitRotation(_ rotated: SavedAccount, replacing old: SavedAccount, store: KeychainSessionStore) -> TokenRefreshResult {
+        guard rotated.userID == old.userID,
+              let saved = store.loadAccounts().first(where: { $0.userID == old.userID }),
+              saved.accessToken == old.accessToken, saved.refreshToken == old.refreshToken else {
+            return .transientFailure
+        }
+        store.saveOrUpdateAccount(rotated, makeActive: false)
+        guard store.activeAccount()?.userID == old.userID, currentToken() == old.accessToken else {
+            return .transientFailure
+        }
+        update(token: rotated.accessToken, bumpGeneration: false)
+        return .refreshed(rotated.accessToken)
     }
 
     func markInvalidated(_ token: String) {
@@ -96,6 +113,8 @@ public final class IgngSessionManager {
     private var enrichAccount: (@Sendable (SavedAccount) async -> SavedAccount)?
     private var onSessionInvalidated: (@MainActor () -> Void)?
     private let expirationTask = TaskBox()
+
+    public var signedInUserID: Int64? { isSignedIn ? activeAccount?.userID : nil }
 
     public var isSignedIn: Bool {
         activeAccount != nil && authStatus == .active
@@ -151,9 +170,7 @@ public final class IgngSessionManager {
                         box.markInvalidated(failedAccessToken)
                         return .invalidated
                     }
-                    store.saveOrUpdateAccount(rotated, makeActive: true)
-                    box.update(token: rotated.accessToken, bumpGeneration: false)
-                    return .refreshed(rotated.accessToken)
+                    return await box.commitRotation(rotated, replacing: currentAccount, store: store)
                 } catch let apiError as ApiError {
                     if apiError.isNetworkOrServer || apiError.isRateLimited {
                         return .transientFailure
@@ -231,7 +248,7 @@ public final class IgngSessionManager {
     }
 
     public func signOut(removeFromVault: Bool = true) async {
-        guard let current = activeAccount else { return }
+        guard let current = sessionStore.activeAccount(), current.userID == activeAccount?.userID else { return }
         let oldAccess = current.accessToken
         let oldRefresh = current.refreshToken
         let nextAccount: SavedAccount?
@@ -254,7 +271,7 @@ public final class IgngSessionManager {
     }
 
     public func signOutAll() async {
-        let oldAccounts = accounts
+        let oldAccounts = sessionStore.loadAccounts()
         sessionStore.clearAllAccounts()
         snapshotBox.clearInvalidation()
         snapshotBox.update(token: nil, bumpGeneration: true)
@@ -272,9 +289,13 @@ public final class IgngSessionManager {
     }
 
     public func refreshProfile() async {
-        guard var current = activeAccount else { return }
+        guard let userID = signedInUserID else { return }
+        let generation = snapshotBox.snapshot().generation
         do {
             let me = try await accountRepository.getMe()
+            // getMe may have rotated credentials or outlived the original session.
+            guard generation == snapshotBox.snapshot().generation, signedInUserID == userID,
+                  var current = sessionStore.activeAccount(), current.userID == userID else { return }
             current.username = me.username.isEmpty ? current.username : me.username
             if let nick = me.nickname { current.nickname = nick }
             if let email = me.email { current.email = email }

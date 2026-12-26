@@ -10,12 +10,15 @@
 
 `Apps/` 只放入口和图标。每个应用只链接 `Packages/Core` 与同名领域包。三款图标来自各自 Android 的 `ic_launcher_foreground_art.png`。每个 target 通过 `Config/Info.plist` 注入自己的客户端 ID 和 URL scheme。重签时应保留原 scheme，回调解析器直接读取注册值。
 
-## P0 体验路径
+## 登录与使用
 
-- 四个栏位分别保留导航栈。「我的」可切换主题、动效和触感。系统减少动态效果优先。
-- 「我的 → 模拟登录 → 开始验证 → 模拟返回」在当前窗口检查一次性 state 和五分钟有效期。取消或成功后原请求失效。外部 URL 通过同一个处理器，不能直接建立登录态。
-- BBS「创作 → 写帖子」用隔离的本地网页测试中文输入和选图插入。退出即清空。MC「游玩」可拖动查看示例曲线、缩放离线示例地图。Ink「书架 → 开始阅读」用 UIKit 验证两章四页的卷页，减少动效时切换为滑动。
-- 当前使用本地示例。P1 需要站点注册三组客户端及精确回调，接入系统认证会话、PKCE、Keychain、设备管理、v1 接口、缓存和真实浏览路径。完整编辑器、实时地图、Metal 卷页与真机验收仍需后续工作。
+三款应用通过系统认证会话和 PKCE 登录，凭据保存在各应用的钥匙串中。联调前需在站点确认上表中的 OAuth 客户端和精确回调地址。模拟器应用测试检查安装包中的配置，完整登录还需站点配合。
+
+各栏位保留独立的导航栈。切换账号会重建当前应用的页面，避免显示上一账号的内容。BBS 本机帖子草稿和 MC 工单草稿按账号分开保存，访客草稿仅在未登录时可见。
+
+- BBS 支持浏览社区、查看专栏、编辑帖子和管理草稿。
+- MC 提供服务器状态、地图、聊天、百科和玩家中心。
+- Ink 提供书架、小说和漫画浏览、离线阅读与创作入口。
 
 ## 构建未签名 IPA
 
@@ -33,7 +36,7 @@ ios/scripts/build-unsigned-ipa.sh all
 
 ## 验证
 
-以下命令使用本机已安装的 iOS 26.5 模拟器。可将设备名换为 `iPad (A16)`。Core 也支持在 macOS 上直接执行单测。托管测试会从三个实际应用的包内读取并验证最终配置。
+以下命令使用本机已安装的 iOS 26.5 模拟器。可将设备名换为 `iPad (A16)`。四个包都支持在 macOS 上直接执行单测。托管测试会从三个实际应用的包内读取并验证最终配置。
 
 ```bash
 scratch="${BUILD_SCRATCH_ROOT:-$HOME/.build/igng-app/ios-native-p0/verify-$$}"
@@ -41,7 +44,9 @@ mkdir -p "$scratch"
 df -h "$scratch"
 python3 ios/scripts/sync-design.py --check
 python3 ios/scripts/check-boundaries.py
-swift test --package-path ios/Packages/Core --scratch-path "$scratch/Core" -j 4
+for package in Core BBS MC Ink; do
+  swift test --package-path "ios/Packages/$package" --scratch-path "$scratch/$package" -j 4 || exit 1
+done
 for app in BBS MC Ink; do
   xcodebuild -project ios/IGNG.xcodeproj -scheme "$app" -derivedDataPath "$scratch/Sim" \
     -destination 'platform=iOS Simulator,name=iPhone 17' -jobs 4 test || exit 1

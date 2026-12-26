@@ -1,3 +1,4 @@
+#if os(iOS)
 import IGNGCore
 import SwiftUI
 
@@ -230,3 +231,4 @@ struct BBSInboxView: View {
         }
     }
 }
+#endif

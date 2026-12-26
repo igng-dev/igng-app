@@ -74,6 +74,7 @@ public struct BentoRoot<Content: View>: View {
     public var body: some View {
         BentoTheme(preferences: preferences) {
             content
+                .id(session.signedInUserID)
                 .environment(session)
                 .environment(\.bentoHttpClient, session.httpClient)
                 .bentoToast($toast)

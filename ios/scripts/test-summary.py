@@ -11,9 +11,9 @@ from pathlib import Path
 CASE_PASSED = re.compile(r"Test Case '.*?' passed")
 CASE_FAILED = re.compile(r"Test Case '.*?' failed")
 EXECUTED = re.compile(r"Executed (\d+) tests?, with (\d+) failures?")
-SWIFT_RUN = re.compile(r"Test run with (\d+) tests? (passed|failed)")
-SWIFT_PASSED = re.compile(r"✔ Test")
-SWIFT_FAILED = re.compile(r"✘ Test")
+SWIFT_RUN = re.compile(r"Test run with (\d+) tests? (?:in \d+ suites? )?(passed|failed)")
+SWIFT_PASSED = re.compile(r"✔ Test (?!run with )")
+SWIFT_FAILED = re.compile(r"✘ Test (?!run with )")
 HOME_USER = re.compile(r"(/(?:Users|home)/)[^/\s]+/")
 
 

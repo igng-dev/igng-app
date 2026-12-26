@@ -1,3 +1,4 @@
+#if os(iOS)
 import IGNGCore
 import SwiftUI
 
@@ -64,3 +65,4 @@ private struct BBSTabShell: View {
         }
     }
 }
+#endif

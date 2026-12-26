@@ -193,24 +193,25 @@ jobs:
           set -euo pipefail
           python3 ios/scripts/sync-design.py --check
           python3 ios/scripts/check-boundaries.py
-      - name: 运行 Core 与模拟器测试
+      - name: 运行 Swift 包与模拟器测试
         id: tests
         if: steps.probe_env.outputs.ok == 'true' && inputs.mode != 'package'
         run: |
           set -euo pipefail
           scratch="$IOS_SCRATCH"
-          core_log="$scratch/logs/core.log"
-          status=0
-          set +e
-          swift test --package-path ios/Packages/Core --scratch-path "$scratch/Core" -j 4 > "$core_log" 2>&1
-          status=$?
-          set -e
-          python3 ios/scripts/test-summary.py --log "$core_log" --token core --output-dir "$scratch/reports" || status=1
-          if [ "$status" -ne 0 ]; then
-            tail -n 80 "$core_log" >&2
-            exit 1
-          fi
           IFS=',' read -ra schemes <<< "$SCHEMES"
+          for package in Core "${schemes[@]}"; do
+            token="$package-package"
+            if [ "$package" = Core ]; then token=core; fi
+            log="$scratch/logs/$token.log"
+            status=0
+            swift test --package-path "ios/Packages/$package" --scratch-path "$scratch/$package" -j 4 > "$log" 2>&1 || status=$?
+            python3 ios/scripts/test-summary.py --log "$log" --token "$token" --output-dir "$scratch/reports" || status=1
+            if [ "$status" -ne 0 ]; then
+              tail -n 80 "$scratch/reports/$token.log" >&2
+              exit 1
+            fi
+          done
           IFS=',' read -ra family_list <<< "$FAMILIES"
           for scheme in "${schemes[@]}"; do
             for family in "${family_list[@]}"; do
@@ -452,24 +453,25 @@ jobs:
           set -euo pipefail
           python3 ios/scripts/sync-design.py --check
           python3 ios/scripts/check-boundaries.py
-      - name: 运行 Core 与模拟器测试
+      - name: 运行 Swift 包与模拟器测试
         id: tests
         if: steps.probe_env.outputs.ok == 'true' && inputs.mode != 'package'
         run: |
           set -euo pipefail
           scratch="$IOS_SCRATCH"
-          core_log="$scratch/logs/core.log"
-          status=0
-          set +e
-          swift test --package-path ios/Packages/Core --scratch-path "$scratch/Core" -j 4 > "$core_log" 2>&1
-          status=$?
-          set -e
-          python3 ios/scripts/test-summary.py --log "$core_log" --token core --output-dir "$scratch/reports" || status=1
-          if [ "$status" -ne 0 ]; then
-            tail -n 80 "$core_log" >&2
-            exit 1
-          fi
           IFS=',' read -ra schemes <<< "$SCHEMES"
+          for package in Core "${schemes[@]}"; do
+            token="$package-package"
+            if [ "$package" = Core ]; then token=core; fi
+            log="$scratch/logs/$token.log"
+            status=0
+            swift test --package-path "ios/Packages/$package" --scratch-path "$scratch/$package" -j 4 > "$log" 2>&1 || status=$?
+            python3 ios/scripts/test-summary.py --log "$log" --token "$token" --output-dir "$scratch/reports" || status=1
+            if [ "$status" -ne 0 ]; then
+              tail -n 80 "$scratch/reports/$token.log" >&2
+              exit 1
+            fi
+          done
           IFS=',' read -ra family_list <<< "$FAMILIES"
           for scheme in "${schemes[@]}"; do
             for family in "${family_list[@]}"; do

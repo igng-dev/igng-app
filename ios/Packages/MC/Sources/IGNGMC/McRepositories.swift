@@ -60,12 +60,13 @@ public final class McLocalStore: @unchecked Sendable {
     private let lock = NSLock()
 
     private let lastServerKey = "mc_last_selected_server_key"
-    private let ticketDraftKey = "mc_ticket_new_draft_v1"
+    private let ticketDraftKey: String
     private let wikiBookmarksKey = "mc_wiki_bookmarks_v1"
     private let wikiRecentsKey = "mc_wiki_recents_v1"
     private let wikiProgressKey = "mc_wiki_progress_v1"
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(userID: Int64?, defaults: UserDefaults = .standard) {
+        ticketDraftKey = "mc_ticket_new_draft_v1." + (userID.map(String.init) ?? "guest")
         self.defaults = defaults
     }
 
@@ -865,7 +866,7 @@ public final class McBootstrapStore {
 @Observable
 public final class McServices {
     public let endpoints = McSiteEndpoints.production
-    public let localStore = McLocalStore()
+    public let localStore: McLocalStore
     public let bootstrapStore = McBootstrapStore()
 
     public let explore: McExploreRepository
@@ -877,6 +878,7 @@ public final class McServices {
     public let admin: McAdminRepository
 
     public init(session: IgngSessionManager) {
+        self.localStore = McLocalStore(userID: session.signedInUserID)
         let http = session.httpClient
         let cache = session.swrCache
         self.explore = McExploreRepository(http: http, swrCache: cache)

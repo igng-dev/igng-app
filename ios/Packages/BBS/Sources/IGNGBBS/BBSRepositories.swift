@@ -678,7 +678,7 @@ public final class BBSService {
     public var appealGrounds: [BBSAppealGroundDTO] { bootstrap?.appealGrounds ?? [] }
     public var isAdmin: Bool { bootstrap?.viewer.admin.isBbsAdmin == true }
     public var endpoints: IgngEndpoints { session.httpClient.endpoints }
-    public var currentUserID: Int64? { session.isSignedIn ? session.activeAccount?.userID : nil }
+    public let currentUserID: Int64?
 
     public init(session: IgngSessionManager) {
         self.session = session
@@ -692,7 +692,8 @@ public final class BBSService {
         self.creator = BBSCreatorRepository(http: http, swrCache: cache)
         self.admin = BBSAdminRepository(http: http, swrCache: cache)
         self.readingStore = BBSReadingSyncStore(http: http)
-        self.draftStore = BBSDraftStore()
+        self.currentUserID = session.signedInUserID
+        self.draftStore = BBSDraftStore(userID: currentUserID)
     }
 
     public func loadBootstrap(force: Bool = false) async {

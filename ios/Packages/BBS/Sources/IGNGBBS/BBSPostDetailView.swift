@@ -1,3 +1,4 @@
+#if os(iOS)
 import IGNGCore
 import SwiftUI
 
@@ -595,7 +596,7 @@ struct BBSPostDetailView: View {
         let store = bbs.readingStore
         Task {
             await store.record(userID: uid, state: state, entry: entry, seconds: seconds, visit: true)
-            if let uid { _ = await store.synchronize(userID: uid) }
+            if let uid, uid == bbs.session.signedInUserID { _ = await store.synchronize(userID: uid) }
         }
     }
 }
@@ -682,3 +683,4 @@ struct BBSReportSheet: View {
         }
     }
 }
+#endif

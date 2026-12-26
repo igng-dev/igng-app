@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "IGNGBBS",
-    platforms: [.iOS("17.4")],
+    platforms: [.iOS("17.4"), .macOS(.v14)],
     products: [.library(name: "IGNGBBS", targets: ["IGNGBBS"])],
     dependencies: [.package(path: "../Core")],
     targets: [

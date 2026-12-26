@@ -459,10 +459,11 @@ public struct BBSLocalDraft: Codable, Equatable, Identifiable, Sendable {
 @Observable
 public final class BBSDraftStore {
     private let defaults: UserDefaults
-    private let storageKey = "bbs.local.drafts.v1"
+    private let storageKey: String
     public private(set) var drafts: [BBSLocalDraft] = []
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(userID: Int64?, defaults: UserDefaults = .standard) {
+        storageKey = "bbs.local.drafts.v1." + (userID.map(String.init) ?? "guest")
         self.defaults = defaults
         reload()
     }

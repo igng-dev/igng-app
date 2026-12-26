@@ -1,3 +1,4 @@
+#if os(iOS)
 import IGNGCore
 import SwiftUI
 
@@ -612,3 +613,4 @@ struct BBSRulesView: View {
         }
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if os(iOS)
 import IGNGCore
 import ImageIO
 import PhotosUI
@@ -820,3 +821,4 @@ private extension ARGB {
         return String(format: "#%02X%02X%02X", r, g, b)
     }
 }
+#endif

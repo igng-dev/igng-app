@@ -145,6 +145,27 @@ private final class ValueBox<T: Sendable>: @unchecked Sendable {
 
 // MARK: - Keychain Session Store (In-Memory Backing)
 
+@MainActor
+@Test func lateRotationCannotSwitchAccountsOrRestoreRemovedAccount() {
+    let store = KeychainSessionStore(backing: InMemorySessionBacking())
+    let box = SessionSnapshotBox()
+    let first = SavedAccount(userID: 1, username: "first", accessToken: UUID().uuidString, refreshToken: UUID().uuidString)
+    let second = SavedAccount(userID: 2, username: "second", accessToken: UUID().uuidString, refreshToken: UUID().uuidString)
+    var rotated = first
+    rotated.accessToken = UUID().uuidString
+    rotated.refreshToken = UUID().uuidString
+    store.saveOrUpdateAccount(first)
+    store.saveOrUpdateAccount(second)
+    box.update(token: second.accessToken, bumpGeneration: true)
+    #expect(box.commitRotation(rotated, replacing: first, store: store) == .transientFailure)
+    #expect(store.activeAccount() == second)
+    #expect(box.currentToken() == second.accessToken)
+    #expect(store.loadAccounts().contains(rotated))
+    _ = store.removeAccount(userID: first.userID)
+    #expect(box.commitRotation(first, replacing: rotated, store: store) == .transientFailure)
+    #expect(store.loadAccounts() == [second])
+}
+
 @Test func sessionStoreVaultLifecycle() {
     let store = KeychainSessionStore(backing: InMemorySessionBacking())
     let d1 = store.getOrCreateDeviceID()

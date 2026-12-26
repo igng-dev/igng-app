@@ -1,3 +1,4 @@
+#if os(iOS)
 import IGNGCore
 import SwiftUI
 
@@ -130,3 +131,4 @@ struct BBSAdminConsoleView: View {
         } catch { bbs.showError(error) }
     }
 }
+#endif

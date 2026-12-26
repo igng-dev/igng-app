@@ -1,3 +1,4 @@
+#if os(iOS)
 import IGNGCore
 import SwiftUI
 
@@ -24,7 +25,7 @@ struct BBSCreatorTab: View {
                         .background(palette.accent.color, in: RoundedRectangle(cornerRadius: BentoRadius.inner, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
                         Text("写新帖子").bentoType(.cardTitle)
-                        Text(session.isSignedIn ? "支持 Markdown、图片上传与云端草稿" : "可先保存为本机草稿，登录后发布")
+                        Text(session.isSignedIn ? "支持 Markdown、图片上传与云端草稿" : "访客草稿仅在未登录时可见，发布请先登录再创作")
                             .bentoType(.caption)
                             .foregroundStyle(palette.textSecondary.color)
                     }
@@ -652,3 +653,4 @@ struct BBSCreatorMediaView: View {
         }
     }
 }
+#endif

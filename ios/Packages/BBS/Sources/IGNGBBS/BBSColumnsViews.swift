@@ -1,3 +1,4 @@
+#if os(iOS)
 import IGNGCore
 import SwiftUI
 
@@ -396,3 +397,4 @@ struct BBSColumnDetailView: View {
         }
     }
 }
+#endif

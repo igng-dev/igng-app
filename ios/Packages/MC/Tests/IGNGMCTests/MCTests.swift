@@ -301,12 +301,15 @@ private final class AuthHeaderSpy: @unchecked Sendable {
     let defaults = UserDefaults(suiteName: suiteName)!
     defer { defaults.removePersistentDomain(forName: suiteName) }
 
-    let store = McLocalStore(defaults: defaults)
+    let store = McLocalStore(userID: 1, defaults: defaults)
     #expect(store.readTicketDraft() == nil)
 
     let draft = McTicketDraft(title: "领地权限异常", content: "无法添加成员", type: "feedback", serverScope: "specific", serverID: "srv_3", targets: ["Steve"])
     store.saveTicketDraft(draft)
     #expect(store.readTicketDraft() == draft)
+    #expect(McLocalStore(userID: 2, defaults: defaults).readTicketDraft() == nil)
+    #expect(McLocalStore(userID: nil, defaults: defaults).readTicketDraft() == nil)
+    #expect(McLocalStore(userID: 1, defaults: defaults).readTicketDraft() == draft)
     store.clearTicketDraft()
     #expect(store.readTicketDraft() == nil)
 

@@ -1,3 +1,4 @@
+#if os(iOS)
 import IGNGCore
 import SwiftUI
 
@@ -207,3 +208,4 @@ struct BBSAuthRequiredCard: View {
         }
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if os(iOS)
 import IGNGCore
 import SwiftUI
 
@@ -532,3 +533,4 @@ struct BBSPrivacySettingsView: View {
         }
     }
 }
+#endif

@@ -182,12 +182,14 @@ import IGNGCore
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
 
-    let store = BBSDraftStore(defaults: defaults)
+    let store = BBSDraftStore(userID: 1, defaults: defaults)
     let draft = BBSLocalDraft(id: "d1", title: "Draft Title", content: "Body", tags: ["swift"])
     store.save(draft)
     #expect(store.drafts.count == 1)
 
-    let reloaded = BBSDraftStore(defaults: defaults)
+    #expect(BBSDraftStore(userID: 2, defaults: defaults).drafts.isEmpty)
+    #expect(BBSDraftStore(userID: nil, defaults: defaults).drafts.isEmpty)
+    let reloaded = BBSDraftStore(userID: 1, defaults: defaults)
     #expect(reloaded.draft(id: "d1")?.title == "Draft Title")
     #expect(reloaded.draft(id: "d1")?.tags == ["swift"])
 
