@@ -3,50 +3,50 @@ import IGNGCore
 import SwiftUI
 
 struct BBSProfileTab: View {
+    @Environment(BentoTabRouter.self) private var router
     @Environment(BBSService.self) private var bbs
     @Environment(IgngSessionManager.self) private var session
 
     var body: some View {
-        BentoAccountPreferencesPage {
+        BentoAccountPreferencesPage(
+            signInDescription: "通过官方 SSO 页面完成授权，客户端不接触明文密码。登录后解锁点赞收藏、关注互动、云端草稿创作与实时通知。"
+        ) {
             if session.isSignedIn {
-                BentoLink("个人资料", "更换头像与更新用户名", symbol: "person.crop.circle") {
-                    BentoPage("个人资料") { BentoProfileEditor() }
-                        .navigationBarTitleDisplayMode(.inline)
-                }
-                BentoLink("登录设备管理", "查看、重命名或下线设备", symbol: "iphone.gen3") {
-                    BentoLoginDevicesView()
-                }
-            }
-            BentoCard {
-                Text("社区中心").bentoType(.cardTitle)
-                BentoLink(
-                    "收件箱",
-                    bbs.unreadCount > 0 ? "\(bbs.unreadCount) 条未读消息" : "通知、提及与协作邀请",
-                    symbol: "bell"
-                ) {
-                    BBSInboxView()
-                }
-                if session.isSignedIn {
+                BentoCard {
+                    Text("内容与创作").bentoType(.cardTitle)
                     BentoLink("我的收藏", "已收藏的帖子与教程", symbol: "bookmark") {
                         BBSFavoritesView()
                     }
                     BentoLink("关注与粉丝", "管理关注的社区成员", symbol: "person.2") {
                         BBSFollowingView()
                     }
-                    BentoLink("隐私与屏蔽", "简介、可见性与屏蔽规则", symbol: "hand.raised") {
+                    BentoLink("阅读记录", "本机与云端同步的阅读进度", symbol: "clock.arrow.circlepath") {
+                        BBSReadingHistoryView()
+                    }
+                    Button { router.select(2) } label: {
+                        Label("创作中心", systemImage: "square.and.pencil")
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    }
+                    if bbs.isAdmin {
+                        BentoLink("社区治理控制台", "审核、举报与风险管理", symbol: "lock.shield") {
+                            BBSAdminConsoleView()
+                        }
+                    }
+                }
+            }
+            BentoCard {
+                Text(session.isSignedIn ? "社区与隐私" : "阅读与社区").bentoType(.cardTitle)
+                if session.isSignedIn {
+                    BentoLink("隐私与内容过滤", "简介、可见性与屏蔽规则", symbol: "hand.raised") {
                         BBSPrivacySettingsView()
                     }
-                }
-                BentoLink("阅读历史", "本机与云端同步的阅读进度", symbol: "clock.arrow.circlepath") {
-                    BBSReadingHistoryView()
-                }
-                BentoLink("社区规则", "查看发布规范与申诉说明", symbol: "shield.checkered") {
-                    BBSRulesView()
-                }
-                if bbs.isAdmin {
-                    BentoLink("管理台", "审核、举报与风险管理", symbol: "lock.shield") {
-                        BBSAdminConsoleView()
+                } else {
+                    BentoLink("本地阅读记录", "查看本机阅读进度", symbol: "clock.arrow.circlepath") {
+                        BBSReadingHistoryView()
                     }
+                }
+                BentoLink("社区规范与申诉准则", "查看发布规范与申诉说明", symbol: "shield.checkered") {
+                    BBSRulesView()
                 }
             }
         }

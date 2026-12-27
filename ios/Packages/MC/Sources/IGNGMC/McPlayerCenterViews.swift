@@ -17,13 +17,9 @@ public struct McPlayerCenterRootView: View {
     }
 
     public var body: some View {
-        BentoAccountPreferencesPage {
-            if session.isSignedIn {
-                BentoLink("个人资料", "更换头像与更新用户名", symbol: "person.crop.circle") {
-                    BentoPage("个人资料") { BentoProfileEditor() }
-                        .navigationBarTitleDisplayMode(.inline)
-                }
-            }
+        BentoAccountPreferencesPage(
+            signInDescription: "通过官方 SSO 页面完成授权，客户端不接触明文密码。登录后可管理游戏角色、工单、跨服仓库与领地资产。"
+        ) {
             if let active = session.activeAccount {
                 McRouteLink(route: .playerPassport(igngID: Int(active.userID))) {
                     BentoCard {
@@ -69,26 +65,25 @@ public struct McPlayerCenterRootView: View {
                         playerNavRow("传送点", symbol: "location", route: .teleports(initialServerID: nil))
                         BentoDivider()
                         playerNavRow("我的假人", symbol: "cpu", route: .fakePlayers(initialServerID: nil))
-                        BentoDivider()
-                        playerNavRow("原版统计", symbol: "chart.bar.xaxis", route: .vanillaStats(initialServerID: nil))
+
                     }
 
                     BentoCard {
-                        Text("荣誉与权限").bentoType(.sectionLabel).foregroundStyle(palette.textSecondary.color)
+                        Text("身份与荣誉").bentoType(.sectionLabel).foregroundStyle(palette.textSecondary.color)
+                        playerNavRow("游戏统计", symbol: "chart.bar.xaxis", route: .vanillaStats(initialServerID: nil))
+                        BentoDivider()
                         playerNavRow("我的勋章", symbol: "medal", route: .medals)
                         BentoDivider()
-                        playerNavRow("Perfect 资格", symbol: "rosette", route: .personalPerfect)
+                        playerNavRow("完美之人", symbol: "rosette", route: .personalPerfect)
                         BentoDivider()
-                        playerNavRow("权限与身份", symbol: "key", route: .permissions)
+                        playerNavRow("游戏权限", symbol: "key", route: .permissions)
                     }
 
-                    BentoCard {
-                        Text("安全与管理").bentoType(.sectionLabel).foregroundStyle(palette.textSecondary.color)
-                        if services.bootstrapStore.isMcAdmin {
-                            playerNavRow("管理控制台", symbol: "shield.lefthalf.filled", badge: services.bootstrapStore.adminRole?.label, route: .adminConsole)
-                            BentoDivider()
+                    if services.bootstrapStore.isMcAdmin {
+                        BentoCard {
+                            Text("站点管理").bentoType(.sectionLabel).foregroundStyle(palette.textSecondary.color)
+                            playerNavRow("管理员口袋控制台", symbol: "shield.lefthalf.filled", badge: services.bootstrapStore.adminRole?.label, route: .adminConsole)
                         }
-                        playerNavRow("登录设备管理", symbol: "iphone.and.arrow.forward", route: .loginDevices)
                     }
                 }
             }

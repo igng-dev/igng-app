@@ -102,7 +102,7 @@ jobs:
     timeout-minutes: 35
     strategy:
       # Limit simultaneous macOS requests so queued work stays in the matrix.
-      max-parallel: 3
+      max-parallel: 2
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.preflight.outputs.shards) }}

@@ -177,3 +177,17 @@ private final class BBSQueueProtocol: URLProtocol, @unchecked Sendable {
     #expect(body["approved"] as? Bool == false)
     #expect(body["target_user_id"] == nil)
 }
+
+@Test func bbsSeriesOrderPreservesAllPostIDs() throws {
+    let wire = #"{"posts":[{"order":2,"post":{"id":"post_2","title":"第二章"}},{"order":1,"post":{"id":"post_1","title":"第一章"}}]}"#
+    let detail = try IgngJSON.makeDecoder().decode(BBSSeriesDetail.self, from: Data(wire.utf8))
+    let ids = detail.chapters.map(\.id)
+    #expect(ids == ["post_1", "post_2"])
+    #expect(BBSSeriesOrder(original: ids, reordered: ["post_1"]) == nil)
+    #expect(BBSSeriesOrder(original: ids, reordered: ["post_1", "post_1"]) == nil)
+    #expect(BBSSeriesOrder(original: ids, reordered: ["post_3", "post_1"]) == nil)
+    let patch = try #require(BBSSeriesOrder(original: ids, reordered: ids.reversed()))
+    let encoded = try IgngJSON.makeEncoder().encode(patch)
+    let body = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: [String]])
+    #expect(body == ["post_ids": ["post_2", "post_1"]])
+}

@@ -13,7 +13,7 @@ import UIKit
     let service = BBSService(session: session)
     for page in [AnyView(BBSProfileTab()), AnyView(BBSAdminConsoleView())] {
         let host = UIHostingController(rootView: BentoRoot(session: session) {
-            page.environment(service)
+            page.environment(service).environment(BentoTabRouter(tabCount: 4))
         })
         for width: CGFloat in [390, 768, 1024, 1280] {
             let size = host.sizeThatFits(in: CGSize(width: width, height: 844))

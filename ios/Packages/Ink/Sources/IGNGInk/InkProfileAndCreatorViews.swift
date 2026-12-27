@@ -35,6 +35,7 @@ enum InkImageUploadHelper {
 // MARK: - Tab 4: Profile & Account Hub
 
 struct InkProfileTabView: View {
+    @Environment(BentoTabRouter.self) private var router
     @Environment(\.bentoPalette) private var palette
     @Environment(\.openURL) private var openURL
     let context: InkAppContext
@@ -57,7 +58,10 @@ struct InkProfileTabView: View {
         }()
         let followingCount = context.bootstrap?.viewer.followingAuthorsCount ?? 0
 
-        BentoAccountPreferencesPage {
+        BentoAccountPreferencesPage(
+            signInDescription: "登录 IGNG 账户后可跨设备同步书架、阅读进度、30 天阅读统计、评分书评与关注作者更新提醒。",
+            openSettings: { router.paths[router.selection].append(InkRoute.appSettings) }
+        ) {
             if isAuthenticated, let summary = statsSummary {
                 BentoCard(soft: true) {
                     HStack {
@@ -77,7 +81,7 @@ struct InkProfileTabView: View {
             }
 
             VStack(alignment: .leading, spacing: BentoSpacing.small) {
-                Text("阅读与书库")
+                Text(isAuthenticated ? "阅读与互动" : "阅读与规范")
                     .bentoType(.sectionTitle)
 
                 profileNavRow(
@@ -120,13 +124,6 @@ struct InkProfileTabView: View {
                         symbol: "square.and.pencil"
                     )
                 }
-
-                profileNavRow(
-                    route: .appSettings,
-                    title: "阅读偏好与账号安全",
-                    subtitle: "默认阅读排版、离线网络策略、头像昵称与登录设备",
-                    symbol: "slider.horizontal.3"
-                )
             }
 
             BentoCard {
@@ -595,9 +592,11 @@ struct InkAppSettingsView: View {
         let offlineBytes = context.downloadManager.catalog.values.reduce(Int64(0)) { $0 + $1.totalBytes }
 
         VStack(spacing: 0) {
-            InkSubpageHeader("阅读偏好与账号安全")
+            InkSubpageHeader("设置")
 
             BentoListPage("") {
+                BentoSessionCard()
+                BentoAppearanceCard()
                 BentoCard {
                     Text("默认阅读偏好").bentoType(.cardTitle)
                     Text("\(prefs.readerThemeID.label) · \(Int(prefs.fontSizePt.rounded()))pt · \(prefs.novelFlipMode.label) / \(prefs.comicReadMode.label)")
@@ -1061,6 +1060,8 @@ struct InkCreatorView: View {
                                 Image(systemName: "chevron.right")
                                     .foregroundStyle(palette.textMuted.color)
                             }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 
@@ -1295,8 +1296,12 @@ struct InkCreatorView: View {
 
                             Spacer()
 
-                            Button("更多") {
+                            Button {
                                 managingNode = InkManagedNode(id: rowID, book: book, siblings: entries)
+                            } label: {
+                                Text("更多")
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .accessibilityLabel("管理" + row.str("name"))
                             .bentoType(.caption)

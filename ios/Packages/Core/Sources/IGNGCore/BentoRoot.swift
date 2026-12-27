@@ -95,48 +95,119 @@ public struct BentoRoot<Content: View>: View {
 
 /// Shared "我的" account & preferences page backed by real `IgngSessionManager` OAuth 2.1 PKCE.
 public struct BentoAccountPreferencesPage<ExtraContent: View>: View {
-    @Environment(IgngSessionManager.self) private var session
-    @Environment(BentoPreferencesStore.self) private var preferences
     @Environment(\.bentoPalette) private var palette
     private let extraContent: ExtraContent
+    private let signInDescription: String
+    private let openSettings: (() -> Void)?
 
-    public init(@ViewBuilder extraContent: () -> ExtraContent) {
+    public init(
+        signInDescription: String = "使用 IGNG 统一账号登录，同步个人资料、收藏与创作内容。",
+        openSettings: (() -> Void)? = nil,
+        @ViewBuilder extraContent: () -> ExtraContent
+    ) {
         self.extraContent = extraContent()
+        self.signInDescription = signInDescription
+        self.openSettings = openSettings
     }
 
     public var body: some View {
-        @Bindable var prefs = preferences
-        BentoPage("我的") {
-            accountCard
-            extraContent
-            BentoCard {
-                Label("外观与交互", systemImage: "paintpalette").bentoType(.cardTitle)
-                Picker("主题", selection: $prefs.appearance) {
-                    Text("跟随系统").tag(BentoAppearance.system)
-                    Text("浅色").tag(BentoAppearance.light)
-                    Text("深色").tag(BentoAppearance.dark)
-                }
-                .pickerStyle(.segmented)
-                HStack {
-                    Text("动效")
-                    Spacer()
-                    Picker("动效", selection: $prefs.motion) {
-                        Text("完整").tag(BentoMotion.full)
-                        Text("舒缓").tag(BentoMotion.calm)
-                        Text("减少").tag(BentoMotion.reduced)
+        BentoPage("") {
+            HStack {
+                Text("我的").bentoType(.pageTitle).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Group {
+                    if let openSettings {
+                        Button(action: openSettings) { settingsIcon }
+                    } else {
+                        NavigationLink { BentoAccountSettings() } label: { settingsIcon }
                     }
-                    .labelsHidden()
                 }
-                BentoDivider()
-                Toggle("触感反馈", isOn: $prefs.haptics)
+                .buttonStyle(.plain)
+                .accessibilityLabel("设置")
             }
+            BentoSessionCard(signInDescription: signInDescription, compact: true)
+            extraContent
         }
     }
 
-    @ViewBuilder
-    private var accountCard: some View {
+    private var settingsIcon: some View {
+        Image(systemName: "gearshape")
+            .font(.system(size: 22))
+            .foregroundStyle(palette.textPrimary.color)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+    }
+}
+
+struct BentoAccountSettings: View {
+    @Environment(IgngSessionManager.self) private var session
+
+    var body: some View {
+        BentoPage("") {
+            BentoSessionCard()
+            if session.isSignedIn {
+                BentoProfileEditor()
+                BentoLink("登录设备管理", "查看、重命名或下线设备", symbol: "iphone.gen3") {
+                    BentoLoginDevicesView()
+                }
+            }
+            BentoAppearanceCard()
+        }
+        .navigationTitle("设置")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+    }
+}
+
+public struct BentoAppearanceCard: View {
+    @Environment(BentoPreferencesStore.self) private var preferences
+    public init() {}
+
+    public var body: some View {
+        @Bindable var prefs = preferences
         BentoCard {
-            Label("IGNG 账号", systemImage: "person.crop.circle").bentoType(.cardTitle)
+            Label("外观与交互", systemImage: "paintpalette").bentoType(.cardTitle)
+            Picker("主题", selection: $prefs.appearance) {
+                Text("跟随系统").tag(BentoAppearance.system)
+                Text("浅色").tag(BentoAppearance.light)
+                Text("深色").tag(BentoAppearance.dark)
+            }
+            .pickerStyle(.segmented)
+            HStack {
+                Text("动效")
+                Spacer()
+                Picker("动效", selection: $prefs.motion) {
+                    Text("完整").tag(BentoMotion.full)
+                    Text("舒缓").tag(BentoMotion.calm)
+                    Text("减少").tag(BentoMotion.reduced)
+                }
+                .labelsHidden()
+            }
+            BentoDivider()
+            Toggle("触感反馈", isOn: $prefs.haptics)
+        }
+    }
+}
+
+public struct BentoSessionCard: View {
+    @Environment(IgngSessionManager.self) private var session
+    @Environment(\.bentoPalette) private var palette
+    @State private var confirmSignOut = false
+    private let signInDescription: String
+    private let compact: Bool
+
+    public init(signInDescription: String = "登录后可同步个人资料与设备。", compact: Bool = false) {
+        self.signInDescription = signInDescription
+        self.compact = compact
+    }
+
+    public var body: some View {
+        BentoCard {
+            if session.activeAccount == nil {
+                Text("登录你的 IGNG 账户").bentoType(.pageTitle)
+            } else if !compact {
+                Label("IGNG 账户与多端切换", systemImage: "person.crop.circle").bentoType(.cardTitle)
+            }
 
             if case .error(let message) = session.authState {
                 BentoErrorBanner(message: message) {
@@ -167,7 +238,7 @@ public struct BentoAccountPreferencesPage<ExtraContent: View>: View {
                     }
                 }
 
-                if session.accounts.count > 1 {
+                if !compact && session.accounts.count > 1 {
                     BentoDivider()
                     Text("已保存账号").bentoType(.sectionLabel).foregroundStyle(palette.textSecondary.color)
                     ForEach(session.accounts) { item in
@@ -188,26 +259,32 @@ public struct BentoAccountPreferencesPage<ExtraContent: View>: View {
                     }
                 }
 
-                BentoDivider()
-                HStack(spacing: BentoSpacing.small) {
-                    if session.authStatus.requiresReauth {
-                        Button("重新登录") {
-                            Task { await session.signIn(forceSwitchAccount: false) }
+                if !compact || session.authStatus.requiresReauth {
+                    BentoDivider()
+                    HStack(spacing: BentoSpacing.small) {
+                        if session.authStatus.requiresReauth {
+                            Button("重新登录") {
+                                Task { await session.signIn(forceSwitchAccount: false) }
+                            }
+                            .buttonStyle(BentoButtonStyle())
+                        } else {
+                            Button("切换账号") {
+                                Task { await session.signIn(forceSwitchAccount: true) }
+                            }
+                            .buttonStyle(BentoSecondaryButtonStyle())
                         }
-                        .buttonStyle(BentoButtonStyle())
-                    } else {
-                        Button("切换账号") {
-                            Task { await session.signIn(forceSwitchAccount: true) }
+                        Button("退出登录") { confirmSignOut = true }
+                        .confirmationDialog("退出当前账户？", isPresented: $confirmSignOut, titleVisibility: .visible) {
+                            Button("退出登录", role: .destructive) {
+                                Task { await session.signOut(removeFromVault: true) }
+                            }
+                            Button("取消", role: .cancel) {}
                         }
                         .buttonStyle(BentoSecondaryButtonStyle())
                     }
-                    Button("退出登录") {
-                        Task { await session.signOut(removeFromVault: true) }
-                    }
-                    .buttonStyle(BentoSecondaryButtonStyle())
                 }
             } else {
-                Text("使用 IGNG 统一账号登录，同步个人资料、收藏与创作内容。")
+                Text(signInDescription)
                     .bentoType(.caption)
                     .foregroundStyle(palette.textSecondary.color)
                 if case .busy(let status) = session.authState {

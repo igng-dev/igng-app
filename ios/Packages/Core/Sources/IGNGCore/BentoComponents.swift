@@ -113,7 +113,7 @@ public struct BentoPage<Content: View>: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: window.gap) {
-                Text(title).bentoType(.pageTitle).accessibilityAddTraits(.isHeader)
+                if !title.isEmpty { Text(title).bentoType(.pageTitle).accessibilityAddTraits(.isHeader) }
                 content
             }
             .padding(.horizontal, window.margin)

@@ -309,7 +309,7 @@ struct BBSCreatorColumnsView: View {
                         }
                         if col.myRole == "creator" || col.myRole == "manager" {
                             HStack {
-                                Button("管理订阅与黑名单") { managing = col }
+                                Button("专栏管理") { managing = col }
                                 Spacer()
                                 if col.myRole == "creator" {
                                     Button("删除专栏", role: .destructive) { deleting = col }
@@ -418,6 +418,8 @@ struct BBSCreatorSeriesView: View {
     @Environment(BBSService.self) private var bbs
     @Environment(\.bentoPalette) private var palette
     @State private var seriesList: [BBSSeriesSummaryDTO] = []
+    @State private var managing: BBSSeriesSummaryDTO?
+    @State private var deleting: BBSSeriesSummaryDTO?
     @State private var showCreate = false
     @State private var newName = ""
     @State private var newSlug = ""
@@ -444,19 +446,28 @@ struct BBSCreatorSeriesView: View {
                                     .foregroundStyle(palette.textMuted.color)
                             }
                             Spacer()
-                            Button(role: .destructive) {
-                                Task {
-                                    do {
-                                        try await bbs.creator.deleteSeries(item.id)
-                                        seriesList.removeAll { $0.id == item.id }
-                                    } catch { bbs.showError(error) }
-                                }
-                            } label: {
+                            Button("管理") { managing = item }
+                            Button(role: .destructive) { deleting = item } label: {
                                 Image(systemName: "trash").foregroundStyle(palette.textMuted.color)
                             }
+                            .accessibilityLabel("删除系列")
                             .buttonStyle(.plain)
                         }
                     }
+                }
+            }
+        }
+        .sheet(item: $managing, onDismiss: { Task { await load() } }) { BBSSeriesManager(series: $0) }
+        .alert("删除系列「\(deleting?.name ?? "")」？", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { item in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                Task {
+                    do {
+                        try await bbs.creator.deleteSeries(item.id)
+                        seriesList.removeAll { $0.id == item.id }
+                    } catch { bbs.showError(error) }
                 }
             }
         }
@@ -641,6 +652,10 @@ struct BBSCreatorReviewsView: View {
     @Environment(\.bentoPalette) private var palette
     @State private var data: BBSCreatorReviewsResponseDTO?
     @State private var appealTarget: BBSCreatorReviewItemDTO?
+    @State private var appeals: [BBSAppealDTO] = []
+    @State private var nextPage: Int?
+    @State private var loadingAppeals = false
+    @State private var appealError: String?
     @State private var isLoading = false
     @State private var errorMessage: String?
 
@@ -676,9 +691,9 @@ struct BBSCreatorReviewsView: View {
                         }
                     }
                 }
-                if !data.appeals.isEmpty {
-                    Text("我的申诉记录（\(data.appeals.count)）").bentoType(.sectionLabel)
-                    ForEach(data.appeals) { appeal in
+                if !appeals.isEmpty {
+                    Text("我的申诉记录（\(appeals.count)）").bentoType(.sectionLabel)
+                    ForEach(appeals) { appeal in
                         BentoCard {
                             Text("第 \(appeal.round)/\(appeal.maxRounds) 轮申诉 · \(appeal.targetId)").bentoType(.bodyMedium)
                             BBSBadge(text: appeal.status, tone: .muted)
@@ -687,6 +702,13 @@ struct BBSCreatorReviewsView: View {
                                 Text("回复：\(reply)").bentoType(.caption)
                             }
                         }
+                    }
+                }
+                if let appealError { Text(appealError).bentoType(.caption) }
+                if loadingAppeals { ProgressView() }
+                else if let nextPage {
+                    Button(appealError == nil ? "加载更多申诉" : "重新加载申诉") {
+                        Task { await loadAppeals(nextPage) }
                     }
                 }
             }
@@ -708,8 +730,28 @@ struct BBSCreatorReviewsView: View {
     private func load() async {
         isLoading = true; errorMessage = nil
         defer { isLoading = false }
-        do { data = try await bbs.creator.listReviews(includePassed: true) } catch {
+        do {
+            data = try await bbs.creator.listReviews(includePassed: true)
+            appeals = data?.appeals ?? []
+            await loadAppeals(1)
+        } catch {
             errorMessage = BBSErrorMapper.friendlyMessage(for: error)
+        }
+    }
+    private func loadAppeals(_ page: Int) async {
+        guard !loadingAppeals else { return }
+        loadingAppeals = true
+        defer { loadingAppeals = false }
+        do {
+            let result = try await bbs.creator.appeals(page: page)
+            if page == 1 { appeals.removeAll() }
+            var seen = Set(appeals.map(\.id))
+            appeals.append(contentsOf: result.data.filter { seen.insert($0.id).inserted })
+            nextPage = result.pagination.hasMore ? page + 1 : nil
+            appealError = nil
+        } catch {
+            appealError = BBSErrorMapper.friendlyMessage(for: error)
+            nextPage = page
         }
     }
 }

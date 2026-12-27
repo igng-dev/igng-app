@@ -98,7 +98,10 @@ import UIKit
         sessionStore: KeychainSessionStore(backing: InMemorySessionBacking())
     )
     let root = BentoRoot(session: session) {
-        BentoAccountPreferencesPage { Text("管理") }
+        VStack {
+            BentoAccountPreferencesPage { Text("管理") }
+            BentoAccountSettings()
+        }
     }
     let host = UIHostingController(rootView: root)
     let size = host.sizeThatFits(in: CGSize(width: 390, height: 844))

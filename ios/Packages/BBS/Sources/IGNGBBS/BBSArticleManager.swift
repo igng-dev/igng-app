@@ -122,6 +122,14 @@ struct BBSArticleManager: View {
                     let name = person.user?.displayName ?? person.roleTitle
                     VStack(alignment: .leading, spacing: 8) {
                         Text("\(name) · \(person.roleTitle)")
+                        let permission = person.permission == "edit" ? "view_credit" : "edit"
+                        let label = permission == "edit" ? "允许编辑" : "改为仅署名"
+                        Button(label) {
+                            confirm("\(name) · \(label)？") {
+                                try await bbs.creator.changePermission(permission, on: post.id, collaboratorID: person.id)
+                                await load()
+                            }
+                        }
                         if person.permission == "edit" {
                             Button(person.canPublish ? "撤销发布权限" : "允许发布") {
                                 confirm("更新 \(name) 的发布权限？") {
