@@ -69,7 +69,7 @@ public enum InkJSONValue: Codable, Equatable, Sendable {
     public var intValue: Int {
         switch self {
         case .int(let i): return Int(i)
-        case .double(let d): return Int(d)
+        case .double(let d): return Int(exactly: d.rounded(.towardZero)) ?? 0
         case .string(let s): return Int(s) ?? 0
         default: return 0
         }
@@ -4279,6 +4279,21 @@ struct InkNodeDraft: Equatable {
 
     func backup(acknowledged: Self? = nil) -> InkJSONObject {
         ["dirty": .bool(self != acknowledged), "baseVersion": .int(Int64(version)), "node": .object(node)]
+    }
+
+    func acknowledgedVersion(in result: InkJSONObject) -> Int? {
+        let saved = result.sub("node")
+        guard saved.str("id") == nodeID, saved.num("version") >= version else { return nil }
+        return saved.num("version")
+    }
+
+    static func isCompatible(_ response: InkJSONObject, nodeID: String) -> Bool {
+        let node = response.sub("node")
+        guard response.num("version") > 0, response.num("bodyFormatVersion") == 2,
+              node.str("id") == nodeID, !nodeID.isEmpty else { return false }
+        if node.str("kind") != "CHAPTER" { return true }
+        guard case .array(let blocks)? = node["blocks"] else { return false }
+        return blocks.allSatisfy { ["text", "divider", "image"].contains($0.objectValue.str("type")) }
     }
 
     static func supportsEditing(_ block: InkJSONObject) -> Bool {

@@ -584,127 +584,116 @@ public struct McAdminConsoleView: View {
     }
 
     @State private var section: Section = .tickets
-    @State private var adminTickets: [McTicketSummaryDTO] = []
-    @State private var punishments: [McAdminPunishmentDTO] = []
     @State private var playerQuery = ""
-    @State private var playerResults: [McAdminPlayerResultDTO] = []
-    @State private var historianItems: [McHistorianItemDTO] = []
-    @State private var historianDetail: McHistorianDetailResponse?
-    @State private var nodesResponse: McAdminCurrentNodesResponse?
-    @State private var trafficResponse: McTrafficAdminResponse?
-    @State private var loading = true
-    @State private var errorMessage: String?
+    @State private var submittedQuery = ""
+    @State private var rangeHours = 24
+    @State private var refreshID = UUID()
+
+    private var availableSections: [Section] {
+        Section.allCases.filter { $0 != .ops || services.bootstrapStore.isElevatedAdmin }
+    }
+
+    private var activeSection: Section {
+        availableSections.contains(section) ? section : .tickets
+    }
 
     public var body: some View {
-        let role = services.bootstrapStore.adminRole
-        let isElevated = services.bootstrapStore.isElevatedAdmin
-        let availableSections = Section.allCases.filter { $0 != .ops || isElevated }
-
         McSubpageScaffold(
             title: "管理控制台",
-            subtitle: role?.label ?? "管理员权限",
-            onRefresh: { await loadCurrentSection() },
+            subtitle: "\(services.bootstrapStore.adminRole?.label ?? "管理员") · 移动端高频运维",
+            onRefresh: { await refresh() },
             header: {
-                Picker("模块", selection: $section) {
-                    ForEach(availableSections) { s in
-                        Text(s.rawValue).tag(s)
+                if services.bootstrapStore.isMcAdmin {
+                    Picker("模块", selection: Binding(get: { activeSection }, set: { section = $0 })) {
+                        ForEach(availableSections) { Text($0.rawValue).tag($0) }
                     }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, BentoSpacing.inset)
+                    .padding(.bottom, BentoSpacing.small)
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, BentoSpacing.inset)
-                .padding(.bottom, BentoSpacing.small)
             }
         ) {
-            if !services.bootstrapStore.isMcAdmin {
-                BentoErrorState(title: "无访问权限", message: "当前账号未授予 MC 管理权限。")
-            } else if loading {
-                BentoSkeletonCard(lines: 3)
-                BentoSkeletonCard(lines: 3)
-            } else if let errorMessage {
-                BentoErrorState(message: errorMessage) { Task { await loadCurrentSection() } }
-            } else {
-                switch section {
+            if services.bootstrapStore.isMcAdmin {
+                switch activeSection {
                 case .tickets:
-                    if adminTickets.isEmpty {
-                        BentoEmptyState(symbol: "ticket", title: "当前没有待处理工单")
-                    } else {
-                        ForEach(adminTickets) { t in
-                            McRouteLink(route: .ticketDetail(ticketID: t.id, context: .admin)) {
-                                BentoCard {
-                                    HStack {
-                                        Text("#\(t.id) \(t.title)").bentoType(.cardTitle).lineLimit(1)
-                                        Spacer()
-                                        McBadge(t.statusLabel, tone: t.isClosed ? .neutral : .success)
+                    AdminList(refreshID: refreshID) {
+                        try await services.admin.fetchAdminTickets()
+                    } content: { response in
+                        if response.data.isEmpty {
+                            BentoEmptyState(symbol: "ticket", title: "一切正常", message: "当前没有待处理的全站工单。")
+                        } else {
+                            ForEach(response.data) { ticket in
+                                McRouteLink(route: .ticketDetail(ticketID: ticket.id, context: .admin)) {
+                                    BentoCard {
+                                        HStack {
+                                            Text("#\(ticket.id) \(ticket.title)").bentoType(.cardTitle).lineLimit(1)
+                                            Spacer()
+                                            McBadge(ticket.typeLabel, tone: .accent)
+                                        }
+                                        let creator = ticket.targets.first?.mcUsername ?? McTicketLabels.relationLabel(ticket.relation)
+                                        Text("\(creator) · \(ticket.serverName ?? "全服") · \(IgngFormatters.relativeTime(ticket.updatedAt))")
+                                            .bentoType(.caption)
+                                            .foregroundStyle(palette.textSecondary.color)
                                     }
-                                    Text("\(t.typeLabel) · \(t.serverName ?? "全服")")
-                                        .bentoType(.caption)
-                                        .foregroundStyle(palette.textSecondary.color)
                                 }
                             }
                         }
                     }
                 case .audit:
-                    McSearchField($playerQuery, placeholder: "输入玩家名或 UUID 搜索审计信息…") {
-                        Task {
-                            playerResults = (try? await services.admin.searchPlayers(query: playerQuery)) ?? []
-                        }
-                    }
-                    ForEach(playerResults) { p in
-                        BentoCard {
-                            Text(p.mcUsername ?? p.displayName ?? "玩家").bentoType(.cardTitle)
-                            Text("时长 \(p.playTimeFormatted) · 勋章 \(p.medalCount) · 挖掘 \(McFormatters.number64(p.blocksMined))")
-                                .bentoType(.caption)
-                                .foregroundStyle(palette.textSecondary.color)
-                        }
-                    }
-                    ForEach(punishments) { p in
-                        BentoCard {
-                            HStack {
-                                Text("\(p.playerName ?? "") · \(p.type ?? "")").bentoType(.bodyMedium)
-                                Spacer()
-                                if p.isActive { McBadge("生效中", tone: .danger) }
-                            }
-                            Text(p.reason ?? "无理由").bentoType(.caption).foregroundStyle(palette.textSecondary.color)
-                        }
-                    }
+                    audit
                 case .historian:
-                    ForEach(historianItems) { item in
-                        Button {
-                            Task {
-                                historianDetail = try? await services.admin.fetchHistorianDetail(id: item.id)
-                            }
-                        } label: {
-                            BentoCard {
-                                Text(item.title ?? item.periodStart).bentoType(.cardTitle)
-                                Text("\(item.serverID) · \(item.periodKind)")
-                                    .bentoType(.caption)
-                                    .foregroundStyle(palette.textSecondary.color)
-                            }
-                        }
-                        .buttonStyle(BentoCardButtonStyle())
+                    AdminList(refreshID: refreshID) {
+                        try await services.admin.fetchHistorianReports()
+                    } content: { reports in
+                        HistorianReports(repository: services.admin, reports: reports)
                     }
                 case .ops:
-                    if let nodes = nodesResponse {
-                        ForEach(nodes.servers) { node in
-                            BentoCard {
-                                HStack {
-                                    Text(node.serverName).bentoType(.cardTitle)
-                                    Spacer()
-                                    McBadge(node.status.overall, tone: node.status.overall == "healthy" ? .success : .warning)
-                                }
-                                if let perf = node.performance {
-                                    Text("TPS \(McFormatters.decimal(perf.tps, digits: 1)) · CPU \(McFormatters.decimal(perf.cpuUsage, digits: 0, suffix: "%")) · 在线 \(perf.onlinePlayers ?? 0)")
-                                        .bentoType(.caption)
-                                        .foregroundStyle(palette.textSecondary.color)
-                                }
-                            }
-                        }
-                    }
-                    if let traffic = trafficResponse {
+                    operations
+                }
+            } else {
+                BentoErrorState(title: "无访问权限", message: "当前账号未授予 MC 管理权限。")
+            }
+        }
+        .onChange(of: availableSections) { _, available in
+            if !available.contains(section) { section = .tickets }
+        }
+    }
+
+    private func refresh() async {
+        refreshID = UUID()
+    }
+
+    @ViewBuilder private var audit: some View {
+        McSearchField($playerQuery, placeholder: "输入玩家名或账号搜索审计记录，回车查询") {
+            submittedQuery = playerQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            refreshID = UUID()
+        }
+        .onChange(of: playerQuery) { _, query in
+            if query.isEmpty, !submittedQuery.isEmpty {
+                submittedQuery = ""
+                refreshID = UUID()
+            }
+        }
+
+        if submittedQuery.count >= 2 {
+            AdminList(refreshID: refreshID) {
+                try await services.admin.searchPlayers(query: submittedQuery)
+            } content: { players in
+                if !players.isEmpty {
+                    Text("匹配玩家").bentoType(.sectionTitle)
+                    ForEach(players) { player in
                         BentoCard {
-                            Text("24h 流量总计：\(IgngFormatters.formatBytes(traffic.totals.total))")
-                                .bentoType(.cardTitle)
-                            Text("上行 \(IgngFormatters.formatBytes(traffic.totals.tx)) · 下行 \(IgngFormatters.formatBytes(traffic.totals.rx))")
+                            HStack {
+                                Text(player.mcUsername ?? player.displayName ?? "玩家").bentoType(.cardTitle)
+                                Spacer()
+                                McBadge(
+                                    player.hasBoundMc ? "已绑定" : (player.kind == "igng" ? "IGNG 账户" : "MC 角色"),
+                                    tone: player.hasBoundMc ? .success : .neutral
+                                )
+                            }
+                            let duration = player.playTimeFormatted.isEmpty
+                                ? McFormatters.playTime(seconds: player.playTimeSeconds) : player.playTimeFormatted
+                            Text("游玩 \(duration) · 勋章 \(player.medalCount) · 挖掘 \(McFormatters.number64(player.blocksMined))")
                                 .bentoType(.caption)
                                 .foregroundStyle(palette.textSecondary.color)
                         }
@@ -712,61 +701,185 @@ public struct McAdminConsoleView: View {
                 }
             }
         }
-        .task(id: section) {
-            await loadCurrentSection()
+
+        AdminList(refreshID: refreshID) {
+            try await services.admin.fetchPunishments(search: submittedQuery)
+        } content: { response in
+            Text("近期处罚记录 · 共 \(response.pagination.total) 条").bentoType(.sectionTitle)
+            if response.data.isEmpty {
+                BentoEmptyState(symbol: "magnifyingglass", title: "没有匹配的处罚记录")
+            }
+            // Ban and mute records may have the same numeric ID.
+            ForEach(Array(response.data.enumerated()), id: \.offset) { _, record in
+                BentoCard {
+                    HStack {
+                        Text(record.playerName ?? "未知玩家").bentoType(.cardTitle)
+                        Spacer()
+                        if record.isActive { McBadge("生效中", tone: .danger) }
+                        McBadge(record.type ?? "处罚", tone: .warning)
+                    }
+                    Text(record.reason ?? "无理由说明").bentoType(.body).foregroundStyle(palette.textSecondary.color)
+                    Text("执行人：\(record.adminName ?? "系统") · \(IgngFormatters.shortDateTime(record.startedAt))")
+                        .bentoType(.badge).foregroundStyle(palette.textMuted.color)
+                }
+            }
         }
-        .sheet(item: Binding(
-            get: { historianDetail.map { HistorianBox(detail: $0) } },
-            set: { if $0 == nil { historianDetail = nil } }
-        )) { box in
+    }
+
+    @ViewBuilder private var operations: some View {
+        Picker("统计范围", selection: $rangeHours) {
+            Text("1小时").tag(1)
+            Text("今天").tag(0)
+            Text("24小时").tag(24)
+            Text("近7天").tag(168)
+        }
+        .pickerStyle(.segmented)
+
+        AdminList(refreshID: refreshID) {
+            try await services.admin.fetchTraffic(rangeHours: rangeHours)
+        } content: { traffic in
+            HStack {
+                trafficMetric("总流量", traffic.totals.total)
+                trafficMetric("出站 TX", traffic.totals.tx)
+                trafficMetric("入站 RX", traffic.totals.rx)
+            }
+            if !traffic.topIPs.isEmpty {
+                BentoCard {
+                    Text("Top 来源 IP 流量").bentoType(.cardTitle)
+                    Text(traffic.sourceLabel ?? "后端流量").bentoType(.caption)
+                    let maxTotal = max(traffic.topIPs.map(\.total).max() ?? 1, 1)
+                    ForEach(traffic.topIPs.prefix(10)) { item in
+                        HStack {
+                            Text(item.ip).bentoType(.mono).textSelection(.enabled)
+                            Spacer()
+                            Text(IgngFormatters.formatBytes(item.total)).bentoType(.caption)
+                        }
+                        ProgressView(value: Double(max(0, item.total)), total: Double(maxTotal))
+                    }
+                }
+            }
+        }
+        .id(rangeHours)
+
+        AdminList(refreshID: refreshID) {
+            try await services.admin.fetchCurrentNodes()
+        } content: { nodes in
+            Text("探针与服务器实时健康").bentoType(.sectionTitle)
+            Text(nodes.collector?.label ?? "\(nodes.servers.count) 台启用服务器").bentoType(.caption)
+            ForEach(nodes.servers) { node in
+                BentoCard {
+                    HStack {
+                        Text(node.serverName.isEmpty ? node.serverID : node.serverName).bentoType(.cardTitle)
+                        Spacer()
+                        let status = node.status.overall
+                        McBadge(status, tone: status == "healthy" ? .success : (status == "degraded" ? .warning : .danger))
+                    }
+                    Text("TPS \(McFormatters.decimal(node.performance?.tps)) · 玩家 \(McFormatters.number(node.performance?.onlinePlayers)) · 网络 \(node.status.network)")
+                        .bentoType(.caption)
+                        .foregroundStyle(palette.textSecondary.color)
+                }
+            }
+        }
+    }
+
+    private func trafficMetric(_ title: String, _ bytes: Int64) -> some View {
+        BentoCard {
+            Text(title).bentoType(.badge).foregroundStyle(palette.textSecondary.color)
+            Text(IgngFormatters.formatBytes(bytes)).bentoType(.metricMedium).minimumScaleFactor(0.65).lineLimit(1)
+        }
+    }
+}
+
+// Each panel owns its request. A slow or failed secondary API must not hide the
+// other panels, and a response for a previous query must not replace this one.
+private struct AdminList<Value: Sendable, Content: View>: View {
+    let refreshID: UUID
+    let load: () async throws -> Value
+    @ViewBuilder let content: (Value) -> Content
+    @State private var result: Result<Value, Error>?
+    @State private var retryID = UUID()
+
+    var body: some View {
+        Group {
+            switch result {
+            case .success(let value):
+                content(value)
+            case .failure(let error):
+                BentoErrorState(error: error) { retryID = UUID() }
+            case nil:
+                BentoSkeletonCard(lines: 3)
+            }
+        }
+        .task(id: [refreshID, retryID]) {
+            result = nil
+            do {
+                let value = try await load()
+                if !Task.isCancelled { result = .success(value) }
+            } catch {
+                if !Task.isCancelled { result = .failure(error) }
+            }
+        }
+    }
+}
+
+private struct HistorianReports: View {
+    let repository: McAdminRepository
+    let reports: McHistorianListResponse
+    @State private var selected: McHistorianItemDTO?
+
+    var body: some View {
+        if reports.items.isEmpty {
+            BentoEmptyState(symbol: "doc.text", title: "还没有服务器观察周报")
+        }
+        ForEach(reports.items) { report in
+            Button { selected = report } label: {
+                BentoCard {
+                    HStack {
+                        let name = reports.servers.first { $0.serverID == report.serverID }?.serverName
+                        Text("\(name ?? report.serverID) · \(report.periodStart)").bentoType(.cardTitle)
+                        Spacer()
+                        McBadge(report.status ?? report.periodKind,
+                                tone: ["succeeded", "completed"].contains(report.status ?? "") ? .success : .neutral)
+                    }
+                    if let title = report.title, !title.isEmpty { Text(title).bentoType(.body).lineLimit(3) }
+                }
+            }
+            .buttonStyle(BentoCardButtonStyle())
+        }
+        .sheet(item: $selected) { report in
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: BentoSpacing.gap) {
-                        if let md = box.detail.run?.markdown, !md.isEmpty {
-                            BentoMarkdownView(md)
-                        } else if let summary = box.detail.run?.summary {
-                            Text(summary).bentoType(.body)
+                        AdminList(refreshID: reportRequestID) {
+                            try await repository.fetchHistorianDetail(id: report.id)
+                        } content: { response in
+                            if let run = response.run {
+                                if let summary = run.summary, !summary.isEmpty { Text(summary).bentoType(.body) }
+                                if !run.observations.isEmpty {
+                                    Text("关键观察项").bentoType(.sectionTitle)
+                                    ForEach(Array(run.observations.enumerated()), id: \.offset) { _, observation in
+                                        BentoCard {
+                                            Text(observation.title ?? observation.category ?? "观察").bentoType(.cardTitle)
+                                            Text(observation.detail ?? observation.summary ?? "").bentoType(.body)
+                                        }
+                                    }
+                                }
+                                if let markdown = run.markdown, !markdown.isEmpty { BentoMarkdownView(markdown) }
+                                if let error = run.error { BentoErrorBanner(message: error) }
+                            } else {
+                                BentoEmptyState(symbol: "doc.text", title: "暂无周报内容")
+                            }
                         }
                     }
                     .padding(BentoSpacing.inset)
                 }
-                .navigationTitle(box.detail.report?.title ?? "观察周报")
+                .navigationTitle(report.title ?? "周报 \(report.periodStart)")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("关闭") { historianDetail = nil } } }
+                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("关闭") { selected = nil } } }
             }
         }
     }
 
-    private func loadCurrentSection() async {
-        guard services.bootstrapStore.isMcAdmin else {
-            loading = false
-            return
-        }
-        loading = true
-        errorMessage = nil
-        do {
-            switch section {
-            case .tickets:
-                adminTickets = try await services.admin.fetchAdminTickets(includeClosed: false).data
-            case .audit:
-                punishments = try await services.admin.fetchPunishments().data
-            case .historian:
-                historianItems = try await services.admin.fetchHistorianReports().items
-            case .ops:
-                async let n = services.admin.fetchCurrentNodes()
-                async let t = services.admin.fetchTraffic()
-                nodesResponse = try await n
-                trafficResponse = try await t
-            }
-        } catch {
-            errorMessage = McErrorMapper.message(for: error)
-        }
-        loading = false
-    }
-}
-
-private struct HistorianBox: Identifiable {
-    let detail: McHistorianDetailResponse
-    var id: String { detail.report?.id ?? UUID().uuidString }
+    @State private var reportRequestID = UUID()
 }
 #endif

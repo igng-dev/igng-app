@@ -4,34 +4,6 @@ import SwiftUI
 
 // MARK: - Explore Companion Root ("游玩" Tab)
 
-private enum CompanionTarget: Identifiable, Equatable {
-    case activeServer(family: McServerFamilyDTO, season: McServerSeasonDTO, siblings: [McServerSeasonDTO])
-    case archiveHub(families: [McServerFamilyDTO])
-
-    var id: String {
-        switch self {
-        case .activeServer(let family, let season, _): "srv:\(family.slug):\(season.slug)"
-        case .archiveHub: "archive_hub"
-        }
-    }
-
-    var label: String {
-        switch self {
-        case .activeServer(let family, _, _): family.name
-        case .archiveHub: "档案馆"
-        }
-    }
-
-    var themeKey: ServerThemeKey {
-        switch self {
-        case .activeServer(let family, let season, _):
-            ServerThemeKey.resolve(season.backgroundKey ?? family.themeKey)
-        case .archiveHub:
-            .mcservers
-        }
-    }
-}
-
 public struct McExploreRootView: View {
     @Environment(IgngSessionManager.self) private var session
     @Environment(BentoTabRouter.self) private var router
@@ -53,40 +25,12 @@ public struct McExploreRootView: View {
         self.services = services
     }
 
-    private var targets: [CompanionTarget] {
-        var result: [CompanionTarget] = []
-        var archiveFamilies: [McServerFamilyDTO] = []
-        let sorted = families.sorted { $0.sortOrder < $1.sortOrder }
-        for fam in sorted {
-            let alive = fam.aliveSeasons.isEmpty ? fam.allKnownSeasons.filter(\.isAlive) : fam.aliveSeasons
-            if let primary = fam.primarySeason ?? alive.first {
-                result.append(.activeServer(family: fam, season: primary, siblings: alive))
-            } else {
-                archiveFamilies.append(fam)
-            }
-        }
-        if !archiveFamilies.isEmpty {
-            result.append(.archiveHub(families: archiveFamilies))
-        }
-        return result
-    }
-
-    private var currentTarget: CompanionTarget? {
-        if let selectedTargetID, let match = targets.first(where: { $0.id == selectedTargetID }) {
-            return match
-        }
-        if let saved = services.localStore.lastSelectedServerKey(),
-           let match = targets.first(where: { $0.id == saved }) {
-            return match
-        }
-        return targets.first
-    }
-
-    private var statusesByServerID: [Int: McPublicServerStatusDTO] {
-        statusResponse?.byServerID ?? [:]
-    }
-
     public var body: some View {
+        let targets = McCompanionTarget.tabs(for: families)
+        let currentTarget = McCompanionTarget.resolve(
+            targets, selection: selectedTargetID ?? services.localStore.lastSelectedServerKey()
+        )
+        let statusesByServerID = statusResponse?.byServerID ?? [:]
         let statuses = statusResponse?.servers ?? []
         let onlineServers = statuses.filter(\.online).count
         let totalOnlinePlayers = statuses.compactMap(\.onlinePlayers).reduce(0, +)
@@ -130,9 +74,13 @@ public struct McExploreRootView: View {
                         .accessibilityLabel("全局搜索")
 
                         Button {
-                            router.select(3)
+                            if session.isSignedIn {
+                                router.select(3)
+                            } else {
+                                Task { await session.signIn() }
+                            }
                         } label: {
-                            Text(session.activeAccount?.displayName ?? (session.authStatus.requiresReauth ? "重新授权" : "登录"))
+                            Text(session.authStatus.requiresReauth ? "重新授权" : (session.activeAccount?.displayName ?? "登录"))
                                 .bentoType(.caption)
                                 .foregroundStyle(session.authStatus.requiresReauth ? palette.warning.color : palette.accent.color)
                                 .lineLimit(1)
@@ -149,6 +97,8 @@ public struct McExploreRootView: View {
                             HStack(spacing: BentoSpacing.small) {
                                 ForEach(targets) { item in
                                     let isSelected = item.id == currentTarget?.id
+                                    let status = item.serverID.flatMap { statusesByServerID[$0] }
+                                    let count = status?.online == true ? status?.onlinePlayers : nil
                                     let accentColor = ARGB(item.themeKey.accentHex).color
                                     Button {
                                         selectedTargetID = item.id
@@ -158,7 +108,7 @@ public struct McExploreRootView: View {
                                             Circle()
                                                 .fill(accentColor)
                                                 .frame(width: 7, height: 7)
-                                            Text(item.label)
+                                            Text(item.label + (count.map { " · \($0)" } ?? ""))
                                                 .bentoType(.caption)
                                                 .foregroundStyle(isSelected ? palette.textPrimary.color : palette.textSecondary.color)
                                         }
@@ -213,6 +163,7 @@ public struct McExploreRootView: View {
                             seasonOverrides[currentTarget.id] = nextSlug
                         }
                     )
+                    .id(season.id)
                 case .archiveHub(let archiveFamilies):
                     ArchiveHubSectionView(
                         archiveFamilies: archiveFamilies,
@@ -356,6 +307,11 @@ private struct ActiveServerSectionView: View {
             }
         }
 
+        .task(id: serverID) {
+            guard let serverID else { return }
+            motd = try? await services.explore.fetchMotd(serverID: serverID)
+        }
+
         // Real TPS / Latency Trend Chart (from /api/v1/mc/status/history)
         if let series {
             let tpsSamples: [McChartSample] = series.performance.enumerated().compactMap { idx, point in
@@ -382,45 +338,82 @@ private struct ActiveServerSectionView: View {
             }
         }
 
-        // Primary Actions
         if season.hasViewableMap {
             McRouteLink(route: .worldMap(familySlug: family.slug, seasonSlug: season.slug)) {
-                actionTile("世界地图", season.isSnapshotMap ? "历史周目快照（支持双指缩放）" : "查看实时 Conflux 网页地图", symbol: "map")
+                actionTile("世界地图", season.isSnapshotMap ? "历史周目快照（支持双指缩放）" : "查看实时地图", symbol: "map")
+            }
+        }
+
+        if session.isSignedIn, let serverID {
+            BentoCard {
+                Text("我的工具").bentoType(.sectionTitle)
+                HStack {
+                    toolLink("假人", symbol: "cpu", route: .fakePlayers(initialServerID: serverID))
+                    toolLink("传送点", symbol: "location", route: .teleports(initialServerID: serverID))
+                    toolLink("领地", symbol: "map", route: .lands(initialServerID: serverID))
+                    toolLink("原版统计", symbol: "chart.bar", route: .vanillaStats(initialServerID: serverID))
+                }
             }
         }
 
         if let serverID {
             McRouteLink(route: .chatConversation(
-                source: "server",
-                targetID: String(serverID),
-                platform: "mc",
-                isPrivate: false,
+                source: "server", targetID: String(serverID), platform: "mc",
                 title: "\(family.name) · \(season.label)"
             )) {
                 actionTile("服内聊天同步", "查看服务器实时聊天记录", symbol: "bubble.left.and.bubble.right")
             }
         }
 
-        McRouteLink(route: .statusWall) {
-            actionTile("全服实时状态墙", "查看所有节点 TPS、MSPT、延迟与健康条", symbol: "waveform.path.ecg")
-        }
-
-        McRouteLink(route: .familyDetail(familySlug: family.slug)) {
-            actionTile("周目档案与规则", "配置规格、玩法亮点、模组插件与历史周目", symbol: "doc.text.magnifyingglass")
-        }
-
         McRouteLink(route: .communityHall(initialServerID: serverID, initialTab: "lands")) {
             actionTile("公共大厅", "公开领地、公共假人状态与公开工单", symbol: "building.2")
         }
 
-        McRouteLink(route: .perfectRoster) {
-            actionTile("Perfect 荣誉名录", "查看全服 Perfect 权益、申请条件与成员列表", symbol: "rosette")
-        }
-
-        if session.isSignedIn {
-            McRouteLink(route: .createTicket(initialServerID: serverID)) {
-                actionTile("提交该服工单", "反馈问题、举报或申诉", symbol: "ticket")
+        BentoCard {
+            Text("游玩指南与服务").bentoType(.sectionTitle)
+            if !season.worlds.isEmpty {
+                DisclosureGroup("世界与维度") {
+                    ForEach(Array(season.worlds.enumerated()), id: \.offset) { _, world in
+                        Text("\(world.label) · \(world.world)").bentoType(.caption)
+                    }
+                }
+                BentoDivider()
             }
+            DisclosureGroup("规则、亮点与特色插件") {
+                ForEach(Array((season.rules + season.highlights).enumerated()), id: \.offset) { _, line in
+                    Text(line).bentoType(.caption)
+                }
+                ForEach(Array(season.plugins.enumerated()), id: \.offset) { _, plugin in
+                    if let raw = plugin.href, let url = URL(string: raw), url.scheme == "https" {
+                        Link(plugin.displayTitle, destination: url).bentoType(.caption)
+                    } else {
+                        Text(plugin.displayTitle).bentoType(.caption)
+                    }
+                }
+                if season.rules.isEmpty && season.highlights.isEmpty && season.plugins.isEmpty {
+                    Text("暂无指南").bentoType(.caption)
+                }
+            }
+            BentoDivider()
+            if session.isSignedIn {
+                McServiceLink("提交本服问题工单", symbol: "ticket", route: .createTicket(initialServerID: serverID))
+            } else {
+                Button { Task { await session.signIn() } } label: {
+                    Label("登录后提交本服问题工单", systemImage: "ticket")
+                }
+            }
+            BentoDivider()
+            McServiceLink("往期周目与历史档案", symbol: "clock.arrow.circlepath", route: .familyDetail(familySlug: family.slug))
+        }
+    }
+
+    private func toolLink(_ label: String, symbol: String, route: McRoute) -> some View {
+        McRouteLink(route: route) {
+            VStack {
+                Image(systemName: symbol).foregroundStyle(palette.accent.color)
+                Text(label).bentoType(.caption)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
         }
     }
 
@@ -451,33 +444,85 @@ private struct ActiveServerSectionView: View {
     }
 }
 
+private struct McServiceLink: View {
+    let title: String
+    let symbol: String
+    let route: McRoute
+
+    init(_ title: String, symbol: String, route: McRoute) {
+        self.title = title
+        self.symbol = symbol
+        self.route = route
+    }
+
+    var body: some View {
+        McRouteLink(route: route) {
+            HStack {
+                Label(title, systemImage: symbol).bentoType(.bodyMedium)
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption)
+            }
+            .frame(minHeight: 40)
+            .contentShape(Rectangle())
+        }
+    }
+}
+
 private struct ArchiveHubSectionView: View {
-    @Environment(\.bentoPalette) private var palette
     let archiveFamilies: [McServerFamilyDTO]
     let statuses: [Int: McPublicServerStatusDTO]
 
     var body: some View {
+        let lobby = archiveFamilies.first(where: \.isArchiveFamily)?.primarySeason
         BentoCard {
-            Text("历史周目档案馆").bentoType(.sectionTitle)
-            Text("查阅过往周目的世界地图快照、配置档案与开放状态。").bentoType(.caption).foregroundStyle(palette.textSecondary.color)
+            HStack {
+                Text("历史周目档案馆").bentoType(.sectionTitle)
+                Spacer()
+                if let id = lobby?.serverID, let status = statuses[id] {
+                    McBadge(McFormatters.statusLabel(status.status), tone: status.online ? .success : .warning)
+                }
+            }
+            if let address = lobby?.address, !address.isEmpty {
+                McCopyPill(value: address, label: "大厅地址：\(address)")
+            }
         }
-
-        ForEach(archiveFamilies) { fam in
-            McRouteLink(route: .familyDetail(familySlug: fam.slug)) {
+        ForEach(archiveFamilies) { family in
+            let sleeping = family.allKnownSeasons.filter { $0.state.lowercased() == "hibernating" }
+            let retired = family.allKnownSeasons.filter { $0.state.lowercased() == "retired" }
+            if !sleeping.isEmpty {
                 BentoCard {
-                    HStack {
-                        VStack(alignment: .leading, spacing: BentoSpacing.tight) {
-                            Text(fam.name).bentoType(.cardTitle)
-                            Text(fam.tagline.isEmpty ? fam.description : fam.tagline)
-                                .bentoType(.caption)
-                                .foregroundStyle(palette.textSecondary.color)
-                                .lineLimit(2)
+                    Text("休眠可唤醒存档 · \(family.name)").bentoType(.sectionTitle)
+                    Text("通过档案馆大厅按需进入或直接浏览归档地图").bentoType(.caption)
+                    ForEach(sleeping) { season in
+                        HStack {
+                            Text(season.label.isEmpty ? season.slug : season.label).bentoType(.bodyMedium)
+                            McBadge("休眠", tone: .warning)
+                            Spacer()
+                            if season.hasViewableMap {
+                                McRouteLink(route: .worldMap(familySlug: family.slug, seasonSlug: season.slug)) {
+                                    Label("地图", systemImage: "map")
+                                }
+                            }
                         }
-                        Spacer(minLength: 0)
-                        McBadge("\(fam.allKnownSeasons.count) 个周目", tone: .neutral)
                     }
                 }
             }
+            if !retired.isEmpty {
+                BentoCard {
+                    McServiceLink("\(family.name) · \(retired.count) 个已关停历史周目", symbol: "archivebox",
+                                  route: .familyDetail(familySlug: family.slug))
+                }
+            }
+        }
+        BentoCard {
+            Text("全服社区与服务").bentoType(.sectionTitle)
+            McServiceLink("全服运行状态墙", symbol: "waveform.path.ecg", route: .statusWall)
+            BentoDivider()
+            McServiceLink("完美之人", symbol: "rosette", route: .perfectRoster)
+            BentoDivider()
+            McServiceLink("社区公开工单", symbol: "ticket", route: .communityHall(initialTab: "tickets"))
+            BentoDivider()
+            McServiceLink("全服世界地图目录", symbol: "map", route: .worldMap())
         }
     }
 }

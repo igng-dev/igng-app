@@ -268,3 +268,71 @@ public struct BBSAdminManageRiskRequest: Codable, Equatable, Sendable {
         self.userId = userId; self.scope = scope; self.action = action; self.days = days; self.reason = reason
     }
 }
+
+struct BBSAdminPostPatch: Encodable, Sendable {
+    let banStatus: Int
+    enum CodingKeys: String, CodingKey { case banStatus = "ban_status" }
+}
+
+enum BBSAdminColumnPatch: Encodable, Sendable {
+    case restoreBio
+    case inviteOnly
+
+    enum CodingKeys: String, CodingKey {
+        case bioStatus = "bio_status"
+        case joinMode = "join_mode"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .restoreBio: try c.encode(0, forKey: .bioStatus)
+        case .inviteOnly: try c.encode("invite_only", forKey: .joinMode)
+        }
+    }
+}
+
+struct BBSArticleAction: Encodable, Sendable {
+    enum Action: String, Encodable, Sendable {
+        case trash, restore, copy, unpublish, cancel, schedule, reschedule, permission
+    }
+
+    let action: Action
+    let expectedVersion: Int
+    var replaceVersion: Int?
+    var scheduledAt: String?
+    var collaboratorID: String?
+    var canPublish: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case action
+        case expectedVersion = "expected_version"
+        case replaceVersion = "replace_version"
+        case scheduledAt = "scheduled_at"
+        case collaboratorID = "collaborator_id"
+        case canPublish = "can_publish"
+    }
+}
+
+struct BBSArticleActionResult: Decodable, Sendable {
+    let postID: String
+    let workspaceVersion: Int
+    let copyID: String?
+    enum CodingKeys: String, CodingKey {
+        case postID = "post_id"
+        case workspaceVersion = "workspace_version"
+        case copyID = "copy_id"
+    }
+}
+
+struct BBSInviteRequest: Encodable, Sendable {
+    let targetUserID: String
+    let roleTitle: String
+    let permission: String
+
+    enum CodingKeys: String, CodingKey {
+        case targetUserID = "target_user_id"
+        case roleTitle = "role_title"
+        case permission
+    }
+}

@@ -7,7 +7,7 @@ import SwiftUI
 @MainActor
 @Observable
 public final class BentoTabRouter {
-    public var selection: Int = 0
+    public private(set) var selection: Int = 0
     public var paths: [NavigationPath]
     public var visitedTabs: Set<Int> = [0]
     public var reselectCount: Int = 0
@@ -22,7 +22,7 @@ public final class BentoTabRouter {
     }
 
     public func select(_ index: Int) {
-        ensureCapacity(index + 1)
+        guard paths.indices.contains(index) else { return }
         if selection == index {
             if !paths[index].isEmpty {
                 paths[index] = NavigationPath()
@@ -244,8 +244,7 @@ public struct BentoTab: Sendable {
 }
 
 /// Adaptive Bento tab container:
-/// - Bottom dock on `.compact` horizontal size class (iPhone / narrow Split View)
-/// - Sleek left navigation rail on `.regular` horizontal size class (iPad)
+/// - Fixed dock, floating pill, rail or sidebar based on usable window width
 /// - Per-tab `NavigationPath` preservation & tap-to-pop-root
 /// - Lazy first-visit tab mounting + `\.bentoTabActive` lifecycle signal
 /// - Coordinated smooth transitions obeying `BentoMotion`
@@ -253,9 +252,10 @@ public struct BentoTabs<Content: View>: View {
     @Environment(\.bentoPalette) private var palette
     @Environment(\.bentoMotion) private var motion
     @Environment(\.bentoHaptics) private var haptics
-    @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var pushedTabs: Set<Int> = []
     @State private var router: BentoTabRouter
     @Namespace private var indicator
+    @ScaledMetric private var fontScale: CGFloat = 1
     @ScaledMetric(relativeTo: .caption2) private var labelSize = 10.5
 
     private let tabs: [BentoTab]
@@ -275,13 +275,26 @@ public struct BentoTabs<Content: View>: View {
     }
 
     public var body: some View {
-        let isWide = sizeClass == .regular
-        HStack(spacing: 0) {
-            if isWide { rail }
-            tabStack
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if !isWide { dock.padding(.top, 4) }
+        GeometryReader { proxy in
+            let window = BentoWindow(width: proxy.size.width)
+            let atRoot = router.paths[router.selection].isEmpty && !pushedTabs.contains(router.selection)
+            HStack(spacing: 0) {
+                if atRoot && window.navigationWidth > 0 {
+                    sideNavigation(window)
                 }
+                tabStack
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if atRoot && window.navigationWidth == 0 {
+                            if window == .medium {
+                                dock.frame(maxWidth: 480).clipShape(Capsule()).padding(.bottom, 3)
+                            } else {
+                                dock.padding(.top, 4)
+                            }
+                        }
+                    }
+            }
+            .environment(\.bentoWindow, window)
+            .environment(\.bentoListWidth, window.listWidth(in: proxy.size, fontScale: fontScale))
         }
         .environment(router)
         .sensoryFeedback(.selection, trigger: router.selection) { _, _ in haptics }
@@ -301,6 +314,9 @@ public struct BentoTabs<Content: View>: View {
                             }
                         }
                         .toolbar(.hidden, for: .navigationBar)
+                        // Direct NavigationLinks do not update NavigationPath.
+                        .onAppear { pushedTabs.remove(index) }
+                        .onDisappear { pushedTabs.insert(index) }
                     }
                     .environment(\.bentoTabActive, isActive)
                     .opacity(isActive ? 1 : 0)
@@ -316,11 +332,9 @@ public struct BentoTabs<Content: View>: View {
     private func pathBinding(for index: Int) -> Binding<NavigationPath> {
         Binding(
             get: {
-                router.ensureCapacity(index + 1)
-                return router.paths[index]
+                router.paths[index]
             },
             set: { newValue in
-                router.ensureCapacity(index + 1)
                 router.paths[index] = newValue
             }
         )
@@ -346,57 +360,66 @@ public struct BentoTabs<Content: View>: View {
                                         .matchedGeometryEffect(id: "pill", in: indicator)
                                 }
                             }
-                        Text(tab.title).font(.system(size: labelSize, weight: .medium))
+                        Text(tab.title)
+                            .font(.system(size: labelSize, weight: selected ? .semibold : .medium))
+                            .lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .padding(.top, 6)
+                    .frame(maxWidth: .infinity, minHeight: 58, alignment: .top)
                     .contentShape(Rectangle())
                 }
-                .foregroundStyle((selected ? palette.accent : palette.textSecondary).color)
+                .keyboardShortcut(KeyEquivalent(Character(String((index + 1) % 10))), modifiers: .command)
+                .foregroundStyle((selected ? palette.accent : palette.textMuted).color)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
+        .padding(.horizontal, 8)
         .animation(motion.dock, value: router.selection)
         .background(palette.glassBar.color)
         .overlay(alignment: .top) { BentoDivider() }
     }
 
-    private var rail: some View {
-        VStack(spacing: BentoSpacing.small) {
-            ForEach(tabs.indices, id: \.self) { index in
-                let selected = index == router.selection
-                let tab = tabs[index]
-                Button {
-                    router.select(index)
-                } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: tab.icon)
-                            .symbolVariant(selected ? .fill : .none)
-                            .font(.system(size: 20))
-                            .frame(width: 52, height: 32)
-                            .background {
-                                if selected {
-                                    Capsule()
-                                        .fill(palette.accentSoft.color)
-                                        .matchedGeometryEffect(id: "railPill", in: indicator)
-                                }
+    private func sideNavigation(_ window: BentoWindow) -> some View {
+        let sidebar = window == .large
+        let layout = sidebar ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 4))
+        return ScrollView {
+            VStack(spacing: BentoSpacing.small) {
+                ForEach(tabs.indices, id: \.self) { index in
+                    let selected = index == router.selection
+                    let tab = tabs[index]
+                    Button {
+                        router.select(index)
+                    } label: {
+                        layout {
+                            Image(systemName: tab.icon)
+                                .symbolVariant(selected ? .fill : .none)
+                                .font(.system(size: 21))
+                                .frame(width: 24, height: 24)
+                            Text(tab.title)
+                                .bentoType(sidebar ? .body : .caption)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding(.horizontal, sidebar ? 16 : 0)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, minHeight: 48, alignment: sidebar ? .leading : .center)
+                        .background {
+                            if selected {
+                                RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous)
+                                    .fill(palette.accentSoft.color)
+                                    .matchedGeometryEffect(id: "sideSelection", in: indicator)
                             }
-                        Text(tab.title)
-                            .font(.system(size: labelSize, weight: .medium))
-                            .lineLimit(1)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .frame(width: 72)
-                    .frame(minHeight: 56)
-                    .contentShape(Rectangle())
+                    .keyboardShortcut(KeyEquivalent(Character(String((index + 1) % 10))), modifiers: .command)
+                    .foregroundStyle((selected ? palette.accent : palette.textSecondary).color)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                .foregroundStyle((selected ? palette.accent : palette.textSecondary).color)
-                .accessibilityAddTraits(selected ? .isSelected : [])
             }
-            Spacer(minLength: 0)
+            .padding(.vertical, 16)
+            .padding(.horizontal, sidebar ? 12 : 6)
         }
-        .padding(.top, BentoSpacing.inset)
-        .padding(.horizontal, BentoSpacing.tight)
-        .frame(width: 84)
-        .frame(maxHeight: .infinity)
+        .frame(width: window.navigationWidth)
         .animation(motion.dock, value: router.selection)
         .background(palette.glassBar.color)
         .overlay(alignment: .trailing) {

@@ -4,11 +4,11 @@ public enum McTicketContext: String, Hashable, Sendable {
     case personal, hall, admin
 
     var canRespond: Bool { self != .hall }
-    var supportsAttachments: Bool { self == .personal }
+    var supportsAttachments: Bool { canRespond }
 }
 
 struct McTicketOperations: Sendable {
-    enum ActionError: Error { case readOnly, unsupportedAttachments }
+    enum ActionError: Error { case readOnly }
 
     let id: Int
     let context: McTicketContext
@@ -29,8 +29,7 @@ struct McTicketOperations: Sendable {
         case .hall: throw ActionError.readOnly
         case .personal: try await personal.reply(id: id, content: content, attachmentMediaIDs: attachments)
         case .admin:
-            guard attachments.isEmpty else { throw ActionError.unsupportedAttachments }
-            try await admin.replyAdminTicket(id: id, content: content)
+            try await admin.replyAdminTicket(id: id, content: content, attachmentMediaIDs: attachments)
         }
     }
 

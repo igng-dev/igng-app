@@ -8,6 +8,15 @@ struct BBSProfileTab: View {
 
     var body: some View {
         BentoAccountPreferencesPage {
+            if session.isSignedIn {
+                BentoLink("个人资料", "更换头像与更新用户名", symbol: "person.crop.circle") {
+                    BentoPage("个人资料") { BentoProfileEditor() }
+                        .navigationBarTitleDisplayMode(.inline)
+                }
+                BentoLink("登录设备管理", "查看、重命名或下线设备", symbol: "iphone.gen3") {
+                    BentoLoginDevicesView()
+                }
+            }
             BentoCard {
                 Text("社区中心").bentoType(.cardTitle)
                 BentoLink(
@@ -370,7 +379,7 @@ struct BBSReadingHistoryView: View {
             } else {
                 ForEach(cache.entries) { entry in
                     NavigationLink {
-                        BBSPostDetailView(postId: entry.postId)
+                        BBSPostDetailView(postId: entry.postId, resumeRatio: entry.completed ? nil : entry.progressRatio)
                     } label: {
                         BentoCard {
                             HStack {

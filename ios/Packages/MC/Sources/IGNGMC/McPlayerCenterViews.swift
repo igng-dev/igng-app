@@ -18,6 +18,12 @@ public struct McPlayerCenterRootView: View {
 
     public var body: some View {
         BentoAccountPreferencesPage {
+            if session.isSignedIn {
+                BentoLink("个人资料", "更换头像与更新用户名", symbol: "person.crop.circle") {
+                    BentoPage("个人资料") { BentoProfileEditor() }
+                        .navigationBarTitleDisplayMode(.inline)
+                }
+            }
             if let active = session.activeAccount {
                 McRouteLink(route: .playerPassport(igngID: Int(active.userID))) {
                     BentoCard {
@@ -1045,130 +1051,6 @@ public struct McLoginActivityView: View {
         do {
             records = try await services.player.fetchLoginRecords().data
         } catch {
-            errorMessage = McErrorMapper.message(for: error)
-        }
-        loading = false
-    }
-}
-
-public struct McLoginDevicesView: View {
-    @Environment(IgngSessionManager.self) private var session
-    @Environment(\.bentoPalette) private var palette
-
-    @State private var devices: [CoreDeviceSessionDTO] = []
-    @State private var loading = true
-    @State private var errorMessage: String?
-    @State private var renameTarget: CoreDeviceSessionDTO?
-    @State private var newDeviceName = ""
-    @State private var changingID: String?
-    @State private var success: String?
-    @State private var requestID = UUID()
-
-    public var body: some View {
-        McSubpageScaffold(title: "登录设备管理", onRefresh: { await load() }) {
-            if let success { Text(success).bentoType(.caption) }
-            if let errorMessage, !devices.isEmpty {
-                BentoErrorBanner(message: errorMessage, onDismiss: { self.errorMessage = nil })
-            }
-            if loading && devices.isEmpty {
-                BentoSkeletonCard(lines: 2)
-            } else if let errorMessage, devices.isEmpty {
-                BentoErrorState(message: errorMessage) { Task { await load() } }
-            } else if devices.isEmpty {
-                BentoEmptyState(symbol: "iphone", title: "暂无在线设备记录")
-            } else {
-                ForEach(devices) { dev in
-                    BentoCard {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(dev.deviceName.isEmpty ? "未知设备" : dev.deviceName).bentoType(.cardTitle)
-                                Text(dev.lastActiveAt.map { "最近活跃：\(IgngFormatters.relativeTime($0))" } ?? "")
-                                    .bentoType(.caption)
-                                    .foregroundStyle(palette.textSecondary.color)
-                            }
-                            Spacer()
-                            if changingID == dev.id { ProgressView() }
-                            if dev.isCurrent { McBadge("当前设备", tone: .success) }
-                        }
-                        HStack(spacing: BentoSpacing.small) {
-                            Button("重命名") {
-                                errorMessage = nil
-                                renameTarget = dev
-                                newDeviceName = dev.deviceName
-                            }
-                            .buttonStyle(BentoSecondaryButtonStyle(compact: true))
-                            if !dev.isCurrent {
-                                Button("下线") {
-                                    Task {
-                                        await mutate(device: dev, name: nil)
-                                    }
-                                }
-                                .buttonStyle(BentoSecondaryButtonStyle(compact: true))
-                            }
-                        }
-                    }
-                    .disabled(changingID != nil)
-                }
-            }
-        }
-        .task { await load() }
-        .sheet(item: $renameTarget) { dev in
-            NavigationStack {
-                Form {
-                    if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
-                    TextField("设备名称", text: $newDeviceName).disabled(changingID != nil)
-                }
-                .navigationTitle("重命名设备")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) { Button("取消") { renameTarget = nil } }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("保存") {
-                            Task {
-                                await mutate(device: dev, name: newDeviceName)
-                            }
-                        }
-                        .disabled(changingID != nil)
-                    }
-                }
-            }
-        }
-    }
-
-    private func mutate(device: CoreDeviceSessionDTO, name: String?) async {
-        guard changingID == nil else { return }
-        changingID = device.id
-        defer { changingID = nil }
-        success = nil
-        errorMessage = nil
-        do {
-            if let name {
-                let renamed = try await session.accountRepository.renameDevice(deviceID: device.id, newName: name)
-                devices = devices.map { $0.id == device.id ? renamed : $0 }
-                renameTarget = nil
-                success = "已重命名设备"
-            } else {
-                try await session.accountRepository.revokeDevice(deviceID: device.id)
-                devices.removeAll { $0.id == device.id }
-                success = "设备已下线"
-            }
-            await load()
-        } catch {
-            errorMessage = McErrorMapper.message(for: error)
-        }
-    }
-
-    private func load() async {
-        let request = UUID()
-        requestID = request
-        loading = devices.isEmpty
-        errorMessage = nil
-        do {
-            let refreshed = try await session.accountRepository.listDevices().data
-            guard request == requestID else { return }
-            devices = refreshed
-        } catch {
-            guard request == requestID else { return }
             errorMessage = McErrorMapper.message(for: error)
         }
         loading = false

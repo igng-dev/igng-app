@@ -515,12 +515,11 @@ def ios_test_tokens(mode, schemes):
         families = ("iPhone", "iPad")
     else:
         families = ("iPhone", "iPad") if set(scheme_list) == set(IOS_SCHEMES) else ("iPhone",)
-    tokens = ["core", *(f"{scheme}-package" for scheme in scheme_list)]
+    tokens = ["core", "Core-UIKit", *(f"{scheme}-package" for scheme in scheme_list)]
     for scheme in scheme_list:
         for family in families:
             tokens.append(f"{scheme}-{family}")
-        if scheme == "Ink":
-            tokens.append("Ink-UIKit")
+        tokens.append(f"{scheme}-UIKit")
     return tokens
 
 
@@ -529,7 +528,7 @@ def ios_test_shards(tokens):
     # simulator workload independent and start them early on constrained pools.
     groups = {}
     for token in tokens:
-        if token in ("core", "BBS-package", "MC-package"):
+        if token in ("core", "Core-UIKit", "BBS-package", "MC-package"):
             name = "packages"
         elif token == "Ink-package":
             name = token

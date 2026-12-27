@@ -162,12 +162,26 @@ struct BBSCreatorPostsView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
 
-    private let filters: [(id: String, label: String)] = [
-        ("all", "全部"), ("published", "已发布"), ("draft", "草稿"), ("pending", "审核中"), ("rejected", "未通过")
-    ]
+    @State private var selection: BBSPostSummaryDTO?
+    @State private var request = UUID()
+    @State private var search = ""
+    @State private var query = ""
+
+    private var filters: [(id: String, label: String)] {
+        let all = [
+            ("all", "全部"), ("scheduled", "定时发布"), ("trash", "回收站"), ("published", "已发布"),
+            ("draft", "草稿"), ("pending", "审核中"), ("rejected", "未通过"), ("collab", "参与协作")
+        ]
+        return all.filter { $0.0 != "scheduled" || bbs.bootstrap?.articleSchedulingEnabled == true }
+    }
 
     var body: some View {
-        BentoListPage("我的作品", onRefresh: { await load(reset: true) }) {
+        BentoListPage("", onRefresh: { await load(reset: true) }) {
+            TextField("搜索标题或正文", text: $search)
+                .textFieldStyle(.roundedBorder)
+                .submitLabel(.search)
+                .onSubmit { query = search.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .onChange(of: search) { _, value in if value.isEmpty { query = "" } }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: BentoSpacing.small) {
                     ForEach(filters, id: \.id) { item in
@@ -184,17 +198,23 @@ struct BBSCreatorPostsView: View {
                 BentoEmptyState(symbol: "doc.text", title: "暂无作品", message: "点击右上角开始创作。")
             } else {
                 ForEach(posts) { post in
-                    NavigationLink {
-                        Editor(existingPostId: post.id)
-                    } label: {
-                        BBSPostCard(post: post, endpoints: bbs.endpoints, showStatusBadge: true)
-                    }
-                    .buttonStyle(BentoCardButtonStyle())
-                    .contextMenu {
-                        NavigationLink("预览帖子") { BBSPostDetailView(postId: post.id) }
-                        Button("删除帖子", role: .destructive) {
-                            Task { await deletePost(post.id) }
+                    VStack(alignment: .leading, spacing: BentoSpacing.small) {
+                        let card = BBSPostCard(post: post, endpoints: bbs.endpoints, showStatusBadge: true)
+                        if filter != "trash" && post.canEdit {
+                            NavigationLink { Editor(existingPostId: post.id) } label: { card }
+                                .buttonStyle(BentoCardButtonStyle())
+                        } else {
+                            card
                         }
+                        HStack {
+                            if filter != "trash", post.status == 0 {
+                                NavigationLink("预览帖子") { BBSPostDetailView(postId: post.id) }
+                            }
+                            Spacer()
+                            if post.isOwner || post.canEdit {
+                                Button(filter == "trash" ? "恢复到草稿" : "管理文章") { selection = post }
+                            }
+                        }.bentoType(.caption)
                     }
                     .onAppear {
                         if post.id == posts.last?.id && hasMore { Task { await load(reset: false) } }
@@ -210,33 +230,35 @@ struct BBSCreatorPostsView: View {
                     .accessibilityLabel("新建帖子")
             }
         }
-        .task(id: filter) { await load(reset: true) }
+        .task(id: [filter, query]) {
+            posts = []
+            await load(reset: true)
+        }
+        .sheet(item: $selection, onDismiss: { Task { await load(reset: true) } }) { post in
+            BBSArticleManager(post: post, trashed: filter == "trash")
+        }
     }
 
     private func load(reset: Bool) async {
-        isLoading = reset
+        if !reset && (isLoading || !hasMore) { return }
+        let current = UUID()
+        request = current
+        isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer { if request == current { isLoading = false } }
         do {
-            let res = try await bbs.creator.listPosts(filter: filter, page: reset ? 1 : page + 1)
+            let res = try await bbs.creator.listPosts(filter: filter, page: reset ? 1 : page + 1, query: query)
+            guard request == current, !Task.isCancelled else { return }
             if reset { posts = res.data } else {
-                let ids = Set(posts.map(\.id))
-                posts.append(contentsOf: res.data.filter { !ids.contains($0.id) })
+                var ids = Set(posts.map(\.id))
+                posts.append(contentsOf: res.data.filter { ids.insert($0.id).inserted })
             }
             page = res.pagination.page
             hasMore = res.pagination.hasMore
         } catch {
+            guard request == current, !Task.isCancelled else { return }
             if reset && posts.isEmpty { errorMessage = BBSErrorMapper.friendlyMessage(for: error) }
-        }
-    }
-
-    private func deletePost(_ postId: String) async {
-        do {
-            try await bbs.creator.deletePost(postId)
-            posts.removeAll { $0.id == postId }
-            bbs.showToast("已删除帖子", kind: .success)
-        } catch {
-            bbs.showError(error)
+            else { bbs.showError(error) }
         }
     }
 }
@@ -245,6 +267,10 @@ struct BBSCreatorColumnsView: View {
     @Environment(BBSService.self) private var bbs
     @State private var columns: [BBSColumnSummaryDTO] = []
     @State private var showCreate = false
+    @State private var events: [BBSColumnEvent] = []
+    @State private var managing: BBSColumnSummaryDTO?
+    @State private var deleting: BBSColumnSummaryDTO?
+    @State private var busy = false
     @State private var newName = ""
     @State private var newSlug = ""
     @State private var newDesc = ""
@@ -252,7 +278,23 @@ struct BBSCreatorColumnsView: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        BentoListPage("专栏管理", onRefresh: { await load() }) {
+        BentoListPage("", onRefresh: { await load() }) {
+            if !events.isEmpty {
+                Text("待回应专栏申请与邀请（\(events.count)）").bentoType(.sectionLabel)
+                ForEach(events) { event in
+                    BentoCard {
+                        Text("\(event.column?.name ?? "专栏") · \(event.type)").bentoType(.bodyMedium)
+                        if let user = event.initiator { Text(user.displayName).bentoType(.caption) }
+                        if let message = event.message { Text(message).bentoType(.caption) }
+                        HStack {
+                            Button("拒绝", role: .destructive) { respond(event, accept: false) }
+                            Spacer()
+                            Button("接受") { respond(event, accept: true) }
+                        }
+                    }
+                }
+            }
+            Text("我管理的专栏（\(columns.count)）").bentoType(.sectionLabel)
             if isLoading && columns.isEmpty {
                 BentoSkeletonCard(lines: 2)
             } else if let errorMessage, columns.isEmpty {
@@ -261,11 +303,37 @@ struct BBSCreatorColumnsView: View {
                 BentoEmptyState(symbol: "newspaper", title: "还没有创建专栏", message: "创建专栏聚合你的主题内容。")
             } else {
                 ForEach(columns) { col in
-                    BentoLink(col.name, "\(col.postCount) 篇文章 · \(col.memberCount) 成员", symbol: "newspaper") {
-                        BBSColumnDetailView(columnIdOrSlug: col.slug.isEmpty ? col.id : col.slug)
+                    BentoCard {
+                        BentoLink(col.name, "\(col.postCount) 篇 · \(col.memberCount) 成员 · \(col.subscriberCount) 订阅", symbol: "newspaper") {
+                            BBSColumnDetailView(columnIdOrSlug: col.slug.isEmpty ? col.id : col.slug)
+                        }
+                        if col.myRole == "creator" || col.myRole == "manager" {
+                            HStack {
+                                Button("管理订阅与黑名单") { managing = col }
+                                Spacer()
+                                if col.myRole == "creator" {
+                                    Button("删除专栏", role: .destructive) { deleting = col }
+                                }
+                            }
+                            .bentoType(.caption)
+                        }
                     }
                 }
             }
+        }
+        .disabled(busy)
+        .sheet(item: $managing, onDismiss: { Task { await load() } }) { col in
+            BBSColumnApprovals(column: col)
+        }
+        .alert("删除专栏「\(deleting?.name ?? "")」？", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { col in
+            Button("取消", role: .cancel) {}
+            Button("删除专栏", role: .destructive) {
+                perform { try await bbs.creator.deleteColumn(col.id) }
+            }
+        } message: { _ in
+            Text("删除后成员与订阅关系将被解散，专栏内的文章不会丢失。")
         }
         .navigationTitle("专栏管理")
         .navigationBarTitleDisplayMode(.inline)
@@ -299,14 +367,32 @@ struct BBSCreatorColumnsView: View {
         .task { await load() }
     }
 
+    private func respond(_ event: BBSColumnEvent, accept: Bool) {
+        perform { try await bbs.creator.respond(to: event, accept: accept) }
+    }
+
+    private func perform(_ action: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await action()
+                await load()
+            } catch { bbs.showError(error) }
+        }
+    }
+
     private func load() async {
         isLoading = true; errorMessage = nil
         defer { isLoading = false }
+        async let pending = bbs.creator.columnEvents()
         do {
             columns = try await bbs.creator.listColumns().data
         } catch {
             errorMessage = BBSErrorMapper.friendlyMessage(for: error)
         }
+        do { events = try await pending } catch { if !Task.isCancelled { bbs.showError(error) } }
     }
 
     private func create() async {
@@ -554,11 +640,12 @@ struct BBSCreatorReviewsView: View {
     @Environment(BBSService.self) private var bbs
     @Environment(\.bentoPalette) private var palette
     @State private var data: BBSCreatorReviewsResponseDTO?
+    @State private var appealTarget: BBSCreatorReviewItemDTO?
     @State private var isLoading = false
     @State private var errorMessage: String?
 
     var body: some View {
-        BentoListPage("审核与申诉", onRefresh: { await load() }) {
+        BentoListPage("", onRefresh: { await load() }) {
             if isLoading && data == nil {
                 BentoSkeletonCard(lines: 3)
             } else if let errorMessage, data == nil {
@@ -572,7 +659,7 @@ struct BBSCreatorReviewsView: View {
                             HStack {
                                 Text(item.targetTitle.isEmpty ? item.targetId : item.targetTitle).bentoType(.cardTitle).lineLimit(1)
                                 Spacer()
-                                BBSBadge(text: item.status, tone: item.status == "rejected" ? .danger : .muted)
+                                BBSBadge(text: item.outcome ?? item.status, tone: item.outcome == "rejected" ? .danger : .muted)
                             }
                             if let reason = item.rejectionReason, !reason.isEmpty {
                                 Text("原因：\(reason)").bentoType(.caption).foregroundStyle(palette.danger.color)
@@ -580,9 +667,37 @@ struct BBSCreatorReviewsView: View {
                             if let suggestion = item.suggestion, !suggestion.isEmpty {
                                 Text("建议：\(suggestion)").bentoType(.caption).foregroundStyle(palette.textSecondary.color)
                             }
+                            if item.hasPendingAppeal {
+                                BBSBadge(text: "申诉处理中", tone: .warning)
+                            } else if item.outcome == "rejected" {
+                                Button("发起申诉") { appealTarget = item }
+                                    .buttonStyle(BentoSecondaryButtonStyle(compact: true))
+                            }
                         }
                     }
                 }
+                if !data.appeals.isEmpty {
+                    Text("我的申诉记录（\(data.appeals.count)）").bentoType(.sectionLabel)
+                    ForEach(data.appeals) { appeal in
+                        BentoCard {
+                            Text("第 \(appeal.round)/\(appeal.maxRounds) 轮申诉 · \(appeal.targetId)").bentoType(.bodyMedium)
+                            BBSBadge(text: appeal.status, tone: .muted)
+                            Text("申诉陈述：\(appeal.reason)").bentoType(.caption)
+                            if let reply = appeal.reply {
+                                Text("回复：\(reply)").bentoType(.caption)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(item: $appealTarget) { target in
+            BBSAppealForm(grounds: bbs.appealGrounds) { reason, grounds in
+                let result = try await bbs.creator.submitAppeal(.init(
+                    targetType: target.targetType, targetId: target.targetId, reason: reason, grounds: grounds
+                ))
+                bbs.showToast("申诉已提交（第 \(result.round)/\(result.maxRounds) 轮）", kind: .success)
+                await load()
             }
         }
         .navigationTitle("审核与申诉")
@@ -603,11 +718,13 @@ struct BBSCreatorMediaView: View {
     @Environment(BBSService.self) private var bbs
     @Environment(\.bentoPalette) private var palette
     @State private var media: BBSCreatorMediaListDTO?
+    @State private var appealTarget: BBSCreatorMediaFileDTO?
+    @State private var page = 1
     @State private var isLoading = false
     @State private var errorMessage: String?
 
     var body: some View {
-        BentoListPage("媒体库", onRefresh: { await load() }) {
+        BentoListPage("", onRefresh: { await load() }) {
             if isLoading && media == nil {
                 BentoSkeletonCard(lines: 3)
             } else if let errorMessage, media == nil {
@@ -634,22 +751,102 @@ struct BBSCreatorMediaView: View {
                                 Text("\(file.width)×\(file.height)")
                                     .bentoType(.meta)
                                     .foregroundStyle(palette.textMuted.color)
+                                if file.auditStatus == "rejected" || file.auditStatus == "flagged" {
+                                    BBSBadge(text: file.auditStatus == "rejected" ? "未通过" : "待复核", tone: .danger)
+                                    if let reason = file.auditReason { Text(reason).bentoType(.caption) }
+                                    if file.appealStatus == "pending" {
+                                        Text("申诉处理中").bentoType(.meta)
+                                    } else {
+                                        Button("申诉图片") { appealTarget = file }
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                if page > 1 || media.pagination.hasMore {
+                    HStack {
+                        Button("上一页") { page -= 1 }.disabled(page == 1)
+                        Spacer()
+                        Text("第 \(page) 页").bentoType(.caption)
+                        Spacer()
+                        Button("下一页") { page += 1 }.disabled(!media.pagination.hasMore)
+                    }.disabled(isLoading)
+                }
+            }
+        }
+        .sheet(item: $appealTarget) { file in
+            BBSAppealForm(grounds: nil) { reason, _ in
+                _ = try await bbs.creator.appealMedia(file.id, reason: reason)
+                bbs.showToast("图片申诉已提交", kind: .success)
+                await load()
             }
         }
         .navigationTitle("媒体库")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await load() }
+        .task(id: page) { await load() }
     }
 
     private func load() async {
         isLoading = true; errorMessage = nil
         defer { isLoading = false }
-        do { media = try await bbs.creator.listMedia() } catch {
+        do {
+            let response = try await bbs.creator.listMedia(page: page)
+            guard !Task.isCancelled else { return }
+            media = response
+        } catch {
+            guard !Task.isCancelled else { return }
+            media = nil
             errorMessage = BBSErrorMapper.friendlyMessage(for: error)
+        }
+    }
+}
+
+private struct BBSAppealForm: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var groundsCode: String?
+    @State private var reason = ""
+    @State private var busy = false
+    @State private var errorMessage: String?
+    let grounds: [BBSAppealGroundDTO]?
+    let send: @MainActor (String, String) async throws -> Void
+
+    private var text: String { reason.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var code: String { groundsCode ?? grounds?.first?.code ?? "OTHER" }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let grounds, !grounds.isEmpty {
+                    Picker("申诉事由分类", selection: Binding(get: { code }, set: { groundsCode = $0 })) {
+                        ForEach(grounds) { ground in Text(ground.label).tag(ground.code) }
+                    }
+                }
+                Section(grounds == nil ? "申诉说明" : "具体申诉陈述（至少 4 个字符）") {
+                    TextField("请说明具体申诉理由与上下文…", text: $reason, axis: .vertical)
+                        .lineLimit(4...10)
+                }
+                if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
+            }
+            .disabled(busy)
+            .navigationTitle(grounds == nil ? "提交图片审核申诉" : "提交内容复核申诉")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(busy ? "提交中…" : "提交申诉") {
+                        busy = true
+                        Task {
+                            defer { busy = false }
+                            do {
+                                try await send(text, code)
+                                dismiss()
+                            } catch { errorMessage = BBSErrorMapper.friendlyMessage(for: error) }
+                        }
+                    }.disabled(busy || text.count < (grounds == nil ? 1 : 4))
+                }
+            }
+            .interactiveDismissDisabled(busy)
         }
     }
 }

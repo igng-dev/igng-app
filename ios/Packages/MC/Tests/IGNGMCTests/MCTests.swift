@@ -338,6 +338,22 @@ private final class AuthHeaderSpy: @unchecked Sendable {
     let auth = AuthHeaderSpy()
     McMockURLProtocol.register(id: mockID) { request in
         let url = try #require(request.url)
+        if url.path.hasSuffix("/messages") {
+            var data = request.httpBody ?? Data()
+            if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buffer = [UInt8](repeating: 0, count: 512)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    guard count > 0 else { break }
+                    data.append(contentsOf: buffer.prefix(count))
+                }
+            }
+            let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(json["attachment_ids"] as? [String] == ["med_1"])
+            #expect(json["content"] as? String == "ok")
+        }
         paths.append(url.path)
         auth.append(request.value(forHTTPHeaderField: "Authorization"))
         return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
@@ -348,7 +364,7 @@ private final class AuthHeaderSpy: @unchecked Sendable {
     let contexts: [McTicketContext] = [.hall, .personal, .admin]
     #expect(Set(contexts.map { McCacheKeys.ticketDetail(42, context: $0) }).count == 3)
     #expect(contexts.map(\.canRespond) == [false, true, true])
-    #expect(contexts.map(\.supportsAttachments) == [false, true, false])
+    #expect(contexts.map(\.supportsAttachments) == [false, true, true])
     let cache = IgngSwrCache(diskCache: nil)
     for context in contexts {
         let http = IgngHttpClient(
@@ -372,7 +388,7 @@ private final class AuthHeaderSpy: @unchecked Sendable {
                 try await operations.setClosed(true)
             }
         } else {
-            try await operations.reply("ok", attachments: [])
+            try await operations.reply("ok", attachments: ["med_1"])
             _ = try await operations.setClosed(true)
             _ = try await operations.setClosed(false)
         }
@@ -449,4 +465,126 @@ private final class AuthHeaderSpy: @unchecked Sendable {
     let status = try IgngJSON.makeDecoder().decode(McPublicStatusResponse.self, from: Data(json.utf8))
     #expect(status.byServerID.count == 1)
     #expect(status.byServerID[3]?.name == "latest")
+}
+
+@Test func companionTabsMatchAndroidAndRestorePreviousSelection() throws {
+    func tabs(_ count: Int) throws -> [McCompanionTarget] {
+        let seasons = (1...count).map { #"{"slug":"s\#($0)","label":"第\#($0)周目"}"# }.joined(separator: ",")
+        let json = #"""
+        {"families":[
+          {"slug":"archive","kind":"archive","primary_season":{"slug":"lobby"}},
+          {"slug":"old","primary_season":{"slug":"past","state":"retired"}},
+          {"slug":"clear","name":"IGNG 纯净服","alive_seasons":[\#(seasons)]}
+        ]}
+        """#
+        let response = try IgngJSON.makeDecoder().decode(McHomeServersResponse.self, from: Data(json.utf8))
+        return McCompanionTarget.tabs(for: response.families)
+    }
+    let flat = try tabs(6)
+    #expect(flat.count == 7)
+    #expect(flat.first?.label == "纯净 · 1周目")
+    #expect(flat.last?.label == "档案馆")
+    #expect(McCompanionTarget.resolve(flat, selection: "srv:clear:s2")?.id == "clear:s2")
+    #expect(McCompanionTarget.resolve(flat, selection: "archive_hub")?.id == "archive")
+    let grouped = try tabs(7)
+    #expect(grouped.map(\.id) == ["clear", "archive"])
+    #expect(McCompanionTarget.resolve(grouped, selection: "clear:s3")?.id == "clear")
+    #expect(McCompanionTarget.resolve(flat, selection: "clear")?.id == "clear:s1")
+    #expect(McCompanionTarget.tabs(for: []).isEmpty)
+}
+
+@Test func chatDayFollowsLocalMidnightsAcrossDaylightSaving() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try #require(TimeZone(identifier: "America/New_York"))
+    let date = try #require(calendar.date(from: DateComponents(year: 2026, month: 3, day: 8)))
+    let range = try #require(McChatRepository.dayRange(date, calendar: calendar))
+    #expect(range.start == "2026-03-08T05:00:00Z")
+    #expect(range.end == "2026-03-09T03:59:59.999Z")
+}
+
+#if os(iOS)
+import SwiftUI
+import UIKit
+
+@Test @MainActor func adminConsoleRendersAcrossPermissionChanges() async throws {
+    let session = IgngSessionManager(
+        configuration: .init(clientID: "test", scheme: "example"),
+        sessionStore: KeychainSessionStore(backing: InMemorySessionBacking())
+    )
+    let services = McServices(session: session)
+    let root = BentoRoot(session: session) {
+        NavigationStack { McAdminConsoleView(services: services) }
+    }
+    let host = UIHostingController(rootView: root)
+    for role in ["TECHADMIN", "ADMIN", ""] {
+        let mockID = UUID().uuidString
+        McMockURLProtocol.register(id: mockID) { request in
+            let url = try #require(request.url)
+            #expect(url.path == "/api/v1/mc/bootstrap")
+            let viewer = #"{"viewer":{"authenticated":true,"admin_role":"\#(role)"}}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(viewer.utf8))
+        }
+        defer { McMockURLProtocol.unregister(id: mockID) }
+        let http = IgngHttpClient(
+            config: IgngClientConfig(clientID: "igng_mc_ios", clientVersion: "3.28.0", userAgent: "IGNGMC"),
+            deviceIDProvider: { "dev_test" },
+            tokenProvider: { nil },
+            apiSessionConfiguration: makeMockSessionConfig(mockID: mockID)
+        )
+        await services.bootstrapStore.refresh(http: http)
+        #expect(services.bootstrapStore.isMcAdmin == !role.isEmpty)
+        #expect(services.bootstrapStore.isElevatedAdmin == (role == "TECHADMIN"))
+        for width: CGFloat in [390, 1024] {
+            let size = host.sizeThatFits(in: CGSize(width: width, height: 844))
+            #expect(size.width > 0 && size.height > 0)
+        }
+    }
+}
+#endif
+
+@Test func usageDistinguishesUnavailableFromZeroAndIgnoresLegacyModes() throws {
+    let json = #"""
+        {"usage":{"session":{"ok":true,"jobs":0,"unknown_attempts":2},"total":{"ok":false}},
+         "codex":{"state":"ok","windows":{
+            "five_hour":{"state":"ok","window":{"remaining_percent":80,"reset_at":"2026-12-01T17:00:00Z"}},
+            "weekly":{"state":"unavailable","reason":"window_missing"}}}}
+        """#
+    let usage = try IgngJSON.makeDecoder().decode(McChatUsageResponse.self, from: Data(json.utf8))
+    #expect(usage.usage.session?.summary.contains("另有 2 次请求") == true)
+    #expect(usage.usage.total?.summary.contains("不可用") == true)
+    #expect(usage.codex?.windows.fiveHour.summary == "剩余 80%（重置 12-02 01:00）")
+    #expect(usage.codex?.windows.weekly.summary.contains("未提供该窗口") == true)
+    let status = try IgngJSON.makeDecoder().decode(
+        McChatYunyingStatusDTO.self, from: Data(#"{"summary_label":"旧模式","paused":true,"xingqing_mode":true}"#.utf8)
+    )
+    #expect(status.headline(fallback: nil) == "已暂停")
+}
+
+@Test func chatPaginationRetainsActiveMobileFilters() async throws {
+    let mockID = UUID().uuidString
+    McMockURLProtocol.register(id: mockID) { request in
+        let url = try #require(request.url)
+        #expect(url.path == "/api/v1/chat/messages")
+        let items = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
+        #expect(value("source") == "qq")
+        #expect(value("group_id") == "42")
+        #expect(value("sender_id") == "alice")
+        #expect(value("before_id") == "qq-10")
+        #expect(value("at_all") == "true")
+        #expect(value("kind") == "media")
+        #expect(value("start")?.hasSuffix("Z") == true)
+        #expect(value("end")?.hasSuffix(".999Z") == true)
+        return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+    }
+    defer { McMockURLProtocol.unregister(id: mockID) }
+    let http = IgngHttpClient(
+        config: IgngClientConfig(clientID: "igng_mc_ios", clientVersion: "3.28.0", userAgent: "IGNGMC"),
+        deviceIDProvider: { "dev_test" }, tokenProvider: { nil },
+        apiSessionConfiguration: makeMockSessionConfig(mockID: mockID)
+    )
+    let chat = McChatRepository(http: http, swrCache: IgngSwrCache(diskCache: nil))
+    _ = try await chat.fetchMessages(source: "qq", groupID: "42", senderID: " alice ", atAll: true,
+                                     kind: "media", beforeID: "qq-10", day: Date())
 }

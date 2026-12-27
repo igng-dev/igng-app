@@ -37,7 +37,6 @@ enum InkImageUploadHelper {
 struct InkProfileTabView: View {
     @Environment(\.bentoPalette) private var palette
     @Environment(\.openURL) private var openURL
-    @Environment(BentoTabRouter.self) private var tabRouter
     let context: InkAppContext
     let nav: InkNavigationCoordinator
 
@@ -114,31 +113,12 @@ struct InkProfileTabView: View {
                         symbol: "checkmark.shield"
                     )
 
-                    Button {
-                        tabRouter.select(3)
-                    } label: {
-                        BentoCard {
-                            HStack(spacing: BentoSpacing.gap) {
-                                Image(systemName: "square.and.pencil")
-                                    .font(.title3)
-                                    .foregroundStyle(palette.accent.color)
-                                    .frame(width: 40, height: 40)
-                                    .background(
-                                        palette.accentSoft.color,
-                                        in: RoundedRectangle(cornerRadius: BentoRadius.inner, style: .continuous)
-                                    )
-                                VStack(alignment: .leading, spacing: BentoSpacing.tight) {
-                                    Text("创作中心").bentoType(.cardTitle)
-                                    Text("撰写小说章节、上传漫画、管理随笔与送审发布")
-                                        .bentoType(.caption)
-                                        .foregroundStyle(palette.textSecondary.color)
-                                }
-                                Spacer(minLength: 0)
-                                Image(systemName: "chevron.right").foregroundStyle(palette.textMuted.color)
-                            }
-                        }
-                    }
-                    .buttonStyle(BentoCardButtonStyle())
+                    profileNavRow(
+                        route: .creator,
+                        title: "创作中心",
+                        subtitle: "撰写小说章节、上传漫画、管理随笔与送审发布",
+                        symbol: "square.and.pencil"
+                    )
                 }
 
                 profileNavRow(
@@ -607,10 +587,6 @@ struct InkAppSettingsView: View {
     let nav: InkNavigationCoordinator
 
     @State private var showReaderSettings = false
-    @State private var usernameDraft = ""
-    @State private var savingUsername = false
-    @State private var avatarPhoto: PhotosPickerItem?
-    @State private var uploadingAvatar = false
     @State private var swrDiskBytes: Int64 = 0
 
     var body: some View {
@@ -686,46 +662,15 @@ struct InkAppSettingsView: View {
                     }
                 }
 
-                if let account = context.session.activeAccount, !context.session.authStatus.requiresReauth {
+                if context.session.isSignedIn, !context.session.authStatus.requiresReauth {
+                    BentoProfileEditor()
+                        .onChange(of: context.session.activeAccount?.username) { _, _ in
+                            Task { await context.refreshBootstrap(force: true) }
+                        }
+                        .onChange(of: context.session.activeAccount?.avatarURL) { _, _ in
+                            Task { await context.refreshBootstrap(force: true) }
+                        }
                     BentoCard {
-                        Text("账号资料与安全").bentoType(.cardTitle)
-
-                        HStack(spacing: 12) {
-                            BentoAsyncImage(
-                                url: context.endpoints.resolveMediaURL(account.avatarURL),
-                                fallbackSymbol: "person.fill"
-                            )
-                            .frame(width: 48, height: 48)
-                            .clipShape(Circle())
-
-                            PhotosPicker(selection: $avatarPhoto, matching: .images) { [palette, uploadingAvatar] in
-                                Text(uploadingAvatar ? "正在上传头像…" : "更换头像")
-                                    .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(palette.tileSoft.color, in: RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(uploadingAvatar)
-                        }
-
-                        HStack(spacing: 8) {
-                            TextField("用户名", text: $usernameDraft)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .background(palette.tileSoft.color, in: RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous))
-
-                            Button(savingUsername ? "保存中" : "更新用户名") {
-                                Task { await saveUsername() }
-                            }
-                            .buttonStyle(BentoButtonStyle(compact: true))
-                            .disabled(savingUsername || usernameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-
-                        BentoDivider()
-
                         NavigationLink(value: InkRoute.loginDevices) {
                             HStack {
                                 Label("登录设备管理", systemImage: "iphone.gen3")
@@ -743,33 +688,7 @@ struct InkAppSettingsView: View {
         }
         .background(palette.canvas.color)
         .task {
-            usernameDraft = context.session.activeAccount?.username ?? ""
             swrDiskBytes = await context.session.swrCache.diskSizeBytes()
-        }
-        .task(id: avatarPhoto) {
-            guard let item = avatarPhoto else { return }
-            uploadingAvatar = true
-            defer {
-                uploadingAvatar = false
-                avatarPhoto = nil
-            }
-            guard let raw = try? await item.loadTransferable(type: Data.self),
-                  let jpeg = await InkImageUploadHelper.prepareJPEG(from: raw, maxDimension: 640, quality: 0.86) else {
-                nav.showToast("头像图片读取失败", kind: .error)
-                return
-            }
-            do {
-                _ = try await context.session.accountRepository.uploadAvatar(
-                    fileName: "avatar.jpg",
-                    mimeType: "image/jpeg",
-                    data: jpeg
-                )
-                await context.session.refreshProfile()
-                await context.refreshBootstrap(force: true)
-                nav.showToast("头像已更新", kind: .success)
-            } catch {
-                nav.showToast(InkErrorMapper.describe(error), kind: .error)
-            }
         }
         .sheet(isPresented: $showReaderSettings) {
             InkReaderSettingsSheet(
@@ -779,150 +698,11 @@ struct InkAppSettingsView: View {
             )
         }
     }
-
-    private func saveUsername() async {
-        let clean = usernameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        savingUsername = true
-        do {
-            _ = try await context.session.accountRepository.updateUsername(clean)
-            await context.session.refreshProfile()
-            await context.refreshBootstrap(force: true)
-            nav.showToast("用户名已更新", kind: .success)
-        } catch {
-            nav.showToast(InkErrorMapper.describe(error), kind: .error)
-        }
-        savingUsername = false
-    }
 }
 
-struct InkLoginDevicesView: View {
-    @Environment(\.bentoPalette) private var palette
-    let context: InkAppContext
-    let nav: InkNavigationCoordinator
+// MARK: - Creator Studio
 
-    @State private var devices: [CoreDeviceSessionDTO] = []
-    @State private var loading = true
-    @State private var errorMessage: String?
-    @State private var renamingDevice: CoreDeviceSessionDTO?
-    @State private var renameDraft = ""
-    @State private var busyIDs: Set<String> = []
-
-    var body: some View {
-        VStack(spacing: 0) {
-            InkSubpageHeader(
-                "登录设备管理",
-                subtitle: devices.isEmpty ? nil : "共 \(devices.count) 台活跃设备"
-            )
-
-            BentoListPage("", onRefresh: { await reload() }) {
-                if loading && devices.isEmpty {
-                    BentoLoadingView("正在读取登录设备…")
-                } else if let errorMessage, devices.isEmpty {
-                    BentoErrorState(message: errorMessage) {
-                        Task { await reload() }
-                    }
-                } else if devices.isEmpty {
-                    BentoEmptyState(symbol: "iphone", title: "暂无设备记录")
-                } else {
-                    ForEach(devices) { device in
-                        BentoCard {
-                            HStack {
-                                Text(device.deviceName.nilIfBlank ?? "未知设备")
-                                    .bentoType(.cardTitle)
-                                if device.isCurrent {
-                                    InkBadge(text: "当前设备", tone: .success)
-                                }
-                                Spacer()
-                            }
-                            let metaParts = [
-                                device.clientLabel?.nilIfBlank,
-                                device.lastActiveAt.map { "活跃于 \(InkFormatters.relativeTime($0))" }?.nilIfBlank
-                            ].compactMap { $0 }.joined(separator: " · ")
-                            if !metaParts.isEmpty {
-                                Text(metaParts)
-                                    .bentoType(.caption)
-                                    .foregroundStyle(palette.textSecondary.color)
-                            }
-                            HStack(spacing: 12) {
-                                Button("重命名") {
-                                    renameDraft = device.deviceName
-                                    renamingDevice = device
-                                }
-                                .bentoType(.caption)
-                                .foregroundStyle(palette.accent.color)
-
-                                if !device.isCurrent {
-                                    Button("下线此设备") {
-                                        Task { await revoke(device) }
-                                    }
-                                    .bentoType(.caption)
-                                    .foregroundStyle(palette.danger.color)
-                                    .disabled(busyIDs.contains(device.id))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .background(palette.canvas.color)
-        .task { await reload() }
-        .alert(
-            "重命名设备",
-            isPresented: Binding(get: { renamingDevice != nil }, set: { if !$0 { renamingDevice = nil } })
-        ) {
-            TextField("设备名称", text: $renameDraft)
-            Button("保存") {
-                if let target = renamingDevice {
-                    renamingDevice = nil
-                    Task { await rename(target, to: renameDraft) }
-                }
-            }
-            Button("取消", role: .cancel) { renamingDevice = nil }
-        }
-    }
-
-    private func reload() async {
-        loading = devices.isEmpty
-        errorMessage = nil
-        do {
-            devices = try await context.session.accountRepository.listDevices().data
-        } catch {
-            errorMessage = InkErrorMapper.describe(error)
-        }
-        loading = false
-    }
-
-    private func rename(_ device: CoreDeviceSessionDTO, to rawName: String) async {
-        guard let clean = rawName.nilIfBlank else { return }
-        busyIDs.insert(device.id)
-        do {
-            let updated = try await context.session.accountRepository.renameDevice(deviceID: device.id, newName: clean)
-            devices = devices.map { $0.id == device.id ? updated : $0 }
-            nav.showToast("设备名称已更新", kind: .success)
-        } catch {
-            nav.showToast(InkErrorMapper.describe(error), kind: .error)
-        }
-        busyIDs.remove(device.id)
-    }
-
-    private func revoke(_ device: CoreDeviceSessionDTO) async {
-        busyIDs.insert(device.id)
-        do {
-            try await context.session.accountRepository.revokeDevice(deviceID: device.id)
-            devices.removeAll { $0.id == device.id }
-            nav.showToast("已下线该设备", kind: .success)
-        } catch {
-            nav.showToast(InkErrorMapper.describe(error), kind: .error)
-        }
-        busyIDs.remove(device.id)
-    }
-}
-
-// MARK: - Tab 3 / Subroute: Native Creator Studio
-
-struct InkCreatorTabView: View {
+struct InkCreatorView: View {
     private enum StudioPanel: String {
         case home = "创作中心"
         case book = "作品目录"
@@ -933,12 +713,15 @@ struct InkCreatorTabView: View {
         case reviews = "审核记录"
         case access = "读者权限"
         case analytics = "创作数据"
+        case importBook = "导入作品"
+        case exportBook = "导出作品"
+        case queue = "上传队列"
     }
 
     @Environment(\.bentoPalette) private var palette
     let context: InkAppContext
     let nav: InkNavigationCoordinator
-    var isPushedSubpage: Bool = false
+    @Environment(\.dismiss) private var dismiss
 
     @State private var panel: StudioPanel = .home
     @State private var busy = false
@@ -962,9 +745,8 @@ struct InkCreatorTabView: View {
     @State private var showNewNodeAlert = false
     @State private var newNodeKind = "CHAPTER"
     @State private var newNodeName = ""
-    @State private var managingNode: InkJSONObject?
-    @State private var renameNodeDraft = ""
-    @State private var historyResult: InkJSONObject?
+    @State private var managingNode: InkManagedNode?
+    @State private var directorySearch = ""
     @State private var comicUploadPhotos: [PhotosPickerItem] = []
 
     // Node editor state
@@ -985,7 +767,10 @@ struct InkCreatorTabView: View {
     @State private var essayDraft: InkJSONObject?
 
     // Submit state
-    @State private var submitVisibility = "PUBLIC"
+    @State private var submitVisibility = "PRIVATE"
+    @State private var dirtyNodes: Set<String> = []
+    @State private var submissionReady = false
+    @State private var confirmSubmission = false
     @State private var submitIncludeMetadata = true
     @State private var submitReviewOnly = false
     @State private var submitNodeIDs: Set<String> = []
@@ -995,6 +780,13 @@ struct InkCreatorTabView: View {
     // Reviews, Access & Analytics state
     @State private var reviewTab = "processing"
     @State private var reviewCards: [InkJSONObject] = []
+    @State private var reviewCursor = ""
+    @State private var reviewSelection: ReviewSelection?
+    private struct ReviewSelection: Identifiable { let id: String }
+    @State private var confirmUnpublish = false
+    @State private var viewers: [InkJSONObject] = []
+    @State private var invites: [InkJSONObject] = []
+    @State private var links: [InkJSONObject] = []
     @State private var analyticsRange = "30d"
     @State private var analyticsData: InkJSONObject = [:]
     @State private var visibilityAccepted = false
@@ -1058,6 +850,27 @@ struct InkCreatorTabView: View {
                     studioAccessView
                 case .analytics:
                     studioAnalyticsView
+                case .queue:
+                    if let queue = context.uploadQueue {
+                        InkComicQueueView(queue: queue) { job in
+                            Task {
+                                await openWorkDraft(workID: job.work, targetPanel: .book)
+                                guard panel == .book, activeWorkID == job.work else { return }
+                                showSupplementalSpace = false
+                                currentFolderID = book.rows("nodes").contains { $0.str("id") == job.folder } ? job.folder : ""
+                            }
+                        }
+                        .disabled(busy)
+                    }
+                case .importBook, .exportBook:
+                    if let owner = ownerID {
+                        InkCreatorTransferView(
+                            context: context, owner: owner,
+                            workID: panel == .exportBook ? activeWorkID : nil,
+                            open: { id in Task { await openWorkDraft(workID: id, targetPanel: .book) } },
+                            busy: $busy
+                        )
+                    }
                 }
             }
         }
@@ -1077,55 +890,41 @@ struct InkCreatorTabView: View {
             }
             return panel.rawValue
         }()
-        if panel != .home || isPushedSubpage {
-            InkSubpageHeader(
-                titleText,
-                subtitle: isOfflineCopy ? "离线草稿副本" : nil,
-                onBack: {
-                    handleStudioBack()
-                }
-            ) {
-                switch panel {
-                case .edit:
-                    Button("保存同步") {
-                        Task { await saveEditingNodeToCloud() }
-                    }
+        InkSubpageHeader(
+            titleText,
+            subtitle: isOfflineCopy ? "离线草稿副本" : nil,
+            onBack: { if !busy { handleStudioBack() } }
+        ) {
+            switch panel {
+            case .edit:
+                Button("同步") { Task { await saveEditingNodeToCloud() } }
                     .buttonStyle(BentoButtonStyle(compact: true))
-                    .disabled(busy)
-                case .book:
-                    Button("送审/发布") {
-                        prepareSubmitPanel()
-                    }
+                    .disabled(busy || remoteConflictNode != nil)
+            case .book:
+                Button("发布") { prepareSubmitPanel() }
                     .buttonStyle(BentoButtonStyle(compact: true))
                     .disabled(busy || isOfflineCopy)
-                default:
-                    EmptyView()
-                }
-            }
-        } else {
-            HStack {
-                Text("创作中心").bentoType(.pageTitle)
-                Spacer()
+            case .home:
                 if ownerID != nil {
-                    Button("新建作品") {
-                        createTitle = ""
-                        createType = "MANUSCRIPT"
-                        createReqID = UUID().uuidString
-                        showCreateWorkSheet = true
-                    }
-                    .buttonStyle(BentoButtonStyle(compact: true))
+                    Button("刷新") { Task { await loadWorksHome(loadMore: false) } }
+                        .buttonStyle(BentoSecondaryButtonStyle(compact: true))
+                        .disabled(busy)
                 }
+            default:
+                EmptyView()
             }
-            .padding(.horizontal, BentoSpacing.inset)
-            .padding(.top, 10)
-            .padding(.bottom, 4)
         }
     }
 
     private func handleStudioBack() {
         switch panel {
         case .home:
-            break
+            dismiss()
+        case .importBook:
+            panel = .home
+        case .queue:
+            if activeWorkID == 0 { panel = .home }
+            else { Task { await openWorkDraft(workID: activeWorkID, targetPanel: .book) } }
         case .edit:
             Task {
                 guard !busy, let current = draftSnapshot else { return }
@@ -1147,6 +946,9 @@ struct InkCreatorTabView: View {
             if !currentFolderID.isEmpty {
                 currentFolderID = ""
             } else {
+                book = [:]
+                showSupplementalSpace = false
+                directorySearch = ""
                 panel = .home
                 Task { await loadWorksHome(loadMore: false) }
             }
@@ -1168,6 +970,22 @@ struct InkCreatorTabView: View {
         ]
 
         return BentoListPage("", onRefresh: { await loadWorksHome(loadMore: false) }) {
+            HStack {
+                Button("新建作品") {
+                    createTitle = ""
+                    createType = "MANUSCRIPT"
+                    createReqID = UUID().uuidString
+                    showCreateWorkSheet = true
+                }
+                .buttonStyle(BentoButtonStyle(compact: true))
+                .disabled(busy)
+                Button("上传队列") { panel = .queue }
+                    .buttonStyle(BentoSecondaryButtonStyle(compact: true))
+                    .disabled(busy)
+                Button("导入") { panel = .importBook }
+                    .buttonStyle(BentoSecondaryButtonStyle(compact: true))
+                    .disabled(busy)
+            }
             HStack(spacing: 8) {
                 TextField("搜索我的作品…", text: $searchQuery)
                     .submitLabel(.search)
@@ -1208,7 +1026,7 @@ struct InkCreatorTabView: View {
                 BentoEmptyState(
                     symbol: "book.pages",
                     title: "还没有创作作品",
-                    message: "点击右上角「新建作品」开始创建私密小说或漫画书稿。",
+                    message: "点击「新建作品」开始创建私密小说或漫画书稿。",
                     actionTitle: "新建私密作品"
                 ) {
                     createTitle = ""
@@ -1330,7 +1148,7 @@ struct InkCreatorTabView: View {
         }) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    studioChip("正文目录", selected: !showSupplementalSpace) {
+                    studioChip("目录", selected: !showSupplementalSpace) {
                         showSupplementalSpace = false
                         currentFolderID = ""
                     }
@@ -1345,12 +1163,16 @@ struct InkCreatorTabView: View {
                         Task { await loadCreatorReviews() }
                     }
                     studioChip("读者权限", selected: false) {
+                        accessInviteNames = ""
+                        accessInviteURL = ""
                         visibilityAccepted = false
                         downloadConsent = false
                         accessVisibility = book.str("visibility").nilIfBlank ?? "PRIVATE"
                         accessAllowDownload = book.sub("download").flag("allowedForReaders")
                         panel = .access
                     }
+                    studioChip("上传队列", selected: false) { panel = .queue }
+                    studioChip("导出作品", selected: false) { panel = .exportBook }
                     studioChip("创作数据", selected: false) {
                         panel = .analytics
                         Task { await loadCreatorAnalytics() }
@@ -1399,8 +1221,8 @@ struct InkCreatorTabView: View {
                         .disabled(busy || isOfflineCopy)
                     }
                     if isGal && parentFolder != nil {
-                        PhotosPicker(selection: $comicUploadPhotos, maxSelectionCount: 20, matching: .images) { [palette] in
-                            Text("上传画页")
+                        PhotosPicker(selection: $comicUploadPhotos, maxSelectionCount: 20, selectionBehavior: .ordered, matching: .images) { [palette] in
+                            Text("添加画页")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(palette.onAccent.color)
                                 .padding(.horizontal, 14)
@@ -1419,14 +1241,20 @@ struct InkCreatorTabView: View {
                     .bentoType(.sectionTitle)
             }
 
+            if entries.count > 8 || !directorySearch.isEmpty {
+                TextField("在当前目录查找", text: $directorySearch)
+                    .textFieldStyle(.roundedBorder)
+            }
             if entries.isEmpty {
                 BentoEmptyState(
                     symbol: "folder",
                     title: "当前目录为空",
-                    message: isGal && parentFolder != nil ? "点击「上传画页」按顺序添加本话图片。" : "点击上方按钮新建章节或分卷。"
+                    message: isGal && parentFolder != nil ? "点击「添加画页」按顺序添加本话图片。" : "点击上方按钮新建章节或分卷。"
                 )
             } else {
-                ForEach(Array(entries.enumerated()), id: \.offset) { idx, row in
+                ForEach(entries.enumerated().filter {
+                    directorySearch.isEmpty || $0.element.str("name").localizedCaseInsensitiveContains(directorySearch)
+                }, id: \.offset) { idx, row in
                     let kind = row.str("kind")
                     let rowID = row.str("id")
                     BentoCard {
@@ -1435,12 +1263,15 @@ struct InkCreatorTabView: View {
                                 if kind == "FOLDER" {
                                     currentFolderID = rowID
                                 } else if kind == "IMAGE" {
-                                    renameNodeDraft = row.str("name")
-                                    managingNode = row
+                                    managingNode = InkManagedNode(id: rowID, book: book, siblings: entries)
                                 } else {
                                     Task { await openNodeEditor(nodeID: rowID) }
                                 }
                             } label: {
+                                if kind == "IMAGE" {
+                                    InkCreatorArtwork(context: context, workID: workID, mediaID: row.str("mediaId"))
+                                        .frame(width: 72, height: 72)
+                                }
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(row.str("name").nilIfBlank ?? "未命名")
                                         .bentoType(.cardTitle)
@@ -1464,10 +1295,10 @@ struct InkCreatorTabView: View {
 
                             Spacer()
 
-                            Button("管理") {
-                                renameNodeDraft = row.str("name")
-                                managingNode = row
+                            Button("更多") {
+                                managingNode = InkManagedNode(id: rowID, book: book, siblings: entries)
                             }
+                            .accessibilityLabel("管理" + row.str("name"))
                             .bentoType(.caption)
                             .foregroundStyle(palette.accent.color)
                         }
@@ -1482,133 +1313,41 @@ struct InkCreatorTabView: View {
             }
             Button("取消", role: .cancel) {}
         }
-        .sheet(isPresented: Binding(get: { managingNode != nil }, set: { if !$0 { managingNode = nil } })) {
-            if let row = managingNode {
-                nodeManagementSheet(row: row, siblingEntries: entries)
-            }
-        }
-        .sheet(isPresented: Binding(get: { historyResult != nil }, set: { if !$0 { historyResult = nil } })) {
-            if let hist = historyResult {
-                nodeHistorySheet(hist)
-            }
-        }
-        .task(id: comicUploadPhotos.count) {
-            guard !comicUploadPhotos.isEmpty else { return }
-            let items = comicUploadPhotos
-            comicUploadPhotos = []
-            await uploadComicPages(items: items, existingCount: entries.count)
-        }
-    }
-
-    private func nodeManagementSheet(row: InkJSONObject, siblingEntries: [InkJSONObject]) -> some View {
-        let rowID = row.str("id")
-        let idx = siblingEntries.firstIndex { $0.str("id") == rowID } ?? -1
-        let isGal = book.str("type") == "GALLERY"
-
-        return NavigationStack {
-            BentoPage("管理节点") {
-                BentoCard {
-                    TextField("标题名称", text: $renameNodeDraft)
-                        .padding(10)
-                        .background(palette.tileSoft.color, in: RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous))
-                    Button("保存重命名") {
-                        let clean = renameNodeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !clean.isEmpty else { return }
-                        managingNode = nil
-                        Task {
-                            await saveDirectoryChanges(changes: [["id": .string(rowID), "name": .string(clean)]])
-                        }
-                    }
-                    .buttonStyle(BentoButtonStyle())
-                    .disabled(renameNodeDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .disabled(busy)
+        .onChange(of: currentFolderID) { _, _ in directorySearch = "" }
+        .onChange(of: showSupplementalSpace) { _, _ in directorySearch = "" }
+        .sheet(item: $managingNode) { node in
+            InkNodeManagementSheet(context: context, node: node, readOnly: isOfflineCopy) { action in
+                managingNode = nil
+                guard !busy, !isOfflineCopy, node.workID == activeWorkID,
+                      node.version == book.num("version") else {
+                    noticeMessage = "目录已变化，请刷新后重试。"
+                    return
                 }
-
-                BentoCard {
-                    HStack(spacing: 10) {
-                        Button("上移") {
-                            managingNode = nil
-                            let changes = reorderChanges(entries: siblingEntries, from: idx, to: idx - 1)
-                            Task { await saveDirectoryChanges(changes: changes) }
-                        }
-                        .buttonStyle(BentoSecondaryButtonStyle())
-                        .disabled(idx <= 0)
-
-                        Button("下移") {
-                            managingNode = nil
-                            let changes = reorderChanges(entries: siblingEntries, from: idx, to: idx + 1)
-                            Task { await saveDirectoryChanges(changes: changes) }
-                        }
-                        .buttonStyle(BentoSecondaryButtonStyle())
-                        .disabled(idx < 0 || idx >= siblingEntries.count - 1)
+                Task {
+                    switch action {
+                    case .save(let changes):
+                        if !changes.isEmpty { await saveDirectoryChanges(changes: changes) }
+                    case .edit:
+                        await openNodeEditor(nodeID: node.id)
+                    case .delete:
+                        if node.canDelete { await saveDirectoryChanges(deletedIDs: [node.id]) }
+                    case .restore(let revision, let base):
+                        await restoreNodeRevision(nodeID: node.id, revisionID: revision, currentVersion: base)
                     }
-
-                    if isGal && row.str("kind") == "FOLDER" {
-                        Button("编辑话数与作者的话") {
-                            managingNode = nil
-                            Task { await openNodeEditor(nodeID: rowID) }
-                        }
-                        .buttonStyle(BentoSecondaryButtonStyle())
-                    }
-
-                    Button("查看历史版本") {
-                        managingNode = nil
-                        Task { await loadNodeHistory(nodeID: rowID) }
-                    }
-                    .buttonStyle(BentoSecondaryButtonStyle())
-
-                    Button("删除此条目", role: .destructive) {
-                        managingNode = nil
-                        Task { await saveDirectoryChanges(deletedIDs: [rowID]) }
-                    }
-                    .buttonStyle(BentoSecondaryButtonStyle())
-                }
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { managingNode = nil }
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-    }
-
-    private func nodeHistorySheet(_ result: InkJSONObject) -> some View {
-        let revisions = result.rows("revisions")
-        let nodeID = result.str("nodeId")
-        let curVer = result.num("currentVersion")
-
-        return NavigationStack {
-            BentoListPage("历史版本") {
-                if revisions.isEmpty {
-                    BentoEmptyState(symbol: "clock", title: "暂无历史版本")
-                } else {
-                    ForEach(Array(revisions.enumerated()), id: \.offset) { _, rev in
-                        BentoCard {
-                            Text("\(rev.str("name")) · v\(rev.num("version"))")
-                                .bentoType(.cardTitle)
-                            Text("\(String(rev.str("createdAt").prefix(10))) · \(rev.str("preview"))")
-                                .bentoType(.caption)
-                                .foregroundStyle(palette.textSecondary.color)
-                                .lineLimit(2)
-                            Button("恢复此版本") {
-                                historyResult = nil
-                                Task {
-                                    await restoreNodeRevision(
-                                        nodeID: nodeID,
-                                        revisionID: rev.num("id"),
-                                        currentVersion: curVer
-                                    )
-                                }
-                            }
-                            .buttonStyle(BentoSecondaryButtonStyle(compact: true))
-                        }
-                    }
-                }
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { historyResult = nil }
-                }
+        .sheet(isPresented: Binding(
+            get: { !comicUploadPhotos.isEmpty }, set: { if !$0 { comicUploadPhotos = [] } }
+        )) {
+            if let queue = context.uploadQueue, let parentFolder {
+                InkComicOrderSheet(
+                    queue: queue, work: workID, folder: currentFolderID,
+                    title: book.sub("metadata").str("title") + " · " + parentFolder.str("name"),
+                    submitted: { comicUploadPhotos = []; panel = .queue },
+                    items: $comicUploadPhotos
+                )
             }
         }
     }
@@ -1633,6 +1372,7 @@ struct InkCreatorTabView: View {
                         Button("采用云端版本") {
                             editingNode = remote.sub("node")
                             editingNodeBaseVersion = max(1, remote.num("version"))
+                            acknowledgedDraft = draftSnapshot
                             remoteConflictNode = nil
                         }
                         .buttonStyle(BentoSecondaryButtonStyle())
@@ -1826,6 +1566,14 @@ struct InkCreatorTabView: View {
                     )
                     .lineLimit(2...6)
                 }
+            } else if kind == "FOLDER" {
+                BentoCard {
+                    TextField("作者的话", text: Binding(
+                        get: { editingNode.str("authorNote") },
+                        set: { editingNode["authorNote"] = .string($0) }
+                    ), axis: .vertical)
+                    .lineLimit(3...8)
+                }
             } else if kind == "CHARACTER" || kind == "LORE" {
                 BentoCard {
                     if kind == "CHARACTER" {
@@ -1863,6 +1611,19 @@ struct InkCreatorTabView: View {
                 }
             }
         }
+        .task(id: draftSnapshot) {
+            guard let snapshot = draftSnapshot, snapshot != acknowledgedDraft else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(180))
+                guard snapshot == draftSnapshot else { return }
+                try await persistLocalNodeBackup(snapshot, acknowledged: acknowledgedDraft)
+                try await Task.sleep(for: .milliseconds(1620))
+                guard snapshot == draftSnapshot, !busy, !isOfflineCopy, remoteConflictNode == nil else { return }
+                // Editing again cancels the debounce task, never a write already in flight.
+                Task { await saveEditingNodeToCloud() }
+            } catch is CancellationError {
+            } catch { noticeMessage = "本机草稿保存失败，请检查存储空间。" }
+        }
         .task(id: inlineImagePhoto) {
             guard let item = inlineImagePhoto, !busy, let source = draftSnapshot else { return }
             busy = true
@@ -1881,11 +1642,10 @@ struct InkCreatorTabView: View {
                     ownerID: source.owner,
                     fileName: "illustration.jpg",
                     mimeType: "image/jpeg",
-                    data: jpeg,
-                    fields: ["work": "\(source.work)"]
+                    data: jpeg
                 )
                 guard !Task.isCancelled, let live = draftSnapshot, source.matchesEditor(live) else { return }
-                let mid = uploaded.str("mediaId").nilIfBlank ?? uploaded.str("id")
+                let mid = try InkCreatorRepository.mediaID(uploaded)
                 if !mid.isEmpty {
                     appendEditorBlock([
                         "id": .string(UUID().uuidString),
@@ -1902,12 +1662,15 @@ struct InkCreatorTabView: View {
     // MARK: 4. Work Metadata Profile Panel
 
     private var studioMetadataView: some View {
-        let isGal = book.str("type") == "GALLERY"
-
         return BentoListPage("") {
             BentoCard {
                 Text("作品基本资料").bentoType(.cardTitle)
 
+                if let cover = metaDraft.str("coverId").nilIfBlank {
+                    InkCreatorArtwork(context: context, workID: activeWorkID, mediaID: cover)
+                        .frame(maxWidth: .infinity, maxHeight: 180)
+                    Button("移除封面") { metaDraft["coverId"] = .string("") }
+                }
                 HStack {
                     PhotosPicker(selection: $coverUploadPhoto, matching: .images) { [palette, metaDraft] in
                         Text(metaDraft.str("coverId").isEmpty ? "上传作品封面" : "更换封面（已设置）")
@@ -2018,26 +1781,26 @@ struct InkCreatorTabView: View {
         }
         .task(id: coverUploadPhoto) {
             guard let item = coverUploadPhoto, let uid = ownerID else { return }
-            coverUploadPhoto = nil
+            let work = activeWorkID
             busy = true
-            defer { busy = false }
+            defer {
+                busy = false
+                if coverUploadPhoto == item { coverUploadPhoto = nil }
+            }
             guard let raw = try? await item.loadTransferable(type: Data.self),
-                  let jpeg = await InkImageUploadHelper.prepareJPEG(from: raw, maxDimension: isGal ? 1200 : 1000) else {
+                  let jpeg = await InkImageUploadHelper.prepareJPEG(from: raw, maxDimension: 1600) else {
+                noticeMessage = "封面读取失败"
                 return
             }
-            if let uploaded = try? await context.creatorRepository.uploadImage(
-                ownerID: uid,
-                fileName: "cover.jpg",
-                mimeType: "image/jpeg",
-                data: jpeg,
-                fields: ["work": "\(activeWorkID)"]
-            ) {
-                let cid = uploaded.str("mediaId").nilIfBlank ?? uploaded.str("id")
-                if !cid.isEmpty {
-                    metaDraft = metaDraft.changing(["coverId": .string(cid)])
-                    nav.showToast("封面已上传，请点击保存资料", kind: .success)
-                }
-            }
+            guard !Task.isCancelled, uid == ownerID, work == activeWorkID else { return }
+            do {
+                let uploaded = try await context.creatorRepository.uploadImage(
+                    ownerID: uid, fileName: "cover.jpg", mimeType: "image/jpeg", data: jpeg
+                )
+                guard !Task.isCancelled, uid == ownerID, work == activeWorkID else { return }
+                metaDraft["coverId"] = .string(try InkCreatorRepository.mediaID(uploaded))
+                nav.showToast("封面已上传，请点击保存资料", kind: .success)
+            } catch { noticeMessage = InkErrorMapper.describe(error) }
         }
     }
 
@@ -2148,8 +1911,17 @@ struct InkCreatorTabView: View {
         return BentoListPage("") {
             BentoCard {
                 Text("送审与发布 · v\(book.num("version"))").bentoType(.cardTitle)
+                Text("提交云端草稿，未同步的本机内容不会发布。").bentoType(.caption)
+                if !dirtyNodes.isEmpty {
+                    Text("有 \(dirtyNodes.count) 项尚未同步，请先打开对应内容解决冲突或重试。")
+                        .bentoType(.caption)
+                }
                 if firstPublish {
                     Toggle("仅送审所选内容，暂不公开", isOn: $submitReviewOnly)
+                        .onChange(of: submitReviewOnly) { _, review in
+                            submitIncludeMetadata = !review
+                            submitAcceptedRights = false
+                        }
                     if !submitReviewOnly {
                         Picker("公开范围", selection: $submitVisibility) {
                             Text("仅自己").tag("PRIVATE")
@@ -2157,6 +1929,7 @@ struct InkCreatorTabView: View {
                             Text("公开").tag("PUBLIC")
                         }
                         .pickerStyle(.segmented)
+                        .onChange(of: submitVisibility) { _, _ in submitAcceptedRights = false }
                     }
                 }
                 if !submitReviewOnly {
@@ -2164,11 +1937,12 @@ struct InkCreatorTabView: View {
                 }
                 HStack {
                     Button("全选章节") {
-                        submitNodeIDs = Set(submittableRows.map { $0.str("id") })
+                        submitNodeIDs = Set(submittableRows.map { $0.str("id") }).subtracting(dirtyNodes)
                     }
                     .buttonStyle(BentoSecondaryButtonStyle(compact: true))
                     Button("清空") {
                         submitNodeIDs.removeAll()
+                        submitEssayIDs.removeAll()
                     }
                     .buttonStyle(BentoSecondaryButtonStyle(compact: true))
                 }
@@ -2186,11 +1960,13 @@ struct InkCreatorTabView: View {
                                 .foregroundStyle((checked ? palette.accent : palette.textMuted).color)
                             Text(row.str("name").nilIfBlank ?? rid)
                                 .bentoType(.body)
+                            if dirtyNodes.contains(rid) { InkBadge(text: "未同步", tone: .warning) }
                             Spacer()
                         }
                     }
                 }
                 .buttonStyle(.plain)
+                .disabled(!submissionReady || dirtyNodes.contains(rid))
             }
 
             if !submitReviewOnly {
@@ -2206,13 +1982,22 @@ struct InkCreatorTabView: View {
             }
 
             BentoCard {
-                Toggle("我确认拥有所选内容的发布与授权权利，并同意 Ink 社区规范", isOn: $submitAcceptedRights)
-                Button(busy ? "正在提交…" : "确认提交审核") {
-                    Task { await executeCreatorSubmit(firstPublish: firstPublish) }
-                }
-                .buttonStyle(BentoButtonStyle())
-                .disabled(busy || !submitAcceptedRights || (submitNodeIDs.isEmpty && (submitReviewOnly || (submitEssayIDs.isEmpty && !submitIncludeMetadata))))
+                Text("当前授权 · " + (book.sub("metadata").str("license").nilIfBlank ?? "尚未选择"))
+                Text("全书正文、插图、角色与设定共用一个许可。首次发布后授权将锁定，已合法授出的 CC 许可不可撤回。")
+                    .bentoType(.caption)
+                Toggle("我已阅读并确认拥有所选范围内的发布和授权权利", isOn: $submitAcceptedRights)
+                Button("核对提交内容") { confirmSubmission = true }
+                    .buttonStyle(BentoButtonStyle())
+                    .disabled(!submissionReady || busy || !submitAcceptedRights ||
+                        (submitNodeIDs.isEmpty && (submitReviewOnly || (submitEssayIDs.isEmpty && !submitIncludeMetadata))))
             }
+        }
+        .alert(submitReviewOnly ? "仅提交审核？" : "确认提交发布？", isPresented: $confirmSubmission) {
+            Button("取消", role: .cancel) {}
+            Button("确认") { Task { await executeCreatorSubmit(firstPublish: firstPublish) } }
+        } message: {
+            let scope = ["PUBLIC": "公开", "PRIVATE": "仅自己", "PARTIAL": "部分可见"][submitVisibility] ?? submitVisibility
+            Text("内容 \(submitNodeIDs.count) 项，随笔 \(submitReviewOnly ? 0 : submitEssayIDs.count) 篇。\((!submitReviewOnly && submitIncludeMetadata) ? "包含作品资料。" : "")\(submitReviewOnly ? "暂不发布。" : "范围为" + scope + "。")")
         }
     }
 
@@ -2243,8 +2028,20 @@ struct InkCreatorTabView: View {
                         if let reason = card.str("reason").nilIfBlank {
                             Text(reason).bentoType(.caption).foregroundStyle(palette.danger.color)
                         }
+                        if let id = card.str("id").nilIfBlank, !card.str("snapshotId").isEmpty {
+                            Button("查看审核详情") { reviewSelection = ReviewSelection(id: id) }
+                        }
                     }
                 }
+                if !reviewCursor.isEmpty {
+                    Button("加载更多") { Task { await loadCreatorReviews(more: true) } }
+                        .disabled(busy)
+                }
+            }
+        }
+        .sheet(item: $reviewSelection) { selection in
+            InkCreatorReviewDetail(context: context, workID: activeWorkID, submissionID: selection.id) {
+                Task { await loadCreatorReviews() }
             }
         }
     }
@@ -2281,6 +2078,12 @@ struct InkCreatorTabView: View {
 
             if book.str("visibility") == "PARTIAL" {
                 BentoCard {
+                    Text("已授权读者").bentoType(.cardTitle)
+                    ForEach(Array(viewers.enumerated()), id: \.offset) { _, person in
+                        Button("移除 " + person.str("username"), role: .destructive) {
+                            Task { await updateAccess("removeViewer", id: person.str("id").nilIfBlank ?? person.str("userId")) }
+                        }
+                    }
                     Text("邀请特定读者").bentoType(.cardTitle)
                     TextField("输入用户名（逗号分隔）", text: $accessInviteNames)
                         .padding(10)
@@ -2293,26 +2096,29 @@ struct InkCreatorTabView: View {
                                 input: ["usernames": .array(names.map(InkJSONValue.string))]
                             ) else { return }
                             accessInviteNames = ""
+                            await loadAccess()
                             nav.showToast("已发送阅读邀请", kind: .success)
                         }
                     }
                     .buttonStyle(BentoSecondaryButtonStyle())
                     .disabled(accessInviteNames.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    Button("生成 24 小时单次邀请链接") {
-                        Task {
-                            if let uid = ownerID,
-                               let res = try? await context.creatorRepository.command(
-                                   ownerID: uid,
-                                   op: "link",
-                                   workID: activeWorkID,
-                                   input: ["expiresInHours": .int(24), "maxUses": .int(1)]
-                               ) {
-                                accessInviteURL = res.str("inviteUrl")
+                    ForEach(Array(invites.enumerated()), id: \.offset) { _, invite in
+                        if invite.str("status") == "PENDING" {
+                            Button("撤回邀请 " + invite.str("username")) {
+                                Task { await updateAccess("revoke", id: invite.str("id")) }
                             }
                         }
                     }
-                    .buttonStyle(BentoSecondaryButtonStyle())
+                    Button("生成 24 小时单次邀请链接") { Task { await createInviteLink() } }
+                        .buttonStyle(BentoSecondaryButtonStyle())
+                    ForEach(Array(links.enumerated()), id: \.offset) { _, link in
+                        if link.str("status") == "ACTIVE" {
+                            Button("撤销链接 " + link.str("tokenPrefix")) {
+                                Task { await updateAccess("unlink", id: link.str("id")) }
+                            }
+                        }
+                    }
 
                     if !accessInviteURL.isEmpty {
                         Text(accessInviteURL)
@@ -2340,7 +2146,64 @@ struct InkCreatorTabView: View {
                 .buttonStyle(BentoSecondaryButtonStyle())
                 .disabled(busy || !downloadConsent)
             }
+            if book.num("publicEditionVersion") > 0 {
+                Button("下架作品", role: .destructive) { confirmUnpublish = true }
+            }
         }
+        .disabled(busy || isOfflineCopy)
+        .task(id: book.str("visibility")) {
+            viewers = []
+            invites = []
+            links = []
+            if book.str("visibility") == "PARTIAL" { await loadAccess() }
+        }
+        .alert("确认下架作品？", isPresented: $confirmUnpublish) {
+            Button("取消", role: .cancel) {}
+            Button("下架", role: .destructive) {
+                Task {
+                    guard await runCreatorCommand(op: "unpublish") else { return }
+                    await openWorkDraft(workID: activeWorkID, targetPanel: .book)
+                }
+            }
+        } message: { Text("读者将无法继续在线阅读本作。") }
+    }
+
+    private func loadAccess() async {
+        guard let uid = ownerID else { return }
+        let work = activeWorkID
+        let repo = context.creatorRepository
+        busy = true
+        defer { busy = false }
+        do {
+            async let people = repo.query(ownerID: uid, op: "viewers", workID: work)
+            async let invitations = repo.query(ownerID: uid, op: "invites", workID: work)
+            async let urls = repo.query(ownerID: uid, op: "links", workID: work)
+            let result = try await (people, invitations, urls)
+            guard !Task.isCancelled, work == activeWorkID, ownerID == uid else { return }
+            viewers = result.0.rows("viewers")
+            invites = result.1.rows("invites")
+            links = result.2.rows("links")
+        } catch { noticeMessage = InkErrorMapper.describe(error) }
+    }
+
+    private func updateAccess(_ op: String, id: String) async {
+        guard !id.isEmpty, await runCreatorCommand(op: op, id: id) else { return }
+        if op == "unlink" { accessInviteURL = "" }
+        await loadAccess()
+    }
+
+    private func createInviteLink() async {
+        guard let uid = ownerID, !busy, !isOfflineCopy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let result = try await context.creatorRepository.command(
+                ownerID: uid, op: "link", workID: activeWorkID,
+                input: ["expiresInHours": .int(24), "maxUses": .int(1)]
+            )
+            accessInviteURL = result.str("inviteUrl")
+            await loadAccess()
+        } catch { noticeMessage = InkErrorMapper.describe(error) }
     }
 
     private var studioAnalyticsView: some View {
@@ -2366,6 +2229,12 @@ struct InkCreatorTabView: View {
             } else {
                 BentoCard {
                     Text("总览指标").bentoType(.cardTitle)
+                    let period = overview.sub("period")
+                    Text("期间新增读者 \(period.num("newReaderUv")) · 阅读人数 \(period.num("readerUv")) · 新增收藏 \(period.num("shelfAdds"))")
+                        .bentoType(.caption)
+                    if analyticsData.flag("privacyFolded") {
+                        Text("读者较少，部分明细已按隐私规则隐藏。").bentoType(.caption)
+                    }
                     Text("累计读者 \(overview.num("totalReaders")) · 阅读 \(overview.num("totalViews"))")
                         .bentoType(.bodyMedium)
                     Text("书架收藏 \(overview.num("shelfCount")) · 离线下载 \(overview.num("downloadCount"))")
@@ -2437,7 +2306,7 @@ struct InkCreatorTabView: View {
                 )
             }
         } catch {
-            if canCache && !loadMore, let cached = await context.creatorDraftShelf.read(ownerID: uid, key: "works") {
+            if InkErrorMapper.wrap(error).isNetworkOrServer, canCache && !loadMore, let cached = await context.creatorDraftShelf.read(ownerID: uid, key: "works") {
                 works = cached.rows("works")
                 isOfflineCopy = true
             }
@@ -2488,12 +2357,21 @@ struct InkCreatorTabView: View {
         let shelfKey = "book_\(workID)"
         do {
             let draft = try await context.creatorRepository.query(ownerID: uid, op: "draft", workID: workID)
+            guard draft.num("bodyFormatVersion") == 2, draft.num("id") == workID else {
+                noticeMessage = "请更新应用后再编辑"
+                return
+            }
+            do { try await context.creatorDraftShelf.put(ownerID: uid, key: shelfKey, value: draft) }
+            catch { noticeMessage = "无法缓存作品，请检查本机存储空间。" }
+            guard ownerID == uid else { return }
             book = draft
+            if !draft.rows("nodes").contains(where: { $0.str("id") == currentFolderID }) { currentFolderID = "" }
             isOfflineCopy = false
-            try await context.creatorDraftShelf.put(ownerID: uid, key: shelfKey, value: draft)
             panel = targetPanel
         } catch {
-            if let cached = await context.creatorDraftShelf.read(ownerID: uid, key: shelfKey) {
+            if InkErrorMapper.wrap(error).isNetworkOrServer,
+               let cached = await context.creatorDraftShelf.read(ownerID: uid, key: shelfKey),
+               cached.num("bodyFormatVersion") == 2, cached.num("id") == workID {
                 book = cached
                 isOfflineCopy = true
                 panel = targetPanel
@@ -2510,7 +2388,7 @@ struct InkCreatorTabView: View {
         default: ""
         }
         let nodeID = prefix + UUID().uuidString
-        let nextOrder = (currentEntries.map { $0.num("order") }.max() ?? -1) + 1
+        guard let nextOrder = InkManagedNode.nextOrder(currentEntries) else { return }
         var node: InkJSONObject = [
             "id": .string(nodeID),
             "parentId": currentFolderID.isEmpty ? .null : .string(currentFolderID),
@@ -2523,7 +2401,7 @@ struct InkCreatorTabView: View {
             node["formatVersion"] = .int(2)
             node["blocks"] = .array([.object(makeParagraphBlock())])
         } else if kind == "CHARACTER" {
-            node["role"] = .string("MAIN")
+            node["role"] = .string("OTHER")
             node["hiddenEntries"] = .array([])
         } else if kind == "LORE" {
             node["contents"] = .array([])
@@ -2537,51 +2415,13 @@ struct InkCreatorTabView: View {
         }
     }
 
-    private func uploadComicPages(items: [PhotosPickerItem], existingCount: Int) async {
-        guard let uid = ownerID, activeWorkID > 0, !currentFolderID.isEmpty else { return }
-        busy = true
-        defer { busy = false }
-
-        var newNodes: [InkJSONObject] = []
-        var orderCursor = existingCount
-        for item in items {
-            guard let raw = try? await item.loadTransferable(type: Data.self),
-                  let jpeg = await InkImageUploadHelper.prepareJPEG(from: raw, maxDimension: 1800, quality: 0.86),
-                  let uploaded = try? await context.creatorRepository.uploadImage(
-                      ownerID: uid,
-                      fileName: "page_\(orderCursor + 1).jpg",
-                      mimeType: "image/jpeg",
-                      data: jpeg,
-                      fields: ["work": "\(activeWorkID)"]
-                  ) else {
-                continue
-            }
-            let mid = uploaded.str("mediaId").nilIfBlank ?? uploaded.str("id")
-            guard !mid.isEmpty else { continue }
-            newNodes.append([
-                "id": .string(UUID().uuidString),
-                "parentId": .string(currentFolderID),
-                "kind": .string("IMAGE"),
-                "space": .string("BODY"),
-                "order": .int(Int64(orderCursor)),
-                "name": .string("第 \(orderCursor + 1) 页"),
-                "mediaId": .string(mid)
-            ])
-            orderCursor += 1
-        }
-        if !newNodes.isEmpty {
-            guard await saveDirectoryChanges(changes: newNodes) else { return }
-            nav.showToast("已上传 \(newNodes.count) 页漫画", kind: .success)
-        }
-    }
-
     @discardableResult
     private func saveDirectoryChanges(
         changes: [InkJSONObject] = [],
         deletedIDs: [String] = [],
         metadata: InkJSONObject? = nil
     ) async -> Bool {
-        guard let uid = ownerID, activeWorkID > 0 else { return false }
+        guard !isOfflineCopy, let uid = ownerID, activeWorkID > 0 else { return false }
         busy = true
         noticeMessage = nil
         defer { busy = false }
@@ -2607,34 +2447,6 @@ struct InkCreatorTabView: View {
         } catch {
             noticeMessage = InkErrorMapper.describe(error)
             return false
-        }
-    }
-
-    private func reorderChanges(entries: [InkJSONObject], from: Int, to: Int) -> [InkJSONObject] {
-        guard entries.indices.contains(from), entries.indices.contains(to) else { return [] }
-        var copy = entries
-        let moved = copy.remove(at: from)
-        copy.insert(moved, at: to)
-        var diffs: [InkJSONObject] = []
-        for (idx, row) in copy.enumerated() where row.num("order") != idx {
-            diffs.append(["id": .string(row.str("id")), "order": .int(Int64(idx))])
-        }
-        return diffs
-    }
-
-    private func loadNodeHistory(nodeID: String) async {
-        guard let uid = ownerID else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            historyResult = try await context.creatorRepository.query(
-                ownerID: uid,
-                op: "history",
-                workID: activeWorkID,
-                id: nodeID
-            )
-        } catch {
-            noticeMessage = InkErrorMapper.describe(error)
         }
     }
 
@@ -2682,7 +2494,11 @@ struct InkCreatorTabView: View {
                 id: nodeID
             )
             guard ownerID == uid, activeWorkID == workID else { return }
-            let remoteVer = max(1, remote.num("version"))
+            guard InkNodeDraft.isCompatible(remote, nodeID: nodeID) else {
+                noticeMessage = "正文格式暂不兼容，请更新应用"
+                return
+            }
+            let remoteVer = remote.num("version")
             var remoteNode = remote.sub("node")
             if remoteNode.str("kind") == "CHAPTER" && remoteNode.rows("blocks").isEmpty {
                 remoteNode["blocks"] = .array([.object(makeParagraphBlock())])
@@ -2704,7 +2520,7 @@ struct InkCreatorTabView: View {
             if localSaved?.flag("dirty") != true { acknowledgedDraft = draftSnapshot }
         } catch {
             guard ownerID == uid, activeWorkID == workID else { return }
-            if let localSaved {
+            if InkErrorMapper.wrap(error).isNetworkOrServer, let localSaved {
                 editingNodeID = nodeID
                 editingNode = localSaved.sub("node")
                 editingNodeBaseVersion = max(1, localSaved.num("baseVersion"))
@@ -2723,7 +2539,7 @@ struct InkCreatorTabView: View {
     }
 
     private func saveEditingNodeToCloud() async {
-        guard !busy, let submitted = draftSnapshot else { return }
+        guard !busy, remoteConflictNode == nil, let submitted = draftSnapshot else { return }
         busy = true
         noticeMessage = nil
         defer { busy = false }
@@ -2735,10 +2551,14 @@ struct InkCreatorTabView: View {
                 workID: submitted.work,
                 nodeID: submitted.nodeID,
                 baseVersion: submitted.version,
-                node: submitted.node.changing(["formatVersion": .int(2)])
+                node: submitted.node
             )
             guard let live = draftSnapshot, submitted.matchesEditor(live), submitted.version == live.version else { return }
-            editingNodeBaseVersion = max(submitted.version + 1, saved.num("version"))
+            guard let version = submitted.acknowledgedVersion(in: saved) else {
+                noticeMessage = "同步回执异常，本机草稿已保留，请刷新后重试。"
+                return
+            }
+            editingNodeBaseVersion = version
             let acknowledged = InkNodeDraft(owner: submitted.owner, generation: submitted.generation,
                 work: submitted.work, nodeID: submitted.nodeID, version: editingNodeBaseVersion, node: submitted.node)
             acknowledgedDraft = acknowledged
@@ -2753,6 +2573,13 @@ struct InkCreatorTabView: View {
                 break
             }
         } catch {
+            if InkErrorMapper.wrap(error).statusCode == 409,
+               let fresh = try? await context.creatorRepository.query(
+                   ownerID: submitted.owner, op: "node", workID: submitted.work, id: submitted.nodeID
+               ), InkNodeDraft.isCompatible(fresh, nodeID: submitted.nodeID),
+               let live = draftSnapshot, submitted.matchesEditor(live) {
+                remoteConflictNode = fresh
+            }
             noticeMessage = InkErrorMapper.describe(error)
         }
     }
@@ -2857,10 +2684,12 @@ struct InkCreatorTabView: View {
         let rows = book.rows("nodes").filter {
             $0.str("kind") != "IMAGE" && (isGal || $0.str("kind") != "FOLDER")
         }
-        submitVisibility = book.str("visibility").nilIfBlank ?? "PUBLIC"
+        submitVisibility = book.str("visibility").nilIfBlank ?? "PRIVATE"
         submitIncludeMetadata = book.num("publicEditionVersion") == 0
         submitReviewOnly = false
-        submitNodeIDs = Set(rows.map { $0.str("id") })
+        submissionReady = false
+        dirtyNodes = []
+        submitNodeIDs = []
         submitEssayIDs = []
         submitAcceptedRights = false
         creatorEssays = []
@@ -2869,9 +2698,19 @@ struct InkCreatorTabView: View {
             guard let uid = ownerID else { return }
             let workID = activeWorkID
             do {
+                var dirty = Set<String>()
+                for row in rows {
+                    let id = row.str("id")
+                    if await context.creatorDraftShelf.read(ownerID: uid, key: "node_\(workID)_\(id)")?.flag("dirty") == true {
+                        dirty.insert(id)
+                    }
+                }
                 let res = try await context.creatorRepository.query(ownerID: uid, op: "essays", workID: workID)
-                guard activeWorkID == workID else { return }
+                guard activeWorkID == workID, ownerID == uid, panel == .submit else { return }
+                dirtyNodes = dirty
+                submitNodeIDs.subtract(dirty)
                 creatorEssays = res.rows("essays")
+                submissionReady = true
             } catch {
                 noticeMessage = InkErrorMapper.describe(error)
             }
@@ -2879,7 +2718,8 @@ struct InkCreatorTabView: View {
     }
 
     private func executeCreatorSubmit(firstPublish: Bool) async {
-        guard let uid = ownerID else { return }
+        guard let uid = ownerID, !busy, submissionReady, submitAcceptedRights,
+              !isOfflineCopy, dirtyNodes.isDisjoint(with: submitNodeIDs) else { return }
         busy = true
         noticeMessage = nil
         defer { busy = false }
@@ -2887,23 +2727,34 @@ struct InkCreatorTabView: View {
         var payload: InkJSONObject = [
             "version": .int(Int64(book.num("version"))),
             "metadata": .bool(!submitReviewOnly && submitIncludeMetadata),
-            "nodeIds": .array(Array(submitNodeIDs).map(InkJSONValue.string)),
-            "essayIds": .array(submitReviewOnly ? [] : Array(submitEssayIDs).map { InkJSONValue.int(Int64($0)) }),
+            "nodeIds": .array(submitNodeIDs.sorted().map(InkJSONValue.string)),
+            "essayIds": .array(submitReviewOnly ? [] : submitEssayIDs.sorted().map { InkJSONValue.int(Int64($0)) }),
             "rightsAccepted": .bool(submitAcceptedRights),
-            "reviewOnly": .bool(submitReviewOnly),
-            "idempotencyKey": .string(UUID().uuidString)
+            "reviewOnly": .bool(submitReviewOnly)
         ]
         if firstPublish && !submitReviewOnly {
             payload["targetVisibility"] = .string(submitVisibility)
         }
         do {
+            let key = "submit_\(activeWorkID)"
+            let pending = await context.creatorDraftShelf.read(ownerID: uid, key: key)
+            let requestID = pending?.sub("selection") == payload ? pending?.str("id").nilIfBlank : nil
+            let id = requestID ?? UUID().uuidString
+            try await context.creatorDraftShelf.put(ownerID: uid, key: key, value: [
+                "id": .string(id), "selection": .object(payload)
+            ])
+            guard ownerID == uid else { return }
+            payload["idempotencyKey"] = .string(id)
             _ = try await context.creatorRepository.command(
                 ownerID: uid,
                 op: "submit",
                 workID: activeWorkID,
                 input: payload
             )
+            await context.creatorDraftShelf.delete(ownerID: uid, key: key)
             nav.showToast("已提交审核", kind: .success)
+            await openWorkDraft(workID: activeWorkID, targetPanel: .reviews)
+            reviewTab = "processing"
             panel = .reviews
             await loadCreatorReviews()
         } catch {
@@ -2911,18 +2762,25 @@ struct InkCreatorTabView: View {
         }
     }
 
-    private func loadCreatorReviews() async {
+    private func loadCreatorReviews(more: Bool = false) async {
         guard let uid = ownerID, activeWorkID > 0 else { return }
-        busy = true
-        defer { busy = false }
-        if let res = try? await context.creatorRepository.query(
-            ownerID: uid,
-            op: "reviews",
-            workID: activeWorkID,
-            extra: ["workId": "\(activeWorkID)", "tab": reviewTab]
-        ) {
-            reviewCards = res.rows("submissions")
+        let work = activeWorkID
+        let tab = reviewTab
+        if !more {
+            reviewCards = []
+            reviewCursor = ""
         }
+        busy = true
+        defer { if tab == reviewTab { busy = false } }
+        do {
+            let page = try await context.creatorRepository.query(
+                ownerID: uid, op: "reviews", workID: work,
+                extra: ["workId": "\(work)", "tab": tab, "cursor": reviewCursor.nilIfBlank]
+            )
+            guard ownerID == uid, work == activeWorkID, tab == reviewTab else { return }
+            reviewCards.append(contentsOf: page.rows("submissions"))
+            reviewCursor = page.str("nextCursor")
+        } catch { noticeMessage = InkErrorMapper.describe(error) }
     }
 
     private func loadCreatorAnalytics() async {
@@ -2942,7 +2800,7 @@ struct InkCreatorTabView: View {
 
     @discardableResult
     private func runCreatorCommand(op: String, id: String? = nil, input: InkJSONObject = [:]) async -> Bool {
-        guard let uid = ownerID, activeWorkID > 0 else { return false }
+        guard !isOfflineCopy, let uid = ownerID, activeWorkID > 0 else { return false }
         busy = true
         defer { busy = false }
         do {

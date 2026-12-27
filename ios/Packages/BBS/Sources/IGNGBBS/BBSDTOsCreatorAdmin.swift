@@ -223,6 +223,10 @@ public struct BBSCreatorPostDetailDTO: Codable, Equatable, Identifiable, Sendabl
     public let banStatus: Int
     public let visibility: String
     public let workspaceVersion: Int
+    public let scheduleVersion: Int?
+    public let scheduledAt: String?
+    public let scheduleState: String?
+    public let scheduled: BBSPostDraftDTO?
     public let coverMediaId: String?
     public let commentsEnabled: Bool
     public let copyright: String?
@@ -254,6 +258,10 @@ public struct BBSCreatorPostDetailDTO: Codable, Equatable, Identifiable, Sendabl
         case banStatus = "ban_status"
         case visibility
         case workspaceVersion = "workspace_version"
+        case scheduleVersion = "schedule_version"
+        case scheduledAt = "scheduled_at"
+        case scheduleState = "schedule_state"
+        case scheduled
         case coverMediaId = "cover_media_id"
         case commentsEnabled = "comments_enabled"
         case copyright
@@ -289,6 +297,10 @@ public struct BBSCreatorPostDetailDTO: Codable, Equatable, Identifiable, Sendabl
         banStatus = try c.decodeIfPresent(Int.self, forKey: .banStatus) ?? 0
         visibility = try c.decodeIfPresent(String.self, forKey: .visibility) ?? "public"
         workspaceVersion = try c.decodeIfPresent(Int.self, forKey: .workspaceVersion) ?? 0
+        scheduleVersion = try c.decodeIfPresent(Int.self, forKey: .scheduleVersion)
+        scheduledAt = try c.decodeIfPresent(String.self, forKey: .scheduledAt)
+        scheduleState = try c.decodeIfPresent(String.self, forKey: .scheduleState)
+        scheduled = try c.decodeIfPresent(BBSPostDraftDTO.self, forKey: .scheduled)
         coverMediaId = try c.decodeIfPresent(String.self, forKey: .coverMediaId)
         commentsEnabled = try c.decodeIfPresent(Bool.self, forKey: .commentsEnabled) ?? true
         copyright = try c.decodeIfPresent(String.self, forKey: .copyright)
@@ -821,5 +833,33 @@ public struct BBSMarkInboxReadResponseDTO: Codable, Equatable, Sendable {
         markedAll = try c.decodeIfPresent(Bool.self, forKey: .markedAll) ?? false
         itemId = try c.decodeIfPresent(String.self, forKey: .itemId)
         isRead = try c.decodeIfPresent(Bool.self, forKey: .isRead) ?? false
+    }
+}
+
+struct BBSAdminUserDTO: Codable, Identifiable, Sendable {
+    let id: String
+    let username: String
+    let nickname: String?
+    let status: String
+    let postCount: Int
+    let commentCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, username, nickname, status
+        case postCount = "post_count"
+        case commentCount = "comment_count"
+    }
+
+    var displayName: String { nickname.flatMap { $0.isEmpty ? nil : $0 } ?? username }
+}
+
+struct BBSRiskActionResponse: Decodable, Sendable {
+    let userId: String
+    let scope: String
+    let action: String
+
+    enum CodingKeys: String, CodingKey {
+        case userId = "user_id"
+        case scope, action
     }
 }

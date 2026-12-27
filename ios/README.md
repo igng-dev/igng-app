@@ -2,7 +2,7 @@
 
 用标准 Xcode 26.6 打开 `ios/IGNG.xcodeproj`，选择 BBS、MC 或 Ink 共享 scheme 和 iPhone 或 iPad 模拟器即可运行。最低系统版本为 iOS 17.4。工程直接引用四个本地 Swift Package，无需生成工程或下载第三方依赖。
 
-| Scheme | Bundle ID | 拟注册的 OAuth 客户端 | 唯一回调 |
+| Scheme | Bundle ID | OAuth 客户端 | 唯一回调 |
 | --- | --- | --- | --- |
 | BBS | `net.igng.bbs` | `igng_bbs_ios` | `net.igng.bbs://auth/callback` |
 | MC | `net.igng.mcstatus` | `igng_mc_ios` | `net.igng.mcstatus://auth/callback` |
@@ -12,9 +12,9 @@
 
 ## 登录与使用
 
-三款应用通过系统认证会话和 PKCE 登录，凭据保存在各应用的钥匙串中。联调前需在站点确认上表中的 OAuth 客户端和精确回调地址。模拟器应用测试检查安装包中的配置，完整登录还需站点配合。
+三款应用通过系统认证会话和 PKCE 登录，凭据保存在各应用的钥匙串中。站点网关和 SSO 需同时部署 Client API v1.36.0 的客户端登记。两端共享业务契约，iOS 使用上表中的独立标识和精确回调。三款应用通过系统浏览器会话复用登录状态，授权时由用户确认。
 
-各栏位保留独立的导航栈。切换账号会重建当前应用的页面，避免显示上一账号的内容。BBS 本机帖子草稿和 MC 工单草稿按账号分开保存，访客草稿仅在未登录时可见。
+各栏位保留独立的导航栈。窗口宽度按 600、840、1200 点切换底栏、悬浮底栏、侧栏和展开导航，双栏还需满足内容宽度、高度和字体要求。切换账号会重建当前应用的页面，避免显示上一账号的内容。BBS 本机帖子草稿和 MC 工单草稿按账号分开保存，访客草稿仅在未登录时可见。
 
 - BBS 支持浏览社区、查看专栏、编辑帖子和管理草稿。
 - MC 提供服务器状态、地图、聊天、百科和玩家中心。
@@ -36,7 +36,7 @@ ios/scripts/build-unsigned-ipa.sh all
 
 ## 验证
 
-以下命令使用本机已安装的 iOS 26.5 模拟器。可将设备名换为 `iPad (A16)`。四个包都支持在 macOS 上直接执行单测。托管测试会从三个实际应用的包内读取并验证最终配置。
+以下命令使用本机已安装的 iOS 26.5 模拟器。可将设备名换为 `iPad (A16)`。四个包都支持在 macOS 上直接执行单测，运行时须保留仓库中的 Android v1 响应样例。模拟器包测试会渲染共享账号页及各应用管理页。托管测试会从三个实际应用的包内读取并验证最终配置。
 
 ```bash
 scratch="${BUILD_SCRATCH_ROOT:-$HOME/.build/igng-app/ios-native-p0/verify-$$}"
@@ -46,6 +46,8 @@ python3 ios/scripts/sync-design.py --check
 python3 ios/scripts/check-boundaries.py
 for package in Core BBS MC Ink; do
   swift test --package-path "ios/Packages/$package" --scratch-path "$scratch/$package" -j 4 || exit 1
+  (cd "ios/Packages/$package" && xcodebuild -scheme "IGNG$package" -derivedDataPath "$scratch/Sim" \
+    -destination 'platform=iOS Simulator,name=iPhone 17' -parallel-testing-enabled NO -jobs 4 test) || exit 1
 done
 for app in BBS MC Ink; do
   xcodebuild -project ios/IGNG.xcodeproj -scheme "$app" -derivedDataPath "$scratch/Sim" \

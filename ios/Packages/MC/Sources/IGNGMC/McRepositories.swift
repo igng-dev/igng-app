@@ -334,6 +334,15 @@ public final class McChatRepository: Sendable {
         }
     }
 
+    static func dayRange(_ date: Date, calendar: Calendar = .current) -> (start: String, end: String)? {
+        guard let interval = calendar.dateInterval(of: .day, for: date) else { return nil }
+        let start = interval.start.ISO8601Format()
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let end = iso.string(from: interval.end.addingTimeInterval(-0.001))
+        return (start, end)
+    }
+
     public func fetchMessages(
         source: String,
         serverID: Int? = nil,
@@ -344,6 +353,7 @@ public final class McChatRepository: Sendable {
         kind: String = "",
         beforeID: String? = nil,
         aroundID: String? = nil,
+        day: Date? = nil,
         limit: Int = 80
     ) async throws -> McChatLogsResponse {
         let v1Source = source == "qq" ? "qq" : "server"
@@ -363,6 +373,10 @@ public final class McChatRepository: Sendable {
         if !trimmedSender.isEmpty { params["sender_id"] = trimmedSender }
         if v1Source == "qq" && atAll { params["at_all"] = "true" }
         if v1Source == "qq" && !kind.isEmpty { params["kind"] = kind }
+        if let day, let range = Self.dayRange(day) {
+            params["start"] = range.start
+            params["end"] = range.end
+        }
         if let beforeID, !beforeID.isEmpty { params["before_id"] = beforeID }
         if let aroundID, !aroundID.isEmpty { params["around_id"] = aroundID }
 
@@ -630,6 +644,15 @@ public final class McPlayerRepository: Sendable {
     }
 }
 
+private struct McTicketReply: Encodable, Sendable {
+    let content: String
+    let attachmentIDs: [String]?
+    enum CodingKeys: String, CodingKey {
+        case content
+        case attachmentIDs = "attachment_ids"
+    }
+}
+
 public final class McTicketRepository: Sendable {
     public let http: IgngHttpClient
     public let swrCache: IgngSwrCache
@@ -690,17 +713,9 @@ public final class McTicketRepository: Sendable {
     }
 
     public func reply(id: Int, content: String, attachmentMediaIDs: [String] = []) async throws {
-        struct Body: Encodable, Sendable {
-            let content: String
-            let attachmentIDs: [String]?
-            enum CodingKeys: String, CodingKey {
-                case content
-                case attachmentIDs = "attachment_ids"
-            }
-        }
         try await http.postNoContent(
             "/tickets/\(V1ID.format(prefix: "tk", id: id))/messages",
-            body: Body(content: content, attachmentIDs: attachmentMediaIDs.isEmpty ? nil : attachmentMediaIDs)
+            body: McTicketReply(content: content, attachmentIDs: attachmentMediaIDs.isEmpty ? nil : attachmentMediaIDs)
         )
         await swrCache.markStale(tags: McCacheTags.tickets, McCacheTags.hall, McCacheTags.admin)
     }
@@ -757,9 +772,11 @@ public final class McAdminRepository: Sendable {
         try await http.get("/mc/admin/tickets/\(V1ID.format(prefix: "tk", id: id))", requireAuth: true)
     }
 
-    public func replyAdminTicket(id: Int, content: String) async throws {
-        struct Body: Encodable, Sendable { let content: String }
-        try await http.postNoContent("/mc/admin/tickets/\(V1ID.format(prefix: "tk", id: id))/messages", body: Body(content: content))
+    public func replyAdminTicket(id: Int, content: String, attachmentMediaIDs: [String] = []) async throws {
+        try await http.postNoContent(
+            "/mc/admin/tickets/\(V1ID.format(prefix: "tk", id: id))/messages",
+            body: McTicketReply(content: content, attachmentIDs: attachmentMediaIDs.isEmpty ? nil : attachmentMediaIDs)
+        )
         await swrCache.markStale(tags: McCacheTags.admin, McCacheTags.tickets, McCacheTags.hall)
     }
 
@@ -777,7 +794,7 @@ public final class McAdminRepository: Sendable {
 
     public func searchPlayers(query: String) async throws -> [McAdminPlayerResultDTO] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        guard trimmed.count >= 2 else { return [] }
         let resp: McAdminPlayerSearchResponse = try await http.get("/mc/admin/players/search", query: ["q": trimmed], requireAuth: true)
         return resp.results
     }

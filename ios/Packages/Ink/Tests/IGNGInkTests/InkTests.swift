@@ -46,7 +46,7 @@ private final class InkTestURLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-private func makeTestHTTPClient(testID: String) -> IgngHttpClient {
+private func makeTestHTTPClient(testID: String, authenticated: Bool = false) -> IgngHttpClient {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [InkTestURLProtocol.self]
     config.httpAdditionalHeaders = ["X-Ink-Test-ID": testID]
@@ -57,7 +57,7 @@ private func makeTestHTTPClient(testID: String) -> IgngHttpClient {
             userAgent: "IGNGInkTest/3.27.0 (iOS)"
         ),
         deviceIDProvider: { testID },
-        tokenProvider: { nil },
+        tokenProvider: { authenticated ? testID : nil },
         errorMessageMapper: InkErrorMapper.map,
         apiSessionConfiguration: config,
         mediaSessionConfiguration: config
@@ -951,4 +951,52 @@ func wifiPolicyWakesOneWaitingWorkerAndRestrictsRequests() async throws {
         try await Task.sleep(for: .milliseconds(20))
     }
     #expect(manager.tasks[1]?.status == .partialFailed)
+}
+
+@Test @MainActor
+func comicQueueRestoresOnlyIncompletePagesForItsAccount() async throws {
+    let id = UUID().uuidString
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+    let store = InkComicBatchStore(owner: 1, base: dir)
+    let network = ChangingNetwork()
+    let repository = InkCreatorRepository(http: makeTestHTTPClient(testID: id, authenticated: true))
+    let unfinished = UUID()
+    let job = InkComicBatch(id: UUID(), work: 42, folder: "folder", title: "批量上传", unmeteredOnly: true,
+                            pages: [.init(id: UUID(), mediaID: "a"), .init(id: unfinished)], status: .uploading)
+    try await store.stage(Data([1, 2, 3]), page: unfinished)
+    try await store.write(job)
+    #expect(try await InkComicBatchStore(owner: 2, base: dir).load().isEmpty)
+    let queue = InkComicUploadQueue(owner: 1, repository: repository, network: network,
+                                    store: store, accountMatches: { true })
+    InkTestURLProtocol.register(id: id) { request in
+        let url = try #require(request.url)
+        let body: String
+        if url.path.hasSuffix("/upload") {
+            #expect(request.value(forHTTPHeaderField: "Idempotency-Key") == unfinished.uuidString.lowercased())
+            body = #"{"result":{"media":{"id":"0123456789abcdef0123456789abcdef"}}}"#
+        } else if request.httpMethod == "GET" {
+            body = #"{"result":{"id":42,"version":1,"bodyFormatVersion":2,"nodes":[{"id":"folder","kind":"FOLDER"}]}}"#
+        } else {
+            body = #"{"result":{"version":2}}"#
+        }
+        return (try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)), Data(body.utf8))
+    }
+    defer {
+        queue.suspend()
+        InkTestURLProtocol.unregister(id: id)
+        try? FileManager.default.removeItem(at: dir)
+    }
+    await queue.activate()
+    #expect(queue.jobs.first?.status == .waiting)
+    await queue.pause(job.id)
+    #expect(try await store.load().first?.status == .paused)
+    network.switchToWiFi()
+    await queue.resume(job.id)
+    for _ in 0..<100 where queue.jobs.first?.status != .completed {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(queue.jobs.first?.status == .completed)
+    #expect(try await store.load().first?.finished == 2)
+    await queue.clear(job.id)
+    #expect(try await store.load().isEmpty)
 }

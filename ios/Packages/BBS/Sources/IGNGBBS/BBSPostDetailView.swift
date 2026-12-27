@@ -10,12 +10,20 @@ struct BBSPostDetailView: View {
 
     let postId: String
     var embedded: Bool = false
+    var resumeRatio: Float?
+    var targetCommentID: String?
+    var openComments = false
+    @State private var commentAnchor: String?
+    @State private var commentRequest = UUID()
+    @State private var loadingComments = false
+    @State private var commentError: String?
+    @State private var resumed = false
 
     @State private var post: BBSPostDetailDTO?
     @State private var comments: [BBSCommentDTO] = []
     @State private var commentsPage = 1
     @State private var commentsHasMore = false
-    @State private var commentSort = "oldest"
+    @State private var commentSort = BBSCommentSort.oldest
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var isLiking = false
@@ -51,29 +59,38 @@ struct BBSPostDetailView: View {
                     .font(.title3)
                 }
                 headerCard(post)
-                bodyCard(post)
+                bodyCard(post).id("article-body")
                 if let series = post.series {
                     seriesNavCard(series)
                 }
                 actionsBar(post)
-                commentsHeader(post)
+                commentsHeader(post).id("comments")
             }
         } content: {
             if let post {
                 if !post.commentsEnabled {
                     BentoEmptyState(symbol: "bubble.left.and.exclamationmark.bubble.right", title: "评论已关闭", message: "作者已关闭本文评论。")
+                } else if loadingComments && comments.isEmpty {
+                    BentoSkeletonCard(lines: 2)
+                } else if let commentError, comments.isEmpty {
+                    BentoErrorState(message: commentError) { Task { await loadComments(reset: true) } }
                 } else if comments.isEmpty {
                     BentoEmptyState(symbol: "bubble.right", title: "还没有评论", message: "写下你的第一条想法吧。")
                 } else {
                     ForEach(comments) { comment in
                         commentCard(comment, post: post)
+                            .id(comment.id)
                             .onAppear {
                                 if comment.id == comments.last?.id && commentsHasMore {
                                     Task { await loadComments(reset: false) }
                                 }
                             }
                     }
-                    if !commentsHasMore {
+                    if loadingComments {
+                        BentoPaginationFooter(.loading)
+                    } else if let commentError {
+                        BentoPaginationFooter(.error(commentError)) { Task { await loadComments(reset: false) } }
+                    } else if !commentsHasMore {
                         BentoPaginationFooter(.end("已显示全部评论"))
                     }
                 }
@@ -114,7 +131,15 @@ struct BBSPostDetailView: View {
         .onDisappear {
             recordReadingProgressOnExit()
         }
-        return content
+        return ScrollViewReader { scroll in
+            content.onChange(of: commentAnchor) { _, anchor in
+                if let anchor { scroll.scrollTo(anchor, anchor: .top) }
+            }.onChange(of: articleFrame.height) { _, height in
+                guard !resumed, height > 0, let resumeRatio, resumeRatio > 0 else { return }
+                resumed = true
+                scroll.scrollTo("article-body", anchor: UnitPoint(x: 0.5, y: CGFloat(min(resumeRatio, 1))))
+            }
+        }
     }
 
     @ViewBuilder
@@ -343,9 +368,9 @@ struct BBSPostDetailView: View {
         HStack {
             Text("评论 (\(post.commentCount))").bentoType(.sectionLabel).foregroundStyle(palette.textSecondary.color)
             Spacer()
-            BBSFilterChip(title: "最早", selected: commentSort == "oldest") { commentSort = "oldest" }
-            BBSFilterChip(title: "最新", selected: commentSort == "latest") { commentSort = "latest" }
-            BBSFilterChip(title: "热门", selected: commentSort == "hot") { commentSort = "hot" }
+            ForEach(BBSCommentSort.allCases, id: \.self) { sort in
+                BBSFilterChip(title: sort.label, selected: commentSort == sort) { commentSort = sort }
+            }
         }
     }
 
@@ -487,19 +512,37 @@ struct BBSPostDetailView: View {
     }
 
     private func loadComments(reset: Bool) async {
-        let targetPage = reset ? 1 : commentsPage + 1
+        if !reset && (loadingComments || !commentsHasMore) { return }
+        let request = UUID()
+        commentRequest = request
+        let sort = commentSort
+        loadingComments = true
+        commentError = nil
+        defer { if request == commentRequest { loadingComments = false } }
+        let target = reset && commentAnchor == nil ? targetCommentID : nil
         do {
-            let res = try await bbs.posts.listComments(postId: postId, page: targetPage, sortBy: commentSort)
+            let res = try await bbs.posts.listComments(
+                postId: postId, page: reset ? 1 : commentsPage + 1, pageSize: 30,
+                sortBy: sort.rawValue, targetId: target
+            )
+            guard request == commentRequest, sort == commentSort, !Task.isCancelled else { return }
             if reset {
                 comments = res.data
             } else {
-                let ids = Set(comments.map(\.id))
-                comments.append(contentsOf: res.data.filter { !ids.contains($0.id) })
+                var ids = Set(comments.map(\.id))
+                comments.append(contentsOf: res.data.filter { ids.insert($0.id).inserted })
             }
             commentsPage = res.pagination.page
             commentsHasMore = res.pagination.hasMore
+            if let target {
+                commentAnchor = res.rootID(containing: target) ?? "comments"
+            } else if openComments && commentAnchor == nil {
+                commentAnchor = "comments"
+            }
         } catch {
-            if reset { bbs.showError(error) }
+            guard request == commentRequest, !Task.isCancelled else { return }
+            if reset { comments = [] }
+            commentError = BBSErrorMapper.friendlyMessage(for: error)
         }
     }
 
@@ -637,6 +680,7 @@ struct BBSPostDetailView: View {
         let store = bbs.readingStore
         Task {
             await store.record(userID: uid, state: state, entry: entry, seconds: progress.seconds, visit: true)
+            bbs.readingRevision = UUID()
             if let uid, uid == bbs.session.signedInUserID { _ = await store.synchronize(userID: uid) }
         }
     }

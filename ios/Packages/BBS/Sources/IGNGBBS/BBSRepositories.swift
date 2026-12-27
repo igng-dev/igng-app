@@ -37,6 +37,11 @@ public struct BBSFeedRepository: Sendable {
         }
     }
 
+    static func mergePosts(_ current: [BBSPostSummaryDTO], with next: [BBSPostSummaryDTO], category: String?) -> [BBSPostSummaryDTO] {
+        var seen = Set(current.map(\.id))
+        return current + next.filter { (category != nil || $0.series == nil) && seen.insert($0.id).inserted }
+    }
+
     public func listPosts(
         page: Int = 1,
         pageSize: Int = 20,
@@ -646,10 +651,20 @@ public struct BBSAdminRepository: Sendable {
 
     public func deletePost(_ postId: String) async throws {
         try await http.deleteNoContent("/bbs/admin/posts/\(postId)")
-        await swrCache.markStale(tags: BBSCacheTags.admin, BBSCacheTags.home, BBSCacheTags.feed, BBSCacheTags.postLists)
+        await invalidatePost(postId)
     }
 
-    public func listReviews(status: String? = "pending", page: Int = 1, pageSize: Int = 25) async throws -> BBSPaginatedResponseDTO<BBSAdminReviewItemDTO> {
+    func updatePost(_ id: String, banStatus: Int) async throws {
+        let _: BBSPostSummaryDTO = try await http.patch("/bbs/admin/posts/\(id)", body: BBSAdminPostPatch(banStatus: banStatus))
+        await invalidatePost(id)
+    }
+
+    private func invalidatePost(_ id: String) async {
+        await swrCache.markStale(tags: BBSCacheTags.admin, BBSCacheTags.home, BBSCacheTags.feed, BBSCacheTags.postLists, BBSCacheTags.creator)
+        await swrCache.markKeyStale(BBSCacheKeys.postDetail(id))
+    }
+
+    public func listReviews(status: String? = nil, page: Int = 1, pageSize: Int = 25) async throws -> BBSPaginatedResponseDTO<BBSAdminReviewItemDTO> {
         try await http.get(
             "/bbs/admin/reviews",
             query: ["status": status, "page": String(page), "page_size": String(pageSize)],
@@ -662,11 +677,11 @@ public struct BBSAdminRepository: Sendable {
             "/bbs/admin/reviews/\(reviewId)/decide",
             body: BBSAdminDecideReviewRequest(decision: decision, reason: reason, suggestion: suggestion)
         )
-        await swrCache.markStale(tags: BBSCacheTags.admin, BBSCacheTags.creator, BBSCacheTags.home, BBSCacheTags.feed)
+        await swrCache.markStale(tags: BBSCacheTags.admin, BBSCacheTags.creator, BBSCacheTags.home, BBSCacheTags.feed, BBSCacheTags.postLists)
         return res
     }
 
-    public func listReports(status: String? = "pending", page: Int = 1, pageSize: Int = 25) async throws -> BBSPaginatedResponseDTO<BBSAdminReviewItemDTO> {
+    public func listReports(status: String? = nil, page: Int = 1, pageSize: Int = 25) async throws -> BBSPaginatedResponseDTO<BBSAdminReviewItemDTO> {
         try await http.get(
             "/bbs/admin/reports",
             query: ["status": status, "page": String(page), "page_size": String(pageSize)],
@@ -679,12 +694,39 @@ public struct BBSAdminRepository: Sendable {
             "/bbs/admin/reports/\(reviewId)/decide",
             body: BBSAdminDecideReportRequest(action: action, reason: reason)
         )
-        await swrCache.markStale(tags: BBSCacheTags.admin, BBSCacheTags.home, BBSCacheTags.feed)
+        await swrCache.markStale(tags: BBSCacheTags.admin, BBSCacheTags.home, BBSCacheTags.feed, BBSCacheTags.postLists)
         return res
     }
 
-    public func listRisk(page: Int = 1, pageSize: Int = 25) async throws -> BBSPaginatedResponseDTO<BBSAdminRiskEntryDTO> {
-        try await http.get("/bbs/admin/risk", query: ["page": String(page), "page_size": String(pageSize)], requireAuth: true)
+    public func listRisk(scope: String? = nil) async throws -> BBSListWrapperDTO<BBSAdminRiskEntryDTO> {
+        try await http.get("/bbs/admin/risk", query: ["scope": scope], requireAuth: true)
+    }
+
+    func manageRisk(_ request: BBSAdminManageRiskRequest) async throws {
+        let _: BBSRiskActionResponse = try await http.post("/bbs/admin/risk", body: request)
+        await swrCache.markStale(tags: BBSCacheTags.admin)
+    }
+
+    func listUsers(query: String?, page: Int) async throws -> BBSPaginatedResponseDTO<BBSAdminUserDTO> {
+        try await http.get("/bbs/admin/users", query: ["q": query, "page": String(page), "page_size": "25"], requireAuth: true)
+    }
+
+    func listColumns(query: String?, page: Int) async throws -> BBSPaginatedResponseDTO<BBSColumnSummaryDTO> {
+        try await http.get("/bbs/admin/columns", query: ["q": query, "page": String(page), "page_size": "25"], requireAuth: true)
+    }
+
+    func listSeries(query: String?, page: Int) async throws -> BBSPaginatedResponseDTO<BBSSeriesSummaryDTO> {
+        try await http.get("/bbs/admin/series", query: ["q": query, "page": String(page), "page_size": "25"], requireAuth: true)
+    }
+
+    func updateColumn(_ id: String, patch: BBSAdminColumnPatch) async throws {
+        let _: BBSColumnSummaryDTO = try await http.patch("/bbs/admin/columns/\(id)", body: patch)
+        await swrCache.markStale(tags: BBSCacheTags.admin, BBSCacheTags.columns)
+    }
+
+    func deleteSeries(_ id: String) async throws {
+        try await http.deleteNoContent("/bbs/admin/series/\(id)")
+        await swrCache.markStale(tags: BBSCacheTags.admin, BBSCacheTags.creator, BBSCacheTags.posts, BBSCacheTags.feed)
     }
 }
 
@@ -707,6 +749,7 @@ public final class BBSService {
     public private(set) var bootstrap: BBSBootstrapDTO?
     public private(set) var unreadCount: Int = 0
     public private(set) var isBootstrapping = false
+    var readingRevision = UUID()
     public var toast: BentoToastMessage?
 
     public var categories: [BBSCategoryDTO] { bootstrap?.categories ?? [] }
@@ -768,5 +811,27 @@ public final class BBSService {
 
     public func showError(_ error: Error) {
         showToast(BBSErrorMapper.friendlyMessage(for: error), kind: .error)
+    }
+}
+
+extension BBSCreatorRepository {
+    @discardableResult
+    func articleAction(_ postID: String, _ request: BBSArticleAction) async throws -> BBSArticleActionResult {
+        let result: BBSArticleActionResult = try await http.post("/bbs/creator/posts/\(postID)/actions", body: request)
+        await swrCache.markStale(tags: BBSCacheTags.creator, BBSCacheTags.home, BBSCacheTags.feed,
+                                 BBSCacheTags.postLists, BBSCacheTags.favorites)
+        await swrCache.markKeyStale(BBSCacheKeys.postDetail(postID))
+        return result
+    }
+
+    func invite(_ user: BBSUserBriefDTO, to postID: String, permission: String) async throws {
+        let body = BBSInviteRequest(targetUserID: user.id, roleTitle: "联合作者", permission: permission)
+        let _: BBSPendingInviteDTO = try await http.post("/bbs/creator/posts/\(postID)/collaborators", body: body)
+        await swrCache.markStale(tags: BBSCacheTags.creator)
+    }
+
+    func removeCollaborator(_ collaborator: BBSPostCollaboratorDTO, from postID: String) async throws {
+        try await http.deleteNoContent("/bbs/creator/posts/\(postID)/collaborators/\(collaborator.id)")
+        await swrCache.markStale(tags: BBSCacheTags.creator)
     }
 }

@@ -127,7 +127,7 @@ private struct McRouteDestinationView: View {
         case .loginActivity:
             McLoginActivityView(services: services)
         case .loginDevices:
-            McLoginDevicesView()
+            BentoLoginDevicesView()
         case .tickets:
             McTicketsListView(services: services)
         case .ticketDetail(let ticketID, let context):
