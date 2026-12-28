@@ -681,6 +681,22 @@ class InkWorkRepository(
         )?.data
     }
 
+    fun peekRecentPublicText(workId: Int, nodeId: String, work: InkWorkDetailDto?): InkNodeDetailDto? {
+        if (work == null || work.id != workId || !work.canDownloadNode(nodeId) || work.isGallery) return null
+        val snapshot = swrCache.peek<InkNodeDetailDto>(InkCacheKeys.nodeDetail(workId, nodeId), IgngCacheScope.SESSION_AWARE)
+            ?: return null
+        if (!snapshot.isFresh(System.currentTimeMillis(), net.igng.core.data.IgngFreshnessPolicy.Realtime)) return null
+        // A local download is a fallback, not a fresh server decision. A disk hit
+        // also needs an explicit, current directory verdict for this chapter.
+        if (isNodeOfflineAvailable(workId, nodeId) || (snapshot.isFromDisk && work.reviews[nodeId]?.level != "PASSED")) return null
+        return snapshot.data.takeIf {
+            it.node.id == nodeId && it.editionVersion == work.editionVersion && it.permitsOffline &&
+                it.review.level == "PASSED" && it.redirectNodeId == null &&
+                it.mediaDelivery.isEmpty() && it.mediaUrls.isEmpty() && it.mediaMeta.isEmpty() && it.pages.isEmpty() &&
+                it.node.blocks.none { block -> block.mediaId != null || block.type == "image" }
+        }
+    }
+
     fun peekFreshNode(workId: Int, nodeId: String): InkNodeDetailDto? =
         swrCache.peek<InkNodeDetailDto>(InkCacheKeys.nodeDetail(workId, nodeId), IgngCacheScope.SESSION_AWARE)
             ?.takeIf { it.isFresh(System.currentTimeMillis(), InkCachePolicies.Node) }
@@ -782,6 +798,9 @@ class InkWorkRepository(
             }
         }
         val apiRes = fetched.toApiResult("章节加载失败")
+        if (apiRes is ApiResult.Failure && apiRes.error.statusCode in setOf(403, 404, 410)) {
+            swrCache.evict(key)
+        }
         if (offlineStorage?.isNodeDownloaded(workId, nodeId) == true) {
             val revoked = when (apiRes) {
                 is ApiResult.Success -> !apiRes.data.permitsOffline ||

@@ -2015,8 +2015,16 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
     }
 
     public func canDownload(_ nodeID: String) -> Bool {
-        permitsOffline && nodes.contains(where: { $0.id == nodeID }) &&
-            !["LIMITED", "BANNED", "HIDDEN"].contains(reviews[nodeID]?.level ?? "")
+        guard permitsOffline, !nodeID.isEmpty else { return false }
+        var seen = Set<String>()
+        var current = nodeID
+        while !current.isEmpty {
+            guard seen.insert(current).inserted,
+                  !["LIMITED", "BANNED", "HIDDEN"].contains(reviews[current]?.level ?? ""),
+                  let entry = nodes.first(where: { $0.id == current }) else { return false }
+            current = entry.parentID ?? ""
+        }
+        return true
     }
 
     enum CodingKeys: String, CodingKey {

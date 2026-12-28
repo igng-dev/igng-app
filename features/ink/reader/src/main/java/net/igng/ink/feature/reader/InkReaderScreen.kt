@@ -70,6 +70,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.rememberConditionalSwrResource
+import net.igng.core.data.rememberScreenHolder
 import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
@@ -192,27 +193,27 @@ private class ReaderSavedPositionState(
     var offset: Double = 0.0,
     var comicPageId: String? = null,
 ) {
-    companion object {
-        val Saver: Saver<ReaderSavedPositionState, List<Any?>> = Saver(
-            save = { listOf(it.nodeId, it.blockId, it.offset, it.comicPageId) },
-            restore = { saved ->
-                ReaderSavedPositionState(
-                    nodeId = saved.getOrNull(0) as? String,
-                    blockId = saved.getOrNull(1) as? String,
-                    offset = (saved.getOrNull(2) as? Double) ?: 0.0,
-                    comicPageId = saved.getOrNull(3) as? String,
-                )
-            },
-        )
-    }
+    fun saver(scope: String): Saver<ReaderSavedPositionState, List<Any?>> = Saver(
+        save = { listOf(scope, it.nodeId, it.blockId, it.offset, it.comicPageId) },
+        restore = { saved ->
+            if (saved.firstOrNull() != scope) return@Saver null
+            // A surviving navigation entry may have a newer anchor than the saved bundle.
+            if (nodeId == null) {
+                nodeId = saved.getOrNull(1) as? String
+                blockId = saved.getOrNull(2) as? String
+                offset = (saved.getOrNull(3) as? Double) ?: 0.0
+                comicPageId = saved.getOrNull(4) as? String
+            }
+            this
+        },
+    )
 }
 
 /**
  * Unified Full-Screen Immersive Reader for both Novels (MANUSCRIPT) and Comics (GALLERY).
  *
- * State is retained in [InkReaderSessionHolder] (ViewModel scoped to `NavBackStackEntry`) plus
- * `rememberSaveable` backups so opening child screens (Essays, WorkDetail, Backstage), rotating,
- * or switching apps never resets progress back to Chapter 1.
+ * The navigation entry and SavedState retain only the reader's position. Content and warning
+ * grants are revalidated on return from child screens, rotation or an account change.
  */
 @Composable
 fun InkReaderScreen(
@@ -257,12 +258,13 @@ fun InkReaderScreen(
         InkReaderSessionHolder(container = container, workId = workId)
     }
     val browser = androidx.compose.ui.platform.LocalUriHandler.current
-    // Process-death fallback via SavedState (plain fields mutated in-place; serialized on save)
-    val savedPosition = rememberSaveable(workId, scopedUserId, saver = ReaderSavedPositionState.Saver) {
-        ReaderSavedPositionState()
+    val positionKey = "ink_reader_position_${workId}_${scopedUserId ?: "guest"}"
+    val retainedPosition = rememberScreenHolder(key = positionKey) { ReaderSavedPositionState() }
+    val savedPosition = rememberSaveable(positionKey, saver = retainedPosition.saver(positionKey)) {
+        retainedPosition
     }
 
-    // One-time initialization of the retained holder on first creation (or after process death)
+    // Start with coordinates only. Reader data is loaded under the current session.
     remember(holder) {
         if (!holder.initialized) {
             holder.initialized = true
@@ -330,6 +332,7 @@ fun InkReaderScreen(
             scope = scope,
             mayPrefetch = container.swrCache::isPrefetchAllowed,
             isNetworkConnected = container::isNetworkConnected,
+            currentWork = { holder.work },
         )
     }
     val completedByWork by container.offlineStorage.completedNodesByWork.collectAsState()
@@ -1080,6 +1083,11 @@ fun InkReaderScreen(
     LaunchedEffect(holder, visibleEpoch) {
         val current = nodeDetail ?: return@LaunchedEffect
         delay(300L)
+        // The foreground load may have just joined the neighbor's request.
+        // Do not immediately issue a second GET for the same public text.
+        if (!container.isNetworkConnected() ||
+            container.workRepository.peekRecentPublicText(workId, current.node.id, holder.work) == current
+        ) return@LaunchedEffect
         if (!container.swrCache.isPrefetchAllowed()) return@LaunchedEffect
         val refreshed = withTimeoutOrNull(5_000L) {
             var result = container.workRepository.getNode(workId, current.node.id, speculative = true)

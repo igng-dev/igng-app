@@ -533,8 +533,17 @@ data class InkWorkDetailDto(
             mediaDelivery.values.none { it.warningChallenge != null } &&
             moderation.level !in setOf("LIMITED", "BANNED", "HIDDEN")
 
-    fun canDownloadNode(id: String): Boolean = permitsOffline &&
-        nodes.any { it.id == id } && reviews[id]?.level !in setOf("LIMITED", "BANNED", "HIDDEN")
+    fun canDownloadNode(id: String): Boolean {
+        if (!permitsOffline || id.isBlank()) return false
+        val seen = mutableSetOf<String>()
+        var current = id
+        while (current.isNotBlank()) {
+            if (!seen.add(current) || reviews[current]?.level in setOf("LIMITED", "BANNED", "HIDDEN")) return false
+            val entry = nodes.firstOrNull { it.id == current } ?: return false
+            current = entry.parentId.orEmpty()
+        }
+        return true
+    }
 
     val isGallery: Boolean get() = type == "GALLERY"
     val title: String get() = metadata.title.ifBlank { "未命名作品" }

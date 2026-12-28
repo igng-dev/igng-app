@@ -109,6 +109,8 @@ class ReaderChapterDeviceTest {
                     InkWorkDetailDto.serializer(),
                     InkWorkDetailDto(
                         id = workId,
+                        accessState = "ALLOW",
+                        reviews = listOf(FIRST, SECOND, THIRD).associateWith { InkNodeReviewStatusDto("PASSED", null) },
                         nodes = listOf(
                             InkDirectoryNodeDto(id = FIRST, name = "Alpha", order = 1),
                             InkDirectoryNodeDto(id = SECOND, name = "Beta", order = 2),
@@ -988,7 +990,7 @@ class ReaderChapterDeviceTest {
         next: String?,
         extraBlocks: Int = 0,
     ): InkNodeDetailDto = InkNodeDetailDto(
-            accessState = "ALLOW",
+        accessState = "ALLOW",
         node = InkNodePayloadDto(
             id = id,
             name = name,

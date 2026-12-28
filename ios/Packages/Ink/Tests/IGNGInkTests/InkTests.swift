@@ -1029,6 +1029,17 @@ func restrictionDecisionsAndMediaVariantsAreRequiredForOffline() throws {
     #expect(!unlocked.permitsOffline)
     unlocked.visibility = "PUBLIC"
     #expect(unlocked.permitsOffline)
+    unlocked.nodes = [.init(id: "vol", kind: "FOLDER"), .init(id: "ch", parentID: "vol")]
+    #expect(unlocked.canDownload("ch"))
+    for level in ["HIDDEN", "LIMITED", "BANNED"] {
+        unlocked.reviews["vol"] = .init(level: level)
+        #expect(!unlocked.canDownload("ch"))
+    }
+    unlocked.reviews = [:]
+    unlocked.nodes[0].parentID = "ch"
+    #expect(!unlocked.canDownload("ch"))
+    unlocked.nodes.removeFirst()
+    #expect(!unlocked.canDownload("ch"))
     var node = try JSONDecoder().decode(InkNodeDetailDTO.self, from: warning)
     #expect(node.requiresWarning && !node.permitsOffline)
     let url = "https://www.igng.net/api/v1/ink/works/42/media/img?v=7&g=5&a=4&nodeId=ch1"
