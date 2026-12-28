@@ -11,6 +11,14 @@ private func fixture<T: Decodable>(_ name: String, _ type: T.Type) throws -> T {
     return try IgngJSON.makeDecoder().decode(type, from: Data(contentsOf: file))
 }
 
+@Test func mcAccountAndErrorContracts() throws {
+    let response = try fixture("oauth_token", OAuthTokenResponseDTO.self)
+    #expect(!response.sessionID.isEmpty)
+    #expect(response.refreshToken?.isEmpty == false)
+    #expect(try fixture("daily_login", CoreDailyLoginDTO.self).multiplier == 1.25)
+    #expect(try fixture("error_envelope", ApiErrorEnvelopeDTO.self).requestID != nil)
+}
+
 @Test func mcPublicContracts() throws {
     let viewer = try fixture("bootstrap", McBootstrapResponse.self).viewer
     #expect(viewer.resolvedAdminRole == .superAdmin)

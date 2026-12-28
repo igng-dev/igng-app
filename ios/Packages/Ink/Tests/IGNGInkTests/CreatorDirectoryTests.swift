@@ -81,6 +81,46 @@ import Testing
 import SwiftUI
 import UIKit
 
+@MainActor @Test func signedInSettingsCanScrollPastTheProfileEditor() throws {
+    let store = KeychainSessionStore(backing: InMemorySessionBacking())
+    try #require(store.saveOrUpdateAccount(SavedAccount(
+        userID: 7, username: "sample", accessToken: UUID().uuidString, refreshToken: UUID().uuidString
+    )))
+    let session = IgngSessionManager(configuration: .init(clientID: "test", scheme: "example"), sessionStore: store)
+    let context = InkAppContext(session: session)
+    let host = UIHostingController(rootView: BentoTheme {
+        InkAppSettingsView(context: context, nav: InkNavigationCoordinator())
+            .environment(session)
+    })
+    // SwiftUI constructs the underlying scroll view only after a window hosts the form.
+    let bounds = CGRect(x: 0, y: 0, width: 390, height: 600)
+    let window = UIWindow(frame: bounds)
+    window.rootViewController = host
+    window.isHidden = false
+    defer {
+        window.isHidden = true
+        window.rootViewController = nil
+    }
+    window.layoutIfNeeded()
+    host.view.layoutIfNeeded()
+
+    func scrollingForm(_ view: UIView) -> UIScrollView? {
+        if let scroll = view as? UIScrollView, scroll.contentSize.height > scroll.bounds.height {
+            return scroll
+        }
+        for child in view.subviews {
+            if let form = scrollingForm(child) { return form }
+        }
+        return nil
+    }
+    let form = try #require(scrollingForm(host.view))
+    for fraction: CGFloat in [0.25, 0.5, 1, 0.5, 0] {
+        form.setContentOffset(CGPoint(x: 0, y: (form.contentSize.height - form.bounds.height) * fraction), animated: false)
+        host.view.layoutIfNeeded()
+        #expect(form.contentSize.height.isFinite && form.contentSize.height > form.bounds.height)
+    }
+}
+
 @MainActor @Test func creatorManagementSheetRendersForDirectoryAndChapter() throws {
     let session = IgngSessionManager(
         configuration: .init(clientID: "test", scheme: "example"),

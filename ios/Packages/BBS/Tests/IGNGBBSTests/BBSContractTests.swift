@@ -11,6 +11,13 @@ private func fixture<T: Decodable>(_ name: String, _ type: T.Type) throws -> T {
     return try IgngJSON.makeDecoder().decode(type, from: Data(contentsOf: file))
 }
 
+@Test func bbsAccountAndErrorContracts() throws {
+    let devices = try fixture("devices_list", CorePaginatedResponseDTO<CoreDeviceSessionDTO>.self)
+    #expect(devices.data.first?.id.isEmpty == false)
+    #expect(try fixture("daily_login", CoreDailyLoginDTO.self).multiplier == 2)
+    #expect(try fixture("error_envelope", ApiErrorEnvelopeDTO.self).requestID != nil)
+}
+
 @Test func bbsMobileDiscoveryContracts() throws {
     let bootstrap = try fixture("bootstrap", BBSBootstrapDTO.self)
     #expect(bootstrap.viewer.admin.isBbsAdmin)

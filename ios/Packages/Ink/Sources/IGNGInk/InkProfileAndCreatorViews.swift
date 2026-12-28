@@ -594,7 +594,8 @@ struct InkAppSettingsView: View {
         VStack(spacing: 0) {
             InkSubpageHeader("设置")
 
-            BentoListPage("") {
+            // Keep the small settings form mounted as its profile editor scrolls into view.
+            BentoPage("") {
                 BentoSessionCard()
                 BentoAppearanceCard()
                 BentoCard {
@@ -686,6 +687,7 @@ struct InkAppSettingsView: View {
             }
         }
         .background(palette.canvas.color)
+        .toolbar(.hidden, for: .navigationBar)
         .task {
             swrDiskBytes = await context.session.swrCache.diskSizeBytes()
         }
