@@ -4,6 +4,7 @@ import SwiftUI
 
 struct BBSPostDetailView: View {
     @Environment(BBSService.self) private var bbs
+    @Environment(\.dismiss) private var dismiss
     @Environment(IgngSessionManager.self) private var session
     @Environment(\.bentoPalette) private var palette
     @Environment(\.bentoHaptics) private var haptics
@@ -20,6 +21,7 @@ struct BBSPostDetailView: View {
     @State private var resumed = false
 
     @State private var post: BBSPostDetailDTO?
+    @State private var confirmedImages: Set<String> = []
     @State private var comments: [BBSCommentDTO] = []
     @State private var commentsPage = 1
     @State private var commentsHasMore = false
@@ -50,6 +52,8 @@ struct BBSPostDetailView: View {
                 BentoErrorState(message: errorMessage) {
                     Task { await loadDetail(force: true) }
                 }
+            } else if let post, post.requiresWarning {
+                warningCard(post)
             } else if let post {
                 if embedded {
                     HStack(spacing: BentoSpacing.gap) {
@@ -67,7 +71,7 @@ struct BBSPostDetailView: View {
                 commentsHeader(post).id("comments")
             }
         } content: {
-            if let post {
+            if let post, !post.requiresWarning {
                 if !post.commentsEnabled {
                     BentoEmptyState(symbol: "bubble.left.and.exclamationmark.bubble.right", title: "评论已关闭", message: "作者已关闭本文评论。")
                 } else if loadingComments && comments.isEmpty {
@@ -102,7 +106,7 @@ struct BBSPostDetailView: View {
         .navigationTitle(post?.title ?? "帖子详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if !embedded, let post {
+            if !embedded, let post, !post.requiresWarning {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     detailActions(post)
                 }
@@ -114,7 +118,10 @@ struct BBSPostDetailView: View {
             }
         }
         .sensoryFeedback(.impact(weight: .light), trigger: post?.viewerState.isLiked) { _, _ in haptics }
-        .task(id: postId) {
+        .task(id: "\(postId):\(session.signedInUserID ?? 0)") {
+            post = nil
+            comments = []
+            didRecordView = false
             await loadDetail(force: false)
         }
         .onChange(of: commentSort) { _, _ in
@@ -138,6 +145,27 @@ struct BBSPostDetailView: View {
                 guard !resumed, height > 0, let resumeRatio, resumeRatio > 0 else { return }
                 resumed = true
                 scroll.scrollTo("article-body", anchor: UnitPoint(x: 0.5, y: CGFloat(min(resumeRatio, 1))))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func warningCard(_ detail: BBSPostDetailDTO) -> some View {
+        BentoCard {
+            Label("限制查看", systemImage: "exclamationmark.triangle").font(.headline)
+            Text(detail.warningMessage ?? detail.restrictedReason ?? "本文及附图可能包含敏感或尚未审核的内容。继续后会在本次阅读中显示。")
+            HStack {
+                Button("返回") { dismiss() }
+                Spacer()
+                if let challenge = detail.warningChallenge, !challenge.isEmpty {
+                    Button("继续阅读") {
+                        guard bbs.posts.confirmWarning(postId, challenge: challenge) else { return }
+                        Task { await loadDetail(force: true) }
+                    }
+                    .disabled(isLoading)
+                } else if let url = URL(string: detail.webUrl ?? "https://www.igngbbs.net/post/\(detail.numericId)") {
+                    Link("前往网页", destination: url)
+                }
             }
         }
     }
@@ -215,8 +243,20 @@ struct BBSPostDetailView: View {
                 }
             }
 
-            if post.restrictedWarning, let reason = post.restrictedReason {
-                BentoErrorBanner(message: reason)
+            ForEach(imageWarnings(post), id: \.self) { id in
+                Text(post.mediaMeta[id]?.warningMessage ?? "这张图片已设为限制查看。").bentoType(.caption)
+                Button("确认查看图片 · " + String(id.suffix(6))) {
+                    if let raw = post.mediaUrls[id], let url = bbs.endpoints.resolveMediaURL(raw),
+                       bbs.posts.http.reviewSession.confirm(url, challenge: post.mediaMeta[id]?.warningChallenge) {
+                        confirmedImages.insert(id)
+                    } else { Task { await loadDetail(force: true) } }
+                }
+            }
+
+            if post.mediaMeta.values.contains(where: {
+                $0.display == "LIMITED_PLACEHOLDER" || $0.display == "PENDING_PLACEHOLDER"
+            }) {
+                Text("部分图片限制查看或待审核，可在账户安全中调整图片显示设置。").bentoType(.meta)
             }
 
             if let modStatus = BBSFormatters.moderationLabel(post.moderationStatus), post.moderationStatus != "approved" {
@@ -228,7 +268,8 @@ struct BBSPostDetailView: View {
                 }
             }
 
-            if let coverUrl = post.coverUrl, let url = bbs.endpoints.resolveMediaURL(coverUrl) {
+            if let coverUrl = post.coverUrl, !imageWarnings(post).contains(where: { post.mediaUrls[$0] == coverUrl }),
+               let url = bbs.endpoints.resolveMediaURL(coverUrl) {
                 BentoAsyncImage(url: url, contentMode: .fill)
                     .aspectRatio(16 / 9, contentMode: .fill)
                     .frame(maxWidth: .infinity)
@@ -237,12 +278,16 @@ struct BBSPostDetailView: View {
         }
     }
 
+    private func imageWarnings(_ post: BBSPostDetailDTO) -> [String] {
+        post.mediaMeta.keys.filter { post.mediaMeta[$0]?.display == "WARN_IMAGE" && !confirmedImages.contains($0) }.sorted()
+    }
+
     @ViewBuilder
     private func bodyCard(_ post: BBSPostDetailDTO) -> some View {
         BentoCard {
             let resolvedMarkdown = BBSMediaResolver.resolveMarkdown(
                 post.content,
-                mediaUrls: post.mediaUrls,
+                mediaUrls: post.mediaUrls.filter { !imageWarnings(post).contains($0.key) },
                 endpoints: bbs.endpoints
             )
             BentoMarkdownView(resolvedMarkdown, endpoints: bbs.endpoints)
@@ -498,7 +543,14 @@ struct BBSPostDetailView: View {
         defer { isLoading = false }
         do {
             let detail = try await bbs.posts.getPostDetail(postId, force: force)
+            try Task.checkCancellation()
+            confirmedImages = []
             post = detail
+            guard !detail.requiresWarning else {
+                comments = []
+                commentRequest = UUID()
+                return
+            }
             if !didRecordView {
                 didRecordView = true
                 if let viewRes = try? await bbs.posts.recordView(postId), viewRes.views > 0 {
@@ -507,11 +559,14 @@ struct BBSPostDetailView: View {
             }
             await loadComments(reset: true)
         } catch {
+            guard !Task.isCancelled else { return }
+            post = nil
             errorMessage = BBSErrorMapper.friendlyMessage(for: error)
         }
     }
 
     private func loadComments(reset: Bool) async {
+        guard let post, !post.requiresWarning else { return }
         if !reset && (loadingComments || !commentsHasMore) { return }
         let request = UUID()
         commentRequest = request
@@ -656,7 +711,7 @@ struct BBSPostDetailView: View {
     }
 
     private func recordReadingProgressOnExit() {
-        guard let post, let progress = visit.finish(
+        guard let post, !post.requiresWarning, let progress = visit.finish(
             previous: post.readingProgress, now: ProcessInfo.processInfo.systemUptime
         ) else { return }
         let entry = BBSLocalReadingEntry(

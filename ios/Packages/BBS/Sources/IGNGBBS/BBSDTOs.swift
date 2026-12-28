@@ -654,6 +654,7 @@ public struct BBSPostSummaryDTO: Codable, Equatable, Identifiable, Hashable, Sen
     public let scheduleState: String?
     public let deletedAt: String?
     public let coverMediaId: String?
+    public let coverUrl: String?
     public let commentsEnabled: Bool
     public let copyright: String?
     public let isOwner: Bool
@@ -686,6 +687,7 @@ public struct BBSPostSummaryDTO: Codable, Equatable, Identifiable, Hashable, Sen
         case scheduleState = "schedule_state"
         case deletedAt = "deleted_at"
         case coverMediaId = "cover_media_id"
+        case coverUrl = "cover_url"
         case commentsEnabled = "comments_enabled"
         case copyright
         case isOwner = "is_owner"
@@ -730,6 +732,7 @@ public struct BBSPostSummaryDTO: Codable, Equatable, Identifiable, Hashable, Sen
         scheduleState: String? = nil,
         deletedAt: String? = nil,
         coverMediaId: String? = nil,
+        coverUrl: String? = nil,
         commentsEnabled: Bool = true,
         copyright: String? = nil,
         isOwner: Bool = false,
@@ -772,6 +775,7 @@ public struct BBSPostSummaryDTO: Codable, Equatable, Identifiable, Hashable, Sen
         self.scheduleState = scheduleState
         self.deletedAt = deletedAt
         self.coverMediaId = coverMediaId
+        self.coverUrl = coverUrl
         self.commentsEnabled = commentsEnabled
         self.copyright = copyright
         self.isOwner = isOwner
@@ -817,6 +821,7 @@ public struct BBSPostSummaryDTO: Codable, Equatable, Identifiable, Hashable, Sen
         scheduleState = try c.decodeIfPresent(String.self, forKey: .scheduleState)
         deletedAt = try c.decodeIfPresent(String.self, forKey: .deletedAt)
         coverMediaId = try c.decodeIfPresent(String.self, forKey: .coverMediaId)
+        coverUrl = try c.decodeIfPresent(String.self, forKey: .coverUrl)
         commentsEnabled = try c.decodeIfPresent(Bool.self, forKey: .commentsEnabled) ?? true
         copyright = try c.decodeIfPresent(String.self, forKey: .copyright)
         isOwner = try c.decodeIfPresent(Bool.self, forKey: .isOwner) ?? false

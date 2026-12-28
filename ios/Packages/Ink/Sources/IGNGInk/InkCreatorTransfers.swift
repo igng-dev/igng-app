@@ -308,6 +308,8 @@ private struct InkImportPreview: View {
     @State private var medium = "MANUSCRIPT"
     @State private var gallery = "COMIC"
     @State private var origin = "ORIGINAL"
+    @State private var limited = false
+    @State private var mediaLimited = false
     @State private var author = ""
     @State private var cover = false
     @State private var excluded: Set<Int> = []
@@ -338,6 +340,9 @@ private struct InkImportPreview: View {
                 Text("转载").tag("REPRINT")
             }
             if origin == "REPRINT" { TextField("原作者", text: $author) }
+            InkWorkRestriction(limited: $limited)
+            Toggle("同时将本次导入的私图标为限制查看", isOn: $mediaLimited)
+            Text("作品和图片将私密保存。公开作品不会自动公开私图，转载需在资料页补全来源与依据。").bentoType(.caption)
             if preview.sub("cover").flag("available") { Toggle("自动裁剪书中封面", isOn: $cover) }
             Text("选择导入内容 · \(units.count - excluded.count) 项")
             ScrollView {
@@ -362,6 +367,7 @@ private struct InkImportPreview: View {
                 commit([
                     "title": .string(title), "description": .string(summary), "type": .string(medium),
                     "galleryFormat": .string(gallery), "visibility": .string("PRIVATE"),
+                    "authorLimited": .bool(limited), "mediaAuthorLimited": .bool(mediaLimited),
                     "creationOrigin": .string(origin), "reprintOriginalAuthor": .string(author),
                     "coverMode": .string(cover ? "AUTO_CROP" : "NONE"),
                     "includedIndices": selected.isEmpty ? .null : .array(selected), "renameMap": .object(names)

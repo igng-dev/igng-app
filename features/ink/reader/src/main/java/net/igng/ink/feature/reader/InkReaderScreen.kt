@@ -64,7 +64,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -90,6 +89,9 @@ import net.igng.ink.common.InkDiscussionSheet
 import net.igng.ink.common.InkOfflineDownloadSheet
 import net.igng.ink.common.InkReportSheet
 import net.igng.ink.common.InkTocSheet
+import net.igng.ink.common.InkAdditionalWarnings
+import net.igng.ink.common.InkReadingWarning
+import net.igng.ink.common.rememberInkReadingVisit
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCachePolicies
 import net.igng.ink.core.data.InkCacheKeys
@@ -191,27 +193,27 @@ private class ReaderSavedPositionState(
     var offset: Double = 0.0,
     var comicPageId: String? = null,
 ) {
-    companion object {
-        val Saver: Saver<ReaderSavedPositionState, List<Any?>> = Saver(
-            save = { listOf(it.nodeId, it.blockId, it.offset, it.comicPageId) },
-            restore = { saved ->
-                ReaderSavedPositionState(
-                    nodeId = saved.getOrNull(0) as? String,
-                    blockId = saved.getOrNull(1) as? String,
-                    offset = (saved.getOrNull(2) as? Double) ?: 0.0,
-                    comicPageId = saved.getOrNull(3) as? String,
-                )
-            },
-        )
-    }
+    fun saver(scope: String): Saver<ReaderSavedPositionState, List<Any?>> = Saver(
+        save = { listOf(scope, it.nodeId, it.blockId, it.offset, it.comicPageId) },
+        restore = { saved ->
+            if (saved.firstOrNull() != scope) return@Saver null
+            // A surviving navigation entry may have a newer anchor than the saved bundle.
+            if (nodeId == null) {
+                nodeId = saved.getOrNull(1) as? String
+                blockId = saved.getOrNull(2) as? String
+                offset = (saved.getOrNull(3) as? Double) ?: 0.0
+                comicPageId = saved.getOrNull(4) as? String
+            }
+            this
+        },
+    )
 }
 
 /**
  * Unified Full-Screen Immersive Reader for both Novels (MANUSCRIPT) and Comics (GALLERY).
  *
- * State is retained in [InkReaderSessionHolder] (ViewModel scoped to `NavBackStackEntry`) plus
- * `rememberSaveable` backups so opening child screens (Essays, WorkDetail, Backstage), rotating,
- * or switching apps never resets progress back to Chapter 1.
+ * The navigation entry and SavedState retain only the reader's position. Content and warning
+ * grants are revalidated on return from child screens, rotation or an account change.
  */
 @Composable
 fun InkReaderScreen(
@@ -250,16 +252,19 @@ fun InkReaderScreen(
     val readerTheme = remember(prefs, systemDark) { prefs.resolveReaderTheme(systemDark) }
     val safeInsets = rememberStableReaderInsets()
 
-    // ViewModel-backed session holder: survives Essays / WorkDetail push-pop & configuration changes
-    val holder = rememberScreenHolder(key = "ink_reader_${workId}_${scopedUserId ?: "guest"}") { _ ->
+    // Keep navigation anchors, never previously authorized body/bitmap state, across visits.
+    val epoch by container.sessionEpoch.collectAsState()
+    val holder = remember(container, workId, scopedUserId, epoch) {
         InkReaderSessionHolder(container = container, workId = workId)
     }
-    // Process-death fallback via SavedState (plain fields mutated in-place; serialized on save)
-    val savedPosition = rememberSaveable(workId, scopedUserId, saver = ReaderSavedPositionState.Saver) {
-        ReaderSavedPositionState()
+    val browser = androidx.compose.ui.platform.LocalUriHandler.current
+    val positionKey = "ink_reader_position_${workId}_${scopedUserId ?: "guest"}"
+    val retainedPosition = rememberScreenHolder(key = positionKey) { ReaderSavedPositionState() }
+    val savedPosition = rememberSaveable(positionKey, saver = retainedPosition.saver(positionKey)) {
+        retainedPosition
     }
 
-    // One-time initialization of the retained holder on first creation (or after process death)
+    // Start with coordinates only. Reader data is loaded under the current session.
     remember(holder) {
         if (!holder.initialized) {
             holder.initialized = true
@@ -327,6 +332,7 @@ fun InkReaderScreen(
             scope = scope,
             mayPrefetch = container.swrCache::isPrefetchAllowed,
             isNetworkConnected = container::isNetworkConnected,
+            currentWork = { holder.work },
         )
     }
     val completedByWork by container.offlineStorage.completedNodesByWork.collectAsState()
@@ -440,17 +446,8 @@ fun InkReaderScreen(
         readableNodes.indexOfFirst { it.id == activeNodeId }.coerceAtLeast(0)
     }
     val isGallery = work?.isGallery == true || nodeDetail?.pages?.isNotEmpty() == true || nodeDetail?.node?.kind == "FOLDER"
-    val (essaysState, _) = rememberConditionalSwrResource<InkEssaysResponseDto>(
-        cache = container.swrCache,
-        cacheKey = InkCacheKeys.essays(workId),
-        scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.Essays,
-        tags = setOf(InkCacheTags.ESSAYS, InkCacheTags.work(workId)),
-        diskCodec = InkDiskCodecs.essays(workId),
-        enabled = work != null && !isGallery,
-        slotKey = "ink_reader_essays_$workId",
-    ) { etag ->
-        container.workRepository.listEssaysConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
+    val essaysState = rememberInkReadingVisit(container, "essays:$workId", enabled = work != null && !work.requiresWarning && !isGallery) {
+        container.workRepository.listEssays(workId)
     }
     val essaysIndex = remember(work, readableNodes, essaysState.data?.essays, isGallery) {
         if (isGallery) {
@@ -718,73 +715,20 @@ fun InkReaderScreen(
             }
         }
 
-        // Seed offline WorkDetail immediately before any network revalidation so offline cold opens
-        // resolve TOC, chapter ordering, and comic episode/page mapping in <2ms.
-        if (holder.work == null) {
-            container.workRepository.readOfflineWorkDetail(workId)?.let { offlineWork ->
-                holder.work = offlineWork
-                if (holder.targetNodeId.isNullOrBlank()) {
-                    val target = ReaderResumeResolver.resolveInitialTarget(
-                        explicitNode = explicitNode,
-                        routeNodeId = initialNodeId,
-                        work = offlineWork,
-                        localNodeId = localRecord?.nodeId,
-                        localEpisodeNodeId = localRecord?.episodeNodeId,
-                        localBlockId = localRecord?.blockId,
-                        localOffset = localRecord?.offset ?: 0.0,
-                        localPendingSync = localRecord?.pendingSync == true,
-                        authenticated = authed,
-                        token = holder.nextRestoreToken(),
-                    )
-                    val fallbackOfflineId = target.episodeNodeId ?: offlineWork.readableDirectoryNodes()
-                        .firstOrNull { container.offlineStorage.isNodeDownloaded(workId, it.id) }?.id
-                    holder.requestChapter(fallbackOfflineId, restore = target.restore)
-                }
-            }
-        }
-
         val detailRes: ApiResult<InkWorkDetailDto> = try {
-            if (!container.isNetworkConnected() && holder.work != null) {
-                holder.finishInitialBundle()
-                ApiResult.Success(holder.work!!)
+            val offline = if (!container.isNetworkConnected()) container.workRepository.readOfflineWorkDetail(workId) else null
+            if (offline?.permitsOffline == true) {
+                ApiResult.Success(offline)
             } else {
-                val cachedWork = holder.work ?: withContext(Dispatchers.Default) {
-                    container.swrCache.hydrateFromDisk(
-                        key = InkCacheKeys.workDetail(workId),
-                        scope = IgngCacheScope.SESSION_AWARE,
-                        tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
-                        diskCodec = InkDiskCodecs.workDetail(workId),
-                    )?.data
-                }
-                val requestedNodeId = holder.targetNodeId ?: initialNodeId
-                val nodeCached = requestedNodeId != null && withContext(Dispatchers.Default) {
-                    container.workRepository.hydrateNode(workId, requestedNodeId) != null
-                }
-                if (cachedWork == null && !nodeCached) {
-                    when (
-                        val bundleRes = withContext(Dispatchers.Default) {
-                            container.workRepository.getReaderBundle(
-                                workId = workId,
-                                nodeId = requestedNodeId,
-                                includeBookmarks = authed,
-                            )
-                        }
+                when (val bundle = container.workRepository.getReaderBundle(
+                    workId = workId, nodeId = holder.targetNodeId ?: initialNodeId, includeBookmarks = authed,
+                )) {
+                    is ApiResult.Success -> ApiResult.Success(bundle.data.work)
+                    is ApiResult.Failure -> if (bundle.error.isNetworkOrServer ||
+                        (bundle.error.statusCode == 404 && bundle.error.errorCode != "ink.work_not_found")
                     ) {
-                        is ApiResult.Success -> ApiResult.Success(bundleRes.data.work)
-                        is ApiResult.Failure -> {
-                            if (bundleRes.error.statusCode == 404 && bundleRes.error.errorCode != "ink.work_not_found") {
-                                withContext(Dispatchers.Default) { container.workRepository.getWorkDetailCached(workId) }
-                            } else {
-                                ApiResult.Failure(bundleRes.error)
-                            }
-                        }
-                    }
-                } else {
-                    if (cachedWork != null && holder.work == null) {
-                        holder.work = cachedWork
-                    }
-                    holder.finishInitialBundle()
-                    withContext(Dispatchers.Default) { container.workRepository.getWorkDetailCached(workId) }
+                        container.workRepository.getWorkDetailCached(workId)
+                    } else ApiResult.Failure(bundle.error)
                 }
             }
         } finally {
@@ -794,6 +738,7 @@ fun InkReaderScreen(
             is ApiResult.Success -> {
                 val loadedWork = detailRes.data
                 holder.work = loadedWork
+                if (loadedWork.requiresWarning) return@LaunchedEffect
                 tracker.seedFromWorkAndLocal(loadedWork, localRecord)
                 val curActive = holder.targetNodeId
                 if (curActive.isNullOrBlank()) {
@@ -833,7 +778,11 @@ fun InkReaderScreen(
                     }
                 }
             }
-            is ApiResult.Failure -> if (holder.work == null) holder.workError = detailRes.error.message
+            is ApiResult.Failure -> {
+                holder.work = null
+                holder.workError = detailRes.error.message
+                return@LaunchedEffect
+            }
         }
 
         if (authed) {
@@ -901,8 +850,17 @@ fun InkReaderScreen(
         )
     }
 
+    if (work?.requiresWarning == true) {
+        InkReadingWarning(container, workId, work.warningChallenge, work.warningMessage, onBack, {
+            holder.work = null
+            holder.workLoadAttempt++
+        })
+        return
+    }
+
     // A paged turn owns one target and its completion signal from preparation to commit.
-    LaunchedEffect(holder, loading?.request?.token, novelLayout, prefs.novelFlipMode, cacheSessionStamp) {
+    LaunchedEffect(holder, work?.id, loading?.request?.token, novelLayout, prefs.novelFlipMode, cacheSessionStamp) {
+        if (work == null) return@LaunchedEffect
         val request = loading?.request ?: return@LaunchedEffect
         if (!holder.isLoading(request)) return@LaunchedEffect
         val turn = request.turn
@@ -922,18 +880,6 @@ fun InkReaderScreen(
                     val peek = if (request.direction < 0) holder.pagedPeekPrev else holder.pagedPeekNext
                     peek?.takeIf { it.chapter.node.id == targetId && canPreview(it.chapter) }
                 } else null
-                if (warm == null && !request.forceRefresh) {
-                    val pendingBundle = holder.initialBundleSignal
-                    if (pendingBundle != null && !pendingBundle.isCompleted) {
-                        val offlineHit = withContext(Dispatchers.Default) {
-                            container.workRepository.hydrateNode(workId, targetId) != null
-                        }
-                        if (!offlineHit) {
-                            withTimeoutOrNull(8_000L) { pendingBundle.await() }
-                            if (!holder.isLoading(request)) return@LaunchedEffect
-                        }
-                    }
-                }
                 val payload = warm?.chapter ?: when (val result = withTimeoutOrNull(12_000L) {
                     chapterLoader.load(targetId, forceRefresh = request.forceRefresh)
                 }) {
@@ -967,21 +913,22 @@ fun InkReaderScreen(
                     val knownLevel = holder.work?.reviews?.get(payload.node.id)?.level
                     return when {
                         "BANNED" in listOf(chapterLevel, cachedLevel, knownLevel) -> "BANNED"
-                        "LIMITED" in listOf(chapterLevel, cachedLevel, knownLevel) -> "LIMITED"
+                        payload.requiresWarning || cachedChapter()?.requiresWarning == true ||
+                            "LIMITED" in listOf(chapterLevel, cachedLevel, knownLevel) -> "LIMITED"
                         else -> null
                     }
                 }
 
-                val limitedConfirmed = reviewLevel() == "LIMITED" &&
-                    container.settingsRepository.isLimitedConfirmedFlow(workId, payload.node.id).first()
+                val limitedConfirmed = payload.accessState == "ALLOW" && !payload.requiresWarning
                 fun accessAllowed(): Boolean = when (reviewLevel()) {
                     "BANNED" -> {
                         holder.fail(request, "该章节当前禁止查看")
                         false
                     }
                     "LIMITED" -> {
-                        if (!limitedConfirmed) holder.awaitConfirmation(request, cachedChapter() ?: payload)
-                        limitedConfirmed
+                        val mustConfirm = !limitedConfirmed || cachedChapter()?.requiresWarning == true
+                        if (mustConfirm) holder.awaitConfirmation(request, cachedChapter()?.takeIf { it.requiresWarning } ?: payload)
+                        !mustConfirm
                     }
                     else -> true
                 }
@@ -1120,8 +1067,7 @@ fun InkReaderScreen(
             if (direction > 0) {
                 neighborMedia = if (comic) {
                     candidate.pages.take(2).mapNotNull { page ->
-                        page.url?.let { container.endpoints.resolveMediaUrl(it, workId) }
-                            ?: candidate.resolveMediaUrl(workId, page.mediaId, container.endpoints)
+                        candidate.resolvePageUrl(workId, page, container.endpoints)
                     }
                 } else {
                     candidate.node.blocks.asSequence().filter { it.type == "image" }.take(2)
@@ -1137,6 +1083,11 @@ fun InkReaderScreen(
     LaunchedEffect(holder, visibleEpoch) {
         val current = nodeDetail ?: return@LaunchedEffect
         delay(300L)
+        // The foreground load may have just joined the neighbor's request.
+        // Do not immediately issue a second GET for the same public text.
+        if (!container.isNetworkConnected() ||
+            container.workRepository.peekRecentPublicText(workId, current.node.id, holder.work) == current
+        ) return@LaunchedEffect
         if (!container.swrCache.isPrefetchAllowed()) return@LaunchedEffect
         val refreshed = withTimeoutOrNull(5_000L) {
             var result = container.workRepository.getNode(workId, current.node.id, speculative = true)
@@ -1148,8 +1099,7 @@ fun InkReaderScreen(
             result
         }?.let { it as? ApiResult.Success }?.data
         if (refreshed != null &&
-            (refreshed.review.level == "BANNED" || (refreshed.review.level == "LIMITED" &&
-                !container.settingsRepository.isLimitedConfirmedFlow(workId, refreshed.node.id).first()))
+            (refreshed.review.level == "BANNED" || refreshed.requiresWarning)
         ) holder.updateVisibleRestriction(visibleEpoch, refreshed)
     }
 
@@ -1410,7 +1360,7 @@ fun InkReaderScreen(
         if (trimCount > currentList.indexOfFirst { it.node.id == holder.nodeDetail?.node?.id }) return
 
         val knownLevel = holder.work?.reviews?.get(nextId)?.level
-        if (knownLevel == "BANNED" || knownLevel == "LIMITED") {
+        if (knownLevel == "BANNED") {
             scrollAppendRetryAtMs = System.currentTimeMillis() + SCROLL_APPEND_RETRY_COOLDOWN_MS
             showReaderBanner("后续内容当前受限，请从目录打开", ReaderBannerTone.BOUNDARY)
             return
@@ -1425,7 +1375,10 @@ fun InkReaderScreen(
                 when (result) {
                     is ApiResult.Success -> {
                         val payload = result.data
-                        if (payload.review.level == "BANNED" || payload.review.level == "LIMITED") {
+                        if (payload.requiresWarning || (knownLevel == "LIMITED" && payload.accessState != "ALLOW")) {
+                            scrollAppendRetryAtMs = System.currentTimeMillis() + SCROLL_APPEND_RETRY_COOLDOWN_MS
+                            holder.requestChapter(nextId, forceRefresh = true)
+                        } else if (payload.review.level == "BANNED") {
                             scrollAppendRetryAtMs = System.currentTimeMillis() + SCROLL_APPEND_RETRY_COOLDOWN_MS
                             showReaderBanner("后续内容当前受限，请从目录打开", ReaderBannerTone.BOUNDARY)
                         } else if (payload.node.id == nextId && payload.redirectNodeId == null) {
@@ -2116,6 +2069,13 @@ fun InkReaderScreen(
         )
 
         if (currentDetail != null) {
+            if (chromeVisible && !currentDetail.requiresWarning) {
+                Box(Modifier.align(Alignment.TopCenter).padding(top = 88.dp)) {
+                    InkAdditionalWarnings(container, workId, currentDetail.mediaDelivery) {
+                        holder.requestChapter(activeNodeId, forceRefresh = true)
+                    }
+                }
+            }
             ReaderChapterStatusPill(
                 loading = loading != null && (pendingNovelTurn == null || showTurnWait),
                 errorMessage = failure?.message ?: appendError,
@@ -2130,13 +2090,15 @@ fun InkReaderScreen(
         if (confirmation != null) {
             RestrictedChapterOverlay(
                 isBanned = false,
-                reason = confirmation.chapter.review.reason,
+                reason = confirmation.chapter.warningMessage ?: confirmation.chapter.review.reason,
                 hasNext = confirmation.chapter.next != null,
                 onBack = { if (nodeDetail == null) onBack() else holder.cancelTransition(confirmation.request.token) },
                 onContinue = {
-                    scope.launch {
-                        container.settingsRepository.confirmLimitedChapter(workId, confirmation.chapter.node.id)
-                        retryChapter(confirmation, forceRefresh = false)
+                    val chapter = confirmation.chapter
+                    if (container.workRepository.confirmReading(workId, chapter.warningChallenge, "node:" + chapter.node.id)) {
+                        retryChapter(confirmation, forceRefresh = true)
+                    } else {
+                        browser.openUri(container.endpoints.chapterWebUrl(workId, chapter.node.id))
                     }
                 },
                 onNext = { confirmation.chapter.next?.let { navigateToNode(it) } },
@@ -2256,8 +2218,7 @@ fun InkReaderScreen(
                     onClick = {
                         longPressedComicPage = null
                         val allUrls = target.episode.pages.mapNotNull { p ->
-                            p.url?.takeIf { it.isNotBlank() }?.let { container.endpoints.resolveMediaUrl(it, workId) }
-                                ?: target.episode.resolveMediaUrl(workId, p.mediaId, container.endpoints)
+                            target.episode.resolvePageUrl(workId, p, container.endpoints)
                         }
                         val idx = allUrls.indexOf(target.url).coerceAtLeast(0)
                         lightboxPayload = LightboxPayload(
@@ -2431,7 +2392,7 @@ private fun RestrictedChapterOverlay(
             )
             Spacer(Modifier.height(10.dp))
             Text(
-                text = if (isBanned) "本章节当前禁止查看" else "本章节未通过公开审核",
+                text = if (isBanned) "本章节当前禁止查看" else "本章节限制查看",
                 style = IgngTheme.type.sectionTitle,
                 color = colors.textPrimary,
             )

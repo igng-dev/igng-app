@@ -51,6 +51,7 @@ import net.igng.bbs.core.data.BbsAppContainer
 import net.igng.bbs.core.model.BbsFormatters
 import net.igng.bbs.core.model.CreatorMediaFileDto
 import net.igng.bbs.core.model.SiteEndpoints
+import net.igng.bbs.core.model.MediaMetaDto
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngDetailSheet
@@ -78,12 +79,30 @@ internal val BBS_VISIBILITY_OPTIONS: List<Pair<String, String>> = listOf(
     "private" to "仅自己",
 )
 
+internal fun CreatorMediaFileDto.previewMeta(): MediaMetaDto = MediaMetaDto(
+    display = if (needsWarning) "WARN_IMAGE" else display,
+    accessState = accessState,
+    warningChallenge = warningChallenge,
+    warningMessage = warningMessage,
+    restrictedWarning = restrictedWarning,
+    width = width,
+    height = height,
+    mimeType = mimeType ?: contentType,
+)
+
+internal fun MediaMetaDto.needsConfirmation(): Boolean = display == "WARN_IMAGE" || accessState == "WARNING"
+
 internal fun SiteEndpoints.resolveMediaIdPreviewUrl(
     mediaId: String?,
     postId: String? = null,
+    mediaUrls: Map<String, String> = emptyMap(),
 ): String? {
     val clean = mediaId?.trim().orEmpty()
     if (clean.isEmpty()) return null
+    val id = clean.removePrefix("med_")
+    // A creator's personal URL is already scoped. The edited post may not contain this upload yet.
+    val supplied = mediaUrls[id] ?: mediaUrls[clean]
+    if (supplied != null) return resolveMediaUrl(supplied)
     if (clean.startsWith("http://") || clean.startsWith("https://") || clean.startsWith("/")) {
         return resolveMediaUrl(clean, postId)
     }
@@ -181,6 +200,7 @@ internal fun CreatorCoverPickerField(
     onRemoveCover: () -> Unit,
     onUploadFromGallery: (() -> Unit)? = null,
     uploading: Boolean = false,
+    onConfirmCover: (() -> Unit)? = null,
 ) {
     val colors = IgngTheme.colors
     var lightboxUrl by remember { mutableStateOf<String?>(null) }
@@ -189,7 +209,9 @@ internal fun CreatorCoverPickerField(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (coverMediaId.isNotBlank() && !previewUrl.isNullOrBlank()) {
+        if (onConfirmCover != null) {
+            IgngSecondaryButton("封面已限制查看，确认显示", onClick = onConfirmCover)
+        } else if (coverMediaId.isNotBlank() && !previewUrl.isNullOrBlank()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -319,6 +341,7 @@ internal fun CreatorMediaPickerSheet(
     var picked by remember(selectedMediaId) { mutableStateOf<CreatorMediaFileDto?>(null) }
     var pickedId by remember(selectedMediaId) { mutableStateOf(selectedMediaId) }
     var previewIndex by remember { mutableStateOf<Int?>(null) }
+    var confirmed by remember { mutableStateOf(emptySet<String>()) }
 
     fun loadPage(targetPage: Int, reset: Boolean) {
         scope.launch {
@@ -396,7 +419,8 @@ internal fun CreatorMediaPickerSheet(
                 ) {
                     itemsIndexed(files, key = { _, item -> item.id }) { idx, file ->
                         val isSelected = pickedId == file.id || pickedId == file.rawId
-                        val resolvedUrl = container.endpoints.resolveMediaUrl(file.url)
+                        val hidden = file.needsWarning && file.url !in confirmed
+                        val resolvedUrl = if (hidden) null else container.endpoints.resolveMediaUrl(file.url)
                         val shape = RoundedCornerShape(IgngRadius.control)
                         Box(
                             modifier = Modifier
@@ -420,6 +444,19 @@ internal fun CreatorMediaPickerSheet(
                                 shape = shape,
                                 decodeWidthPx = 320,
                             )
+                            if (hidden) {
+                                IgngSecondaryButton(
+                                    text = "限制查看，确认预览",
+                                    modifier = Modifier.align(Alignment.Center),
+                                    onClick = {
+                                        val url = container.endpoints.resolveMediaUrl(file.url)
+                                        if (url != null && container.httpClient.reviewSession.confirm(url, file.warningChallenge)) {
+                                            confirmed += file.url
+                                            previewIndex = idx
+                                        } else loadPage(1, reset = true)
+                                    },
+                                )
+                            }
                             if (isSelected) {
                                 Box(
                                     modifier = Modifier
@@ -445,7 +482,7 @@ internal fun CreatorMediaPickerSheet(
                                     .size(24.dp)
                                     .clip(CircleShape)
                                     .background(Color.Black.copy(alpha = 0.55f))
-                                    .clickable { previewIndex = idx },
+                                    .clickable(enabled = !hidden) { previewIndex = idx },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
@@ -476,9 +513,13 @@ internal fun CreatorMediaPickerSheet(
     }
 
     previewIndex?.let { idx ->
-        val urls = remember(files) { files.map { container.endpoints.resolveMediaUrl(it.url) ?: it.url } }
-        val titles = remember(files) {
-            files.map { f ->
+        val selected = files.getOrNull(idx) ?: return@let
+        val visible = files.filter { !it.needsWarning || it.url in confirmed }
+        val start = visible.indexOfFirst { it.id == selected.id }
+        if (start < 0) return@let
+        val urls = remember(visible) { visible.map { container.endpoints.resolveMediaUrl(it.url) ?: it.url } }
+        val titles = remember(visible) {
+            visible.map { f ->
                 buildString {
                     append(f.originalName?.takeIf { it.isNotBlank() } ?: f.id)
                     if (f.width > 0 && f.height > 0) append(" · ${f.width}×${f.height}")
@@ -488,7 +529,7 @@ internal fun CreatorMediaPickerSheet(
         }
         IgngImageLightbox(
             imageUrls = urls,
-            initialIndex = idx,
+            initialIndex = start,
             titles = titles,
             onDismiss = { previewIndex = null },
         )

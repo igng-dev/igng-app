@@ -11,6 +11,26 @@ private func fixture<T: Decodable>(_ name: String, _ type: T.Type) throws -> T {
     return try IgngJSON.makeDecoder().decode(type, from: Data(contentsOf: file))
 }
 
+@Test func bbsWarningResponsesAreEmptyAndRequireConfirmation() throws {
+    let post = try fixture("post_warning", BBSPostDetailDTO.self)
+    #expect(post.requiresWarning && post.warningChallenge != nil)
+    #expect(post.content.isEmpty && post.mediaUrls.isEmpty && post.mediaMeta.isEmpty)
+    let file = try fixture("creator_media_limited", BBSCreatorMediaFileDTO.self)
+    #expect(file.needsWarning && file.authorLimited == true && file.isPrivate)
+    #expect(file.accessGeneration == 5 && file.url.contains("access_generation=5"))
+    #expect(file.accessSyncStatus == "PENDING")
+    #expect(file.accessSyncNotice?.contains("同步") == true)
+    for status in ["SYNCED", "CACHE_EXPIRY", ""] {
+        let data = try JSONSerialization.data(withJSONObject: status.isEmpty ? [:] : ["access_sync_status": status])
+        let updated = try IgngJSON.makeDecoder().decode(BBSCreatorMediaFileDTO.self, from: data)
+        if status == "CACHE_EXPIRY" {
+            #expect(updated.accessSyncNotice?.contains("到期") == true)
+        } else {
+            #expect(updated.accessSyncNotice == nil)
+        }
+    }
+}
+
 @Test func bbsAccountAndErrorContracts() throws {
     let devices = try fixture("devices_list", CorePaginatedResponseDTO<CoreDeviceSessionDTO>.self)
     #expect(devices.data.first?.id.isEmpty == false)

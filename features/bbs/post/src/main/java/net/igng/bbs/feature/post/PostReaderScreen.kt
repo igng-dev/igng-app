@@ -57,17 +57,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import net.igng.bbs.common.BbsFloatingArticleBar
 import net.igng.bbs.core.data.BbsAppContainer
-import net.igng.bbs.core.data.BbsCacheKeys
-import net.igng.bbs.core.data.BbsCachePolicies
 import net.igng.bbs.core.data.BbsCacheTags
 import net.igng.bbs.core.data.CreateReportRequest
 import net.igng.bbs.core.model.AppPreferences
 import net.igng.bbs.core.model.BbsFormatters
 import net.igng.bbs.core.model.PostDetailDto
-import net.igng.core.data.IgngCacheScope
-import net.igng.core.data.rememberScreenHolder
-import net.igng.core.data.rememberSwrResource
-import net.igng.core.data.toKotlinResult
 import net.igng.core.designsystem.IgngAvatar
 import net.igng.core.designsystem.IgngContentWidths
 import net.igng.core.designsystem.IgngDetailSheet
@@ -96,9 +90,14 @@ import net.igng.core.markdown.MarkdownBlock
 import net.igng.core.markdown.MarkdownParser
 import net.igng.core.network.ApiResult
 
-private class PostReaderUiHolder {
-    val acknowledgedRestrictionState = mutableStateOf(false)
-    var refreshedUserId: Long? = null
+// Body, table of contents and attachments are exclusively owned by this visit.
+private class PostVisit {
+    var data by mutableStateOf<PostDetailDto?>(null)
+    var error by mutableStateOf<String?>(null)
+    var loading by mutableStateOf(true)
+    var request by mutableStateOf(0)
+    fun refresh() { request++ }
+    fun mutateLocal(transform: (PostDetailDto) -> PostDetailDto) { data = data?.let(transform) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -127,31 +126,30 @@ fun PostReaderScreen(
     val prefs by container.settingsRepository.preferences.collectAsState(initial = AppPreferences())
     val bootstrap by container.bootstrap.collectAsState()
     val activeAccount by container.sessionStore.activeAccount.collectAsState()
-    val readingUserId = remember(postId) { activeAccount?.userId }
+    val readingUserId = activeAccount?.userId
 
     val (_, readerPrimary, readerSecondary) = colors.readerSurfaceColors(prefs.reader.canvasTone)
 
-    val holder = rememberScreenHolder("bbs_post_reader_$postId") { PostReaderUiHolder() }
-    var acknowledgedRestriction by holder.acknowledgedRestrictionState
-
-    val (detailState, detailHandle) = rememberSwrResource<PostDetailDto>(
-        cache = container.swrCache,
-        cacheKey = BbsCacheKeys.postDetail(postId),
-        scope = IgngCacheScope.SESSION_AWARE,
-        policy = BbsCachePolicies.Detail,
-        tags = setOf(BbsCacheTags.POSTS),
-        slotKey = "bbs_post_detail_$postId",
-    ) {
-        container.postRepository.getPostDetail(postId).toKotlinResult()
-    }
-
-    LaunchedEffect(postId, readingUserId) {
-        if (readingUserId != null && holder.refreshedUserId != readingUserId) {
-            holder.refreshedUserId = readingUserId
-            if (detailState.data != null) detailHandle.silentRefresh()
+    val visit = remember(postId, readingUserId) { PostVisit() }
+    LaunchedEffect(visit, visit.request) {
+        visit.loading = true
+        visit.error = null
+        when (val result = container.postRepository.getPostDetail(postId)) {
+            is ApiResult.Success -> visit.data = result.data
+            is ApiResult.Failure -> {
+                visit.data = null
+                visit.error = result.error.message
+            }
         }
+        visit.loading = false
     }
-    val detail = detailState.data
+    val detail = visit.data
+    var confirmedImages by remember(visit, detail?.mediaMeta) { mutableStateOf(emptySet<String>()) }
+    val imageWarnings = detail?.mediaMeta.orEmpty().filter { (id, meta) ->
+        meta.display == "WARN_IMAGE" && id !in confirmedImages
+    }
+    val visibleImages = detail?.mediaUrls.orEmpty() - imageWarnings.keys
+
     val liked = detail?.viewerState?.isLiked ?: false
     val likeCount = detail?.likeCount ?: 0
     val favorited = detail?.viewerState?.isFavorited ?: false
@@ -172,8 +170,8 @@ fun PostReaderScreen(
     // A predictive-back preview can compose the previous entry without resuming it.
     var viewRecorded by rememberSaveable(postId) { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle, detail?.id) {
-        val current = detail ?: return@LaunchedEffect
+    LaunchedEffect(lifecycle, detail?.id, detail?.requiresWarning) {
+        val current = detail?.takeUnless { it.requiresWarning } ?: return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             if (!viewRecorded) {
                 delay(1200L)
@@ -183,13 +181,13 @@ fun PostReaderScreen(
         }
     }
 
-    val document = remember(detail?.content, detail?.format, detail?.id, detail?.mediaUrls, detail?.mediaMeta) {
-        val d = detail ?: return@remember null
+    val document = remember(detail?.requiresWarning, detail?.content, detail?.format, detail?.id, visibleImages, detail?.mediaMeta) {
+        val d = detail?.takeUnless { it.requiresWarning } ?: return@remember null
         MarkdownParser.parse(
             source = d.content,
             format = d.format,
             resolveUrl = { raw ->
-                container.endpoints.resolvePostMediaUrl(raw, d.id, d.mediaUrls)
+                container.endpoints.resolvePostMediaUrl(raw, d.id, visibleImages)
             },
             resolveImageAspectRatio = { raw, resolved ->
                 container.endpoints.resolvePostMediaAspectRatio(raw, d.mediaMeta)
@@ -252,28 +250,27 @@ fun PostReaderScreen(
                     },
                 )
 
-                val showArticlePullRefresh = detail != null && (!detail.restrictedWarning || acknowledgedRestriction)
+                val showArticlePullRefresh = detail != null && !detail.requiresWarning
                 if (!showArticlePullRefresh) {
                     IgngTopRefreshBar(
-                        active = detailState.isInitialLoading || detailState.isRevalidating || detailState.isUserRefreshing,
+                        active = visit.loading,
                     )
                 }
 
                 when {
-                    detailState.isInitialLoading && detail == null -> IgngLoadingCenter(loading = true)
-                    detailState.error != null && detail == null -> Box(Modifier.padding(16.dp)) {
-                        IgngErrorTile(message = detailState.error!!, onRetry = { detailHandle.refresh() })
+                    visit.loading && detail == null -> IgngLoadingCenter(loading = true)
+                    visit.error != null && detail == null -> Box(Modifier.padding(16.dp)) {
+                        IgngErrorTile(message = visit.error!!, onRetry = { visit.refresh() })
                     }
                     detail != null -> {
                         val d = detail
-                        // Restricted warning gate (ban_status = 4)
-                        if (d.restrictedWarning && !acknowledgedRestriction) {
+                        if (d.requiresWarning) {
                             Box(modifier = Modifier.padding(16.dp)) {
                                 IgngTile {
                                     Text("内容受限提示", style = IgngTheme.type.sectionTitle, color = colors.warning)
                                     Spacer(Modifier.height(8.dp))
                                     Text(
-                                        text = d.restrictedReason?.ifBlank { null }
+                                        text = d.warningMessage?.ifBlank { null } ?: d.restrictedReason?.ifBlank { null }
                                             ?: "本文被标记为受限制内容，仅限通过链接访问并确认后浏览。",
                                         style = IgngTheme.type.body,
                                         color = colors.textSecondary,
@@ -282,8 +279,14 @@ fun PostReaderScreen(
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         IgngSecondaryButton(text = "返回", onClick = onBack, modifier = Modifier.weight(1f))
                                         IgngPrimaryButton(
-                                            text = "确认继续阅读",
-                                            onClick = { acknowledgedRestriction = true },
+                                            text = if (d.warningChallenge.isNullOrBlank()) "前往网页" else "确认继续阅读",
+                                            onClick = {
+                                                if (container.postRepository.confirmWarning(postId, d.warningChallenge)) {
+                                                    visit.refresh()
+                                                } else {
+                                                    onOpenLink(d.webUrl ?: container.endpoints.postWebUrl(d.numericId))
+                                                }
+                                            },
                                             modifier = Modifier.weight(1f),
                                         )
                                     }
@@ -291,10 +294,10 @@ fun PostReaderScreen(
                             }
                         } else {
                             IgngPullToRefreshBox(
-                                isRefreshing = detailState.isUserRefreshing,
-                                isRevalidating = detailState.isRevalidating,
+                                isRefreshing = visit.loading,
+                                isRevalidating = false,
                                 onRefresh = {
-                                    detailHandle.refresh()
+                                    visit.refresh()
                                     container.swrCache.markStale(BbsCacheTags.COMMENTS)
                                 },
                                 modifier = Modifier.weight(1f),
@@ -369,14 +372,14 @@ fun PostReaderScreen(
                                                         onClick = {
                                                             if (activeAccount == null) { onRequireLogin(); return@IgngTagChip }
                                                             val prevFollowing = followingAuthor
-                                                            detailHandle.mutateLocal { cur ->
+                                                            visit.mutateLocal { cur ->
                                                                 cur.copy(viewerState = cur.viewerState.copy(isFollowingAuthor = !prevFollowing))
                                                             }
                                                             scope.launch {
                                                                 when (val r = container.profileRepository.toggleFollow(author.id)) {
                                                                     is ApiResult.Success -> Unit
                                                                     is ApiResult.Failure -> {
-                                                                        detailHandle.mutateLocal { cur ->
+                                                                        visit.mutateLocal { cur ->
                                                                             cur.copy(viewerState = cur.viewerState.copy(isFollowingAuthor = prevFollowing))
                                                                         }
                                                                         feedbackBanner = r.error.message
@@ -423,7 +426,27 @@ fun PostReaderScreen(
                                     // Item 1: Summary + Column card
                                     item(key = "post_context_cards") {
                                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                            d.coverUrl?.let { net.igng.core.designsystem.IgngContentImage(container.endpoints.resolveMediaUrl(it), "文章封面", Modifier.fillMaxWidth()) }
+                                            imageWarnings.forEach { (id, warning) ->
+                                                IgngTile {
+                                                    Text(warning.warningMessage ?: "这张图片已设为限制查看。", color = colors.warning)
+                                                    IgngSecondaryButton(text = "确认查看图片 · " + id.takeLast(6), onClick = {
+                                                        val target = container.endpoints.resolveMediaUrl(d.mediaUrls[id])
+                                                        if (target != null && container.httpClient.reviewSession.confirm(target, warning.warningChallenge)) {
+                                                            confirmedImages += id
+                                                        } else visit.refresh()
+                                                    })
+                                                }
+                                            }
+                                            d.coverUrl?.takeIf { url -> imageWarnings.keys.none { d.mediaUrls[it] == url } }
+                                                ?.let { net.igng.core.designsystem.IgngContentImage(container.endpoints.resolveMediaUrl(it), "文章封面", Modifier.fillMaxWidth()) }
+                                            val displays = d.mediaMeta.values.mapNotNull { it.display }
+                                            if ("LIMITED_PLACEHOLDER" in displays || "PENDING_PLACEHOLDER" in displays) {
+                                                IgngInfoBanner(
+                                                    title = "部分图片已隐藏",
+                                                    message = "图片限制查看或待审核，可在账户安全中调整图片显示设置。",
+                                                    tone = IgngTone.WARNING,
+                                                )
+                                            }
                                             d.copyright?.takeIf { it.isNotBlank() }?.let { Text(it, color = colors.textSecondary) }
                                             d.summary?.takeIf { it.isNotBlank() }?.let { summary ->
                                                 IgngTile(soft = true, padding = PaddingValues(14.dp)) {
@@ -526,7 +549,7 @@ fun PostReaderScreen(
             }
 
             // Auto-hiding Floating Article Action Bar
-            if (detail != null && (!detail.restrictedWarning || acknowledgedRestriction)) {
+            if (detail != null && !detail.requiresWarning) {
                 BbsFloatingArticleBar(
                     visible = barVisibility.visible,
                     liked = liked,
@@ -539,7 +562,7 @@ fun PostReaderScreen(
                         val prevCount = likeCount
                         val nextLiked = !prevLiked
                         val nextCount = (prevCount + if (nextLiked) 1 else -1).coerceAtLeast(0)
-                        detailHandle.mutateLocal { cur ->
+                        visit.mutateLocal { cur ->
                             cur.copy(
                                 likeCount = nextCount,
                                 viewerState = cur.viewerState.copy(isLiked = nextLiked),
@@ -549,7 +572,7 @@ fun PostReaderScreen(
                             when (val r = container.postRepository.toggleLike(detail.id)) {
                                 is ApiResult.Success -> Unit
                                 is ApiResult.Failure -> {
-                                    detailHandle.mutateLocal { cur ->
+                                    visit.mutateLocal { cur ->
                                         cur.copy(
                                             likeCount = prevCount,
                                             viewerState = cur.viewerState.copy(isLiked = prevLiked),
@@ -563,14 +586,14 @@ fun PostReaderScreen(
                     onFavorite = {
                         if (activeAccount == null) { onRequireLogin(); return@BbsFloatingArticleBar }
                         val prevFav = favorited
-                        detailHandle.mutateLocal { cur ->
+                        visit.mutateLocal { cur ->
                             cur.copy(viewerState = cur.viewerState.copy(isFavorited = !prevFav))
                         }
                         scope.launch {
                             when (val r = container.postRepository.toggleFavorite(detail.id)) {
                                 is ApiResult.Success -> Unit
                                 is ApiResult.Failure -> {
-                                    detailHandle.mutateLocal { cur ->
+                                    visit.mutateLocal { cur ->
                                         cur.copy(viewerState = cur.viewerState.copy(isFavorited = prevFav))
                                     }
                                     feedbackBanner = r.error.message
@@ -596,7 +619,7 @@ fun PostReaderScreen(
         }
 
         // Modal Comments Sheet inherits active reader canvas tone (Default / Warm Paper / Ink Dark)
-        if (showCommentsSheet && detail != null && (!detail.restrictedWarning || acknowledgedRestriction)) {
+        if (showCommentsSheet && detail != null && !detail.requiresWarning) {
             PostCommentsSheet(
                 commentsEnabled = detail.commentsEnabled,
                 totalCommentCount = detail.commentCount,
@@ -622,7 +645,7 @@ fun PostReaderScreen(
     }
 
     // Image Lightbox
-    lightboxIndex?.takeIf { detail != null && (!detail.restrictedWarning || acknowledgedRestriction) }?.let { idx ->
+    lightboxIndex?.takeIf { detail != null && !detail.requiresWarning }?.let { idx ->
         val imageBlocks = remember(document) {
             document?.blocks?.filterIsInstance<MarkdownBlock.Image>().orEmpty()
         }

@@ -33,6 +33,17 @@ import org.junit.Test
 
 class DtoDeserializationTest {
     @Test
+    fun privacyAwareCommandsRequireExplicitGatewaySupport() {
+        val input = buildJsonObject { put("authorLimited", true) }
+        for (op in listOf("create", "submit", "visibility", "importCommit", "publishMedia", "rightsVerification", "essayShow")) {
+            val body = creatorCommandBody("7", op, 42, null, input)
+            assertEquals(JsonPrimitive(1), body["review_policy"])
+            assertEquals(input, body["input"])
+        }
+        assertFalse("review_policy" in creatorCommandBody("7", "edit", 42, "chapter", input))
+    }
+
+    @Test
     fun creatorChapterHasIndependentVersionAndRichText() {
         val response = json.parseToJsonElement(loadFixture("creator_node.json")).jsonObject.getValue("result").jsonObject
         assertEquals(4, response.getValue("version").jsonPrimitive.int)
@@ -86,6 +97,18 @@ class DtoDeserializationTest {
     }
 
     @Test
+    fun warningsExcludeReaderDataAndCannotSeedOffline() {
+        val work = json.decodeFromString(InkWorkDetailDto.serializer(), loadFixture("work_warning.json"))
+        assertTrue(work.requiresWarning && !work.permitsOffline)
+        assertTrue(work.nodes.isEmpty() && work.mediaUrls.isEmpty() && !work.warningChallenge.isNullOrBlank())
+        val node = json.decodeFromString(InkNodeDetailDto.serializer(), loadFixture("node_warning.json"))
+        assertTrue(node.requiresWarning && !node.permitsOffline)
+        assertTrue(node.node.blocks.isEmpty() && node.pages.isEmpty() && !node.warningChallenge.isNullOrBlank())
+        assertTrue(!node.copy(accessState = "ALLOW").requiresWarning)
+        assertTrue(!node.copy(accessState = "ALLOW").permitsOffline)
+    }
+
+    @Test
     fun deserializesLibraryStatsWorkDetailAndNodes() {
         val lib = json.decodeFromString(InkLibraryDto.serializer(), loadFixture("library.json"))
         assertEquals(1, lib.favorites.size)
@@ -125,7 +148,7 @@ class DtoDeserializationTest {
             detail.resolveMediaUrl("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", endpoints),
         )
         assertEquals(
-            "https://www.igng.net/api/v1/ink/works/101/media/ffffffffffffffffffffffffffffffff",
+            null,
             detail.resolveMediaUrl("ffffffffffffffffffffffffffffffff", endpoints),
         )
 
@@ -152,7 +175,7 @@ class DtoDeserializationTest {
         assertEquals(8, novel.commentCounts.chapter)
         assertTrue(novel.mediaDelivery.isEmpty())
 
-        // Verify optional media_delivery CDN direct resolution and fallback
+        // Old explicitly supplied delivery URLs still resolve. Missing URLs must never be synthesized.
         val withCdn = novel.copy(
             mediaDelivery = mapOf(
                 "ffffffffffffffffffffffffffffffff" to net.igng.ink.core.model.InkMediaDeliveryDto(
@@ -167,7 +190,7 @@ class DtoDeserializationTest {
             withCdn.resolveMediaUrl(101, "ffffffffffffffffffffffffffffffff", endpoints),
         )
         assertEquals(
-            "https://www.igng.net/api/v1/ink/works/101/media/ffffffffffffffffffffffffffffffff",
+            null,
             novel.resolveMediaUrl(101, "ffffffffffffffffffffffffffffffff", endpoints),
         )
 

@@ -49,7 +49,6 @@ import net.igng.bbs.core.model.BbsFormatters
 import net.igng.bbs.core.model.ColumnSummaryDto
 import net.igng.bbs.core.model.CreatorPostDetailDto
 import net.igng.bbs.core.model.PostVersionDto
-import net.igng.bbs.core.model.SiteEndpoints
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngDetailSheet
@@ -94,14 +93,20 @@ internal fun ArticleSettingsSheet(
     selectedColumnId: String?,
     onSelectColumn: (String?) -> Unit,
     visibility: String,
+    authorLimited: Boolean,
+    onAuthorLimitedChange: (Boolean) -> Unit,
+    privateUploads: Boolean,
+    onPrivateUploadsChange: (Boolean) -> Unit,
+    limitedUploads: Boolean,
+    onLimitedUploadsChange: (Boolean) -> Unit,
     onSelectVisibility: (String) -> Unit,
     commentsEnabled: Boolean,
     onCommentsEnabledChange: (Boolean) -> Unit,
     copyright: String,
     onCopyrightChange: (String) -> Unit,
     coverMediaId: String,
-    endpoints: SiteEndpoints,
-    currentPostId: String?,
+    coverPreviewUrl: String?,
+    onConfirmCover: (() -> Unit)?,
     uploadingCover: Boolean,
     onPickCover: () -> Unit,
     onPickCoverFromLibrary: (() -> Unit)? = null,
@@ -157,7 +162,8 @@ internal fun ArticleSettingsSheet(
                     CreatorFieldBlock(label = "文章封面") {
                         CreatorCoverPickerField(
                             coverMediaId = coverMediaId,
-                            previewUrl = endpoints.resolveMediaIdPreviewUrl(coverMediaId, currentPostId),
+                            previewUrl = coverPreviewUrl,
+                            onConfirmCover = onConfirmCover,
                             onPickFromMediaLibrary = { onPickCoverFromLibrary?.invoke() ?: onPickCover() },
                             onUploadFromGallery = onPickCover,
                             onRemoveCover = onRemoveCover,
@@ -234,6 +240,9 @@ internal fun ArticleSettingsSheet(
             }
 
             // Section 3: Permissions & Interaction
+            CreatorFormGroupCard(title = "新上传的图片和封面", subtitle = "只作用于接下来的上传，不修改图库已有文件") {
+                MediaAccessSwitches(privateUploads, onPrivateUploadsChange, limitedUploads, onLimitedUploadsChange)
+            }
             if (isOwner) {
                 CreatorFormGroupCard(
                     title = "权限与互动",
@@ -256,6 +265,7 @@ internal fun ArticleSettingsSheet(
 
                     IgngHairlineDivider()
 
+                    ArticleWarningSwitch(authorLimited, onAuthorLimitedChange)
                     IgngSwitchRow(
                         title = "允许评论",
                         subtitle = "关闭后读者将无法发表新评论",
@@ -312,6 +322,11 @@ internal fun ArticlePublishSheet(
     plainLength: Int,
     isOwner: Boolean,
     schedulingEnabled: Boolean,
+    authorLimited: Boolean,
+    onAuthorLimitedChange: (Boolean) -> Unit,
+    privateArticle: Boolean,
+    allowLateRelease: Boolean,
+    onAllowLateReleaseChange: (Boolean) -> Unit,
     schedule: Boolean,
     onScheduleChange: (Boolean) -> Unit,
     planVersion: Int?,
@@ -395,6 +410,11 @@ internal fun ArticlePublishSheet(
                 )
             }
 
+            if (isOwner) {
+                CreatorFormGroupCard(title = if (privateArticle) "仅自己可见" else "阅读提醒") {
+                    ArticleWarningSwitch(authorLimited, onAuthorLimitedChange)
+                }
+            }
             if (isOwner && schedulingEnabled) {
                 CreatorFormGroupCard(title = "发布时机") {
                     IgngSegmentedTabs(
@@ -405,6 +425,7 @@ internal fun ArticlePublishSheet(
                     )
                     if (schedule) {
                         PlanPicker(scheduleTime, onScheduleTimeChange)
+                        LateReleaseSwitch(allowLateRelease, onAllowLateReleaseChange)
                     }
                     if (planVersion != null) {
                         IgngInfoBanner(
@@ -416,7 +437,7 @@ internal fun ArticlePublishSheet(
                 }
             }
 
-            CreatorFormGroupCard(title = "AI 辅助选项") {
+            if (!authorLimited && !privateArticle) CreatorFormGroupCard(title = "AI 辅助选项") {
                 IgngSwitchRow(
                     title = "请求 AI 建议摘要",
                     subtitle = "提交后异步生成推荐摘要，可在文章设置中采用",
@@ -705,4 +726,43 @@ internal fun EditorConflictDialog(
             }
         }
     }
+}
+
+@Composable
+internal fun ArticleWarningSwitch(checked: Boolean, change: (Boolean) -> Unit) {
+    IgngSwitchRow(
+        title = "限制查看本文",
+        subtitle = "跳过本文审核，打开前会有提醒。仅自己可见时也会提醒，不改变已上传图片。",
+        checked = checked,
+        onCheckedChange = change,
+    )
+}
+
+@Composable
+internal fun LateReleaseSwitch(checked: Boolean, change: (Boolean) -> Unit) {
+    IgngSwitchRow(
+        title = "允许最多延后 15 分钟发布",
+        subtitle = "需要先审核时，等到结论再发。关闭后若错过指定时间，需要重新排期。",
+        checked = checked,
+        onCheckedChange = change,
+    )
+}
+
+@Composable
+internal fun MediaAccessSwitches(
+    privateFile: Boolean, changePrivacy: (Boolean) -> Unit,
+    authorLimited: Boolean, changeLimited: (Boolean) -> Unit,
+) {
+    IgngSwitchRow(
+        title = "图片仅自己可见",
+        subtitle = "引用到公开内容时，其他人也无法看到私密图片。",
+        checked = privateFile,
+        onCheckedChange = changePrivacy,
+    )
+    IgngSwitchRow(
+        title = "图片限制查看",
+        subtitle = "跳过图片审核，单独打开前会有提醒，自己也需要确认。",
+        checked = authorLimited,
+        onCheckedChange = changeLimited,
+    )
 }

@@ -4,13 +4,9 @@ import ImageIO
 import PhotosUI
 import SwiftUI
 import UIKit
-import WebKit
 
-/// Real BBS article composer backed by `/api/v1/bbs/creator/**`:
-/// - Lazily constructs `WKWebView` preview inside `makeUIView` (never eagerly in `@State` init).
-/// - Resizes & JPEG-compresses images off `@MainActor` via `Task.detached`, uploads binary
-///   via `POST /api/v1/bbs/creator/media`, and inserts `igng://media/<id>` (never base64).
-/// - Syncs light/dark theme CSS variables in `updateUIView`.
+/// Compose and preview use the same authenticated client as the reader. Image
+/// confirmations live in memory only and never enter the saved article.
 /// - Persists local drafts automatically via `BBSDraftStore`, supports `If-Match` optimistic locking,
 ///   submit/withdraw, and version history restoration.
 struct Editor: View {
@@ -36,7 +32,13 @@ struct Editor: View {
     @State private var coverMediaId: String?
     @State private var commentsEnabled = true
     @State private var visibility = "public"
+    @State private var authorLimited = false
+    @State private var privateUploads = false
+    @State private var limitedUploads = false
+    @State private var scheduleVersion: Int?
+    @State private var isOwner = true
     @State private var mediaUrls: [String: String] = [:]
+    @State private var mediaMeta: [String: BBSMediaMetaDTO] = [:]
 
     @State private var mode: EditorMode = .compose
     @State private var isLoading = true
@@ -98,11 +100,7 @@ struct Editor: View {
             } else if mode == .compose {
                 composeBody
             } else {
-                BBSLazyPreviewWebView(
-                    markdown: BBSMediaResolver.resolveMarkdown(content, mediaUrls: mediaUrls, endpoints: bbs.endpoints),
-                    title: title,
-                    palette: palette
-                )
+                articlePreview
             }
         }
         .background(palette.canvas.color)
@@ -133,7 +131,9 @@ struct Editor: View {
 
                 Menu {
                     Button("保存草稿") { Task { await saveDraft(showFeedback: true) } }
-                    Button("提交发布") { Task { await submitPost() } }
+                    Button(scheduleVersion == nil ? "提交发布" : "替换定时计划并立即发布") {
+                        Task { await submitPost() }
+                    }
                     if moderationStatus == "pending" {
                         Button("撤回审核", role: .destructive) { Task { await withdraw() } }
                     }
@@ -317,6 +317,7 @@ struct Editor: View {
 
                 BentoCard {
                     Text("封面与选项").bentoType(.sectionLabel)
+                    coverPreview
                     PhotosPicker(selection: $coverPhoto, matching: .images) { [hasCover = coverMediaId != nil] in
                         Label(hasCover ? "更换封面图" : "上传封面图", systemImage: "photo")
                     }
@@ -326,9 +327,19 @@ struct Editor: View {
                     BentoDivider()
                     Picker("可见性", selection: $visibility) {
                         Text("公开").tag("public")
-                        Text("仅关注者").tag("followers")
+                        Text("仅粉丝").tag("followers")
+                        Text("仅关注").tag("following")
+                        Text("仅自己").tag("private")
                     }
                     .pickerStyle(.segmented)
+                    .disabled(!isOwner)
+                    if isOwner {
+                        Toggle("限制查看本文", isOn: $authorLimited)
+                        Text("跳过本文审核，打开前会有提醒。仅自己可见时也会提醒，不修改已上传图片。").bentoType(.caption)
+                    }
+                    BentoDivider()
+                    Text("接下来上传的插图和封面").bentoType(.sectionLabel)
+                    BBSMediaAccessOptions(privateFile: $privateUploads, limited: $limitedUploads)
                 }
             }
             .navigationTitle("文章设置")
@@ -389,10 +400,13 @@ struct Editor: View {
             do {
                 let detail = try await bbs.creator.getPostDetail(remotePostId)
                 guard detail.id == remotePostId else { throw BBSLocalDraft.DraftError.invalidResponse }
+                isOwner = detail.isOwner
+                scheduleVersion = detail.scheduleVersion
                 if let latest = bbs.draftStore.localForReload(id: draftId, detail: detail) {
                     applyLocalDraft(latest)
                     guard (latest.expectedVersion ?? -1) <= detail.workspaceVersion else { return }
                     mediaUrls = detail.mediaUrls
+                    mediaMeta = detail.mediaMeta
                     moderationStatus = detail.moderationStatus
                     if latest.expectedVersion != detail.workspaceVersion {
                         conflict = detail
@@ -420,6 +434,9 @@ struct Editor: View {
         coverMediaId = draft.coverMediaId
         commentsEnabled = draft.commentsEnabled
         visibility = draft.visibility
+        authorLimited = draft.authorLimited ?? false
+        limitedUploads = draft.limitedUploads ?? false
+        privateUploads = draft.privateUploads ?? false
     }
 
     private func applyRemoteDetail(_ detail: BBSCreatorPostDetailDTO) {
@@ -436,8 +453,12 @@ struct Editor: View {
         selectedColumnId = detail.column?.id
         coverMediaId = detail.draft?.coverMediaId ?? detail.coverMediaId
         commentsEnabled = detail.commentsEnabled
-        visibility = detail.visibility
+        visibility = detail.draftVisibility
+        isOwner = detail.isOwner
+        scheduleVersion = detail.scheduleVersion
+        authorLimited = detail.draftAuthorLimited
         mediaUrls = detail.mediaUrls
+        mediaMeta = detail.mediaMeta
     }
 
     private var draftSnapshot: BBSLocalDraft {
@@ -447,6 +468,7 @@ struct Editor: View {
             categoryId: selectedCategoryId.isEmpty ? nil : selectedCategoryId,
             columnId: selectedColumnId, coverMediaId: coverMediaId,
             commentsEnabled: commentsEnabled, visibility: visibility,
+            authorLimited: isOwner ? authorLimited : nil, limitedUploads: limitedUploads, privateUploads: privateUploads,
             updatedAt: .distantPast
         )
     }
@@ -455,6 +477,65 @@ struct Editor: View {
         guard !isLoading, !finished else { return }
         if remotePostId != nil, expectedVersion == nil, title.isEmpty, content.isEmpty { return }
         bbs.draftStore.save(draftSnapshot)
+    }
+
+    private static func rawID(_ value: String) -> String {
+        value.hasPrefix("med_") ? String(value.dropFirst(4)) : value
+    }
+
+    private func needsConfirmation(_ id: String) -> Bool {
+        let info = mediaMeta[Self.rawID(id)]
+        return info?.display == "WARN_IMAGE" || info?.accessState == "WARNING"
+    }
+
+    @ViewBuilder
+    private func imageWarning(_ id: String) -> some View {
+        if let warning = mediaMeta[id] {
+            Text(warning.warningMessage ?? "这张图片已设为限制查看。").bentoType(.caption)
+            Button("确认查看图片 · \(id.suffix(6))") {
+                guard let url = bbs.endpoints.resolveMediaURL(mediaUrls[id]),
+                      bbs.creator.http.reviewSession.confirm(url, challenge: warning.warningChallenge) else {
+                    errorMessage = "图片确认已失效，请保存草稿并重新打开。"
+                    return
+                }
+                mediaMeta.removeValue(forKey: id)
+            }
+            .buttonStyle(BentoSecondaryButtonStyle(compact: true))
+        }
+    }
+
+    @ViewBuilder
+    private var coverPreview: some View {
+        if let coverMediaId {
+            let id = Self.rawID(coverMediaId)
+            if needsConfirmation(id) {
+                imageWarning(id)
+            } else if let url = bbs.endpoints.resolveMediaURL(mediaUrls[id]) {
+                BentoAsyncImage(url: url, contentMode: .fit)
+                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: BentoRadius.inner, style: .continuous))
+            }
+        }
+    }
+
+    private var articlePreview: some View {
+        let hidden = mediaMeta.keys.filter { needsConfirmation($0) }.sorted()
+        let markdown = BBSMediaResolver.resolveMarkdown(
+            content, mediaUrls: mediaUrls.filter { !needsConfirmation($0.key) }, endpoints: bbs.endpoints)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: BentoSpacing.gap) {
+                Text(title).font(.title2.weight(.semibold))
+                coverPreview
+                ForEach(hidden, id: \.self) { id in
+                    if id != coverMediaId.map(Self.rawID) && content.contains(id) {
+                        imageWarning(id)
+                    }
+                }
+                BentoMarkdownView(markdown, endpoints: bbs.endpoints)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(BentoSpacing.inset)
+        }
     }
 
     // MARK: - Off-MainActor Image Processing & Real Upload
@@ -483,10 +564,11 @@ struct Editor: View {
             let uploaded = try await bbs.creator.uploadMedia(
                 fileName: prepared.fileName,
                 mimeType: prepared.mimeType,
-                data: prepared.data
+                data: prepared.data, privateFile: privateUploads, authorLimited: limitedUploads
             )
-            mediaUrls[uploaded.id] = uploaded.url
-            mediaUrls[uploaded.rawId] = uploaded.url
+            let id = uploaded.rawId.isEmpty ? Self.rawID(uploaded.id) : uploaded.rawId
+            mediaUrls[id] = uploaded.url
+            mediaMeta[id] = BBSMediaMetaDTO(upload: uploaded)
             if asCover {
                 coverMediaId = uploaded.id
                 bbs.showToast("封面已上传", kind: .success)
@@ -559,8 +641,10 @@ struct Editor: View {
                     bbs.draftStore.link(detail, to: submitted.id)
                     remotePostId = detail.id
                     expectedVersion = detail.workspaceVersion
+                    scheduleVersion = detail.scheduleVersion
                     moderationStatus = detail.moderationStatus
                     mediaUrls.merge(detail.mediaUrls) { _, new in new }
+                    mediaMeta.merge(detail.mediaMeta) { _, new in new }
                 }
             )
             guard generation == session.sessionGeneration,
@@ -595,21 +679,13 @@ struct Editor: View {
         isSaving = true
         defer { isSaving = false }
         do {
-            let res = try await bbs.creator.submitPost(
-                postID,
-                request: BBSSubmitCreatorPostRequest(
-                    title: saved.title.trimmingCharacters(in: .whitespacesAndNewlines),
-                    content: saved.content, summary: saved.summary.isEmpty ? nil : saved.summary,
-                    tags: saved.tags, format: "markdown"
-                )
-            )
-            guard generation == session.sessionGeneration, res.postId == postID else {
+            guard let version = saved.expectedVersion else { throw BBSLocalDraft.DraftError.invalidResponse }
+            let res = try await bbs.creator.articleAction(postID, .init(
+                action: .submit, expectedVersion: version, replaceVersion: scheduleVersion,
+                authorLimited: saved.authorLimited
+            ))
+            guard generation == session.sessionGeneration, res.postID == postID else {
                 errorMessage = "未确认发布结果，已保留本机草稿。"
-                return
-            }
-            moderationStatus = res.moderationStatus
-            guard !res.rejected, res.moderationStatus != "rejected" else {
-                errorMessage = "发布未通过，已保留本机草稿。"
                 return
             }
             guard saved.sameEdits(as: draftSnapshot), bbs.draftStore.deleteSubmitted(saved) else {
@@ -617,11 +693,7 @@ struct Editor: View {
                 return
             }
             finished = true
-            if res.moderationStatus == "approved" || res.provisional {
-                bbs.showToast("已提交发布", kind: .success)
-            } else {
-                bbs.showToast("已提交审核", kind: .info)
-            }
+            bbs.showToast(res.publicationLabel, kind: res.publicationState == "WAIT_REVIEW" ? .info : .success)
             dismiss()
         } catch {
             errorMessage = BBSErrorMapper.friendlyMessage(for: error)
@@ -709,158 +781,6 @@ private struct BBSVersionHistorySheet: View {
         } catch {
             errorMessage = BBSErrorMapper.friendlyMessage(for: error)
         }
-    }
-}
-
-// MARK: - Lazy WKWebView Preview with Live Theme Sync
-
-private struct BBSLazyPreviewWebView: UIViewRepresentable {
-    let markdown: String
-    let title: String
-    let palette: BentoPalette
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.defaultWebpagePreferences.allowsContentJavaScript = false
-        let webView = WKWebView(frame: .zero, configuration: config)
-        webView.navigationDelegate = context.coordinator
-        webView.isOpaque = false
-        webView.backgroundColor = .clear
-        webView.scrollView.backgroundColor = .clear
-        let html = Self.renderHTML(title: title, markdown: markdown, palette: palette)
-        context.coordinator.lastContentKey = "\(title)|\(markdown)"
-        context.coordinator.lastThemeKey = "\(palette.isDark)-\(palette.canvas.hex)-\(palette.textPrimary.hex)"
-        webView.loadHTMLString(html, baseURL: nil)
-        return webView
-    }
-
-    func updateUIView(_ uiView: WKWebView, context: Context) {
-        let contentKey = "\(title)|\(markdown)"
-        let themeKey = "\(palette.isDark)-\(palette.canvas.hex)-\(palette.textPrimary.hex)"
-        guard contentKey != context.coordinator.lastContentKey || themeKey != context.coordinator.lastThemeKey else {
-            return
-        }
-        context.coordinator.lastContentKey = contentKey
-        context.coordinator.lastThemeKey = themeKey
-        uiView.loadHTMLString(Self.renderHTML(title: title, markdown: markdown, palette: palette), baseURL: nil)
-    }
-
-    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        uiView.stopLoading()
-        uiView.navigationDelegate = nil
-    }
-
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        var lastContentKey = ""
-        var lastThemeKey = ""
-
-        func webView(
-            _ webView: WKWebView,
-            decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
-        ) {
-            decisionHandler(navigationAction.request.url?.absoluteString == "about:blank" ? .allow : .cancel)
-        }
-    }
-
-    private static func escapeHTML(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-    }
-
-    private static func renderHTML(title: String, markdown: String, palette: BentoPalette) -> String {
-        let blocks = MarkdownParser.parse(markdown)
-        var bodyParts: [String] = []
-        if !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            bodyParts.append("<h1>\(escapeHTML(title))</h1>")
-        }
-        for block in blocks {
-            switch block {
-            case .heading(let level, let text):
-                let tag = "h\(min(max(level, 1), 6))"
-                bodyParts.append("<\(tag)>\(escapeHTML(text))</\(tag)>")
-            case .paragraph(let text):
-                bodyParts.append("<p>\(escapeHTML(text))</p>")
-            case .quote(let text):
-                bodyParts.append("<blockquote>\(escapeHTML(text))</blockquote>")
-            case .codeBlock(_, let code):
-                bodyParts.append("<pre><code>\(escapeHTML(code))</code></pre>")
-            case .bulletList(let items):
-                let li = items.map { "<li>\(escapeHTML($0))</li>" }.joined()
-                bodyParts.append("<ul>\(li)</ul>")
-            case .orderedList(let items):
-                let li = items.map { "<li>\(escapeHTML($0))</li>" }.joined()
-                bodyParts.append("<ol>\(li)</ol>")
-            case .image(let alt, let urlString):
-                let escapedURL = escapeHTML(urlString)
-                if urlString.hasPrefix("https://") {
-                    bodyParts.append("<img src=\"\(escapedURL)\" alt=\"\(escapeHTML(alt))\">")
-                }
-            case .divider:
-                bodyParts.append("<hr>")
-            }
-        }
-        if bodyParts.isEmpty {
-            bodyParts.append("<p class=\"muted\">暂无可预览内容</p>")
-        }
-        return """
-        <!doctype html>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https:; style-src 'unsafe-inline'">
-        <style>
-          :root {
-            color-scheme: \(palette.isDark ? "dark" : "light");
-            --bg: \(palette.canvas.hex);
-            --fg: \(palette.textPrimary.hex);
-            --muted: \(palette.textMuted.hex);
-            --accent: \(palette.accent.hex);
-            --line: \(palette.line.hex);
-            --code-bg: \(palette.codeBackground.hex);
-          }
-          body {
-            background: var(--bg);
-            color: var(--fg);
-            font: -apple-system-body;
-            line-height: 1.65;
-            padding: 16px;
-            margin: 0;
-            word-break: break-word;
-          }
-          h1 { font-size: 1.45em; margin-top: 0; }
-          h2, h3 { margin-top: 1.3em; }
-          blockquote {
-            margin: 12px 0;
-            padding: 6px 12px;
-            border-left: 3px solid var(--accent);
-            color: var(--muted);
-          }
-          pre {
-            background: var(--code-bg);
-            padding: 12px;
-            border-radius: 10px;
-            overflow-x: auto;
-          }
-          hr { border: none; border-top: 1px solid var(--line); margin: 16px 0; }
-          img { display: block; max-width: 100%; border-radius: 10px; margin: 10px 0; }
-          .muted { color: var(--muted); }
-        </style>
-        \(bodyParts.joined(separator: "\n"))
-        """
-    }
-}
-
-private extension ARGB {
-    var hex: String {
-        let r = (value >> 16) & 0xFF
-        let g = (value >> 8) & 0xFF
-        let b = value & 0xFF
-        return String(format: "#%02X%02X%02X", r, g, b)
     }
 }
 #endif

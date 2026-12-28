@@ -7,7 +7,10 @@ import coil3.ImageLoader
 import coil3.disk.DiskCache
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
+import coil3.intercept.Interceptor
 import coil3.memory.MemoryCache
+import coil3.request.CachePolicy
+import coil3.request.ImageResult
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +43,19 @@ object IgngImageLoaderFactory {
         val diskDir = resolveDiskDir(appContext, diskCacheDirName, useFilesDir)
         return ImageLoader.Builder(appContext)
             .components {
+                // A URL can become private, restricted or inaccessible between two views.
+                // Force v1 images through the gateway before decoding, including lightboxes.
+                add(object : Interceptor {
+                    override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
+                        val request = chain.request
+                        if (!request.data.toString().contains("/api/v1/")) return chain.proceed()
+                        val fresh = request.newBuilder()
+                            .memoryCachePolicy(CachePolicy.DISABLED)
+                            .diskCachePolicy(CachePolicy.DISABLED)
+                            .build()
+                        return chain.withRequest(fresh).proceed()
+                    }
+                })
                 extraComponents?.invoke(this)
                 add(OkHttpNetworkFetcherFactory(callFactory = { mediaOkHttpClient }))
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

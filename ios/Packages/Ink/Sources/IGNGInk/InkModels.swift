@@ -427,7 +427,24 @@ public struct InkMediaDeliveryDTO: Codable, Equatable, Sendable {
     public var cacheable: Bool
     public var transport: String?
 
-    public init(mode: String = "", url: String? = nil, cacheable: Bool = false, transport: String? = nil) {
+    public var display: String?
+    public var accessGeneration: Int64?
+    public var warningChallenge: String?
+    public var warningMessage: String?
+    public var generation: Int64?
+    public var permitsOffline: Bool { cacheable && display == "IMAGE" && url?.nilIfBlank != nil }
+
+    enum CodingKeys: String, CodingKey {
+        case mode, url, cacheable, transport, display, generation
+        case warningChallenge = "warning_challenge"
+        case warningMessage = "warning_message"
+        case accessGeneration = "access_generation"
+    }
+
+    public init(mode: String = "", url: String? = nil, cacheable: Bool = false, transport: String? = nil,
+                display: String? = nil, accessGeneration: Int64? = nil) {
+        self.display = display
+        self.accessGeneration = accessGeneration
         self.mode = mode
         self.url = url
         self.cacheable = cacheable
@@ -440,6 +457,11 @@ public struct InkMediaDeliveryDTO: Codable, Equatable, Sendable {
         url = try c.decodeIfPresent(String.self, forKey: .url)
         cacheable = try c.decodeIfPresent(Bool.self, forKey: .cacheable) ?? false
         transport = try c.decodeIfPresent(String.self, forKey: .transport)
+        display = try c.decodeIfPresent(String.self, forKey: .display)
+        warningChallenge = try c.decodeIfPresent(String.self, forKey: .warningChallenge)
+        warningMessage = try c.decodeIfPresent(String.self, forKey: .warningMessage)
+        generation = try c.decodeIfPresent(Int64.self, forKey: .generation)
+        accessGeneration = try c.decodeIfPresent(Int64.self, forKey: .accessGeneration)
     }
 }
 
@@ -1927,7 +1949,22 @@ public struct InkReadingQualificationDTO: Codable, Equatable, Sendable {
     }
 }
 
+public struct InkSupplementalWarningDTO: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var name: String?
+    public var kind: String?
+    public var warningChallenge: String?
+    public var warningMessage: String?
+    enum CodingKeys: String, CodingKey {
+        case id, name, kind
+        case warningChallenge = "warning_challenge"
+        case warningMessage = "warning_message"
+    }
+}
+
 public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
+    public var supplementalWarnings: [InkSupplementalWarningDTO] = []
+    public var supplementalLimited = false
     public var id: Int
     public var type: String
     public var visibility: String
@@ -1961,7 +1998,42 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
     public var furthestLocator: InkCanonicalLocatorDTO?
     public var isCaughtUp: Bool
 
+    public var accessState: String?
+    public var warningChallenge: String?
+    public var warningMessage: String?
+    public var requiresWarning: Bool {
+        if let accessState { return accessState != "ALLOW" }
+        return limited || moderation.level == "LIMITED"
+    }
+
+    public var limited = false
+    public var permitsOffline: Bool {
+        visibility == "PUBLIC" && !supplementalLimited && supplementalWarnings.isEmpty &&
+            accessState == "ALLOW" && !limited && warningChallenge == nil &&
+            !mediaDelivery.values.contains(where: { $0.warningChallenge != nil }) &&
+            !["LIMITED", "BANNED", "HIDDEN"].contains(moderation.level)
+    }
+
+    public func canDownload(_ nodeID: String) -> Bool {
+        guard permitsOffline, !nodeID.isEmpty else { return false }
+        var seen = Set<String>()
+        var current = nodeID
+        while !current.isEmpty {
+            guard seen.insert(current).inserted,
+                  !["LIMITED", "BANNED", "HIDDEN"].contains(reviews[current]?.level ?? ""),
+                  let entry = nodes.first(where: { $0.id == current }) else { return false }
+            current = entry.parentID ?? ""
+        }
+        return true
+    }
+
     enum CodingKeys: String, CodingKey {
+        case accessState = "access_state"
+        case warningChallenge = "warning_challenge"
+        case warningMessage = "warning_message"
+        case limited
+        case supplementalWarnings = "supplemental_warnings"
+        case supplementalLimited = "supplemental_limited"
         case id, type, visibility, metadata, nodes, reviews, moderation, rights, author, rating, stats, favorite, position, reading
         case isOwner = "is_owner"
         case editionVersion = "edition_version"
@@ -2035,12 +2107,15 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
         guard let clean = mediaID?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
             return nil
         }
-        let direct = mediaDelivery[clean]?.url?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
-            ?? mediaURLs[clean]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
-        if let direct, let resolved = endpoints.resolveMediaURLString(direct, workID: id) {
-            return resolved
+        guard !requiresWarning else { return nil }
+        let idKey = clean.hasPrefix("med_") ? String(clean.dropFirst(4)) : clean
+        if let delivery = mediaDelivery[clean] ?? mediaDelivery[idKey] {
+            if delivery.display == "WARN_IMAGE" { return nil }
+            guard delivery.display != "UNAVAILABLE", let url = delivery.url else { return nil }
+            return endpoints.resolveMediaURLString(url, workID: id)
         }
-        return endpoints.workMediaURLString(workID: id, mediaID: clean)
+        guard let url = mediaURLs[clean] ?? mediaURLs[idKey] else { return nil }
+        return endpoints.resolveMediaURLString(url, workID: id)
     }
 
     public init(
@@ -2113,6 +2188,12 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        accessState = try c.decodeIfPresent(String.self, forKey: .accessState)
+        warningChallenge = try c.decodeIfPresent(String.self, forKey: .warningChallenge)
+        warningMessage = try c.decodeIfPresent(String.self, forKey: .warningMessage)
+        limited = try c.decodeIfPresent(Bool.self, forKey: .limited) ?? false
+        supplementalWarnings = try c.decodeIfPresent([InkSupplementalWarningDTO].self, forKey: .supplementalWarnings) ?? []
+        supplementalLimited = try c.decodeIfPresent(Bool.self, forKey: .supplementalLimited) ?? false
         id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
         type = try c.decodeIfPresent(String.self, forKey: .type) ?? "MANUSCRIPT"
         visibility = try c.decodeIfPresent(String.self, forKey: .visibility) ?? "PUBLIC"
@@ -2413,7 +2494,34 @@ public struct InkNodeDetailDTO: Codable, Equatable, Sendable {
     public var previous: String?
     public var next: String?
 
+    public var accessState: String?
+    public var warningChallenge: String?
+    public var warningMessage: String?
+    public var requiresWarning: Bool {
+        if let accessState { return accessState != "ALLOW" }
+        return limited || review.level == "LIMITED"
+    }
+
+    public var limited = false
+    public var permitsOffline: Bool {
+        accessState == "ALLOW" && !limited && warningChallenge == nil &&
+            !mediaDelivery.values.contains(where: { $0.warningChallenge != nil }) &&
+            !["LIMITED", "BANNED", "HIDDEN"].contains(review.level)
+    }
+
+    public func resolvePageURL(_ page: InkComicPageDTO, workID: Int, endpoints: InkSiteEndpoints) -> String? {
+        guard !requiresWarning else { return nil }
+        if mediaDelivery.isEmpty && mediaURLs.isEmpty, let raw = page.url,
+           let url = endpoints.resolveMediaURLString(raw, workID: workID),
+           url.hasPrefix(endpoints.apiV1Base + "/ink/works/\(workID)/media/") { return url }
+        return resolveMediaURLString(workID: workID, mediaID: page.mediaID, endpoints: endpoints)
+    }
+
     enum CodingKeys: String, CodingKey {
+        case accessState = "access_state"
+        case warningChallenge = "warning_challenge"
+        case warningMessage = "warning_message"
+        case limited
         case node, review, pages, units, previous, next
         case editionVersion = "edition_version"
         case revisionID = "revision_id"
@@ -2428,12 +2536,15 @@ public struct InkNodeDetailDTO: Codable, Equatable, Sendable {
     public func resolveMediaURLString(workID: Int, mediaID: String, endpoints: InkSiteEndpoints) -> String? {
         let clean = mediaID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return nil }
-        let direct = mediaDelivery[clean]?.url?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
-            ?? mediaURLs[clean]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank
-        if let direct, let resolved = endpoints.resolveMediaURLString(direct, workID: workID) {
-            return resolved
+        guard !requiresWarning else { return nil }
+        let idKey = clean.hasPrefix("med_") ? String(clean.dropFirst(4)) : clean
+        if let delivery = mediaDelivery[clean] ?? mediaDelivery[idKey] {
+            if delivery.display == "WARN_IMAGE" { return nil }
+            guard delivery.display != "UNAVAILABLE", let url = delivery.url else { return nil }
+            return endpoints.resolveMediaURLString(url, workID: workID)
         }
-        return endpoints.workMediaURLString(workID: workID, mediaID: clean)
+        guard let url = mediaURLs[clean] ?? mediaURLs[idKey] else { return nil }
+        return endpoints.resolveMediaURLString(url, workID: workID)
     }
 
     public init(
@@ -2470,6 +2581,10 @@ public struct InkNodeDetailDTO: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        accessState = try c.decodeIfPresent(String.self, forKey: .accessState)
+        warningChallenge = try c.decodeIfPresent(String.self, forKey: .warningChallenge)
+        warningMessage = try c.decodeIfPresent(String.self, forKey: .warningMessage)
+        limited = try c.decodeIfPresent(Bool.self, forKey: .limited) ?? false
         editionVersion = try c.decodeIfPresent(Int.self, forKey: .editionVersion) ?? 1
         revisionID = try c.decodeIfPresent(Int.self, forKey: .revisionID) ?? 1
         redirectNodeID = try c.decodeIfPresent(String.self, forKey: .redirectNodeID)
@@ -3774,7 +3889,18 @@ public struct InkEssayDetailDTO: Codable, Equatable, Identifiable, Sendable {
     public var publishedAt: String?
     public var updatedAt: String?
 
+    public var accessState: String?
+    public var warningChallenge: String?
+    public var warningMessage: String?
+    public var requiresWarning: Bool {
+        if let accessState { return accessState != "ALLOW" }
+        return limited || moderation?.level == "LIMITED"
+    }
+
     enum CodingKeys: String, CodingKey {
+        case accessState = "access_state"
+        case warningChallenge = "warning_challenge"
+        case warningMessage = "warning_message"
         case id, title, markdown, content, excerpt, scope, limited, moderation, pinned
         case workID = "work_id"
         case nodeID = "node_id"
@@ -3793,6 +3919,9 @@ public struct InkEssayDetailDTO: Codable, Equatable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        accessState = try c.decodeIfPresent(String.self, forKey: .accessState)
+        warningChallenge = try c.decodeIfPresent(String.self, forKey: .warningChallenge)
+        warningMessage = try c.decodeIfPresent(String.self, forKey: .warningMessage)
         id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
         workID = try c.decodeIfPresent(Int.self, forKey: .workID) ?? 0
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""

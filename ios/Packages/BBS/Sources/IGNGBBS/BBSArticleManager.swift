@@ -16,6 +16,8 @@ struct BBSArticleManager: View {
     @State private var candidates: [BBSUserBriefDTO] = []
     @State private var permission = "edit"
     @State private var plan = Date.now
+    @State private var authorLimited = false
+    @State private var allowLateRelease = false
 
     private struct Confirmation {
         let title: String
@@ -68,14 +70,25 @@ struct BBSArticleManager: View {
                 Text(scheduled.title).bentoType(.bodyMedium)
                 Text(scheduled.content).lineLimit(3).bentoType(.caption)
             }
+            Toggle("限制查看本次发布的草稿", isOn: $authorLimited)
+            Text("跳过本文审核，打开前会有提醒。仅自己可见时也会提醒。").bentoType(.caption)
+            Toggle("允许最多延后 15 分钟发布", isOn: $allowLateRelease)
+            Text("需要先审核时，等到结论再发。关闭后若错过指定时间，需要重新排期。").bentoType(.caption)
             DatePicker("北京时间", selection: $plan, displayedComponents: [.date, .hourAndMinute])
                 .environment(\.timeZone, Self.beijing)
             if detail.scheduleVersion != nil {
                 Button("修改时间") {
-                    confirm("仅修改现有计划的发布时间？") {
+                    confirm("修改现有计划的时间和延迟选项，保留原发布版本？") {
                         try await request(.reschedule, version: detail.workspaceVersion, scheduled: plan)
                     }
                 }.disabled(plan <= .now)
+                if authorLimited {
+                    Button("按限制查看立即发布") {
+                        confirm("取消排期，跳过审核并立即发布云端已保存的草稿？") {
+                            try await request(.submit, version: detail.workspaceVersion, replace: detail.scheduleVersion)
+                        }
+                    }.disabled(!detail.canPublish)
+                }
                 Button("取消定时", role: .destructive) {
                     confirm("取消当前定时发布计划？") { try await request(.cancel, version: detail.workspaceVersion) }
                 }
@@ -215,13 +228,17 @@ struct BBSArticleManager: View {
 
     private func request(_ action: BBSArticleAction.Action, version: Int, scheduled: Date? = nil, replace: Int? = nil) async throws {
         let result = try await bbs.creator.articleAction(post.id, .init(
-            action: action, expectedVersion: version, replaceVersion: replace, scheduledAt: scheduled?.ISO8601Format()
+            action: action, expectedVersion: version,
+            replaceVersion: replace ?? ([.cancel, .reschedule].contains(action) ? detail?.scheduleVersion : nil),
+            scheduledAt: scheduled?.ISO8601Format(),
+            authorLimited: [.schedule, .submit].contains(action) ? authorLimited : nil,
+            allowLateRelease: [.schedule, .reschedule].contains(action) ? allowLateRelease : nil
         ))
         guard result.postID == post.id else {
             error = "返回的文章编号不匹配，请刷新后核对。"
             return
         }
-        bbs.showToast("文章操作已完成", kind: .success)
+        bbs.showToast(action == .submit || action == .schedule ? result.publicationLabel : "文章操作已完成", kind: .success)
         dismiss()
     }
 
@@ -231,6 +248,8 @@ struct BBSArticleManager: View {
             let value = try await bbs.creator.getPostDetail(post.id)
             guard !Task.isCancelled else { return }
             detail = value
+            authorLimited = value.draftAuthorLimited
+            allowLateRelease = value.allowLateRelease ?? false
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = Self.beijing
             let tomorrow = calendar.date(byAdding: .day, value: 1, to: .now) ?? .now

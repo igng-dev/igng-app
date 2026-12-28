@@ -179,28 +179,18 @@ public enum BBSMediaResolver {
         endpoints: IgngEndpoints = .production
     ) -> String {
         guard !markdown.isEmpty else { return markdown }
+        // Normalize managed image aliases once. Never fall back to an independent original
+        // when the server omitted a file from this version's authorized attachment set.
+        let pattern = #"(?i)(?:igng://media/(?:med_)?|(?:https?://[^\s/]+)?/(?:i/|p/|api/media/posts/\d+/|api/media/files/|api/v1/media/med_))([a-z0-9_-]+)(?:\.(?:webp|png|jpe?g|gif|avif)|/content)?(?:[?#][^\s)'\x22<>]*)?"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return markdown }
+        let ns = markdown as NSString
         var output = markdown
-        for (mediaId, rawURL) in mediaUrls {
-            let resolved = endpoints.resolveMediaURL(rawURL)?.absoluteString ?? rawURL
-            output = output.replacingOccurrences(of: "igng://media/\(mediaId)", with: resolved)
-            output = output.replacingOccurrences(of: "igng://media/med_\(mediaId)", with: resolved)
-            if mediaId.hasPrefix("med_") {
-                let raw = String(mediaId.dropFirst(4))
-                output = output.replacingOccurrences(of: "igng://media/\(raw)", with: resolved)
-            }
-        }
-        // Fallback for any unresolved igng://media/<id> tokens
-        if let regex = try? NSRegularExpression(pattern: #"igng://media/([A-Za-z0-9_-]+)"#) {
-            let ns = output as NSString
-            let matches = regex.matches(in: output, range: NSRange(location: 0, length: ns.length))
-            for match in matches.reversed() {
-                let id = ns.substring(with: match.range(at: 1))
-                let normalized = id.hasPrefix("med_") ? id : "med_\(id)"
-                let url = endpoints.mediaContentURL(mediaID: normalized)
-                if let range = Range(match.range, in: output) {
-                    output.replaceSubrange(range, with: url)
-                }
-            }
+        for match in regex.matches(in: markdown, range: NSRange(location: 0, length: ns.length)).reversed() {
+            let id = ns.substring(with: match.range(at: 1))
+            let original = ns.substring(with: match.range)
+            let raw = mediaUrls[original] ?? mediaUrls[id] ?? mediaUrls[id.lowercased()] ?? mediaUrls["med_\(id)"]
+            let mapped = endpoints.resolveMediaURL(raw)?.absoluteString ?? "about:blank#unavailable"
+            if let range = Range(match.range, in: output) { output.replaceSubrange(range, with: mapped) }
         }
         return output
     }

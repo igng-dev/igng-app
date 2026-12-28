@@ -148,6 +148,12 @@ class InkDesignContractTest {
             "InkReaderScreen must retain reading session state in a ViewModel-backed holder across child navigation",
             readerScreen.contains("rememberScreenHolder("),
         )
+        assertTrue(
+            "Only scoped coordinates may survive child navigation, never a previously authorized body",
+            readerScreen.contains("rememberScreenHolder(key = positionKey) { ReaderSavedPositionState() }") &&
+                readerScreen.contains("remember(container, workId, scopedUserId, epoch)") &&
+                readerScreen.contains("saved.firstOrNull() != scope"),
+        )
         assertFalse(
             "InkReaderScreen must use IgngLocalBackHandler instead of raw BackHandler so IgngPredictiveNavHost never shows a fake peel",
             readerScreen.contains("BackHandler(") && !readerScreen.contains("IgngLocalBackHandler("),

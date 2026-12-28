@@ -189,18 +189,20 @@ internal fun CreatorWorkspace(studio: Studio, onBack: () -> Unit, login: () -> U
     if (creating) {
         var title by rememberSaveable { mutableStateOf("") }
         var type by rememberSaveable { mutableStateOf("MANUSCRIPT") }
-        val request = rememberSaveable(title, type) { uuid() }
+        var limited by rememberSaveable { mutableStateOf(false) }
+        val request = rememberSaveable(title, type, limited) { uuid() }
         AlertDialog(onDismissRequest = { creating = false }, title = { Heading("新建私密作品") },
             text = { Column {
                 Choices(type, mapOf("MANUSCRIPT" to "小说", "COMIC" to "漫画", "COLLECTION" to "画集")) { type = it }
                 IgngTextField(title, { title = it }, "作品名")
+                WorkRestriction(limited) { limited = it }
                 if (notice.isNotEmpty()) Hint(notice)
             } }, confirmButton = {
                 Action("创建", title.isNotBlank() && !busy) {
                     perform {
                         val novel = type == "MANUSCRIPT"
                         val meta = obj("title" to title.trim())
-                        val result = send("create", obj("creationRequestId" to request, "visibility" to "PRIVATE",
+                        val result = send("create", obj("creationRequestId" to request, "visibility" to "PRIVATE", "authorLimited" to limited,
                             "type" to if (novel) type else "GALLERY",
                             "metadata" to if (novel) meta else meta.change("galleryFormat" to type)))
                         creating = false

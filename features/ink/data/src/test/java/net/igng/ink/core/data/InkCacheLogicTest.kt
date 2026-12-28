@@ -12,9 +12,13 @@ import net.igng.core.data.IgngSwrCache
 import net.igng.core.network.ApiResult
 import net.igng.core.network.IgngClientConfig
 import net.igng.core.network.IgngHttpClient
+import net.igng.ink.core.model.InkDirectoryNodeDto
 import net.igng.ink.core.model.InkLibraryDto
 import net.igng.ink.core.model.InkLibraryFavoriteDto
 import net.igng.ink.core.model.InkLocalReadRecord
+import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkNodePayloadDto
+import net.igng.ink.core.model.InkNodeReviewStatusDto
 import net.igng.ink.core.model.InkSiteEndpoints
 import net.igng.ink.core.model.InkWorkDetailDto
 import okhttp3.Interceptor
@@ -41,6 +45,37 @@ class InkCacheLogicTest {
         tokenProvider = { "test_token" },
         extraInterceptor = handler,
     )
+
+    @Test
+    fun reuseIsBoundToTheCurrentPublicEditionAndEveryParent() = runTest {
+        val swr = IgngSwrCache(cacheScope = backgroundScope)
+        val repo = InkWorkRepository(testHttpClient { error("no network expected") }, swr)
+        val volume = InkDirectoryNodeDto(id = "vol", kind = "FOLDER")
+        val chapter = InkDirectoryNodeDto(id = "ch", parentId = "vol")
+        val work = InkWorkDetailDto(id = 5, accessState = "ALLOW", nodes = listOf(volume, chapter))
+        val plain = InkNodeDetailDto(accessState = "ALLOW", node = InkNodePayloadDto(id = "ch"))
+        fun reuse(w: InkWorkDetailDto = work) = repo.peekRecentPublicText(5, "ch", w)
+        repo.updateCachedNode(5, "ch", plain)
+        assertEquals(plain, reuse())
+        assertEquals(null, reuse(work.copy(editionVersion = 2)))
+        assertEquals(null, reuse(work.copy(accessState = "WARNING")))
+        assertEquals(null, reuse(work.copy(visibility = "PRIVATE")))
+        assertEquals(null, reuse(work.copy(nodes = listOf(chapter))))
+        assertEquals(null, reuse(work.copy(nodes = listOf(chapter, volume.copy(parentId = "ch")))))
+        for (level in listOf("LIMITED", "BANNED", "HIDDEN")) {
+            val parentRestricted = work.copy(reviews = mapOf("vol" to InkNodeReviewStatusDto(level)))
+            assertFalse(parentRestricted.canDownloadNode("ch"))
+            assertEquals(null, reuse(parentRestricted))
+        }
+        for (node in listOf(plain.copy(accessState = "WARNING"), plain.copy(limited = true),
+            plain.copy(mediaUrls = mapOf("media" to "/attachment")))) {
+            repo.updateCachedNode(5, "ch", node)
+            assertEquals(null, reuse())
+        }
+        repo.updateCachedNode(5, "ch", plain)
+        swr.markKeyStale(InkCacheKeys.nodeDetail(5, "ch"))
+        assertEquals(null, reuse())
+    }
 
     @Test
     fun cachePoliciesAndDiskBucketsMatchDesign() {
@@ -214,7 +249,7 @@ class InkCacheLogicTest {
                                 .body("".toResponseBody(null))
                                 .build()
                         } else {
-                            val body = """{"edition_version":5,"revision_id":10,"node":{"id":"ch_1","name":"第一章","format_version":2,"blocks":[]},"previous":null,"next":"ch_2"}"""
+                            val body = """{"access_state":"ALLOW","edition_version":5,"revision_id":10,"node":{"id":"ch_1","name":"第一章","format_version":2,"blocks":[]},"previous":null,"next":"ch_2"}"""
                             Response.Builder()
                                 .request(req)
                                 .protocol(Protocol.HTTP_1_1)

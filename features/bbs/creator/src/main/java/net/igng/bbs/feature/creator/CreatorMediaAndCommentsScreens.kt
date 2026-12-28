@@ -53,7 +53,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -395,28 +395,43 @@ fun CreatorMediaScreen(
     container: BbsAppContainer,
     onBack: () -> Unit,
 ) {
+    val account by container.sessionStore.activeAccount.collectAsState()
+    key(account?.userId) { MediaLibrary(container, onBack) }
+}
+
+private data class MediaChoice(val privateFile: Boolean = false, val authorLimited: Boolean = false)
+
+@Composable
+private fun MediaLibrary(container: BbsAppContainer, onBack: () -> Unit) {
     val context = LocalContext.current
     val colors = IgngTheme.colors
     val scope = rememberCoroutineScope()
     val prefs by container.settingsRepository.preferences.collectAsState(initial = AppPreferences())
     val viewMode = if (prefs.creatorMediaGalleryView) MediaViewMode.GALLERY else MediaViewMode.LIST
 
-    val (mediaState, mediaHandle) = rememberSwrResource<CreatorMediaListDto>(
-        cache = container.swrCache,
-        cacheKey = BbsCacheKeys.CREATOR_MEDIA,
-        scope = IgngCacheScope.USER_ONLY,
-        policy = BbsCachePolicies.Standard,
-        tags = setOf(BbsCacheTags.CREATOR),
-        slotKey = "bbs_creator_media_slot",
-    ) {
-        container.creatorRepository.listMedia(pageSize = 40).toKotlinResult()
+    // Media warning challenges are short-lived capabilities. Never put them in SWR or saved state.
+    var currentPage by remember { mutableStateOf<CreatorMediaListDto?>(null) }
+    var refresh by remember { mutableIntStateOf(0) }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(refresh) {
+        loading = true
+        error = null
+        when (val result = container.creatorRepository.listMedia(pageSize = 40)) {
+            is ApiResult.Success -> currentPage = result.data
+            is ApiResult.Failure -> {
+                currentPage = null
+                error = result.error.message
+            }
+        }
+        loading = false
     }
 
     var extraFiles by remember { mutableStateOf<List<CreatorMediaFileDto>>(emptyList()) }
     var loadedPage by remember { mutableIntStateOf(1) }
     var loadingMore by remember { mutableStateOf(false) }
 
-    val mediaList = mediaState.data
+    val mediaList = currentPage
     val pageOneFiles = mediaList?.data.orEmpty()
     val totalPages = mediaList?.pagination?.totalPages ?: 1
     val totalCount = (mediaList?.pagination?.total ?: pageOneFiles.size).coerceAtLeast(pageOneFiles.size)
@@ -431,7 +446,13 @@ fun CreatorMediaScreen(
 
     var uploading by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
-    var lightboxFileId by rememberSaveable { mutableStateOf<String?>(null) }
+    var lightboxFileId by remember { mutableStateOf<String?>(null) }
+    var pendingWarning by remember { mutableStateOf<CreatorMediaFileDto?>(null) }
+    var accessEditor by remember { mutableStateOf<CreatorMediaFileDto?>(null) }
+    var syncNotice by remember { mutableStateOf<String?>(null) }
+    fun open(file: CreatorMediaFileDto) {
+        if (file.needsWarning) pendingWarning = file else lightboxFileId = file.id
+    }
     var actionMenuFile by remember { mutableStateOf<CreatorMediaFileDto?>(null) }
     var appealMediaId by remember { mutableStateOf<String?>(null) }
     var appealReason by remember { mutableStateOf("") }
@@ -463,35 +484,76 @@ fun CreatorMediaScreen(
         }
     }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            uploading = true
-            val data = withContext(Dispatchers.IO) {
-                runCatching {
-                    val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
-                    val ext = when {
-                        mime.contains("png") -> "png"
-                        mime.contains("webp") -> "webp"
-                        mime.contains("gif") -> "gif"
-                        else -> "jpg"
-                    }
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
-                    Triple(bytes, mime, "upload_${System.currentTimeMillis()}.$ext")
-                }.getOrNull()
+    var selectedFiles by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
+        selectedFiles = uris
+    }
+    if (selectedFiles.isNotEmpty()) {
+        var defaults by remember { mutableStateOf(MediaChoice()) }
+        var overrides by remember { mutableStateOf<Map<Int, MediaChoice>>(emptyMap()) }
+        IgngDetailSheet(
+            title = "上传图片",
+            subtitle = "默认设置适用于本次所有图片，可逐张调整",
+            onDismiss = { selectedFiles = emptyList() },
+            scrollable = true,
+            footer = {
+                IgngPrimaryButton(
+                    text = "上传 ${selectedFiles.size} 张图片",
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        val files = selectedFiles.mapIndexed { index, uri -> uri to (overrides[index] ?: defaults) }
+                        selectedFiles = emptyList()
+                        scope.launch {
+                            uploading = true
+                            val results = mutableListOf<String>()
+                            try {
+                                files.forEachIndexed { index, (uri, choice) ->
+                                    val file = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+                                            val ext = mime.substringAfter('/').takeIf { it in setOf("png", "gif", "webp") } ?: "jpg"
+                                            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                                                ?: return@runCatching null
+                                            Triple(bytes, mime, "upload_${System.currentTimeMillis()}.$ext")
+                                        }.getOrNull()
+                                    }
+                                    val result = if (file == null) "无法读取" else when (
+                                        val res = container.creatorRepository.uploadMedia(
+                                            file.third, file.second, file.first, choice.privateFile, choice.authorLimited,
+                                        )
+                                    ) {
+                                        is ApiResult.Success -> res.data.accessLabel
+                                        is ApiResult.Failure -> res.error.message
+                                    }
+                                    results += "第 ${index + 1} 张 · $result"
+                                }
+                                notice = results.joinToString("\n")
+                                extraFiles = emptyList()
+                                loadedPage = 1
+                                refresh++
+                            } finally {
+                                uploading = false
+                            }
+                        }
+                    },
+                )
+            },
+        ) {
+            MediaAccessSwitches(
+                defaults.privateFile, { defaults = defaults.copy(privateFile = it) },
+                defaults.authorLimited, { defaults = defaults.copy(authorLimited = it) },
+            )
+            if (selectedFiles.size > 1) selectedFiles.indices.forEach { index ->
+                val choice = overrides[index] ?: defaults
+                IgngSecondaryButton(
+                    text = "第 ${index + 1} 张 · " + if (index in overrides) "恢复默认" else "单独设置",
+                    onClick = { overrides = if (index in overrides) overrides - index else overrides + (index to defaults) },
+                )
+                if (index in overrides) MediaAccessSwitches(
+                    choice.privateFile, { overrides = overrides + (index to choice.copy(privateFile = it)) },
+                    choice.authorLimited, { overrides = overrides + (index to choice.copy(authorLimited = it)) },
+                )
             }
-            if (data != null) {
-                when (val r = container.creatorRepository.uploadMedia(data.third, data.second, data.first)) {
-                    is ApiResult.Success -> {
-                        notice = "图片上传成功"
-                        extraFiles = emptyList()
-                        loadedPage = 1
-                        mediaHandle.silentRefresh()
-                    }
-                    is ApiResult.Failure -> notice = r.error.message
-                }
-            }
-            uploading = false
         }
     }
 
@@ -516,20 +578,27 @@ fun CreatorMediaScreen(
                 )
             },
         )
+        syncNotice?.let { message ->
+            IgngInfoBanner(
+                "图片设置已保存", message, IgngTone.WARNING,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                actionLabel = "知道了", onAction = { syncNotice = null },
+            )
+        }
         IgngPullToRefreshBox(
-            isRefreshing = mediaState.isUserRefreshing,
-            isRevalidating = mediaState.isRevalidating,
+            isRefreshing = loading && currentPage != null,
+            isRevalidating = false,
             onRefresh = {
                 extraFiles = emptyList()
                 loadedPage = 1
-                mediaHandle.refresh()
+                refresh++
             },
             modifier = Modifier.weight(1f),
         ) {
             when {
-                mediaState.isInitialLoading && mediaList == null -> IgngLoadingCenter(loading = true)
-                mediaState.error != null && mediaList == null -> Box(Modifier.padding(16.dp)) {
-                    IgngErrorTile(message = mediaState.error!!, onRetry = { mediaHandle.refresh() })
+                loading && mediaList == null -> IgngLoadingCenter(loading = true)
+                error != null && mediaList == null -> Box(Modifier.padding(16.dp)) {
+                    IgngErrorTile(message = error!!, onRetry = { refresh++ })
                 }
                 mediaList != null -> {
                     val quota = mediaList.quota
@@ -627,7 +696,7 @@ fun CreatorMediaScreen(
                                             headerSection()
                                         }
                                         itemsIndexed(allFiles, key = { _, file -> file.id }) { _, file ->
-                                            val resolvedUrl = container.endpoints.resolveMediaUrl(file.url)
+                                            val resolvedUrl = if (file.needsWarning) null else container.endpoints.resolveMediaUrl(file.url)
                                             val shape = RoundedCornerShape(IgngRadius.control)
                                             val flagged = file.auditStatus == "rejected" || file.auditStatus == "flagged"
                                             Box(
@@ -637,7 +706,7 @@ fun CreatorMediaScreen(
                                                     .clip(shape)
                                                     .border(IgngStroke.hairline, colors.line, shape)
                                                     .combinedClickable(
-                                                        onClick = { lightboxFileId = file.id },
+                                                        onClick = { open(file) },
                                                         onLongClick = { actionMenuFile = file },
                                                     ),
                                             ) {
@@ -648,7 +717,9 @@ fun CreatorMediaScreen(
                                                     shape = shape,
                                                     decodeWidthPx = 360,
                                                 )
-                                                if (flagged) {
+                                                if (file.needsWarning || file.isPrivate) {
+                                                    IgngBadge(text = file.accessLabel, tone = IgngBadgeTone.Warning)
+                                                } else if (flagged) {
                                                     Box(
                                                         modifier = Modifier
                                                             .align(Alignment.TopEnd)
@@ -685,12 +756,12 @@ fun CreatorMediaScreen(
                                     ) {
                                         item(key = "list_header") { headerSection() }
                                         itemsIndexed(allFiles, key = { _, file -> file.id }) { _, file ->
-                                            val resolvedUrl = container.endpoints.resolveMediaUrl(file.url)
+                                            val resolvedUrl = if (file.needsWarning) null else container.endpoints.resolveMediaUrl(file.url)
                                             val flagged = file.auditStatus == "rejected" || file.auditStatus == "flagged"
                                             IgngTile(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 padding = PaddingValues(12.dp),
-                                                onClick = { lightboxFileId = file.id },
+                                                onClick = { open(file) },
                                             ) {
                                                 Row(
                                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -733,6 +804,10 @@ fun CreatorMediaScreen(
                                                             },
                                                             style = IgngTheme.type.meta,
                                                             color = colors.textMuted,
+                                                        )
+                                                        IgngSecondaryButton(
+                                                            text = file.accessLabel + " · 设置",
+                                                            onClick = { actionMenuFile = file },
                                                         )
                                                         file.auditReason?.takeIf { it.isNotBlank() && flagged }?.let { reason ->
                                                             Spacer(Modifier.height(2.dp))
@@ -794,18 +869,68 @@ fun CreatorMediaScreen(
         }
     }
 
+    pendingWarning?.let { file ->
+        IgngConfirmDialog(
+            title = "图片限制查看",
+            message = file.warningMessage ?: "这张图片可能包含敏感内容，继续后可查看原图。",
+            confirmLabel = if (file.warningChallenge.isNullOrBlank()) "刷新权限" else "继续查看",
+            onDismiss = { pendingWarning = null },
+            onConfirm = {
+                val url = container.endpoints.resolveMediaUrl(file.url)
+                pendingWarning = null
+                if (url != null && container.httpClient.reviewSession.confirm(url, file.warningChallenge)) {
+                    lightboxFileId = file.id
+                } else {
+                    refresh++
+                }
+            },
+        )
+    }
+    accessEditor?.let { file ->
+        val generation = file.accessGeneration ?: return@let
+        var privateFile by remember { mutableStateOf(file.isPrivate) }
+        var limited by remember { mutableStateOf(file.authorLimited) }
+        var saving by remember { mutableStateOf(false) }
+        IgngConfirmDialog(
+            title = "图片可见范围与提醒",
+            message = "修改会影响引用这张图片的所有内容。已下载的副本无法收回。",
+            confirmLabel = "保存设置",
+            loading = saving,
+            onDismiss = { accessEditor = null },
+            extraContent = { MediaAccessSwitches(privateFile, { privateFile = it }, limited, { limited = it }) },
+            onConfirm = {
+                saving = true
+                scope.launch {
+                    val result = container.creatorRepository.changeMediaAccess(file.id, generation, privateFile, limited)
+                    notice = when (result) {
+                        is ApiResult.Success -> {
+                            syncNotice = result.data.accessSyncNotice
+                            if (syncNotice == null) "已保存 · " + result.data.accessLabel else null
+                        }
+                        is ApiResult.Failure -> result.error.message
+                    }
+                    accessEditor = null
+                    extraFiles = emptyList()
+                    loadedPage = 1
+                    refresh++
+                }
+            },
+        )
+    }
     // Full-screen zoomable lightbox with bottom metadata & quick actions
     lightboxFileId?.let { id ->
-        val initialIdx = allFiles.indexOfFirst { it.id == id }
+        // Never page into or preload a different image that still needs its own warning.
+        val gallery = allFiles.filter { it.id == id || !it.needsWarning }
+        val initialIdx = gallery.indexOfFirst { it.id == id }
         if (initialIdx < 0) return@let
-        val urls = remember(allFiles) { allFiles.map { container.endpoints.resolveMediaUrl(it.url) ?: it.url } }
-        val titles = remember(allFiles) { allFiles.map { it.originalName?.takeIf { n -> n.isNotBlank() } ?: it.id } }
+        val urls = remember(gallery) { gallery.map { container.endpoints.resolveMediaUrl(it.url) ?: it.url } }
+        val titles = remember(gallery) { gallery.map { it.originalName?.takeIf { n -> n.isNotBlank() } ?: it.id } }
         IgngImageLightbox(
             imageUrls = urls,
             initialIndex = initialIdx,
             titles = titles,
             bottomOverlay = { pageIdx ->
-                val currentFile = allFiles.getOrNull(pageIdx) ?: return@IgngImageLightbox
+                val currentFile = gallery.getOrNull(pageIdx) ?: return@IgngImageLightbox
                 val flagged = currentFile.auditStatus == "rejected" || currentFile.auditStatus == "flagged"
                 Column(
                     modifier = Modifier
@@ -909,6 +1034,13 @@ fun CreatorMediaScreen(
                 )
             },
         ) {
+            if (file.accessGeneration != null) {
+                IgngSecondaryButton(
+                    text = file.accessLabel + " · 修改设置",
+                    onClick = { actionMenuFile = null; accessEditor = file },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             IgngGroupedSection {
                 IgngListRow(
                     title = "放大查看原图",
@@ -917,7 +1049,7 @@ fun CreatorMediaScreen(
                     onClick = {
                         val idx = allFiles.indexOfFirst { it.id == file.id }
                         actionMenuFile = null
-                        if (idx >= 0) lightboxFileId = file.id
+                        if (idx >= 0) open(file)
                     },
                 )
                 IgngListRow(
@@ -998,7 +1130,7 @@ fun CreatorMediaScreen(
                                         appealMediaId = null
                                         appealReason = ""
                                         notice = "图片申诉已提交"
-                                        mediaHandle.silentRefresh()
+                                        refresh++
                                     }
                                     is ApiResult.Failure -> appealError = r.error.message
                                 }

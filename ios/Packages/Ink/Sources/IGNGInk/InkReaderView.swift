@@ -169,6 +169,7 @@ struct InkReaderView: View {
 
     @State private var work: InkWorkDetailDTO?
     @State private var currentChapter: InkNodeDetailDTO?
+    @State private var workWarning: InkWorkDetailDTO?
     @State private var prevNeighborChapter: InkNodeDetailDTO?
     @State private var nextNeighborChapter: InkNodeDetailDTO?
     @State private var scrollEpisodes: [InkNodeDetailDTO] = []
@@ -356,7 +357,13 @@ struct InkReaderView: View {
             ZStack {
                 stageBg.ignoresSafeArea()
 
-                if loadingInitial && currentChapter == nil {
+                if let warning = workWarning {
+                    VStack {
+                        InkRestrictionPrompt(context: context, workID: workID, challenge: warning.warningChallenge,
+                            message: warning.warningMessage) { await bootstrapReader(force: true) }
+                        Button("返回上一页") { closeAndFlush() }.buttonStyle(BentoSecondaryButtonStyle(compact: true))
+                    }
+                } else if loadingInitial && currentChapter == nil {
                     VStack(spacing: 12) {
                         ProgressView()
                             .tint(ARGB(theme.accentHex).color)
@@ -378,18 +385,20 @@ struct InkReaderView: View {
                 } else if let chapter = currentChapter {
                     let reviewLevel = work?.reviews[chapter.node.id]?.level ?? chapter.review.level
                     if reviewLevel == "BANNED" {
-                        restrictedChapterOverlay(
-                            chapter: chapter,
-                            banned: true,
+                        bannedChapterOverlay(
                             reason: work?.reviews[chapter.node.id]?.reason ?? chapter.review.reason
                         )
-                    } else if reviewLevel == "LIMITED" &&
-                                !context.localStore.isLimitedConfirmed(workID: workID, nodeID: chapter.node.id) {
-                        restrictedChapterOverlay(
-                            chapter: chapter,
-                            banned: false,
-                            reason: work?.reviews[chapter.node.id]?.reason ?? chapter.review.reason
-                        )
+                    } else if chapter.requiresWarning || (chapter.accessState == nil && reviewLevel == "LIMITED") {
+                        let target = chapter.node.id.nilIfBlank ?? activeNodeID ?? initialNodeID ?? ""
+                        InkRestrictionPrompt(context: context, workID: workID, challenge: chapter.warningChallenge,
+                            message: chapter.warningMessage ?? chapter.review.reason, subject: target,
+                            webURL: context.endpoints.chapterWebURL(workID: workID, nodeID: target)) {
+                            if target.isEmpty {
+                                await bootstrapReader(force: true)
+                            } else {
+                                await loadChapter(nodeID: target, startFromEnd: false, forceNetwork: true, preserveAnchors: true)
+                            }
+                        }
                     } else if isGallery {
                         comicStage(chapter: chapter, viewportSize: outerGeo.size)
                     } else {
@@ -407,6 +416,11 @@ struct InkReaderView: View {
 
                 // Non-blocking transition / notice pills
                 VStack(spacing: 8) {
+                    if chromeVisible, workWarning == nil, let chapter = currentChapter, !chapter.requiresWarning {
+                        InkAdditionalWarnings(context: context, workID: workID, media: chapter.mediaDelivery) {
+                            await loadChapter(nodeID: chapter.node.id, startFromEnd: false, forceNetwork: true, preserveAnchors: true)
+                        }
+                    }
                     if loadingTransition || transitionError != nil {
                         chapterTransitionPill(isNight: isNight)
                     }
@@ -424,12 +438,12 @@ struct InkReaderView: View {
 
                 // Top & Bottom Immersive Chrome
                 VStack(spacing: 0) {
-                    if chromeVisible {
+                    if chromeVisible && workWarning == nil {
                         readerTopChrome(isNight: isNight)
                             .transition(motion == .reduced ? .opacity : .move(edge: .top).combined(with: .opacity))
                     }
                     Spacer(minLength: 0)
-                    if chromeVisible {
+                    if chromeVisible && workWarning == nil {
                         readerBottomChrome(isNight: isNight)
                             .transition(motion == .reduced ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     }
@@ -1059,8 +1073,7 @@ struct InkReaderView: View {
                         ForEach(episodes, id: \.node.id) { ep in
                             let epTitle = InkFormatters.displayNodeTitle(ep.node)
                             ForEach(Array(ep.pages.enumerated()), id: \.offset) { pIdx, page in
-                                let url = page.url.flatMap { context.endpoints.resolveMediaURLString($0, workID: workID) }
-                                    ?? ep.resolveMediaURLString(workID: workID, mediaID: page.mediaID, endpoints: context.endpoints)
+                                let url = ep.resolvePageURL(page, workID: workID, endpoints: context.endpoints)
                                 let ratio: CGFloat = {
                                     if let w = page.width, let h = page.height, w > 0, h > 0 {
                                         return CGFloat(w) / CGFloat(h)
@@ -1247,8 +1260,7 @@ struct InkReaderView: View {
                     ForEach(0..<total, id: \.self) { visualIdx in
                         let logicalIdx = rtl ? (total - 1 - visualIdx) : visualIdx
                         let page = pages[logicalIdx]
-                        let url = page.url.flatMap { context.endpoints.resolveMediaURLString($0, workID: workID) }
-                            ?? chapter.resolveMediaURLString(workID: workID, mediaID: page.mediaID, endpoints: context.endpoints)
+                        let url = chapter.resolvePageURL(page, workID: workID, endpoints: context.endpoints)
 
                         ZStack {
                             InkMediaImageView(
@@ -1706,38 +1718,13 @@ struct InkReaderView: View {
         .shadow(color: Color.black.opacity(0.18), radius: 10, y: 3)
     }
 
-    private func restrictedChapterOverlay(chapter: InkNodeDetailDTO, banned: Bool, reason: String?) -> some View {
-        VStack(spacing: 14) {
-            BentoCard {
-                HStack(spacing: 8) {
-                    Image(systemName: banned ? "nosign" : "exclamationmark.triangle.fill")
-                        .foregroundStyle((banned ? palette.danger : palette.warning).color)
-                    Text(banned ? "该章节当前禁止查看" : "该章节未通过公开审核")
-                        .bentoType(.sectionTitle)
-                }
-                Text(reason?.nilIfBlank ?? (banned ? "根据社区规范，该内容已被禁止访问。" : "内容可能包含受限或未定稿情节，确认后可继续阅读。"))
-                    .bentoType(.body)
-                    .foregroundStyle(palette.textSecondary.color)
-
-                HStack(spacing: 10) {
-                    Button("打开目录") {
-                        showTocSheet = true
-                    }
-                    .buttonStyle(BentoSecondaryButtonStyle())
-
-                    if !banned {
-                        Button("我已知晓，继续阅读") {
-                            context.localStore.confirmLimitedChapter(workID: workID, nodeID: chapter.node.id)
-                        }
-                        .buttonStyle(BentoButtonStyle())
-                    }
-                }
-            }
+    private func bannedChapterOverlay(reason: String?) -> some View {
+        BentoCard {
+            Label("该章节当前禁止查看", systemImage: "nosign").bentoType(.sectionTitle)
+            Text(reason?.nilIfBlank ?? "根据社区规范，该内容已被禁止访问。").bentoType(.body)
+            Button("打开目录") { showTocSheet = true }.buttonStyle(BentoSecondaryButtonStyle())
         }
         .padding(BentoSpacing.inset)
-        .onTapGesture {
-            chromeVisible.toggle()
-        }
     }
 
     private func readerStatusClockBatteryView(color: Color) -> some View {
@@ -1772,9 +1759,17 @@ struct InkReaderView: View {
 
         let refreshedLocal = context.localStore.localReadHistory(userID: uid).first { $0.workID == workID }
 
-        // Fast offline seed if available
-        if work == nil, let offlineWork = await context.offlineStorage.readWorkDetail(workID: workID) {
-            work = offlineWork
+        func acceptWork(_ detail: InkWorkDetailDTO) -> Bool {
+            workWarning = detail.requiresWarning ? detail : nil
+            if !detail.requiresWarning {
+                work = detail
+                return true
+            }
+            work = nil
+            currentChapter = nil
+            scrollEpisodes = []
+            loadingInitial = false
+            return false
         }
 
         do {
@@ -1783,7 +1778,7 @@ struct InkReaderView: View {
                 nodeID: activeNodeID ?? initialNodeID,
                 includeBookmarks: authed
             )
-            work = bundle.work
+            guard acceptWork(bundle.work) else { return }
             if authed && !bundle.bookmarks.isEmpty {
                 cloudBookmarks = bundle.bookmarks
             }
@@ -1817,7 +1812,7 @@ struct InkReaderView: View {
             activeComicPageIndex = target.pageIndex ?? 0
             activeChapterProgress = target.chapterProgress
 
-            if let bundleNode = bundle.node, bundleNode.node.id == targetEpisodeID, !force {
+            if let bundleNode = bundle.node, bundleNode.node.id == targetEpisodeID {
                 applyLoadedPrimaryChapter(bundleNode)
                 Task { await prefetchNeighbors(around: bundleNode) }
             } else {
@@ -1826,7 +1821,7 @@ struct InkReaderView: View {
         } catch {
             do {
                 let loadedWork = try await context.workRepository.getWorkDetail(workID: workID, force: force)
-                work = loadedWork
+                guard acceptWork(loadedWork) else { return }
                 tracker.seed(work: loadedWork, localRecord: refreshedLocal)
                 let target = InkReaderResumeResolver.resolveInitialTarget(
                     explicitNode: explicitNode,
@@ -1858,7 +1853,7 @@ struct InkReaderView: View {
         loadingInitial = false
 
         // Secondary non-blocking fetches: essays, bookmarks, live reading session, mark seen
-        if let loadedWork = work {
+        if let loadedWork = work, currentChapter?.requiresWarning != true {
             if !loadedWork.isGallery,
                let ess = try? await context.workRepository.listEssays(workID: workID, force: force) {
                 workEssays = ess.essays
@@ -1915,14 +1910,6 @@ struct InkReaderView: View {
             applyLoadedPrimaryChapter(chapter)
         }
 
-        if !forceNetwork, let hydrated = await context.workRepository.hydrateNode(workID: workID, nodeID: cleanID) {
-            guard chapterRequest == request else { return }
-            commit(hydrated)
-            loadingTransition = false
-            await prefetchNeighbors(around: hydrated)
-            return
-        }
-
         do {
             let loaded = try await context.workRepository.getNode(workID: workID, nodeID: cleanID, force: forceNetwork)
             guard chapterRequest == request else { return }
@@ -1958,8 +1945,16 @@ struct InkReaderView: View {
             preparedNext = nil
         }
         currentChapter = chapter
-        activeNodeID = chapter.node.id
+        activeNodeID = chapter.node.id.nilIfBlank ?? activeNodeID
         scrollEpisodes = [chapter]
+        if chapter.requiresWarning {
+            preparedCurrent = nil
+            preparedPrev = nil
+            preparedNext = nil
+            prevNeighborChapter = nil
+            nextNeighborChapter = nil
+            return
+        }
         scrollJump += 1
 
         if isGallery {
@@ -1985,6 +1980,7 @@ struct InkReaderView: View {
     }
 
     private func prefetchNeighbors(around chapter: InkNodeDetailDTO) async {
+        guard !chapter.requiresWarning else { return }
         let prevID = resolveNeighborID(from: chapter, direction: -1)
         let nextID = resolveNeighborID(from: chapter, direction: 1)
 
@@ -2004,7 +2000,7 @@ struct InkReaderView: View {
         if let prevID,
            work?.reviews[prevID]?.level != "BANNED",
            let loadedPrev = await context.workRepository.hydrateNode(workID: workID, nodeID: prevID),
-           loadedPrev.review.level == "PASSED" || context.localStore.isLimitedConfirmed(workID: workID, nodeID: prevID) {
+           !loadedPrev.requiresWarning && loadedPrev.review.level != "BANNED" && loadedPrev.accessState == "ALLOW" {
             guard currentChapter?.node.id == chapter.node.id else { return }
             prevNeighborChapter = loadedPrev
         } else if currentChapter?.node.id == chapter.node.id {
@@ -2014,7 +2010,7 @@ struct InkReaderView: View {
         if let nextID,
            work?.reviews[nextID]?.level != "BANNED",
            let loadedNext = await context.workRepository.hydrateNode(workID: workID, nodeID: nextID),
-           loadedNext.review.level == "PASSED" || context.localStore.isLimitedConfirmed(workID: workID, nodeID: nextID) {
+           !loadedNext.requiresWarning && loadedNext.review.level != "BANNED" && loadedNext.accessState == "ALLOW" {
             guard currentChapter?.node.id == chapter.node.id else { return }
             nextNeighborChapter = loadedNext
         } else if currentChapter?.node.id == chapter.node.id {
@@ -2169,7 +2165,7 @@ struct InkReaderView: View {
         appendingNextScroll = true
         if let nextNode = try? await context.workRepository.getNode(workID: workID, nodeID: nextID),
            (scrollEpisodes.last ?? currentChapter)?.node.id == tail.node.id,
-           nextNode.review.level == "PASSED" || context.localStore.isLimitedConfirmed(workID: workID, nodeID: nextID) {
+           !nextNode.requiresWarning && nextNode.review.level != "BANNED" && nextNode.accessState == "ALLOW" {
             var updated = scrollEpisodes.isEmpty ? [tail] : scrollEpisodes
             updated.append(nextNode)
             // The oldest chapter can still be visible when several short chapters fit.

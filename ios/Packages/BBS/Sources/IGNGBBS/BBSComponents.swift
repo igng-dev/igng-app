@@ -147,8 +147,7 @@ struct BBSPostCard: View {
             }
 
             // Fixed aspect-ratio cover image prevents layout jump during scroll
-            if let coverId = post.coverMediaId, !coverId.isEmpty {
-                let url = endpoints.resolveMediaURL(endpoints.mediaContentURL(mediaID: coverId))
+            if let url = endpoints.resolveMediaURL(post.coverUrl) {
                 BentoAsyncImage(url: url, contentMode: .fill)
                     .aspectRatio(16 / 9, contentMode: .fill)
                     .frame(maxWidth: .infinity)

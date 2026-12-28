@@ -64,30 +64,72 @@ private fun crop(bytes: ByteArray, width: Int, height: Int): ByteArray {
     return out.toByteArray()
 }
 
-internal suspend fun Studio.upload(context: Context, uri: Uri, width: Int = 0, height: Int = 0): String =
+internal data class ImageOptions(val privateOnly: Boolean = false, val limited: Boolean = false) {
+    val visibility: String get() = if (privateOnly) "PRIVATE" else "PUBLIC"
+    val fields: Map<String, String> get() = mapOf("visibility" to visibility, "authorLimited" to if (limited) "1" else "0")
+}
+
+@Composable
+internal fun ImageOptionsForm(options: ImageOptions, update: (ImageOptions) -> Unit) {
+    Toggle("图片仅自己可见", options.privateOnly) { update(options.copy(privateOnly = it)) }
+    Toggle("图片限制查看", options.limited) { update(options.copy(limited = it)) }
+    if (options.privateOnly) Hint("其他人无法查看私图，即使作品已公开或读者已确认警告。")
+    if (options.limited) Hint("图片将跳过内容审核，单独打开时你也会看到警告。")
+}
+
+@Composable
+internal fun NewImageOptions(onCancel: () -> Unit, onUpload: (ImageOptions) -> Unit) {
+    var options by remember { mutableStateOf(ImageOptions()) }
+    AlertDialog(onDismissRequest = onCancel, title = { Heading("新图片的可见范围") },
+        text = { Column { ImageOptionsForm(options) { options = it } } },
+        confirmButton = { Action("上传") { onUpload(options) } },
+        dismissButton = { Action("取消", click = onCancel) })
+}
+
+internal suspend fun Studio.upload(context: Context, uri: Uri, options: ImageOptions, width: Int = 0, height: Int = 0): String =
     withContext(Dispatchers.IO) {
         val raw = readImage(context, uri)
         val bytes = if (width > 0) crop(raw, width, height) else raw
         val mime = if (width > 0) "image/png" else context.contentResolver.getType(uri) ?: "image/jpeg"
-        val id = repo.uploadImage("image." + mime.substringAfter('/'), mime, bytes).result().sub("media").id
+        val id = repo.uploadImage("image." + mime.substringAfter('/'), mime, bytes, fields = options.fields).result().sub("media").id
         check(id.matches(Regex("[a-f0-9]{32}"))) { "未收到图片编号" }
-        val cache = File(context.cacheDir, "creator-$owner-$id")
-        cache.writeBytes(bytes)
         id
     }
 
 @Composable internal fun Studio.Artwork(media: String, modifier: Modifier) {
-    val context = LocalContext.current
-    val bitmap by produceState<Bitmap?>(null, media, work) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                val cache = File(context.cacheDir, "creator-$owner-$media")
-                decode(if (cache.isFile) cache.readBytes() else repo.file("image", work, media), 800)
-            }.getOrNull()
+    key(owner, work, media) {
+        var refresh by remember { mutableIntStateOf(0) }
+        var challenge by remember { mutableStateOf<String?>(null) }
+        var restricted by remember { mutableStateOf(false) }
+        var hint by remember { mutableStateOf("图片预览") }
+        val bitmap by produceState<Bitmap?>(null, refresh) {
+            var state: String? = null
+            var received: String? = null
+            val bytes = runCatching { repo.file("image", work, media) { display, token ->
+                state = display
+                received = token
+            } }.getOrNull()
+            challenge = received
+            restricted = state == "WARN_IMAGE"
+            hint = when (state) {
+                "WARN_IMAGE" -> "限制查看图片，可能包含不适宜内容"
+                "PENDING_PLACEHOLDER" -> "图片正在审核"
+                "LIMITED_PLACEHOLDER" -> "图片限制查看"
+                else -> "暂时无法预览图片"
+            }
+            value = if (bytes != null && state in setOf(null, "IMAGE")) {
+                withContext(Dispatchers.IO) { runCatching { decode(bytes, 800) }.getOrNull() }
+            } else null
         }
-    }
-    Box(modifier, contentAlignment = Alignment.Center) {
-        bitmap?.let { Image(it.asImageBitmap(), "作品图片", Modifier.fillMaxWidth()) } ?: Hint("图片预览")
+        Box(modifier, contentAlignment = Alignment.Center) {
+            bitmap?.let { Image(it.asImageBitmap(), "作品图片", Modifier.fillMaxWidth()) } ?: Column {
+                Hint(hint)
+                if (restricted) Action("继续查看") {
+                    if (repo.confirmImage(work, media, challenge)) refresh++
+                    else hint = "请刷新后重新确认"
+                }
+            }
+        }
     }
 }
 
@@ -131,7 +173,8 @@ internal suspend fun processPages(repo: InkCreatorRepository, shelf: Shelf, batc
         checkpoint("正在上传第 " + (index + 1) + " 页")
         val bytes = File(shelf.root, page.id).readBytes()
         val mime = page.str("mime")
-        val media = repo.uploadImage(page.id + "." + mime.substringAfter('/'), mime, bytes, page.id).result().sub("media").id
+        val options = ImageOptions(page.str("visibility") == "PRIVATE", page.str("authorLimited") == "true")
+        val media = repo.uploadImage(page.id + "." + mime.substringAfter('/'), mime, bytes, page.id, options.fields).result().sub("media").id
         check(media.matches(Regex("[a-f0-9]{32}"))) { "图片上传失败" }
         pages[index] = page.change("mediaId" to media)
         job = job.change("pages" to pages)
@@ -179,12 +222,19 @@ class CreatorUploadWorker(context: Context, params: WorkerParameters) : Coroutin
     val context = LocalContext.current
     var pages by remember { mutableStateOf(emptyList<Uri>()) }
     var wifi by rememberSaveable { mutableStateOf(false) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { pages = it.distinct() }
+    var defaults by remember { mutableStateOf(ImageOptions()) }
+    val overrides = remember { mutableStateMapOf<Uri, ImageOptions>() }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) {
+        overrides.clear()
+        defaults = ImageOptions()
+        pages = it.distinct()
+    }
     Action("添加画页", !busy, true) { picker.launch("image/*") }
     if (pages.isNotEmpty()) AlertDialog(onDismissRequest = { if (!busy) pages = emptyList() },
         title = { Heading("确认顺序 · " + pages.size + " 页") },
         text = { Column {
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(wifi, { wifi = it }); Hint("仅在非计费网络上传") }
+            ImageOptionsForm(defaults) { defaults = it; overrides.clear() }
             if (busy) LinearProgressIndicator()
             if (notice.isNotBlank()) Hint(notice)
             LazyColumn {
@@ -192,10 +242,13 @@ class CreatorUploadWorker(context: Context, params: WorkerParameters) : Coroutin
                     val thumb by produceState<Bitmap?>(null, uri) {
                         value = withContext(Dispatchers.IO) { runCatching { decode(readImage(context, uri), 150) }.getOrNull() }
                     }
+                    val options = overrides[uri] ?: defaults
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Hint((i + 1).toString())
                         thumb?.let { Image(it.asImageBitmap(), "第 " + (i + 1) + " 页", Modifier.size(60.dp)) }
                         Strip {
+                            FilterChip(options.privateOnly, { overrides[uri] = options.copy(privateOnly = !options.privateOnly) }, { Text("私密") })
+                            FilterChip(options.limited, { overrides[uri] = options.copy(limited = !options.limited) }, { Text("限制查看") })
                             Action("上移", !busy && i > 0) { pages = pages.toMutableList().apply { add(i - 1, removeAt(i)) } }
                             Action("下移", !busy && i < pages.lastIndex) { pages = pages.toMutableList().apply { add(i + 1, removeAt(i)) } }
                             Action("移除", !busy) { pages = pages - uri }
@@ -207,7 +260,11 @@ class CreatorUploadWorker(context: Context, params: WorkerParameters) : Coroutin
         confirmButton = { Action("加入队列", !busy) {
             perform {
                 val batch = uuid()
-                val prepared = pages.map { obj("id" to uuid(), "mime" to (context.contentResolver.getType(it) ?: "image/jpeg")) }
+                val prepared = pages.map {
+                    val options = overrides[it] ?: defaults
+                    obj("id" to uuid(), "mime" to (context.contentResolver.getType(it) ?: "image/jpeg"),
+                        "visibility" to options.visibility, "authorLimited" to options.limited)
+                }
                 withContext(Dispatchers.IO) {
                     try {
                         pages.forEachIndexed { index, uri -> File(shelf.root, prepared[index].id).writeBytes(readImage(context, uri)) }

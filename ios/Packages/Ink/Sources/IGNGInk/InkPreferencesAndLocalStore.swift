@@ -829,7 +829,7 @@ public final class InkLocalStore {
         defaults.removeObject(forKey: key("search_history_v1"))
     }
 
-    // MARK: Spoilers & Limited Confirmations
+    // MARK: Spoilers
 
     public func showSpoilers(workID: Int) -> Bool {
         let map = Self.decode([String: Bool].self, from: defaults, key: key("spoiler_works_v1")) ?? [:]
@@ -840,18 +840,6 @@ public final class InkLocalStore {
         var map = Self.decode([String: Bool].self, from: defaults, key: key("spoiler_works_v1")) ?? [:]
         map["\(workID)"] = show
         persist(map, forKey: key("spoiler_works_v1"))
-        revision += 1
-    }
-
-    public func isLimitedConfirmed(workID: Int, nodeID: String) -> Bool {
-        let set = Self.decode(Set<String>.self, from: defaults, key: key("limited_confirmed_v1")) ?? []
-        return set.contains("\(workID):\(nodeID)")
-    }
-
-    public func confirmLimitedChapter(workID: Int, nodeID: String) {
-        var set = Self.decode(Set<String>.self, from: defaults, key: key("limited_confirmed_v1")) ?? []
-        set.insert("\(workID):\(nodeID)")
-        persist(set, forKey: key("limited_confirmed_v1"))
         revision += 1
     }
 

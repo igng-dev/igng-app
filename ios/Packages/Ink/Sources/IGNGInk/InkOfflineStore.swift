@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import IGNGCore
 import Network
 import Observation
@@ -301,7 +302,7 @@ public struct InkOfflineDownloadEstimate: Equatable, Sendable {
 
         for nid in distinctIDs {
             guard let node = nodeMap[nid] else { continue }
-            if work.reviews[nid]?.level == "BANNED" {
+            if !work.canDownload(nid) {
                 skippedBanned += 1
                 continue
             }
@@ -341,17 +342,18 @@ public struct InkOfflineDownloadEstimate: Equatable, Sendable {
 public struct InkOfflineMediaTarget: Equatable, Sendable {
     public let mediaID: String
     public let primaryURL: String
-    public let fallbackURL: String?
 
-    public init(mediaID: String, primaryURL: String, fallbackURL: String? = nil) {
+    public init(mediaID: String, primaryURL: String) {
         self.mediaID = mediaID
         self.primaryURL = primaryURL
-        self.fallbackURL = fallbackURL
     }
 }
 
 public enum InkOfflineMediaKeys {
-    public static let coverFallbackKey = "__cover__"
+    // Distinct work, node, revision, generation and variant cannot share an offline file.
+    public static func variant(_ url: String) -> String {
+        SHA256.hash(data: Data(url.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 
     public static func normalizeMediaID(_ raw: String?) -> String? {
         guard var clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
@@ -363,30 +365,19 @@ public enum InkOfflineMediaKeys {
         return clean.isEmpty ? nil : clean
     }
 
-    public static func parseMediaURL(_ rawURL: String?) -> (workID: Int?, mediaID: String)? {
-        guard let rawURL, let url = URL(string: rawURL) else { return nil }
-        let parts = url.pathComponents.filter { $0 != "/" }
-        // /api/v1/ink/works/{workId}/media/{mediaId}
-        if let worksIdx = parts.firstIndex(of: "works"),
-           parts.count > worksIdx + 3,
-           parts[worksIdx + 2] == "media",
-           let wid = Int(parts[worksIdx + 1]),
-           let mid = normalizeMediaID(parts[worksIdx + 3]) {
-            return (wid, mid)
-        }
-        // /i/<mediaId>.webp on CDN
-        if let last = parts.last, !last.isEmpty {
-            let base = (last as NSString).deletingPathExtension
-            if base.utf8.count == 32,
-               base.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) || ($0 >= 97 && $0 <= 102) }) {
-                return (nil, base.lowercased())
-            }
-        }
-        return nil
-    }
 }
 
 public enum InkOfflineMediaCollector {
+    private static func approved(workID: Int, mediaID: String?, delivery: [String: InkMediaDeliveryDTO],
+                                 endpoints: InkSiteEndpoints) -> InkOfflineMediaTarget? {
+        guard let id = InkOfflineMediaKeys.normalizeMediaID(mediaID),
+              let image = delivery[id] ?? delivery["med_" + id], image.permitsOffline,
+              let raw = image.url, let url = endpoints.resolveMediaURLString(raw, workID: workID),
+              let path = endpoints.workMediaURLString(workID: workID, mediaID: id),
+              url.split(separator: "?", maxSplits: 1).first.map(String.init) == path else { return nil }
+        return InkOfflineMediaTarget(mediaID: InkOfflineMediaKeys.variant(url), primaryURL: url)
+    }
+
     public static func collectChapterMediaTargets(
         workID: Int,
         payload: InkNodeDetailDTO,
@@ -395,29 +386,14 @@ public enum InkOfflineMediaCollector {
         var seen = Set<String>()
         var out: [InkOfflineMediaTarget] = []
 
-        func addTarget(rawMediaID: String?, explicitURL: String? = nil) {
-            guard let cleanID = InkOfflineMediaKeys.normalizeMediaID(rawMediaID),
-                  seen.insert(cleanID).inserted else {
-                return
+        guard payload.permitsOffline else { return [] }
+        func addTarget(rawMediaID: String?) {
+            if let target = approved(workID: workID, mediaID: rawMediaID, delivery: payload.mediaDelivery,
+                                     endpoints: endpoints), seen.insert(target.mediaID).inserted {
+                out.append(target)
             }
-            let fallback = endpoints.workMediaURLString(workID: workID, mediaID: cleanID)
-            let primary = explicitURL.flatMap { endpoints.resolveMediaURLString($0, workID: workID) }
-                ?? payload.resolveMediaURLString(workID: workID, mediaID: cleanID, endpoints: endpoints)
-                ?? fallback
-            guard let primary else { return }
-            out.append(
-                InkOfflineMediaTarget(
-                    mediaID: cleanID,
-                    primaryURL: primary,
-                    fallbackURL: (fallback != primary) ? fallback : nil
-                )
-            )
         }
-
-        for page in payload.pages {
-            let mid = page.mediaID.nilIfBlank ?? InkOfflineMediaKeys.parseMediaURL(page.url)?.mediaID
-            addTarget(rawMediaID: mid, explicitURL: page.url)
-        }
+        for page in payload.pages { addTarget(rawMediaID: page.mediaID) }
         for block in payload.node.blocks where block.type == "image" {
             addTarget(rawMediaID: block.mediaID)
         }
@@ -431,20 +407,12 @@ public enum InkOfflineMediaCollector {
         var seen = Set<String>()
         var out: [InkOfflineMediaTarget] = []
 
+        guard work.permitsOffline else { return [] }
         func addMediaID(_ raw: String?) {
-            guard let cleanID = InkOfflineMediaKeys.normalizeMediaID(raw),
-                  seen.insert(cleanID).inserted,
-                  let primary = work.resolveMediaURLString(mediaID: cleanID, endpoints: endpoints) else {
-                return
+            if let target = approved(workID: work.id, mediaID: raw, delivery: work.mediaDelivery,
+                                     endpoints: endpoints), seen.insert(target.mediaID).inserted {
+                out.append(target)
             }
-            let fallback = endpoints.workMediaURLString(workID: work.id, mediaID: cleanID)
-            out.append(
-                InkOfflineMediaTarget(
-                    mediaID: cleanID,
-                    primaryURL: primary,
-                    fallbackURL: (fallback != primary) ? fallback : nil
-                )
-            )
         }
 
         for character in work.metadata.characters {
@@ -467,21 +435,9 @@ public enum InkOfflineMediaCollector {
         work: InkWorkDetailDTO,
         endpoints: InkSiteEndpoints
     ) -> InkOfflineMediaTarget? {
-        let resolvedCover = endpoints.resolveMediaURLString(work.coverURL, workID: work.id)
-        let parsedFromURL = InkOfflineMediaKeys.parseMediaURL(resolvedCover)?.mediaID
-        let mediaID = InkOfflineMediaKeys.normalizeMediaID(work.metadata.coverID)
-            ?? parsedFromURL
-            ?? (resolvedCover != nil ? InkOfflineMediaKeys.coverFallbackKey : nil)
-        guard let mediaID else { return nil }
-        let fallback = (mediaID != InkOfflineMediaKeys.coverFallbackKey)
-            ? endpoints.workMediaURLString(workID: work.id, mediaID: mediaID)
-            : nil
-        guard let primary = resolvedCover ?? fallback else { return nil }
-        return InkOfflineMediaTarget(
-            mediaID: mediaID,
-            primaryURL: primary,
-            fallbackURL: (fallback != primary) ? fallback : nil
-        )
+        guard work.permitsOffline else { return nil }
+        return approved(workID: work.id, mediaID: work.metadata.coverID,
+                        delivery: work.mediaDelivery, endpoints: endpoints)
     }
 
     public static func isValidImagePayload(contentType: String? = nil, data: Data) -> Bool {
@@ -526,78 +482,28 @@ public enum InkOfflineMediaCollector {
 public final class InkOfflineMediaIndex: @unchecked Sendable {
     private let lock = NSLock()
     private var byWorkMedia: [Int: [String: URL]] = [:]
-    private var byMediaID: [String: URL] = [:]
-    private var byCoverURL: [String: URL] = [:]
-
     public init() {}
 
     public func registerMedia(workID: Int, mediaID: String, fileURL: URL) {
-        guard let clean = InkOfflineMediaKeys.normalizeMediaID(mediaID) else { return }
-        lock.withLock {
-            var map = byWorkMedia[workID] ?? [:]
-            map[clean] = fileURL
-            byWorkMedia[workID] = map
-            byMediaID[clean] = fileURL
-        }
+        lock.withLock { byWorkMedia[workID, default: [:]][mediaID] = fileURL }
     }
 
-    public func replaceWorkEntries(workID: Int, mediaFiles: [String: URL], coverURLPairs: [(String, URL)]) {
-        lock.withLock {
-            byWorkMedia[workID] = mediaFiles
-            for (mid, url) in mediaFiles {
-                byMediaID[mid] = url
-            }
-            for (raw, url) in coverURLPairs where !raw.isEmpty {
-                byCoverURL[raw] = url
-            }
-        }
+    public func replaceWorkEntries(workID: Int, mediaFiles: [String: URL]) {
+        lock.withLock { byWorkMedia[workID] = mediaFiles }
     }
 
     public func removeWork(_ workID: Int) {
-        lock.withLock {
-            let old = byWorkMedia.removeValue(forKey: workID) ?? [:]
-            for mid in old.keys {
-                if !byWorkMedia.values.contains(where: { $0[mid] != nil }) {
-                    byMediaID.removeValue(forKey: mid)
-                }
-            }
-            byCoverURL = byCoverURL.filter { _, fileURL in
-                !fileURL.path.contains("/works/\(workID)/")
-            }
-        }
+        lock.withLock { byWorkMedia[workID] = nil }
     }
 
     public func clearAll() {
-        lock.withLock {
-            byWorkMedia.removeAll()
-            byMediaID.removeAll()
-            byCoverURL.removeAll()
-        }
+        lock.withLock { byWorkMedia.removeAll() }
     }
 
     public func localFileURL(workID: Int? = nil, mediaID: String? = nil, remoteURL: String? = nil) -> URL? {
-        lock.withLock {
-            if let workID, let clean = InkOfflineMediaKeys.normalizeMediaID(mediaID),
-               let file = byWorkMedia[workID]?[clean] {
-                return file
-            }
-            if let clean = InkOfflineMediaKeys.normalizeMediaID(mediaID),
-               let file = byMediaID[clean] {
-                return file
-            }
-            if let remoteURL, !remoteURL.isEmpty {
-                if let direct = byCoverURL[remoteURL] { return direct }
-                if let parsed = InkOfflineMediaKeys.parseMediaURL(remoteURL) {
-                    if let wid = parsed.workID ?? workID, let file = byWorkMedia[wid]?[parsed.mediaID] {
-                        return file
-                    }
-                    if let file = byMediaID[parsed.mediaID] {
-                        return file
-                    }
-                }
-            }
-            return nil
-        }
+        guard let workID, let remoteURL else { return nil }
+        let variant = InkOfflineMediaKeys.variant(remoteURL)
+        return lock.withLock { byWorkMedia[workID]?[variant] }
     }
 }
 
@@ -623,7 +529,7 @@ public actor InkOfflineStorage {
         } else {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? FileManager.default.temporaryDirectory
-            self.rootDirectory = appSupport.appendingPathComponent("IGNGInkOfflineV1", isDirectory: true)
+            self.rootDirectory = appSupport.appendingPathComponent("IGNGInkOfflineV2", isDirectory: true)
                 .appendingPathComponent(ownerID.map(String.init) ?? "guest", isDirectory: true)
         }
         self.endpoints = endpoints
@@ -705,7 +611,23 @@ public actor InkOfflineStorage {
     }
 
     public func readWorkDetail(workID: Int) -> InkWorkDetailDTO? {
-        decodeFile(InkWorkDetailDTO.self, at: workDetailFile(workID))
+        guard let work = decodeFile(InkWorkDetailDTO.self, at: workDetailFile(workID)),
+              work.id == workID && work.permitsOffline else { return nil }
+        return work
+    }
+
+    public func reconcileAccess(workID: Int, work: InkWorkDetailDTO) {
+        guard hasWork(workID) else { return }
+        guard work.id == workID, work.permitsOffline else { deleteWork(workID); return }
+        let revoked = downloadedNodeIDs(workID: workID).filter { !work.canDownload($0) }
+        if !revoked.isEmpty { deleteNodes(workID: workID, nodeIDs: Array(revoked)) }
+    }
+
+    public func reconcileNode(workID: Int, nodeID: String, node: InkNodeDetailDTO) {
+        guard isNodeDownloaded(workID: workID, nodeID: nodeID) else { return }
+        if !node.permitsOffline || readNode(workID: workID, nodeID: nodeID)?.mediaDelivery != node.mediaDelivery {
+            deleteNodes(workID: workID, nodeIDs: [nodeID])
+        }
     }
 
     public func readNode(workID: Int, nodeID: String) -> InkNodeDetailDTO? {
@@ -718,7 +640,10 @@ public actor InkOfflineStorage {
                 return nil
             }
         }
-        return decodeFile(InkNodeDetailDTO.self, at: nodeFile(workID, nodeID: nodeID))
+        guard readWorkDetail(workID: workID)?.canDownload(nodeID) == true,
+              let node = decodeFile(InkNodeDetailDTO.self, at: nodeFile(workID, nodeID: nodeID)),
+              node.node.id == nodeID && node.permitsOffline else { return nil }
+        return node
     }
 
     @discardableResult
@@ -743,17 +668,16 @@ public actor InkOfflineStorage {
         supplementalMediaIDs: [String],
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> InkOfflineWorkManifest {
+        guard work.permitsOffline else { throw CocoaError(.fileWriteNoPermission) }
         let encodedWork = try IgngJSON.makeEncoder().encode(work)
         try writeDataAtomic(encodedWork, to: workDetailFile(work.id))
 
         let existing = readManifest(workID: work.id)
         let readableCount = work.readableDirectoryNodes().count
         let cleanCoverID = InkOfflineMediaKeys.normalizeMediaID(coverMediaID)
-            ?? InkOfflineMediaKeys.normalizeMediaID(work.metadata.coverID)
-            ?? existing?.coverMediaID
         var suppSeen = Set<String>()
         var cleanSupp: [String] = []
-        for raw in (existing?.supplementalMediaIDs ?? []) + supplementalMediaIDs {
+        for raw in supplementalMediaIDs {
             if let clean = InkOfflineMediaKeys.normalizeMediaID(raw), suppSeen.insert(clean).inserted {
                 cleanSupp.append(clean)
             }
@@ -767,7 +691,7 @@ public actor InkOfflineStorage {
         updated.downloadedByUserID = downloadedByUserID ?? existing?.downloadedByUserID
         updated.editionVersion = max(1, work.editionVersion)
         updated.revisionID = max(1, work.revisionID)
-        updated.coverURL = work.coverURL ?? existing?.coverURL
+        updated.coverURL = InkOfflineMediaCollector.collectCoverTarget(work: work, endpoints: endpoints)?.primaryURL
         updated.coverMediaID = cleanCoverID
         updated.supplementalMediaIDs = cleanSupp
         updated.totalReadableCount = readableCount
@@ -787,6 +711,9 @@ public actor InkOfflineStorage {
         mediaIDs: [String],
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> InkOfflineWorkManifest? {
+        guard node.permitsOffline, readWorkDetail(workID: workID)?.canDownload(node.node.id) == true else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
         guard var existing = readManifest(workID: workID) else { return nil }
         var seen = Set<String>()
         var cleanMediaIDs: [String] = []
@@ -945,17 +872,7 @@ public actor InkOfflineStorage {
                 mediaFiles[mid] = file
             }
         }
-        var coverPairs: [(String, URL)] = []
-        let primaryCoverFile = manifest.coverMediaID.map { mediaFile(wid, mediaID: $0) }
-        let fallbackCoverFile = mediaFile(wid, mediaID: InkOfflineMediaKeys.coverFallbackKey)
-        let coverFile = [primaryCoverFile, fallbackCoverFile].compactMap { $0 }.first { fileSize($0) > 0 }
-        if let coverFile, let rawCover = manifest.coverURL?.nilIfBlank {
-            coverPairs.append((rawCover, coverFile))
-            if let resolved = endpoints.resolveMediaURLString(rawCover, workID: wid) {
-                coverPairs.append((resolved, coverFile))
-            }
-        }
-        mediaIndex.replaceWorkEntries(workID: wid, mediaFiles: mediaFiles, coverURLPairs: coverPairs)
+        mediaIndex.replaceWorkEntries(workID: wid, mediaFiles: mediaFiles)
     }
 
     private func buildSummary(_ manifest: InkOfflineWorkManifest) -> InkOfflineWorkSummary {
@@ -1238,7 +1155,11 @@ public final class InkOfflineDownloadManager {
         let detail: InkWorkDetailDTO = try await IgngHttpClient.$unmeteredOnly.withValue(wifiOnlyProvider() && !allowMeteredOnce) {
             try await http.get("ink/works/\(workID)", requireAuth: false)
         }
-        let readable = detail.readableDirectoryNodes().filter { detail.reviews[$0.id]?.level != "BANNED" }
+        await storage.reconcileAccess(workID: workID, work: detail)
+        guard detail.permitsOffline else {
+            throw ApiError(statusCode: 403, errorCode: "ink.online_only", serverMessage: "本作品仅支持在线阅读")
+        }
+        let readable = detail.readableDirectoryNodes().filter { detail.canDownload($0.id) }
         let existingManifest = await storage.readManifest(workID: workID)
         guard revisions[workID, default: 0] == version, activeUserIDProvider() == ownerID else { throw CancellationError() }
         let existingNodes = existingManifest?.nodes ?? [:]
@@ -1400,22 +1321,26 @@ public final class InkOfflineDownloadManager {
         do {
             workDetail = try await http.get("ink/works/\(workID)", requireAuth: false)
         } catch {
-            if let cached = await storage.readWorkDetail(workID: workID) {
-                workDetail = cached
-            } else {
-                guard !isStopped(workID, revision) else { return }
-                var failed = tasks[workID] ?? task
-                failed.status = .partialFailed
-                failed.failedNodeIDs = failed.targetNodeIDs
-                failed.errorMessage = InkErrorMapper.describe(error)
-                failed.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-                tasks[workID] = failed
-                persistQueue()
-                return
-            }
+            guard !isStopped(workID, revision) else { return }
+            task.status = .partialFailed
+            task.failedNodeIDs = task.targetNodeIDs
+            task.errorMessage = InkErrorMapper.describe(error)
+            tasks[workID] = task
+            persistQueue()
+            return
         }
 
         guard !isStopped(workID, revision) else { return }
+        await storage.reconcileAccess(workID: workID, work: workDetail)
+        guard !isStopped(workID, revision) else { return }
+        guard workDetail.permitsOffline, workDetail.id == workID else {
+            task.status = .partialFailed
+            task.failedNodeIDs = task.targetNodeIDs
+            task.errorMessage = "本作品仅支持在线阅读"
+            tasks[workID] = task
+            persistQueue()
+            return
+        }
 
         let coverTarget = InkOfflineMediaCollector.collectCoverTarget(work: workDetail, endpoints: endpoints)
         let suppTargets = InkOfflineMediaCollector.collectSupplementalMediaTargets(work: workDetail, endpoints: endpoints)
@@ -1448,7 +1373,7 @@ public final class InkOfflineDownloadManager {
         var pendingIDs: [String] = []
 
         for nid in task.targetNodeIDs {
-            if workDetail.reviews[nid]?.level == "BANNED" {
+            if !workDetail.canDownload(nid) {
                 skippedSet.insert(nid)
                 continue
             }
@@ -1506,12 +1431,7 @@ public final class InkOfflineDownloadManager {
                 query: ["ids": chunk.joined(separator: ",")],
                 requireAuth: false
             ) {
-                for (nid, var payload) in batch.nodes {
-                    if payload.mediaMeta.isEmpty && !batch.mediaMeta.isEmpty { payload.mediaMeta = batch.mediaMeta }
-                    if payload.mediaDelivery.isEmpty && !batch.mediaDelivery.isEmpty { payload.mediaDelivery = batch.mediaDelivery }
-                    if payload.mediaURLs.isEmpty && !batch.mediaURLs.isEmpty { payload.mediaURLs = batch.mediaURLs }
-                    fetchedNodes[nid] = payload
-                }
+                fetchedNodes = batch.nodes
             }
 
             for nid in chunk {
@@ -1529,11 +1449,21 @@ public final class InkOfflineDownloadManager {
                     }
                 }
 
+                guard !isStopped(workID, revision) else { return }
+                await storage.reconcileNode(workID: workID, nodeID: nid, node: nodePayload)
+                guard nodePayload.permitsOffline, nodePayload.node.id == nid else {
+                    skippedSet.insert(nid)
+                    continue
+                }
                 let mediaTargets = InkOfflineMediaCollector.collectChapterMediaTargets(
                     workID: workID,
                     payload: nodePayload,
                     endpoints: endpoints
                 )
+                guard Set(nodePayload.pages.map(\.mediaID)).count <= mediaTargets.count else {
+                    skippedSet.insert(nid)
+                    continue
+                }
                 if mediaTargets.count > max(0, nodeDirMap[nid]?.imageCount ?? 0) {
                     totalMediaCount += mediaTargets.count - max(0, nodeDirMap[nid]?.imageCount ?? 0)
                 }
@@ -1613,20 +1543,14 @@ public final class InkOfflineDownloadManager {
         if await storage.hasValidMedia(workID: workID, mediaID: target.mediaID) {
             return 0
         }
-        let urls = [target.primaryURL, target.fallbackURL].compactMap { $0 }.compactMap(URL.init(string:))
-        var lastError: Error?
-        for url in urls {
-            do {
-                guard !isStopped(workID, revision) else { throw CancellationError() }
-                let data = try await http.mediaData(url: url, allowAnonymousFallback: true)
-                guard !isStopped(workID, revision) else { throw CancellationError() }
-                _ = try await storage.writeMediaDataAtomic(workID: workID, mediaID: target.mediaID, data: data)
-                return Int64(data.count)
-            } catch {
-                lastError = error
-            }
+        guard let url = URL(string: target.primaryURL), !isStopped(workID, revision) else { throw CancellationError() }
+        let result = try await http.mediaResponse(url: url)
+        guard !isStopped(workID, revision) else { throw CancellationError() }
+        guard result.cacheable else {
+            throw ApiError(statusCode: 403, errorCode: "ink.online_only", serverMessage: "该图片仅支持在线查看")
         }
-        throw lastError ?? ApiError(statusCode: 0, errorCode: "network.offline", serverMessage: "图片下载失败")
+        _ = try await storage.writeMediaDataAtomic(workID: workID, mediaID: target.mediaID, data: result.data)
+        return Int64(result.data.count)
     }
 
     private func isStopped(_ workID: Int, _ revision: Int) -> Bool {

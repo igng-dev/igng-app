@@ -12,150 +12,43 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object InkOfflineMediaKeys {
     private val V1_WORK_MEDIA_RE = Regex("/api/v1/ink/works/(\\d+)/media/([a-zA-Z0-9_-]+)(?:[/?#].*)?$")
-    private val LEGACY_WORK_MEDIA_RE = Regex("/api/ink/works/(\\d+)/media/([a-zA-Z0-9_-]+)(?:[/?#].*)?$")
-    private val DIRECT_MEDIA_RE = Regex("/i/([a-zA-Z0-9_-]+)(?:\\.[a-zA-Z0-9]+)?(?:[?#].*)?$")
+    // Include the entire signed variant, edition, access generation and node in the cache key.
+    fun variantKey(url: String): String = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(url.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
 
-    data class ParsedMediaUrl(
-        val workId: Int?,
-        val mediaId: String,
-    )
+    fun workId(url: String): Int? = V1_WORK_MEDIA_RE.find(url)?.groupValues?.get(1)?.toIntOrNull()
 
     fun normalizeMediaId(raw: String?): String? {
         val clean = raw?.trim()?.removePrefix("med_")?.trim().orEmpty()
         return clean.takeIf { it.isNotEmpty() }
     }
 
-    fun normalizeUrl(raw: String?): String? = raw?.trim()?.takeIf { it.isNotEmpty() }
-
-    fun parseUrl(rawUrl: String?): ParsedMediaUrl? {
-        val clean = normalizeUrl(rawUrl) ?: return null
-        V1_WORK_MEDIA_RE.find(clean)?.let { m ->
-            val wid = m.groupValues[1].toIntOrNull()
-            val mid = normalizeMediaId(m.groupValues[2]) ?: return null
-            return ParsedMediaUrl(workId = wid, mediaId = mid)
-        }
-        LEGACY_WORK_MEDIA_RE.find(clean)?.let { m ->
-            val wid = m.groupValues[1].toIntOrNull()
-            val mid = normalizeMediaId(m.groupValues[2]) ?: return null
-            return ParsedMediaUrl(workId = wid, mediaId = mid)
-        }
-        DIRECT_MEDIA_RE.find(clean)?.let { m ->
-            val mid = normalizeMediaId(m.groupValues[1]) ?: return null
-            return ParsedMediaUrl(workId = null, mediaId = mid)
-        }
-        return null
-    }
 }
 
-/**
- * Thread-safe O(1) lookup index mapping downloaded Ink media IDs and cover URLs to local
- * persistent files under `noBackupFilesDir/igngink_offline_v1/works/<workId>/media/`.
- */
+/** Only an exact, server-approved URL within the active account's library may resolve a local file. */
 class InkOfflineMediaIndex {
-    private val lock = Any()
-    private val byWorkAndMedia = ConcurrentHashMap<String, File>()
-    private val byMediaId = ConcurrentHashMap<String, File>()
-    private val byExactUrl = ConcurrentHashMap<String, File>()
-
-    // Tracks registered keys per workId so deleting or pruning chapters removes stale entries cleanly
-    private val workMediaIds = HashMap<Int, MutableSet<String>>()
-    private val workExactUrls = HashMap<Int, MutableSet<String>>()
+    private val workEntries = ConcurrentHashMap<Int, ConcurrentHashMap<String, File>>()
 
     fun registerMedia(workId: Int, mediaId: String, file: File) {
-        val cleanId = InkOfflineMediaKeys.normalizeMediaId(mediaId) ?: return
-        if (!file.isFile || file.length() <= 0L) return
-        synchronized(lock) {
-            byWorkAndMedia["$workId:$cleanId"] = file
-            byMediaId[cleanId] = file
-            workMediaIds.getOrPut(workId) { HashSet() }.add(cleanId)
+        if (file.isFile && file.length() > 0L) {
+            workEntries.computeIfAbsent(workId) { ConcurrentHashMap() }[mediaId] = file
         }
     }
 
-    fun registerCoverUrl(workId: Int, coverUrl: String?, file: File) {
-        val normalized = InkOfflineMediaKeys.normalizeUrl(coverUrl) ?: return
-        if (!file.isFile || file.length() <= 0L) return
-        synchronized(lock) {
-            byExactUrl[normalized] = file
-            workExactUrls.getOrPut(workId) { HashSet() }.add(normalized)
-        }
+    fun replaceWorkEntries(workId: Int, mediaFiles: Map<String, File>) {
+        workEntries[workId] = ConcurrentHashMap(mediaFiles)
     }
 
-    fun replaceWorkEntries(
-        workId: Int,
-        mediaFiles: Map<String, File>,
-        coverUrls: Collection<Pair<String, File>> = emptyList(),
-    ) {
-        synchronized(lock) {
-            removeWorkLocked(workId)
-            val idSet = HashSet<String>()
-            mediaFiles.forEach { (rawId, file) ->
-                val cleanId = InkOfflineMediaKeys.normalizeMediaId(rawId) ?: return@forEach
-                if (file.isFile && file.length() > 0L) {
-                    byWorkAndMedia["$workId:$cleanId"] = file
-                    byMediaId[cleanId] = file
-                    idSet.add(cleanId)
-                }
-            }
-            if (idSet.isNotEmpty()) workMediaIds[workId] = idSet
+    fun removeWork(workId: Int) { workEntries.remove(workId) }
 
-            val urlSet = HashSet<String>()
-            coverUrls.forEach { (rawUrl, file) ->
-                val norm = InkOfflineMediaKeys.normalizeUrl(rawUrl) ?: return@forEach
-                if (file.isFile && file.length() > 0L) {
-                    byExactUrl[norm] = file
-                    urlSet.add(norm)
-                }
-            }
-            if (urlSet.isNotEmpty()) workExactUrls[workId] = urlSet
-        }
-    }
-
-    fun removeWork(workId: Int) {
-        synchronized(lock) {
-            removeWorkLocked(workId)
-        }
-    }
-
-    fun clearAll() {
-        synchronized(lock) {
-            byWorkAndMedia.clear()
-            byMediaId.clear()
-            byExactUrl.clear()
-            workMediaIds.clear()
-            workExactUrls.clear()
-        }
-    }
+    fun clearAll() { workEntries.clear() }
 
     fun resolve(rawUrl: String?): File? {
-        val normalized = InkOfflineMediaKeys.normalizeUrl(rawUrl) ?: return null
-        byExactUrl[normalized]?.takeIf { it.isFile && it.length() > 0L }?.let { return it }
-
-        val parsed = InkOfflineMediaKeys.parseUrl(normalized) ?: return null
-        if (parsed.workId != null) {
-            byWorkAndMedia["${parsed.workId}:${parsed.mediaId}"]
-                ?.takeIf { it.isFile && it.length() > 0L }
-                ?.let { return it }
-        }
-        return byMediaId[parsed.mediaId]?.takeIf { it.isFile && it.length() > 0L }
-    }
-
-    private fun removeWorkLocked(workId: Int) {
-        val oldIds = workMediaIds.remove(workId).orEmpty()
-        for (mid in oldIds) {
-            val removed = byWorkAndMedia.remove("$workId:$mid")
-            if (removed != null && byMediaId[mid] == removed) {
-                byMediaId.remove(mid)
-                // Restore fallback if another downloaded work still owns this mediaId
-                val fallback = byWorkAndMedia.entries.firstOrNull { it.key.endsWith(":$mid") }?.value
-                if (fallback != null && fallback.isFile && fallback.length() > 0L) {
-                    byMediaId[mid] = fallback
-                }
-            }
-        }
-        val oldUrls = workExactUrls.remove(workId).orEmpty()
-        for (url in oldUrls) {
-            byExactUrl.remove(url)
-        }
+        val url = rawUrl?.trim() ?: return null
+        val id = InkOfflineMediaKeys.workId(url) ?: return null
+        return workEntries[id]?.get(InkOfflineMediaKeys.variantKey(url))
+            ?.takeIf { it.isFile && it.length() > 0L }
     }
 }
 
@@ -167,7 +60,7 @@ class InkOfflineMediaIndex {
  * multi-hundred-MB comics from duplicating into Coil's volatile 256 MB cacheDir LRU).
  */
 class InkOfflineMediaInterceptor(
-    private val index: InkOfflineMediaIndex,
+    private val offlineIndex: () -> InkOfflineMediaIndex?,
 ) : Interceptor {
     override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
         val data = chain.request.data
@@ -178,7 +71,7 @@ class InkOfflineMediaInterceptor(
             else -> null
         }
         if (rawUrl != null && (rawUrl.startsWith("http://") || rawUrl.startsWith("https://"))) {
-            val localFile = index.resolve(rawUrl)
+            val localFile = offlineIndex()?.resolve(rawUrl)
             if (localFile != null) {
                 val updated = chain.request.newBuilder()
                     .data(localFile)

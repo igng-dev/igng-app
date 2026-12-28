@@ -98,7 +98,15 @@ data class InkMediaDeliveryDto(
     val url: String? = null,
     val cacheable: Boolean = false,
     val transport: String? = null,
-)
+    val display: String? = null,
+    @SerialName("access_generation") val accessGeneration: Long? = null,
+    val generation: Long? = null,
+    @SerialName("warning_challenge") val warningChallenge: String? = null,
+    @SerialName("warning_message") val warningMessage: String? = null,
+) {
+    val permitsOffline: Boolean
+        get() = cacheable && display == "IMAGE" && !url.isNullOrBlank()
+}
 
 // -----------------------------------------------------------------------------
 // Discovery: Works, Recommendations, Tags, Authors
@@ -468,6 +476,15 @@ data class InkLoreEntryDto(
 )
 
 @Serializable
+data class InkSupplementalWarningDto(
+    val id: String,
+    val name: String? = null,
+    val kind: String? = null,
+    @SerialName("warning_challenge") val warningChallenge: String? = null,
+    @SerialName("warning_message") val warningMessage: String? = null,
+)
+
+@Serializable
 data class InkWorkDetailDto(
     val id: Int = 0,
     val type: String = "MANUSCRIPT",
@@ -501,7 +518,33 @@ data class InkWorkDetailDto(
     @SerialName("active_locator") val activeLocator: InkCanonicalLocatorDto? = null,
     @SerialName("furthest_locator") val furthestLocator: InkCanonicalLocatorDto? = null,
     @SerialName("is_caught_up") val isCaughtUp: Boolean = false,
+    val limited: Boolean = false,
+    @SerialName("access_state") val accessState: String? = null,
+    @SerialName("warning_challenge") val warningChallenge: String? = null,
+    @SerialName("warning_message") val warningMessage: String? = null,
+    @SerialName("supplemental_warnings") val supplementalWarnings: List<InkSupplementalWarningDto> = emptyList(),
+    @SerialName("supplemental_limited") val supplementalLimited: Boolean = false,
 ) {
+    val requiresWarning: Boolean
+        get() = accessState?.let { it != "ALLOW" } ?: (limited || moderation.level == "LIMITED")
+    val permitsOffline: Boolean
+        get() = visibility == "PUBLIC" && !supplementalLimited && supplementalWarnings.isEmpty() &&
+            accessState == "ALLOW" && !limited && warningChallenge == null &&
+            mediaDelivery.values.none { it.warningChallenge != null } &&
+            moderation.level !in setOf("LIMITED", "BANNED", "HIDDEN")
+
+    fun canDownloadNode(id: String): Boolean {
+        if (!permitsOffline || id.isBlank()) return false
+        val seen = mutableSetOf<String>()
+        var current = id
+        while (current.isNotBlank()) {
+            if (!seen.add(current) || reviews[current]?.level in setOf("LIMITED", "BANNED", "HIDDEN")) return false
+            val entry = nodes.firstOrNull { it.id == current } ?: return false
+            current = entry.parentId.orEmpty()
+        }
+        return true
+    }
+
     val isGallery: Boolean get() = type == "GALLERY"
     val title: String get() = metadata.title.ifBlank { "未命名作品" }
 
@@ -552,15 +595,15 @@ data class InkWorkDetailDto(
     }
 
     /**
-     * Resolves a work-scoped media ID (character portrait, lore illustration, cover) via direct
-     * CDN / signed `media_delivery` or `media_urls` before falling back to the controlled proxy URL.
+     * Resolves only URLs supplied by the work-scoped `media_delivery` or `media_urls`.
      */
     fun resolveMediaUrl(mediaId: String?, endpoints: InkSiteEndpoints): String? {
         val clean = mediaId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val direct = mediaDelivery[clean]?.url?.takeIf { it.isNotBlank() }
-            ?: mediaUrls[clean]?.takeIf { it.isNotBlank() }
+        if (requiresWarning) return null
+        val delivery = mediaDelivery[clean] ?: mediaDelivery[clean.removePrefix("med_")]
+        if (delivery?.display == "UNAVAILABLE" || delivery?.display == "WARN_IMAGE") return null
+        val direct = if (delivery != null) delivery.url else mediaUrls[clean]
         return direct?.let { endpoints.resolveMediaUrl(it, id) }
-            ?: endpoints.workMediaUrl(id, clean)
     }
 }
 
@@ -653,14 +696,37 @@ data class InkNodeDetailDto(
     @SerialName("media_urls") val mediaUrls: Map<String, String> = emptyMap(),
     val previous: String? = null,
     val next: String? = null,
+    val limited: Boolean = false,
+    @SerialName("access_state") val accessState: String? = null,
+    @SerialName("warning_challenge") val warningChallenge: String? = null,
+    @SerialName("warning_message") val warningMessage: String? = null,
 ) {
+    val requiresWarning: Boolean
+        get() = accessState?.let { it != "ALLOW" } ?: (limited || review.level == "LIMITED")
+    val permitsOffline: Boolean
+        get() = accessState == "ALLOW" && !limited && warningChallenge == null &&
+            mediaDelivery.values.none { it.warningChallenge != null } &&
+            review.level !in setOf("LIMITED", "BANNED", "HIDDEN")
+
+    fun resolvePageUrl(workId: Int, page: InkComicPageDto, endpoints: InkSiteEndpoints): String? {
+        if (requiresWarning) return null
+        if (mediaDelivery.isNotEmpty() || mediaUrls.isNotEmpty()) {
+            return resolveMediaUrl(workId, page.mediaId, endpoints)
+        }
+        // Legacy payloads may carry only a page URL. Respect the same controlled gateway.
+        return endpoints.resolveMediaUrl(page.url, workId)?.takeIf {
+            it.startsWith(endpoints.apiV1Base + "/ink/works/$workId/media/")
+        }
+    }
+
     fun resolveMediaUrl(workId: Int, mediaId: String, endpoints: InkSiteEndpoints): String? {
         val clean = mediaId.trim()
         if (clean.isEmpty()) return null
-        val direct = mediaDelivery[clean]?.url?.takeIf { it.isNotBlank() }
-            ?: mediaUrls[clean]?.takeIf { it.isNotBlank() }
+        if (requiresWarning) return null
+        val delivery = mediaDelivery[clean] ?: mediaDelivery[clean.removePrefix("med_")]
+        if (delivery?.display == "UNAVAILABLE" || delivery?.display == "WARN_IMAGE") return null
+        val direct = if (delivery != null) delivery.url else mediaUrls[clean]
         return direct?.let { endpoints.resolveMediaUrl(it, workId) }
-            ?: endpoints.workMediaUrl(workId, clean)
     }
 }
 
@@ -1094,9 +1160,25 @@ data class InkEssayDetailDto(
     val pinned: Boolean = false,
     @SerialName("published_at") val publishedAt: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
+    @SerialName("media_delivery") val mediaDelivery: Map<String, InkMediaDeliveryDto> = emptyMap(),
+    @SerialName("media_urls") val mediaUrls: Map<String, String> = emptyMap(),
+    @SerialName("access_state") val accessState: String? = null,
+    @SerialName("warning_challenge") val warningChallenge: String? = null,
+    @SerialName("warning_message") val warningMessage: String? = null,
 ) {
+    val requiresWarning: Boolean
+        get() = accessState?.let { it != "ALLOW" } ?: (limited || moderation?.level == "LIMITED")
     val normalizedScope: String get() = scope.trim().uppercase()
     val resolvedBody: String get() = markdown.ifBlank { content.orEmpty() }
+
+    fun resolveAttachment(raw: String, endpoints: InkSiteEndpoints): String {
+        val id = Regex("(?:/i/|/p/|/media/(?:med_)?)([a-fA-F0-9]{32})").find(raw)?.groupValues?.get(1)?.lowercase()
+            ?: return endpoints.resolveMediaUrl(raw) ?: raw
+        val delivery = mediaDelivery[id]
+        val url = if (delivery != null) delivery.url else mediaUrls[id]
+        return if (requiresWarning || delivery?.display == "UNAVAILABLE") "about:blank#unavailable"
+        else endpoints.resolveMediaUrl(url) ?: "about:blank#unavailable"
+    }
 }
 
 @Serializable

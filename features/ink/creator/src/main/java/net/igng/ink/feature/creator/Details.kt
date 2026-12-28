@@ -26,8 +26,13 @@ internal fun String.parts() = split(',', '，', '、', '\n').map { it.trim() }.f
 
 @Composable private fun Studio.Picture(label: String, media: String, width: Int, height: Int, set: (String) -> Unit) {
     val context = LocalContext.current
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) perform { set(upload(context, uri, width, height)) }
+    var image by remember { mutableStateOf<android.net.Uri?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { image = it }
+    image?.let { uri ->
+        NewImageOptions({ image = null }) { options ->
+            image = null
+            perform { set(upload(context, uri, options, width, height)) }
+        }
     }
     if (media.isNotBlank()) Artwork(media, Modifier.fillMaxWidth().height(180.dp))
     Strip {

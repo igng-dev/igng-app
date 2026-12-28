@@ -87,11 +87,15 @@ private final class TrustedHostRedirectDelegate: NSObject, URLSessionTaskDelegat
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        var request = request
+        request.setValue(nil, forHTTPHeaderField: ReviewSession.sessionHeader)
+        request.setValue(nil, forHTTPHeaderField: ReviewSession.ackHeader)
         guard let targetURL = request.url else {
             completionHandler(request)
             return
         }
-        if endpoints.isTrustedAuthHost(targetURL) {
+        if endpoints.isTrustedAuthHost(targetURL), targetURL.scheme == response.url?.scheme,
+           targetURL.host == response.url?.host, targetURL.port == response.url?.port {
             completionHandler(request)
         } else {
             var sanitized = request
@@ -121,6 +125,7 @@ public final class IgngHttpClient: @unchecked Sendable {
     public let config: IgngClientConfig
     public var endpoints: IgngEndpoints { config.endpoints }
     public let sessionExpiredNotifier: SessionExpiredNotifier?
+    public let reviewSession: ReviewSession
 
     private let deviceIDProvider: @Sendable () -> String
     private let tokenProvider: @Sendable () -> String?
@@ -147,6 +152,10 @@ public final class IgngHttpClient: @unchecked Sendable {
         self.tokenProvider = tokenProvider
         self.tokenRefresher = tokenRefresher
         self.sessionExpiredNotifier = sessionExpiredNotifier
+        self.reviewSession = ReviewSession(
+            apiBase: config.endpoints.apiV1Base,
+            generation: { tokenRefresher?.snapshot().generation ?? 0 }
+        )
         self.hasInvalidatedSession = hasInvalidatedSession
         self.errorMessageMapper = errorMessageMapper
         self.redirectDelegate = TrustedHostRedirectDelegate(endpoints: config.endpoints)
@@ -575,6 +584,12 @@ public final class IgngHttpClient: @unchecked Sendable {
         url: URL,
         allowAnonymousFallback: Bool = true
     ) async throws -> Data {
+        try await mediaResponse(url: url, allowAnonymousFallback: allowAnonymousFallback).data
+    }
+
+    /// Header evidence is from the exact requested URL. A redirect never grants access or caching.
+    public func mediaResponse(url: URL, allowAnonymousFallback: Bool = false) async throws
+        -> (data: Data, state: String?, challenge: String?, cacheable: Bool) {
         let session = tokenRefresher?.snapshot()
         let outcome = await executeWithSessionHandling(
             useMediaSession: true,
@@ -599,8 +614,12 @@ public final class IgngHttpClient: @unchecked Sendable {
             )
         }
         switch outcome {
-        case .success(let data, _, _): return data
-        case .notModified: return Data()
+        case .success(let data, _, let response):
+            guard response.url == url else { return (data, nil, nil, false) }
+            let state = response.value(forHTTPHeaderField: "X-IGNG-Image-State")
+            return (data, state, response.value(forHTTPHeaderField: "X-IGNG-Review-Challenge"),
+                    state == "IMAGE" && response.value(forHTTPHeaderField: "X-IGNG-Cacheable") == "1")
+        case .notModified: return (Data(), nil, nil, false)
         case .failure(_, _, let error): throw error
         }
     }
@@ -739,7 +758,7 @@ public final class IgngHttpClient: @unchecked Sendable {
     }
 
     private enum CallOutcome: Sendable {
-        case success(Data, etag: String?, statusCode: Int)
+        case success(Data, etag: String?, response: HTTPURLResponse)
         case notModified(etag: String?)
         case failure(url: String, sentBearerToken: String?, error: ApiError)
     }
@@ -835,6 +854,15 @@ public final class IgngHttpClient: @unchecked Sendable {
         }
         request.httpMethod = method
         request.httpBody = body
+        if url.path.hasPrefix("/api/v1/") {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+            if !skipAuth {
+                for (name, value) in reviewSession.headers(for: url) where name == ReviewSession.sessionHeader || method == "GET" {
+                    request.setValue(value, forHTTPHeaderField: name)
+                }
+            }
+        }
         request.setValue(config.userAgent, forHTTPHeaderField: "User-Agent")
         if let contentType {
             request.setValue(contentType, forHTTPHeaderField: "Content-Type")
@@ -901,7 +929,7 @@ public final class IgngHttpClient: @unchecked Sendable {
                 return .notModified(etag: etag)
             }
             if (200...299).contains(http.statusCode) {
-                return .success(data, etag: etag, statusCode: http.statusCode)
+                return .success(data, etag: etag, response: http)
             }
             return .failure(
                 url: urlString,

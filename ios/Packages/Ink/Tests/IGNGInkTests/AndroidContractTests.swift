@@ -17,6 +17,11 @@ import Testing
         catch { Issue.record("\(name) cannot decode as \(type) — \(error)") }
     }
 
+    let work = try decoder.decode(InkWorkDetailDTO.self, from: Data(contentsOf: fixtures.appendingPathComponent("work_warning.json")))
+    #expect(work.requiresWarning && !work.permitsOffline && work.nodes.isEmpty && work.mediaURLs.isEmpty)
+    let node = try decoder.decode(InkNodeDetailDTO.self, from: Data(contentsOf: fixtures.appendingPathComponent("node_warning.json")))
+    #expect(node.requiresWarning && !node.permitsOffline && node.node.blocks.isEmpty && node.pages.isEmpty)
+
     try check("bootstrap", InkBootstrapDTO.self)
     try check("author_page", InkAuthorPageDTO.self)
     try check("bookmarks", InkBookmarksResponseDTO.self)

@@ -206,16 +206,19 @@ public struct BBSPostRepository: Sendable {
         self.swrCache = swrCache
     }
 
+    public func confirmWarning(_ postId: String, challenge: String?) -> Bool {
+        guard let url = try? http.buildURL(path: "/bbs/posts/\(postId)") else { return false }
+        return http.reviewSession.confirm(url, challenge: challenge)
+    }
+
     public func getPostDetail(_ postId: String, force: Bool = false) async throws -> BBSPostDetailDTO {
-        try await swrCache.fetch(
-            key: BBSCacheKeys.postDetail(postId),
-            scope: .sessionAware,
-            policy: BBSCachePolicies.detail,
-            tags: [BBSCacheTags.posts],
-            force: force
-        ) {
-            try await http.get("/bbs/posts/\(postId)")
-        }
+        // Always revalidate before rendering. Never restore a previously confirmed body from SWR.
+        let path = "/bbs/posts/\(postId)"
+        let detail: BBSPostDetailDTO = try await http.get(path)
+        let urls = (Array(detail.mediaUrls.values) + [detail.coverUrl].compactMap { $0 })
+            .compactMap { http.endpoints.resolveMediaURL($0) }
+        http.reviewSession.bindAttachments(try http.buildURL(path: path), urls: detail.requiresWarning ? [] : urls)
+        return detail
     }
 
     public func recordView(_ postId: String) async throws -> BBSPostViewResponseDTO {
@@ -610,13 +613,28 @@ public struct BBSCreatorRepository: Sendable {
         )
     }
 
-    public func uploadMedia(fileName: String, mimeType: String, data: Data) async throws -> BBSCreatorMediaFileDTO {
+    public func changeMediaAccess(
+        _ mediaID: String, generation: Int64, privateFile: Bool, authorLimited: Bool
+    ) async throws -> BBSCreatorMediaFileDTO {
+        let result: BBSCreatorMediaFileDTO = try await http.patch(
+            "/bbs/creator/media/\(mediaID)",
+            body: BBSMediaAccessRequest(visibility: privateFile ? "PRIVATE" : "PUBLIC",
+                                        authorLimited: authorLimited, expectedGeneration: generation)
+        )
+        await swrCache.markStale(tags: BBSCacheTags.creator)
+        return result
+    }
+
+    public func uploadMedia(
+        fileName: String, mimeType: String, data: Data, privateFile: Bool = false, authorLimited: Bool = false
+    ) async throws -> BBSCreatorMediaFileDTO {
         let res: BBSCreatorMediaFileDTO = try await http.uploadMultipart(
             "/bbs/creator/media",
             fieldName: "file",
             fileName: fileName,
             mimeType: mimeType,
-            data: data
+            data: data,
+            extraFields: ["visibility": privateFile ? "PRIVATE" : "PUBLIC", "author_limited": authorLimited ? "1" : "0"]
         )
         await swrCache.markStale(tags: BBSCacheTags.creator)
         return res

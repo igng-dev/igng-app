@@ -109,6 +109,8 @@ class ReaderChapterDeviceTest {
                     InkWorkDetailDto.serializer(),
                     InkWorkDetailDto(
                         id = workId,
+                        accessState = "ALLOW",
+                        reviews = listOf(FIRST, SECOND, THIRD).associateWith { InkNodeReviewStatusDto("PASSED", null) },
                         nodes = listOf(
                             InkDirectoryNodeDto(id = FIRST, name = "Alpha", order = 1),
                             InkDirectoryNodeDto(id = SECOND, name = "Beta", order = 2),
@@ -139,12 +141,22 @@ class ReaderChapterDeviceTest {
                                 chapter(SECOND, "Beta", "Fixture beta", FIRST, THIRD)
                             }
                         }
-                        SecondChapter.BANNED, SecondChapter.LIMITED -> json(IgngJson.instance.encodeToString(
-                            InkNodeDetailDto.serializer(),
-                            payload(SECOND, "Beta", "Fixture beta", FIRST, THIRD).copy(
-                                review = InkNodeReviewStatusDto(requireNotNull(secondChapter.get()).name, null),
-                            ),
-                        ))
+                        SecondChapter.BANNED, SecondChapter.LIMITED -> {
+                            val limited = secondChapter.get() == SecondChapter.LIMITED
+                            val granted = limited && !request.getHeader("X-IGNG-Review-Session").isNullOrBlank() &&
+                                request.getHeader("X-IGNG-Review-Ack") == "fixture-confirmation"
+                            val node = if (granted) payload(SECOND, "Beta", "Fixture beta", FIRST, THIRD) else
+                                payload(SECOND, "Beta", "", FIRST, THIRD)
+                            json(IgngJson.instance.encodeToString(
+                                InkNodeDetailDto.serializer(),
+                                node.copy(
+                                    review = InkNodeReviewStatusDto(requireNotNull(secondChapter.get()).name, null),
+                                    accessState = if (granted) "ALLOW" else "WARNING",
+                                    warningChallenge = if (limited && !granted) "fixture-confirmation" else null,
+                                    limited = limited,
+                                ),
+                            ))
+                        }
                         SecondChapter.REDIRECT -> json(IgngJson.instance.encodeToString(
                             InkNodeDetailDto.serializer(),
                             payload(SECOND, "Beta", "Fixture beta", FIRST, THIRD).copy(redirectNodeId = THIRD),
@@ -978,6 +990,7 @@ class ReaderChapterDeviceTest {
         next: String?,
         extraBlocks: Int = 0,
     ): InkNodeDetailDto = InkNodeDetailDto(
+        accessState = "ALLOW",
         node = InkNodePayloadDto(
             id = id,
             name = name,

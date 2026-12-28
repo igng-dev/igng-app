@@ -332,7 +332,7 @@ class InkLibraryRepository(
             swrCache.patchAndPersist<InkWorkDetailDto>(
                 key = InkCacheKeys.workDetail(workId),
                 scope = IgngCacheScope.SESSION_AWARE,
-                diskCodec = InkDiskCodecs.workDetail(workId),
+                diskCodec = null,
             ) { detail -> detail.copy(favorite = res.data.favorite) }
             swrCache.markStale(InkCacheTags.LIBRARY, InkCacheTags.work(workId), InkCacheTags.BOOTSTRAP)
         }
@@ -567,7 +567,7 @@ class InkLibraryRepository(
         swrCache.patchAndPersist<InkWorkDetailDto>(
             key = InkCacheKeys.workDetail(workId),
             scope = IgngCacheScope.SESSION_AWARE,
-            diskCodec = InkDiskCodecs.workDetail(workId),
+            diskCodec = null,
         ) { detail ->
             val nextSeq = maxOf(detail.cursorSeq, cursorSeq ?: 0L)
             detail.copy(
@@ -595,11 +595,18 @@ class InkWorkRepository(
     private val offlineStorage: InkOfflineStorage? = null,
 ) {
     suspend fun getWorkDetail(workId: Int, atNode: String? = null): ApiResult<InkWorkDetailDto> =
-        http.get(
+        http.get<InkWorkDetailDto>(
             path = "ink/works/$workId",
             query = if (!atNode.isNullOrBlank()) mapOf("at_node" to atNode) else emptyMap(),
             requireAuth = false,
-        )
+        ).also { result ->
+            when (result) {
+                is ApiResult.Success -> offlineStorage?.reconcileAccess(workId, result.data)
+                is ApiResult.Failure -> if (result.error.statusCode in setOf(403, 404, 410)) {
+                    offlineStorage?.deleteWork(workId)
+                }
+            }
+        }
 
     private val speculativeNodeFetch = Semaphore(1)
 
@@ -612,24 +619,10 @@ class InkWorkRepository(
     suspend fun readOfflineWorkDetailRaw(workId: Int): String? =
         offlineStorage?.readWorkDetailRaw(workId)
 
-    private fun canReadNodeAnonymously(workId: Int, nodeId: String? = null, targetIds: List<String> = emptyList()): Boolean {
-        val cached = swrCache.peek<InkWorkDetailDto>(
-            key = InkCacheKeys.workDetail(workId),
-            scope = IgngCacheScope.SESSION_AWARE,
-        )?.data ?: return false
-        if (cached.visibility != "PUBLIC") return false
-        if (cached.isOwner) return false
-        if (cached.moderation.level != "NORMAL") return false
-        if (!nodeId.isNullOrBlank() && cached.reviews[nodeId]?.level == "BANNED") return false
-        if (targetIds.any { cached.reviews[it]?.level == "BANNED" }) return false
-        return true
-    }
+    fun confirmReading(workId: Int, challenge: String?, subject: String = ""): Boolean =
+        http.reviewSession.confirm(http.buildUrl("ink/works/$workId"), challenge, subject)
 
-    /**
-     * Fetches work metadata + initial chapter + optional bookmarks in a single round-trip
-     * (`GET /api/v1/ink/works/{work_id}/reader-bundle`) and seeds [swrCache] + disk caches
-     * so downstream readers and bookmark observers hydrate in 0 ms without duplicate HTTP calls.
-     */
+    /** A fresh bundle can warm this reading session, never a future visit or a different account. */
     suspend fun getReaderBundle(
         workId: Int,
         nodeId: String? = null,
@@ -639,19 +632,22 @@ class InkWorkRepository(
             if (!nodeId.isNullOrBlank()) put("node_id", nodeId)
             if (includeBookmarks) put("include_bookmarks", "1")
         }
+        val stamp = swrCache.sessionStamp.value
         val res: ApiResult<InkReaderBundleDto> = http.get(
             path = "ink/works/$workId/reader-bundle",
             query = query,
             requireAuth = false,
         )
-        if (res is ApiResult.Success) {
+        if (res is ApiResult.Success && stamp == swrCache.sessionStamp.value) {
             val bundle = res.data
+            offlineStorage?.reconcileAccess(workId, bundle.work)
+            if (bundle.work.requiresWarning) return@withContext res
             swrCache.put(
                 key = InkCacheKeys.workDetail(workId),
                 scope = IgngCacheScope.SESSION_AWARE,
                 data = bundle.work,
                 tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
-                diskCodec = InkDiskCodecs.workDetail(workId),
+                diskCodec = null,
             )
             val bundleNode = bundle.node
             val actualNodeId = bundleNode?.node?.id?.takeIf { it.isNotBlank() } ?: bundle.resolvedNodeId
@@ -661,7 +657,7 @@ class InkWorkRepository(
                     scope = IgngCacheScope.SESSION_AWARE,
                     data = bundleNode,
                     tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
-                    diskCodec = InkDiskCodecs.chapterNode(workId, actualNodeId),
+                    diskCodec = null,
                 )
             }
             if (includeBookmarks) {
@@ -685,6 +681,22 @@ class InkWorkRepository(
         )?.data
     }
 
+    fun peekRecentPublicText(workId: Int, nodeId: String, work: InkWorkDetailDto?): InkNodeDetailDto? {
+        if (work == null || work.id != workId || !work.canDownloadNode(nodeId) || work.isGallery) return null
+        val snapshot = swrCache.peek<InkNodeDetailDto>(InkCacheKeys.nodeDetail(workId, nodeId), IgngCacheScope.SESSION_AWARE)
+            ?: return null
+        if (!snapshot.isFresh(System.currentTimeMillis(), net.igng.core.data.IgngFreshnessPolicy.Realtime)) return null
+        // A local download is a fallback, not a fresh server decision. A disk hit
+        // also needs an explicit, current directory verdict for this chapter.
+        if (isNodeOfflineAvailable(workId, nodeId) || (snapshot.isFromDisk && work.reviews[nodeId]?.level != "PASSED")) return null
+        return snapshot.data.takeIf {
+            it.node.id == nodeId && it.editionVersion == work.editionVersion && it.permitsOffline &&
+                it.review.level == "PASSED" && it.redirectNodeId == null &&
+                it.mediaDelivery.isEmpty() && it.mediaUrls.isEmpty() && it.mediaMeta.isEmpty() && it.pages.isEmpty() &&
+                it.node.blocks.none { block -> block.mediaId != null || block.type == "image" }
+        }
+    }
+
     fun peekFreshNode(workId: Int, nodeId: String): InkNodeDetailDto? =
         swrCache.peek<InkNodeDetailDto>(InkCacheKeys.nodeDetail(workId, nodeId), IgngCacheScope.SESSION_AWARE)
             ?.takeIf { it.isFresh(System.currentTimeMillis(), InkCachePolicies.Node) }
@@ -697,7 +709,7 @@ class InkWorkRepository(
      */
     suspend fun hydrateNode(workId: Int, nodeId: String): InkNodeDetailDto? = withContext(Dispatchers.Default) {
         if (nodeId.isBlank()) return@withContext null
-        peekNode(workId, nodeId)?.let { return@withContext it }
+        peekNode(workId, nodeId)?.takeIf { it.permitsOffline }?.let { return@withContext it }
         offlineStorage?.readNode(workId, nodeId)?.let { offlineNode ->
             seedInMemoryNode(workId, nodeId, offlineNode)
             return@withContext offlineNode
@@ -707,7 +719,7 @@ class InkWorkRepository(
             scope = IgngCacheScope.SESSION_AWARE,
             tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
             diskCodec = InkDiskCodecs.chapterNode(workId, nodeId),
-        )?.data
+        )?.data?.takeIf { it.permitsOffline }
     }
 
     private fun seedInMemoryNode(workId: Int, nodeId: String, payload: InkNodeDetailDto) {
@@ -727,7 +739,7 @@ class InkWorkRepository(
             scope = IgngCacheScope.SESSION_AWARE,
             data = payload,
             tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
-            diskCodec = InkDiskCodecs.chapterNode(workId, nodeId),
+            diskCodec = null,
         )
     }
 
@@ -748,35 +760,11 @@ class InkWorkRepository(
         atNode: String? = null,
         forceRefresh: Boolean = false,
     ): ApiResult<InkWorkDetailDto> {
-        val fetched = swrCache.fetchConditional(
-            key = InkCacheKeys.workDetail(workId, atNode),
-            scope = IgngCacheScope.SESSION_AWARE,
-            policy = if (atNode.isNullOrBlank()) InkCachePolicies.WorkDetail else InkCachePolicies.Supplemental,
-            tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
-            force = forceRefresh,
-            diskCodec = InkDiskCodecs.workDetail(workId, atNode),
-            legacyRawProvider = if (atNode.isNullOrBlank()) {
-                { offlineStorage?.readWorkDetailRaw(workId) }
-            } else {
-                null
-            },
-        ) { etag ->
-            getWorkDetailConditional(workId, atNode = atNode, ifNoneMatch = etag).toConditionalFetchResult()
+        val result = getWorkDetail(workId, atNode)
+        if (result is ApiResult.Failure && atNode.isNullOrBlank() && !forceRefresh && result.error.isNetworkOrServer) {
+            readOfflineWorkDetail(workId)?.takeIf { it.permitsOffline }?.let { return ApiResult.Success(it) }
         }
-        val apiRes = fetched.toApiResult("作品加载失败")
-        if (apiRes is ApiResult.Failure && atNode.isNullOrBlank() && apiRes.error.isNetworkOrServer) {
-            offlineStorage?.readWorkDetail(workId)?.let { offlineWork ->
-                swrCache.put(
-                    key = InkCacheKeys.workDetail(workId, null),
-                    scope = IgngCacheScope.SESSION_AWARE,
-                    data = offlineWork,
-                    tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
-                    diskCodec = null,
-                )
-                return ApiResult.Success(offlineWork)
-            }
-        }
-        return apiRes
+        return result
     }
 
     suspend fun getNode(
@@ -785,55 +773,44 @@ class InkWorkRepository(
         forceRefresh: Boolean = false,
         speculative: Boolean = false,
     ): ApiResult<InkNodeDetailDto> = withContext(Dispatchers.Default) {
-        if (!forceRefresh) {
-            offlineStorage?.readNode(workId, nodeId)?.let { offlineNode ->
-                seedInMemoryNode(workId, nodeId, offlineNode)
-                return@withContext ApiResult.Success(offlineNode)
-            }
-        }
         val key = InkCacheKeys.nodeDetail(workId, nodeId)
         val fetched = swrCache.fetchConditional(
             key = key,
             scope = IgngCacheScope.SESSION_AWARE,
             policy = InkCachePolicies.Node,
             tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
-            force = forceRefresh,
-            diskCodec = InkDiskCodecs.chapterNode(workId, nodeId),
-            awaitDiskWrite = false,
+            force = true,
+            diskCodec = null,
         ) { etag ->
             if (speculative && !speculativeNodeFetch.tryAcquire()) {
                 return@fetchConditional Result.failure(ApiException(-1, "reader.prefetch_busy", "正在准备相邻章节"))
             }
             try {
-                val preferAnonymous = canReadNodeAnonymously(workId, nodeId = nodeId)
-                val first = http.getConditional<InkNodeDetailDto>(
+                // Never downgrade a signed-in reader to the anonymous media preference here.
+                val mayRevalidate = !forceRefresh && peekNode(workId, nodeId)?.permitsOffline == true
+                http.getConditional<InkNodeDetailDto>(
                     path = "ink/works/$workId/nodes/$nodeId",
-                    ifNoneMatch = etag,
+                    ifNoneMatch = if (mayRevalidate) etag else null,
                     requireAuth = false,
-                    anonymous = preferAnonymous,
-                )
-                val finalResult = if (
-                    preferAnonymous &&
-                    first is ApiResult.Failure &&
-                    first.error.statusCode in setOf(401, 403, 404)
-                ) {
-                    http.getConditional<InkNodeDetailDto>(
-                        path = "ink/works/$workId/nodes/$nodeId",
-                        ifNoneMatch = etag,
-                        requireAuth = false,
-                        anonymous = false,
-                    )
-                } else {
-                    first
-                }
-                finalResult.toConditionalFetchResult()
+                ).toConditionalFetchResult()
             } finally {
                 if (speculative) speculativeNodeFetch.release()
             }
         }
         val apiRes = fetched.toApiResult("章节加载失败")
-        if (apiRes is ApiResult.Failure && apiRes.error.isNetworkOrServer) {
-            offlineStorage?.readNode(workId, nodeId)?.let { offlineNode ->
+        if (apiRes is ApiResult.Failure && apiRes.error.statusCode in setOf(403, 404, 410)) {
+            swrCache.evict(key)
+        }
+        if (offlineStorage?.isNodeDownloaded(workId, nodeId) == true) {
+            val revoked = when (apiRes) {
+                is ApiResult.Success -> !apiRes.data.permitsOffline ||
+                    offlineStorage.readNode(workId, nodeId)?.mediaDelivery != apiRes.data.mediaDelivery
+                is ApiResult.Failure -> apiRes.error.statusCode in setOf(403, 404, 410)
+            }
+            if (revoked) offlineStorage.deleteNodes(workId, listOf(nodeId))
+        }
+        if (apiRes is ApiResult.Failure && !forceRefresh && apiRes.error.isNetworkOrServer) {
+            offlineStorage?.readNode(workId, nodeId)?.takeIf { it.permitsOffline }?.let { offlineNode ->
                 seedInMemoryNode(workId, nodeId, offlineNode)
                 return@withContext ApiResult.Success(offlineNode)
             }
@@ -872,61 +849,23 @@ class InkWorkRepository(
         val tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId))
         val targets = candidates.filterNot { nid ->
             offlineStorage?.isNodeDownloaded(workId, nid) == true ||
-                swrCache.isCachedAndFresh(
+                swrCache.isCachedAndFresh<InkNodeDetailDto>(
                     key = InkCacheKeys.nodeDetail(workId, nid),
                     scope = IgngCacheScope.SESSION_AWARE,
                     policy = InkCachePolicies.Node,
                     tags = tags,
-                    diskCodec = InkDiskCodecs.chapterNode(workId, nid),
+                    diskCodec = null,
                 )
         }
         if (targets.isEmpty()) return@withContext true
-        val preferAnonymous = canReadNodeAnonymously(workId, targetIds = targets)
-        val firstRes: ApiResult<InkNodesBatchDto> = http.get(
-            path = "ink/works/$workId/nodes",
-            query = mapOf("ids" to targets.joinToString(",")),
-            requireAuth = false,
-            anonymous = preferAnonymous,
-        )
-        val res: ApiResult<InkNodesBatchDto> = if (
-            preferAnonymous &&
-            firstRes is ApiResult.Failure &&
-            firstRes.error.statusCode in setOf(401, 403, 404)
-        ) {
-            http.get(
-                path = "ink/works/$workId/nodes",
-                query = mapOf("ids" to targets.joinToString(",")),
-                requireAuth = false,
-                anonymous = false,
-            )
-        } else {
-            firstRes
-        }
-        if (res is ApiResult.Success) {
-            val batchMeta = res.data.mediaMeta
-            val batchDelivery = res.data.mediaDelivery
-            val batchUrls = res.data.mediaUrls
+        val stamp = swrCache.sessionStamp.value
+        val res = fetchNodesBatch(workId, targets)
+        if (res is ApiResult.Success && stamp == swrCache.sessionStamp.value) {
             res.data.nodes.forEach { (nid, payload) ->
-                val enriched = if (
-                    (payload.mediaMeta.isEmpty() && batchMeta.isNotEmpty()) ||
-                    (payload.mediaDelivery.isEmpty() && batchDelivery.isNotEmpty()) ||
-                    (payload.mediaUrls.isEmpty() && batchUrls.isNotEmpty())
-                ) {
-                    payload.copy(
-                        mediaMeta = if (payload.mediaMeta.isEmpty()) batchMeta else payload.mediaMeta,
-                        mediaDelivery = if (payload.mediaDelivery.isEmpty()) batchDelivery else payload.mediaDelivery,
-                        mediaUrls = if (payload.mediaUrls.isEmpty()) batchUrls else payload.mediaUrls,
-                    )
-                } else {
-                    payload
+                if (nid in targets && !payload.requiresWarning && !payload.limited) {
+                    // Never mix a sibling chapter's delivery or access context into this node.
+                    seedInMemoryNode(workId, nid, payload)
                 }
-                swrCache.put(
-                    key = InkCacheKeys.nodeDetail(workId, nid),
-                    scope = IgngCacheScope.SESSION_AWARE,
-                    data = enriched,
-                    tags = tags,
-                    diskCodec = InkDiskCodecs.chapterNode(workId, nid),
-                )
             }
         }
         res is ApiResult.Success

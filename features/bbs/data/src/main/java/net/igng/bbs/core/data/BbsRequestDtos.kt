@@ -105,6 +105,8 @@ data class CreateCreatorPostRequest(
     @SerialName("save_as_draft") val saveAsDraft: Boolean = false,
     @SerialName("request_summary") val requestSummary: Boolean = false,
     @SerialName("request_tags") val requestTags: Boolean = false,
+    @SerialName("author_limited") val authorLimited: Boolean? = null,
+    @SerialName("allow_late_release") val allowLateRelease: Boolean? = null,
 )
 
 @Serializable
@@ -121,6 +123,8 @@ data class UpdateCreatorPostRequest(
     @SerialName("category_id") val categoryId: String? = null,
     @SerialName("column_id") val columnId: String? = null,
     val visibility: String? = null,
+    @SerialName("author_limited") val authorLimited: Boolean? = null,
+    @SerialName("allow_late_release") val allowLateRelease: Boolean? = null,
 )
 
 @Serializable
@@ -132,6 +136,8 @@ data class SubmitCreatorPostRequest(
     val format: String? = null,
     @SerialName("request_summary") val requestSummary: Boolean = false,
     @SerialName("request_tags") val requestTags: Boolean = false,
+    @SerialName("author_limited") val authorLimited: Boolean? = null,
+    @SerialName("allow_late_release") val allowLateRelease: Boolean? = null,
 )
 
 @Serializable
@@ -357,4 +363,13 @@ data class ArticleAction(
     val confirm: Boolean? = null,
     @SerialName("request_summary") val requestSummary: Boolean? = null,
     @SerialName("request_tags") val requestTags: Boolean? = null,
+    @SerialName("author_limited") val authorLimited: Boolean? = null,
+    @SerialName("allow_late_release") val allowLateRelease: Boolean? = null,
+)
+
+@Serializable
+data class MediaAccessRequest(
+    val visibility: String,
+    @SerialName("author_limited") val authorLimited: Boolean,
+    @SerialName("expected_generation") val expectedGeneration: Long,
 )

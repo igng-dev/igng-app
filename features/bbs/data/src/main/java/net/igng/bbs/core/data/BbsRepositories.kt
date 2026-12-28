@@ -285,8 +285,23 @@ class PostRepository(
     private val http: IgngHttpClient,
     val swrCache: IgngSwrCache = IgngSwrCache(),
 ) {
-    suspend fun getPostDetail(postId: String): ApiResult<PostDetailDto> =
-        http.get("/bbs/posts/$postId")
+    fun confirmWarning(postId: String, challenge: String?): Boolean =
+        http.reviewSession.confirm(http.buildUrl("/bbs/posts/$postId"), challenge)
+
+    suspend fun getPostDetail(postId: String): ApiResult<PostDetailDto> {
+        val path = "/bbs/posts/$postId"
+        val result = http.get<PostDetailDto>(path)
+        if (result is ApiResult.Success) {
+            val post = result.data
+            val urls = if (post.requiresWarning) emptyList() else {
+                (post.mediaUrls.values + listOfNotNull(post.coverUrl)).map { url ->
+                    if (url.startsWith("/api/v1/")) http.endpoints.apiRoot + url else url
+                }
+            }
+            http.reviewSession.bindAttachments(http.buildUrl(path), urls)
+        }
+        return result
+    }
 
     suspend fun recordView(postId: String): ApiResult<PostViewResponseDto> =
         http.postEmpty("/bbs/posts/$postId/view", requireAuth = false)
@@ -714,8 +729,28 @@ class CreatorRepository(
     suspend fun listMedia(page: Int = 1, pageSize: Int = 30): ApiResult<CreatorMediaListDto> =
         http.get("/bbs/creator/media", mapOf("page" to page.toString(), "page_size" to pageSize.toString()), requireAuth = true)
 
-    suspend fun uploadMedia(fileName: String, mimeType: String, bytes: ByteArray): ApiResult<CreatorMediaFileDto> {
-        val res = http.uploadMultipart<CreatorMediaFileDto>("/bbs/creator/media", fieldName = "file", fileName = fileName, mimeType = mimeType, bytes = bytes)
+    suspend fun uploadMedia(
+        fileName: String, mimeType: String, bytes: ByteArray,
+        privateFile: Boolean = false, authorLimited: Boolean = false,
+    ): ApiResult<CreatorMediaFileDto> {
+        val res = http.uploadMultipart<CreatorMediaFileDto>(
+            "/bbs/creator/media", fieldName = "file", fileName = fileName, mimeType = mimeType, bytes = bytes,
+            extraFields = mapOf(
+                "visibility" to if (privateFile) "PRIVATE" else "PUBLIC",
+                "author_limited" to if (authorLimited) "1" else "0",
+            ),
+        )
+        if (res is ApiResult.Success) swrCache.markStale(BbsCacheTags.CREATOR)
+        return res
+    }
+
+    suspend fun changeMediaAccess(
+        mediaId: String, generation: Long, privateFile: Boolean, authorLimited: Boolean,
+    ): ApiResult<CreatorMediaFileDto> {
+        val res = http.patch<MediaAccessRequest, CreatorMediaFileDto>(
+            "/bbs/creator/media/$mediaId",
+            MediaAccessRequest(if (privateFile) "PRIVATE" else "PUBLIC", authorLimited, generation),
+        )
         if (res is ApiResult.Success) swrCache.markStale(BbsCacheTags.CREATOR)
         return res
     }

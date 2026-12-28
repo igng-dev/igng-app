@@ -39,11 +39,13 @@ data class SiteEndpoints(
         mediaUrls: Map<String, String> = emptyMap(),
     ): String {
         val direct = mediaUrls[rawUrl]
-        if (!direct.isNullOrBlank()) return direct
+        if (!direct.isNullOrBlank()) return resolveMediaUrl(direct) ?: direct
         val hex = extractMediaHexId(rawUrl)
         if (hex != null) {
-            val mapped = mediaUrls[hex]
-            if (!mapped.isNullOrBlank()) return mapped
+            val mapped = mediaUrls[hex] ?: mediaUrls["med_$hex"]
+            if (!mapped.isNullOrBlank()) return resolveMediaUrl(mapped) ?: mapped
+            // A missing managed image is not permission to synthesize an original URL.
+            return "about:blank#unavailable"
         }
         return resolveMediaUrl(rawUrl, postId) ?: rawUrl
     }
@@ -72,7 +74,7 @@ data class SiteEndpoints(
         private val LEGACY_MEDIA_RE = Regex("/api/media/files/([a-fA-F0-9]{32})/content")
         private val RAW_HEX_ID_RE = Regex("^[a-fA-F0-9]{32}$")
         private val MANAGED_MEDIA_HEX_RE = Regex(
-            "(?:^|/)(?:i/|p/|api/media/posts/\\d+/|api/media/files/|api/v1/media/med_)([a-fA-F0-9]{32})(?:\\.(?:webp|png|jpe?g|gif|avif)|/content)?(?=[?/#]|$)",
+            "(?:^|/)(?:i/|p/|media/(?:med_)?|api/media/posts/\\d+/|api/media/files/|api/v1/media/med_)([a-fA-F0-9]{32})(?:\\.(?:webp|png|jpe?g|gif|avif)|/content)?(?=[?/#]|$)",
             RegexOption.IGNORE_CASE,
         )
 

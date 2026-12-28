@@ -411,7 +411,7 @@ func persistsAtomicOfflineWorkChapterAndMediaIndex() async throws {
     defer { try? FileManager.default.removeItem(at: tempRoot) }
 
     let storage = InkOfflineStorage(rootDirectory: tempRoot)
-    let work = InkWorkDetailDTO(
+    var work = InkWorkDetailDTO(
         id: 202,
         type: "MANUSCRIPT",
         editionVersion: 3,
@@ -425,6 +425,13 @@ func persistsAtomicOfflineWorkChapterAndMediaIndex() async throws {
         coverURL: "/api/v1/ink/works/202/media/cccccccccccccccccccccccccccccccc"
     )
 
+    work.accessState = "ALLOW"
+    work.visibility = "PUBLIC"
+    let coverURL = "https://www.igng.net/api/v1/ink/works/202/media/cccccccccccccccccccccccccccccccc?v=3&g=2&a=1"
+    let variant = InkOfflineMediaKeys.variant(coverURL)
+    work.mediaDelivery["cccccccccccccccccccccccccccccccc"] = InkMediaDeliveryDTO(
+        url: coverURL, cacheable: true, display: "IMAGE"
+    )
     // Minimal valid 1x1 PNG header + IEND
     let validPNG = Data([
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
@@ -432,16 +439,16 @@ func persistsAtomicOfflineWorkChapterAndMediaIndex() async throws {
     ])
     _ = try await storage.writeMediaDataAtomic(
         workID: 202,
-        mediaID: "cccccccccccccccccccccccccccccccc",
+        mediaID: variant,
         data: validPNG
     )
     _ = try await storage.saveWorkDetailSnapshot(
         work: work,
         downloadedByUserID: 77,
-        coverMediaID: "cccccccccccccccccccccccccccccccc",
+        coverMediaID: variant,
         supplementalMediaIDs: []
     )
-    let node = InkNodeDetailDTO(
+    var node = InkNodeDetailDTO(
         editionVersion: 3,
         revisionID: 3,
         node: InkNodePayloadDTO(
@@ -451,6 +458,7 @@ func persistsAtomicOfflineWorkChapterAndMediaIndex() async throws {
             blocks: [InkBodyBlockDTO(id: "b1", type: "text", runs: [InkTextRunDTO(text: "离线正文内容")])]
         )
     )
+    node.accessState = "ALLOW"
     _ = try await storage.saveCompleteNode(workID: 202, node: node, nodeTitle: "第一章", mediaIDs: [])
 
     #expect(await storage.isNodeDownloaded(workID: 202, nodeID: "ch_1"))
@@ -460,10 +468,13 @@ func persistsAtomicOfflineWorkChapterAndMediaIndex() async throws {
         storage.mediaIndex.localFileURL(
             workID: 202,
             mediaID: "cccccccccccccccccccccccccccccccc",
-            remoteURL: nil
+            remoteURL: coverURL
         ) != nil
     )
 
+    #expect(storage.mediaIndex.localFileURL(workID: 202, remoteURL: coverURL + "&nodeId=other") == nil)
+    #expect(storage.mediaIndex.localFileURL(workID: 202, mediaID: variant, remoteURL: nil) == nil)
+    #expect(storage.mediaIndex.localFileURL(workID: 203, remoteURL: coverURL) == nil)
     // Deleting last downloaded node cleans up work entry
     await storage.deleteNodes(workID: 202, nodeIDs: ["ch_1"])
     #expect(!(await storage.hasWork(202)))
@@ -869,12 +880,15 @@ func pausingCoverDownloadDoesNotReselectStoppedWork() async throws {
         network: DownloadNetwork(), wifiOnlyProvider: { true }, activeUserIDProvider: { probe.owner() }
     )
     let cover = String(repeating: "c", count: 32)
-    let work = InkWorkDetailDTO(
+    var work = InkWorkDetailDTO(
         id: 202, type: "MANUSCRIPT", editionVersion: 3, revisionID: 3,
         metadata: .init(title: "test", coverID: cover),
         nodes: [.init(id: "ch_1", space: "BODY", kind: "CHAPTER", name: "test", order: 1, chars: 500)],
         readingSequence: ["ch_1"], coverURL: "/api/v1/ink/works/202/media/\(cover)"
     )
+    work.visibility = "PUBLIC"
+    work.accessState = "ALLOW"
+    work.mediaDelivery[cover] = InkMediaDeliveryDTO(url: work.coverURL, cacheable: true, display: "IMAGE")
     let data = try JSONEncoder().encode(work)
     InkTestURLProtocol.register(id: id) { req in
         let url = try #require(req.url)
@@ -999,4 +1013,109 @@ func comicQueueRestoresOnlyIncompletePagesForItsAccount() async throws {
     #expect(try await store.load().first?.finished == 2)
     await queue.clear(job.id)
     #expect(try await store.load().isEmpty)
+}
+
+@Test
+func restrictionDecisionsAndMediaVariantsAreRequiredForOffline() throws {
+    let warning = Data(#"{"id":42,"access_state":"WARNING","warning_challenge":"challenge","limited":true}"#.utf8)
+    let dto = try JSONDecoder().decode(InkWorkDetailDTO.self, from: warning)
+    #expect(dto.requiresWarning && !dto.permitsOffline && dto.warningChallenge == "challenge")
+    var unlocked = dto
+    unlocked.accessState = "ALLOW"
+    unlocked.warningChallenge = nil
+    #expect(!unlocked.requiresWarning && !unlocked.permitsOffline)
+    unlocked.limited = false
+    unlocked.visibility = "PRIVATE"
+    #expect(!unlocked.permitsOffline)
+    unlocked.visibility = "PUBLIC"
+    #expect(unlocked.permitsOffline)
+    unlocked.nodes = [.init(id: "vol", kind: "FOLDER"), .init(id: "ch", parentID: "vol")]
+    #expect(unlocked.canDownload("ch"))
+    for level in ["HIDDEN", "LIMITED", "BANNED"] {
+        unlocked.reviews["vol"] = .init(level: level)
+        #expect(!unlocked.canDownload("ch"))
+    }
+    unlocked.reviews = [:]
+    unlocked.nodes[0].parentID = "ch"
+    #expect(!unlocked.canDownload("ch"))
+    unlocked.nodes.removeFirst()
+    #expect(!unlocked.canDownload("ch"))
+    var node = try JSONDecoder().decode(InkNodeDetailDTO.self, from: warning)
+    #expect(node.requiresWarning && !node.permitsOffline)
+    let url = "https://www.igng.net/api/v1/ink/works/42/media/img?v=7&g=5&a=4&nodeId=ch1"
+    node.pages = [.init(mediaID: "img", url: "https://other.invalid/i/img")]
+    node.mediaDelivery["img"] = InkMediaDeliveryDTO(url: url, cacheable: true, display: "IMAGE")
+    #expect(node.resolvePageURL(node.pages[0], workID: 42, endpoints: .production) == nil)
+    node.accessState = "ALLOW"
+    node.warningChallenge = nil
+    #expect(node.resolvePageURL(node.pages[0], workID: 42, endpoints: .production) == url)
+    #expect(InkOfflineMediaCollector.collectChapterMediaTargets(workID: 42, payload: node, endpoints: .production).isEmpty)
+    node.limited = false
+    #expect(InkOfflineMediaCollector.collectChapterMediaTargets(workID: 42, payload: node, endpoints: .production).count == 1)
+    node.mediaDelivery["img"]?.display = "LIMITED_PLACEHOLDER"
+    #expect(InkOfflineMediaCollector.collectChapterMediaTargets(workID: 42, payload: node, endpoints: .production).isEmpty)
+    node.mediaDelivery["img"]?.display = "UNAVAILABLE"
+    #expect(node.resolvePageURL(node.pages[0], workID: 42, endpoints: .production) == nil)
+}
+
+@Test
+func creatorLabelsPreserveOmittedItemsOverrideBatchAndReadAccurateReceipts() throws {
+    let labels = InkSubmissionOptions(limited: true, batch: .keep)
+    #expect(labels.fields(selected: [], notes: []) == ["authorLimited": .bool(true)])
+    let mixed = InkSubmissionOptions(limited: false, batch: .limited, nodes: ["n1": .remove, "n2": .limited],
+                                     essays: ["7": .remove, "8": .keep])
+    let fields = mixed.fields(selected: ["n1"], notes: [7, 8]).withIntent(["intentRevision": .int(3)])
+    #expect(fields["intentRevision"] == .int(3))
+    #expect(fields["authorLimited"] == .bool(false))
+    #expect(fields["selectedAuthorLimited"] == .bool(true))
+    #expect(fields.sub("nodeAuthorLimited") == ["n1": .bool(false)])
+    #expect(fields.sub("essayAuthorLimited") == ["7": .bool(false)])
+    #expect(InkImageOptions(privateOnly: true, limited: true).fields == ["visibility": "PRIVATE", "authorLimited": "1"])
+    let live: InkJSONObject = ["publicationState": .string("LIVE"), "reviewState": .string("QUEUED")]
+    #expect(live.releaseLabel == "已发布 · 审核进行中")
+    #expect(live.changing(["publicationState": .string("WAIT_RIGHTS")]).releaseLabel.hasPrefix("需补充转载依据"))
+    let page = InkComicBatch.Page(id: UUID(), imageOptions: InkImageOptions(privateOnly: true, limited: true))
+    #expect(try JSONDecoder().decode(InkComicBatch.Page.self, from: JSONEncoder().encode(page)) == page)
+}
+
+@Test
+func readingRequiresExplicitConfirmationAndCarriesScopeOnlyToSameWork() async throws {
+    let identity = UUID().uuidString
+    let http = makeTestHTTPClient(testID: identity, authenticated: true)
+    let repo = InkWorkRepository(http: http, swrCache: IgngSwrCache(diskCache: nil))
+    InkTestURLProtocol.register(id: identity) { request in
+        let url = try #require(request.url)
+        let session = request.value(forHTTPHeaderField: "X-IGNG-Review-Session")
+        #expect((session?.count ?? 0) >= 16)
+        let ack = request.value(forHTTPHeaderField: "X-IGNG-Review-Ack")
+        if url.path.contains("/works/420/") { #expect(ack == nil) }
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+            headerFields: ["X-IGNG-Image-State": "IMAGE", "X-IGNG-Cacheable": "0"]))
+        if url.path.contains("/media/") {
+            if url.path.contains("/works/42/") { #expect(ack == "work,volume,chapter") }
+            return (response, Data([1, 2, 3]))
+        }
+        let body: String
+        if url.path.hasSuffix("/works/42") && ack == nil {
+            body = #"{"id":42,"access_state":"WARNING","warning_challenge":"work","limited":true}"#
+        } else if url.path.hasSuffix("/nodes/ch") && ack == "work" {
+            body = #"{"node":{"id":"ch"},"access_state":"WARNING","warning_challenge":"volume,chapter","limited":true}"#
+        } else {
+            body = #"{"id":42,"node":{"id":"ch"},"access_state":"ALLOW","limited":true}"#
+        }
+        return (response, Data(body.utf8))
+    }
+    defer { InkTestURLProtocol.unregister(id: identity) }
+    let work = try await repo.getWorkDetail(workID: 42)
+    #expect(work.requiresWarning)
+    #expect(repo.confirmReading(workID: 42, challenge: work.warningChallenge))
+    #expect(!(try await repo.getWorkDetail(workID: 42, force: true)).requiresWarning)
+    let node = try await repo.getNode(workID: 42, nodeID: "ch")
+    #expect(node.requiresWarning)
+    #expect(repo.confirmReading(workID: 42, challenge: node.warningChallenge, subject: "ch"))
+    #expect(!(try await repo.getNode(workID: 42, nodeID: "ch", force: true)).requiresWarning)
+    let url = try http.buildURL(path: "ink/works/42/media/img", query: ["nodeId": "ch"])
+    let image = try await http.mediaResponse(url: url)
+    #expect(!image.cacheable)
+    _ = try await http.mediaData(url: http.buildURL(path: "ink/works/420/media/img"))
 }

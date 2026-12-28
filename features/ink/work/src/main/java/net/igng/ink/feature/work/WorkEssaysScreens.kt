@@ -44,6 +44,8 @@ import net.igng.core.designsystem.IgngTopBar
 import net.igng.core.designsystem.rememberIgngPageContentPadding
 import net.igng.core.markdown.IgngMarkdownDocumentView
 import net.igng.core.markdown.MarkdownParser
+import net.igng.ink.common.InkReadingWarning
+import net.igng.ink.common.rememberInkReadingVisit
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
@@ -61,16 +63,8 @@ fun WorkEssaysListScreen(
     onOpenEssay: (essayId: Int) -> Unit,
 ) {
     val colors = IgngTheme.colors
-    val (state, handle) = rememberConditionalSwrResource<InkEssaysResponseDto>(
-        cache = container.swrCache,
-        cacheKey = InkCacheKeys.essays(workId),
-        scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.Essays,
-        tags = setOf(InkCacheTags.ESSAYS, InkCacheTags.work(workId)),
-        diskCodec = InkDiskCodecs.essays(workId),
-        slotKey = "ink_work_essays_$workId",
-    ) { etag ->
-        container.workRepository.listEssaysConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
+    val state = rememberInkReadingVisit(container, "essays:$workId") {
+        container.workRepository.listEssays(workId)
     }
 
     val essays = state.data?.essays.orEmpty()
@@ -90,13 +84,13 @@ fun WorkEssaysListScreen(
             IgngPullToRefreshBox(
                 isRefreshing = state.isUserRefreshing,
                 isRevalidating = false,
-                onRefresh = { handle.refresh() },
+                onRefresh = { state.refresh() },
                 modifier = Modifier.weight(1f),
             ) {
                 when {
                     state.isInitialLoading && state.data == null -> IgngLoadingCenter(loading = true)
                     state.error != null && state.data == null -> Box(Modifier.padding(16.dp)) {
-                        IgngErrorTile(message = state.error!!, onRetry = { handle.refresh() })
+                        IgngErrorTile(message = state.error!!, onRetry = { state.refresh() })
                     }
                     essays.isEmpty() -> Box(Modifier.padding(16.dp)) {
                         IgngEmptyTile(
@@ -144,7 +138,7 @@ fun WorkEssaysListScreen(
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
-                                val essaySummary = essay.resolvedExcerpt
+                                val essaySummary = if (essay.limited) "限制查看，打开后确认" else essay.resolvedExcerpt
                                 if (!essaySummary.isNullOrBlank()) {
                                     Spacer(Modifier.height(6.dp))
                                     Text(
@@ -182,29 +176,20 @@ fun WorkEssayDetailScreen(
     onOpenLink: (String) -> Unit,
 ) {
     val colors = IgngTheme.colors
-    val (state, handle) = rememberConditionalSwrResource<InkEssayDetailDto>(
-        cache = container.swrCache,
-        cacheKey = InkCacheKeys.essayDetail(workId, essayId),
-        scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.EssayDetail,
-        tags = setOf(InkCacheTags.ESSAYS, InkCacheTags.work(workId)),
-        diskCodec = InkDiskCodecs.essayDetail(workId, essayId),
-        slotKey = "ink_essay_detail_${workId}_$essayId",
-    ) { etag ->
-        container.workRepository.getEssayConditional(workId, essayId, ifNoneMatch = etag).toConditionalFetchResult()
+    val state = rememberInkReadingVisit(container, "essay:$workId:$essayId") {
+        container.workRepository.getEssay(workId, essayId)
     }
 
     val essay = state.data
-    val document = remember(essay?.resolvedBody) {
-        essay?.let {
+    val document = remember(essay) {
+        essay?.takeUnless { it.requiresWarning }?.let {
             MarkdownParser.parse(
                 source = it.resolvedBody,
-                resolveUrl = { raw -> container.endpoints.resolveMediaUrl(raw) ?: raw },
+                resolveUrl = { raw -> it.resolveAttachment(raw, container.endpoints) },
             )
         }
     }
     var lightboxIndex by remember { mutableStateOf<Int?>(null) }
-    var acknowledgedLimited by remember(workId, essayId) { mutableStateOf(false) }
     val pagePadding = rememberIgngPageContentPadding(top = 12.dp)
 
     IgngAmbientCanvas {
@@ -222,37 +207,19 @@ fun WorkEssayDetailScreen(
             IgngPullToRefreshBox(
                 isRefreshing = state.isUserRefreshing,
                 isRevalidating = false,
-                onRefresh = { handle.refresh() },
+                onRefresh = { state.refresh() },
                 modifier = Modifier.weight(1f),
             ) {
                 when {
                     state.isInitialLoading && essay == null -> IgngLoadingCenter(loading = true)
                     state.error != null && essay == null -> Box(Modifier.padding(16.dp)) {
-                        IgngErrorTile(message = state.error!!, onRetry = { handle.refresh() })
+                        IgngErrorTile(message = state.error!!, onRetry = { state.refresh() })
                     }
-                    essay != null && essay.limited && !acknowledgedLimited -> Box(Modifier.padding(16.dp)) {
-                        IgngTile(modifier = Modifier.fillMaxWidth()) {
-                            Text(
-                                text = "这篇随笔未通过公开审核",
-                                style = IgngTheme.type.sectionTitle,
-                                color = colors.textPrimary,
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = essay.moderation?.reason?.takeIf { it.isNotBlank() }
-                                    ?: "内容可能包含违规或不宜内容，已从列表与搜索中隐藏。",
-                                style = IgngTheme.type.body,
-                                color = colors.textSecondary,
-                            )
-                            Spacer(Modifier.height(14.dp))
-                            IgngButton(
-                                text = "我已知晓，继续阅读",
-                                style = IgngButtonStyle.Primary,
-                                onClick = { acknowledgedLimited = true },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
+                    essay != null && essay.requiresWarning -> InkReadingWarning(
+                        container, workId, essay.warningChallenge, essay.warningMessage,
+                        onBack, state::refresh, subject = "essay:$essayId",
+                        webURL = container.endpoints.workWebUrl(workId) + "/essays/$essayId",
+                    )
                     essay != null && document != null -> Column(
                         modifier = Modifier
                             .fillMaxSize()

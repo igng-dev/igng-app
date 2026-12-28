@@ -68,6 +68,8 @@ import net.igng.core.designsystem.rememberIgngPageContentPadding
 import net.igng.core.markdown.IgngMarkdownDocumentView
 import net.igng.core.markdown.MarkdownParser
 import net.igng.core.network.ApiResult
+import net.igng.ink.common.InkReadingWarning
+import net.igng.ink.common.rememberInkReadingVisit
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
@@ -96,16 +98,13 @@ fun WorkBackstageScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val (workState, workHandle) = rememberConditionalSwrResource<InkWorkDetailDto>(
-        cache = container.swrCache,
-        cacheKey = InkCacheKeys.workDetail(workId),
-        scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.WorkDetail,
-        tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
-        diskCodec = InkDiskCodecs.workDetail(workId),
-        slotKey = "ink_backstage_work_$workId",
-    ) { etag ->
-        container.workRepository.getWorkDetailConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
+    val workState = rememberInkReadingVisit(container, "work:$workId") {
+        container.workRepository.getWorkDetailCached(workId)
+    }
+    val warning = workState.data?.takeIf { it.requiresWarning }
+    if (warning != null) {
+        InkReadingWarning(container, workId, warning.warningChallenge, warning.warningMessage, onBack, workState::refresh)
+        return
     }
 
     val work = workState.data
@@ -172,7 +171,7 @@ fun WorkBackstageScreen(
             when {
                 workState.isInitialLoading && work == null -> IgngLoadingCenter(loading = true)
                 workState.error != null && work == null -> Box(Modifier.padding(16.dp)) {
-                    IgngErrorTile(message = workState.error!!, onRetry = { workHandle.refresh() })
+                    IgngErrorTile(message = workState.error!!, onRetry = { workState.refresh() })
                 }
                 work != null -> LazyColumn(
                     modifier = Modifier.fillMaxSize(),

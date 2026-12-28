@@ -54,6 +54,9 @@ import net.igng.core.designsystem.IgngSegmentedTabs
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngThumbnailImage
 import net.igng.core.designsystem.IgngTile
+import net.igng.ink.common.InkAdditionalWarnings
+import net.igng.ink.common.InkReadingWarning
+import net.igng.ink.common.rememberInkReadingVisit
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
@@ -93,23 +96,15 @@ internal fun SupplementalDrawerSheet(
     }
     var tab by remember(initialFocus) { mutableStateOf(initialTab) }
 
-    val (projectedState, projectedHandle) = rememberConditionalSwrResource<InkWorkDetailDto>(
-        cache = container.swrCache,
-        cacheKey = InkCacheKeys.workDetail(workId, currentNodeId),
-        scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.Supplemental,
-        tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
-        diskCodec = InkDiskCodecs.workDetail(workId, currentNodeId),
-        slotKey = "ink_supplemental_$workId",
-    ) { etag ->
-        container.workRepository.getWorkDetailConditional(
-            workId = workId,
-            atNode = currentNodeId,
-            ifNoneMatch = etag,
-        ).toConditionalFetchResult()
+    val projectedState = rememberInkReadingVisit(container, "supplement:$workId:$currentNodeId") {
+        container.workRepository.getWorkDetail(workId, atNode = currentNodeId)
     }
-
     val projectedWork = projectedState.data
+    if (projectedWork?.requiresWarning == true) {
+        InkReadingWarning(container, workId, projectedWork.warningChallenge, projectedWork.warningMessage,
+            onDismiss, projectedState::refresh, subject = "supplement:$currentNodeId")
+        return
+    }
     val characters = remember(projectedWork, initialFocus) {
         val raw = projectedWork?.metadata?.characters.orEmpty()
         if (initialFocus?.kind == "CHARACTER") {
@@ -156,13 +151,16 @@ internal fun SupplementalDrawerSheet(
             Spacer(Modifier.height(10.dp))
         }
 
+        if (projectedWork != null) {
+            InkAdditionalWarnings(container, workId, projectedWork.mediaDelivery, projectedWork.supplementalWarnings, projectedState::refresh)
+        }
         when {
             projectedState.isInitialLoading && projectedWork == null -> Box(Modifier.fillMaxWidth().height(180.dp)) {
                 IgngLoadingCenter(loading = true)
             }
             projectedState.error != null && projectedWork == null -> IgngErrorTile(
                 message = projectedState.error!!,
-                onRetry = { projectedHandle.refresh() },
+                onRetry = { projectedState.refresh() },
             )
             characters.isEmpty() && lore.isEmpty() -> Box(Modifier.padding(vertical = 16.dp)) {
                 IgngEmptyTile(
@@ -223,7 +221,7 @@ private fun CharacterCard(
     val colors = IgngTheme.colors
     val portraitUrl = remember(character.mediaId, workId, work?.mediaDelivery, work?.mediaUrls) {
         character.mediaId?.takeIf { it.isNotBlank() }?.let { id ->
-            work?.resolveMediaUrl(id, container.endpoints) ?: container.endpoints.workMediaUrl(workId, id)
+            work?.resolveMediaUrl(id, container.endpoints)
         }
     }
     val unlockedIllustrations = remember(character.illustrations) {
@@ -296,7 +294,7 @@ private fun CharacterCard(
             val urls = remember(unlockedIllustrations, work?.mediaDelivery, work?.mediaUrls) {
                 unlockedIllustrations.mapNotNull {
                     it.mediaId?.let { id ->
-                        work?.resolveMediaUrl(id, container.endpoints) ?: container.endpoints.workMediaUrl(workId, id)
+                        work?.resolveMediaUrl(id, container.endpoints)
                     }
                 }
             }
@@ -509,7 +507,7 @@ private fun LoreCard(
                             if (unlockedIlls.isNotEmpty()) {
                                 val urls = unlockedIlls.mapNotNull {
                                     it.mediaId?.let { id ->
-                                        work?.resolveMediaUrl(id, container.endpoints) ?: container.endpoints.workMediaUrl(workId, id)
+                                        work?.resolveMediaUrl(id, container.endpoints)
                                     }
                                 }
                                 val titles = unlockedIlls.map { it.title ?: entry.name.orEmpty() }

@@ -10,6 +10,7 @@ import net.igng.bbs.core.model.BbsRulesDto
 import net.igng.bbs.core.model.ColumnDetailDto
 import net.igng.bbs.core.model.CommentsListResponseDto
 import net.igng.bbs.core.model.CreatorOverviewDto
+import net.igng.bbs.core.model.CreatorMediaFileDto
 import net.igng.bbs.core.model.CreatorPostDetailDto
 import net.igng.bbs.core.model.CreatorReviewsResponseDto
 import net.igng.bbs.core.model.DailyLoginDto
@@ -29,7 +30,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Contract verification against all 16 golden JSON fixtures exported from `igng-dev/igng-sites`.
+ * Contract verification against the golden JSON fixtures exported from `igng-dev/igng-sites`.
  * Also enforces the strict non-Ink scope invariant across every fixture.
  */
 class DtoDeserializationTest {
@@ -44,7 +45,35 @@ class DtoDeserializationTest {
     }
 
     @Test
-    fun allSixteenGoldenFixturesDeserializeCleanlyWithoutInkLeakage() {
+    fun creatorDraftKeepsItsOwnAudienceAndWarningWhenAnotherVersionIsLiveOrScheduled() {
+        val value = json.decodeFromString(CreatorPostDetailDto.serializer(),
+            """{"visibility":"public","author_limited":false,"draft":{"visibility":"private","author_limited":true}}""")
+        assertEquals("private", value.draftVisibility)
+        assertEquals(true, value.draftAuthorLimited)
+        assertEquals(false, value.copy(draft = null).draftAuthorLimited)
+    }
+
+    @Test
+    fun restrictionWarningsDoNotLeakBodyOrExposePrivateFiles() {
+        val post = json.decodeFromString(PostDetailDto.serializer(), readFixture("post_warning.json"))
+        assertTrue(post.requiresWarning)
+        assertFalse(post.warningChallenge.isNullOrBlank())
+        assertTrue(post.content.isEmpty() && post.mediaUrls.isEmpty() && post.mediaMeta.isEmpty())
+        assertFalse(post.copy(accessState = "ALLOW").requiresWarning)
+        assertTrue(post.copy(accessState = "UNAVAILABLE").requiresWarning)
+        val media = json.decodeFromString(CreatorMediaFileDto.serializer(), readFixture("creator_media_limited.json"))
+        assertTrue(media.isPrivate && media.needsWarning && media.authorLimited)
+        assertEquals(5L, media.accessGeneration)
+        assertEquals("PENDING", media.accessSyncStatus)
+        assertTrue(media.accessSyncNotice.orEmpty().contains("同步"))
+        assertTrue(media.copy(accessSyncStatus = "CACHE_EXPIRY").accessSyncNotice.orEmpty().contains("到期"))
+        assertTrue(media.copy(accessSyncStatus = "SYNCED").accessSyncNotice == null)
+        assertTrue(media.copy(accessSyncStatus = null).accessSyncNotice == null)
+        assertTrue(media.url.contains("access_generation=5"))
+    }
+
+    @Test
+    fun allGoldenFixturesDeserializeCleanlyWithoutInkLeakage() {
         val fixtureFiles = listOf(
             "reading_history.json",
             "reading_sync.json",
@@ -52,6 +81,8 @@ class DtoDeserializationTest {
             "home.json",
             "posts_list.json",
             "post_detail.json",
+            "post_warning.json",
+            "creator_media_limited.json",
             "comments_list.json",
             "column_detail.json",
             "user_profile.json",

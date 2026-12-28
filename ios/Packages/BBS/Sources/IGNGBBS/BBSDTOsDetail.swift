@@ -106,14 +106,37 @@ public struct BBSMediaMetaDTO: Codable, Equatable, Sendable {
     public let width: Int
     public let height: Int
     public let mimeType: String?
+    public let display: String?
+    public let accessState: String?
+    public let warningChallenge: String?
+    public let warningMessage: String?
+    public let restrictedWarning: Bool?
 
     enum CodingKeys: String, CodingKey {
         case width, height
         case mimeType = "mime_type"
+        case display
+        case accessState = "access_state"
+        case warningChallenge = "warning_challenge"
+        case warningMessage = "warning_message"
+        case restrictedWarning = "restricted_warning"
+    }
+
+    public init(upload: BBSCreatorMediaFileDTO) {
+        width = upload.width
+        height = upload.height
+        mimeType = upload.mimeType
+        display = upload.needsWarning ? "WARN_IMAGE" : upload.display
+        accessState = upload.accessState
+        warningChallenge = upload.warningChallenge
+        warningMessage = upload.warningMessage
+        restrictedWarning = upload.restrictedWarning
     }
 
     public init(width: Int = 0, height: Int = 0, mimeType: String? = nil) {
         self.width = width; self.height = height; self.mimeType = mimeType
+        display = nil; accessState = nil; warningChallenge = nil
+        warningMessage = nil; restrictedWarning = nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -121,6 +144,11 @@ public struct BBSMediaMetaDTO: Codable, Equatable, Sendable {
         width = try c.decodeIfPresent(Int.self, forKey: .width) ?? 0
         height = try c.decodeIfPresent(Int.self, forKey: .height) ?? 0
         mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType)
+        display = try c.decodeIfPresent(String.self, forKey: .display)
+        accessState = try c.decodeIfPresent(String.self, forKey: .accessState)
+        warningChallenge = try c.decodeIfPresent(String.self, forKey: .warningChallenge)
+        warningMessage = try c.decodeIfPresent(String.self, forKey: .warningMessage)
+        restrictedWarning = try c.decodeIfPresent(Bool.self, forKey: .restrictedWarning)
     }
 
     public var aspectRatio: CGFloat? {
@@ -221,6 +249,12 @@ public struct BBSPostDetailDTO: Codable, Equatable, Identifiable, Sendable {
     public let readingMinutes: Int
     public let restrictedWarning: Bool
     public let restrictedReason: String?
+    public let accessState: String?
+    public let warningChallenge: String?
+    public let warningMessage: String?
+    public var requiresWarning: Bool {
+        accessState.map { $0 != "ALLOW" } ?? (restrictedWarning || banStatus == 4)
+    }
     public let author: BBSUserBriefDTO?
     public let category: BBSCategoryDTO?
     public let collaborators: [BBSPostCollaboratorDTO]
@@ -256,6 +290,9 @@ public struct BBSPostDetailDTO: Codable, Equatable, Identifiable, Sendable {
         case readingMinutes = "reading_minutes"
         case restrictedWarning = "restricted_warning"
         case restrictedReason = "restricted_reason"
+        case accessState = "access_state"
+        case warningChallenge = "warning_challenge"
+        case warningMessage = "warning_message"
         case author, category, collaborators, column, series
         case viewerState = "viewer_state"
         case mediaUrls = "media_urls"
@@ -297,6 +334,9 @@ public struct BBSPostDetailDTO: Codable, Equatable, Identifiable, Sendable {
         readingMinutes = try c.decodeIfPresent(Int.self, forKey: .readingMinutes) ?? 1
         restrictedWarning = try c.decodeIfPresent(Bool.self, forKey: .restrictedWarning) ?? false
         restrictedReason = try c.decodeIfPresent(String.self, forKey: .restrictedReason)
+        accessState = try c.decodeIfPresent(String.self, forKey: .accessState)
+        warningChallenge = try c.decodeIfPresent(String.self, forKey: .warningChallenge)
+        warningMessage = try c.decodeIfPresent(String.self, forKey: .warningMessage)
         author = try c.decodeIfPresent(BBSUserBriefDTO.self, forKey: .author)
         category = try c.decodeIfPresent(BBSCategoryDTO.self, forKey: .category)
         collaborators = try c.decodeIfPresent([BBSPostCollaboratorDTO].self, forKey: .collaborators) ?? []

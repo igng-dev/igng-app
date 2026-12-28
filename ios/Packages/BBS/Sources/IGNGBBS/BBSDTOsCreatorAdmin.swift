@@ -124,6 +124,8 @@ public struct BBSCreatorOverviewDTO: Codable, Equatable, Sendable {
 }
 
 public struct BBSPostDraftDTO: Codable, Equatable, Sendable {
+    public let visibility: String?
+    public let authorLimited: Bool?
     public let categoryId: String?
     public let coverMediaId: String?
     public let copyright: String?
@@ -135,6 +137,8 @@ public struct BBSPostDraftDTO: Codable, Equatable, Sendable {
     public let updatedAt: String?
 
     enum CodingKeys: String, CodingKey {
+        case visibility
+        case authorLimited = "author_limited"
         case categoryId = "category_id"
         case coverMediaId = "cover_media_id"
         case copyright, title, content, summary, tags, format
@@ -143,6 +147,8 @@ public struct BBSPostDraftDTO: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        visibility = try c.decodeIfPresent(String.self, forKey: .visibility)
+        authorLimited = try c.decodeIfPresent(Bool.self, forKey: .authorLimited)
         categoryId = try c.decodeIfPresent(String.self, forKey: .categoryId)
         coverMediaId = try c.decodeIfPresent(String.self, forKey: .coverMediaId)
         copyright = try c.decodeIfPresent(String.self, forKey: .copyright)
@@ -211,6 +217,12 @@ public struct BBSCreatorInvitesDTO: Codable, Equatable, Sendable {
 }
 
 public struct BBSCreatorPostDetailDTO: Codable, Equatable, Identifiable, Sendable {
+    public var draftVisibility: String { draft?.visibility ?? visibility }
+    public var draftAuthorLimited: Bool { draft?.authorLimited ?? authorLimited ?? false }
+    public let authorLimited: Bool?
+    public let reviewState: String?
+    public let allowLateRelease: Bool?
+    public let publicationState: String?
     public let id: String
     public let numericId: Int
     public let title: String
@@ -252,6 +264,10 @@ public struct BBSCreatorPostDetailDTO: Codable, Equatable, Identifiable, Sendabl
     public let suggestedSummary: String?
 
     enum CodingKeys: String, CodingKey {
+        case authorLimited = "author_limited"
+        case reviewState = "review_state"
+        case allowLateRelease = "allow_late_release"
+        case publicationState = "publication_state"
         case id
         case numericId = "numeric_id"
         case title, content, excerpt, summary, format, tags, status
@@ -285,6 +301,10 @@ public struct BBSCreatorPostDetailDTO: Codable, Equatable, Identifiable, Sendabl
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        authorLimited = try c.decodeIfPresent(Bool.self, forKey: .authorLimited)
+        reviewState = try c.decodeIfPresent(String.self, forKey: .reviewState)
+        allowLateRelease = try c.decodeIfPresent(Bool.self, forKey: .allowLateRelease)
+        publicationState = try c.decodeIfPresent(String.self, forKey: .publicationState)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
         numericId = try c.decodeIfPresent(Int.self, forKey: .numericId) ?? 0
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
@@ -328,6 +348,10 @@ public struct BBSCreatorPostDetailDTO: Codable, Equatable, Identifiable, Sendabl
 }
 
 public struct BBSPostSubmitResponseDTO: Codable, Equatable, Sendable {
+    public let authorLimited: Bool?
+    public let reviewState: String?
+    public let allowLateRelease: Bool?
+    public let publicationState: String?
     public let postId: String
     public let reviewId: String?
     public let provisional: Bool
@@ -336,6 +360,10 @@ public struct BBSPostSubmitResponseDTO: Codable, Equatable, Sendable {
     public let moderationStatus: String
 
     enum CodingKeys: String, CodingKey {
+        case authorLimited = "author_limited"
+        case reviewState = "review_state"
+        case allowLateRelease = "allow_late_release"
+        case publicationState = "publication_state"
         case postId = "post_id"
         case reviewId = "review_id"
         case provisional
@@ -346,6 +374,10 @@ public struct BBSPostSubmitResponseDTO: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        authorLimited = try c.decodeIfPresent(Bool.self, forKey: .authorLimited)
+        reviewState = try c.decodeIfPresent(String.self, forKey: .reviewState)
+        allowLateRelease = try c.decodeIfPresent(Bool.self, forKey: .allowLateRelease)
+        publicationState = try c.decodeIfPresent(String.self, forKey: .publicationState)
         postId = try c.decodeIfPresent(String.self, forKey: .postId) ?? ""
         reviewId = try c.decodeIfPresent(String.self, forKey: .reviewId)
         provisional = try c.decodeIfPresent(Bool.self, forKey: .provisional) ?? false
@@ -645,6 +677,16 @@ public struct BBSMediaQuotaDTO: Codable, Equatable, Sendable {
 }
 
 public struct BBSCreatorMediaFileDTO: Codable, Equatable, Identifiable, Sendable {
+    public let authorLimited: Bool?
+    public let reviewState: String?
+    public let visibility: String?
+    public let display: String?
+    public let accessGeneration: Int64?
+    public let accessSyncStatus: String?
+    public let accessState: String?
+    public let warningChallenge: String?
+    public let warningMessage: String?
+    public let restrictedWarning: Bool?
     public let id: String
     public let rawId: String
     public let url: String
@@ -661,6 +703,16 @@ public struct BBSCreatorMediaFileDTO: Codable, Equatable, Identifiable, Sendable
     public let createdAt: String?
 
     enum CodingKeys: String, CodingKey {
+        case authorLimited = "author_limited"
+        case reviewState = "review_state"
+        case visibility
+        case display
+        case accessGeneration = "access_generation"
+        case accessSyncStatus = "access_sync_status"
+        case accessState = "access_state"
+        case warningChallenge = "warning_challenge"
+        case warningMessage = "warning_message"
+        case restrictedWarning = "restricted_warning"
         case id
         case rawId = "raw_id"
         case url
@@ -677,6 +729,16 @@ public struct BBSCreatorMediaFileDTO: Codable, Equatable, Identifiable, Sendable
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        authorLimited = try c.decodeIfPresent(Bool.self, forKey: .authorLimited)
+        reviewState = try c.decodeIfPresent(String.self, forKey: .reviewState)
+        visibility = try c.decodeIfPresent(String.self, forKey: .visibility)
+        display = try c.decodeIfPresent(String.self, forKey: .display)
+        accessGeneration = try c.decodeIfPresent(Int64.self, forKey: .accessGeneration)
+        accessSyncStatus = try c.decodeIfPresent(String.self, forKey: .accessSyncStatus)
+        accessState = try c.decodeIfPresent(String.self, forKey: .accessState)
+        warningChallenge = try c.decodeIfPresent(String.self, forKey: .warningChallenge)
+        warningMessage = try c.decodeIfPresent(String.self, forKey: .warningMessage)
+        restrictedWarning = try c.decodeIfPresent(Bool.self, forKey: .restrictedWarning)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
         rawId = try c.decodeIfPresent(String.self, forKey: .rawId) ?? ""
         url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
@@ -691,6 +753,29 @@ public struct BBSCreatorMediaFileDTO: Codable, Equatable, Identifiable, Sendable
         auditReason = try c.decodeIfPresent(String.self, forKey: .auditReason)
         appealStatus = try c.decodeIfPresent(String.self, forKey: .appealStatus) ?? "none"
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+    }
+
+    public var needsWarning: Bool {
+        accessState == "WARNING" || display == "WARN_IMAGE" ||
+            (accessState != "ALLOW" && (authorLimited == true || restrictedWarning == true || auditStatus == "rejected"))
+    }
+
+    public var isPrivate: Bool { visibility?.uppercased() == "PRIVATE" }
+
+    public var accessSyncNotice: String? {
+        switch accessSyncStatus {
+        case "PENDING": "存储节点正在同步，此前公开的链接可能仍可访问。"
+        case "CACHE_EXPIRY": "此前公开的链接可能仍可访问，缓存到期后将失效。"
+        default: nil
+        }
+    }
+
+    public var accessLabel: String {
+        let prefix = isPrivate ? "仅自己" : "公开"
+        if authorLimited == true { return prefix + " · 自标限制查看" }
+        if needsWarning { return prefix + " · 限制查看" }
+        if reviewState == "PENDING" || auditStatus == "pending" { return prefix + " · 待审核" }
+        return prefix
     }
 
     public var resolvedMarkdownLink: String {

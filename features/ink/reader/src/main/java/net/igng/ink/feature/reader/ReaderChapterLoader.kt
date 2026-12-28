@@ -20,6 +20,7 @@ import net.igng.core.network.ApiException
 import net.igng.core.network.ApiResult
 import net.igng.ink.core.data.InkWorkRepository
 import net.igng.ink.core.model.InkNodeDetailDto
+import net.igng.ink.core.model.InkWorkDetailDto
 
 /** Scoped to one composed reader session. Calls and leases are managed on the UI dispatcher. */
 internal class ReaderChapterLoader(
@@ -28,6 +29,7 @@ internal class ReaderChapterLoader(
     private val scope: CoroutineScope,
     private val mayPrefetch: () -> Boolean,
     private val isNetworkConnected: () -> Boolean = { true },
+    private val currentWork: () -> InkWorkDetailDto? = { null },
 ) {
     private data class LoadKey(val nodeId: String, val refresh: Boolean)
 
@@ -36,6 +38,12 @@ internal class ReaderChapterLoader(
     }
 
     private val running = mutableMapOf<LoadKey, Load>()
+
+    private fun permitsFallback(id: String, node: InkNodeDetailDto): Boolean {
+        val work = currentWork()
+        return node.permitsOffline && node.node.id == id && (work == null ||
+            (work.canDownloadNode(id) && work.editionVersion == node.editionVersion))
+    }
 
     suspend fun load(
         nodeId: String,
@@ -58,7 +66,7 @@ internal class ReaderChapterLoader(
                 // A foreground request may have joined a speculative revalidation.
                 // Give it the same offline fallback as a request that started the flight.
                 if (!forceRefresh && result.error.isNetworkOrServer) {
-                    repository.peekNode(workId, nodeId)?.let { return ApiResult.Success(it) }
+                    repository.peekNode(workId, nodeId)?.takeIf { permitsFallback(nodeId, it) }?.let { return ApiResult.Success(it) }
                 }
             }
             return result
@@ -73,11 +81,9 @@ internal class ReaderChapterLoader(
     private suspend fun fetchNode(nodeId: String, forceRefresh: Boolean, speculative: Boolean): ApiResult<InkNodeDetailDto> {
         return try {
             val offline = if (forceRefresh) null else repository.hydrateNode(workId, nodeId)
-            if (offline != null) {
-                if (repository.isNodeOfflineAvailable(workId, nodeId)) {
-                    return ApiResult.Success(offline)
-                }
-                repository.peekFreshNode(workId, nodeId)?.let { return ApiResult.Success(it) }
+                ?.takeIf { permitsFallback(nodeId, it) }
+            if (offline != null && repository.peekRecentPublicText(workId, nodeId, currentWork()) == offline) {
+                return ApiResult.Success(offline)
             }
             if (speculative && !mayPrefetch()) {
                 return ApiResult.Failure(ApiException(-1, "reader.prefetch_busy", "正在准备相邻章节"))
