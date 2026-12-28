@@ -141,7 +141,8 @@ struct InkProfileTabView: View {
                                 .font(.caption)
                                 .foregroundStyle(palette.textMuted.color)
                         }
-                        .padding(.vertical, 4)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -159,7 +160,8 @@ struct InkProfileTabView: View {
                                 .font(.caption)
                                 .foregroundStyle(palette.textMuted.color)
                         }
-                        .padding(.vertical, 4)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -638,6 +640,8 @@ struct InkAppSettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(palette.textMuted.color)
                         }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
 
@@ -680,6 +684,8 @@ struct InkAppSettingsView: View {
                                     .font(.caption)
                                     .foregroundStyle(palette.textMuted.color)
                             }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -687,7 +693,6 @@ struct InkAppSettingsView: View {
             }
         }
         .background(palette.canvas.color)
-        .toolbar(.hidden, for: .navigationBar)
         .task {
             swrDiskBytes = await context.session.swrCache.diskSizeBytes()
         }

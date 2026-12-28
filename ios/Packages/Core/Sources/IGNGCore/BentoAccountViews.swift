@@ -121,7 +121,7 @@ public struct BentoLoginDevicesView: View {
     @State private var requestID = UUID()
 
     public var body: some View {
-        BentoListPage("登录设备管理", onRefresh: { await load() }) {
+        BentoListPage("", onRefresh: { await load() }) {
             if let success { Text(success).bentoType(.caption) }
             if let errorMessage, !devices.isEmpty {
                 BentoErrorBanner(message: errorMessage, onDismiss: { self.errorMessage = nil })
@@ -174,6 +174,7 @@ public struct BentoLoginDevicesView: View {
             }
         }
         .navigationTitle("登录设备管理")
+        .toolbar(.visible, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
         .alert("确认让此设备下线？", isPresented: Binding(
