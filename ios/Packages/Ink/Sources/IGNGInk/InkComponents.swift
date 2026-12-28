@@ -155,6 +155,7 @@ struct InkSubpageHeader<Trailing: View>: View {
             BentoDivider()
         }
         .background(palette.canvas.color)
+        .toolbar(.hidden, for: .navigationBar)
     }
 }
 

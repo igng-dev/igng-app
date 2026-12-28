@@ -86,3 +86,67 @@ func callbacks(scheme: String) throws {
     next.cancel()
     #expect(next.consume(expired, now: now) == nil)
 }
+
+#if os(iOS)
+import UIKit
+
+// Every app mounts its management links under this shared account page.
+// Exercise the real SwiftUI environment, including type-based Observation lookup.
+@MainActor @Test func accountManagementPageRenders() {
+    let session = IgngSessionManager(
+        configuration: .init(clientID: "test", scheme: "example"),
+        sessionStore: KeychainSessionStore(backing: InMemorySessionBacking())
+    )
+    let root = BentoRoot(session: session) {
+        VStack {
+            BentoAccountPreferencesPage { Text("管理") }
+            BentoAccountSettings()
+        }
+    }
+    let host = UIHostingController(rootView: root)
+    let size = host.sizeThatFits(in: CGSize(width: 390, height: 844))
+    #expect(size.width > 0 && size.height > 0)
+}
+#endif
+
+@Test func adaptiveNavigationMatchesAndroidWindowClasses() {
+    for (width, margin, gap, navigation) in [
+        (390, 16, 12, 0), (599, 16, 12, 0), (600, 24, 16, 0),
+        (839, 24, 16, 0), (840, 24, 20, 80), (1199, 24, 20, 80), (1200, 32, 24, 240)
+    ] {
+        let window = BentoWindow(width: CGFloat(width))
+        #expect(window.margin == CGFloat(margin))
+        #expect(window.gap == CGFloat(gap))
+        #expect(window.navigationWidth == CGFloat(navigation))
+    }
+}
+
+#if os(iOS)
+@MainActor @Test func tabNavigationSurvivesSwitchesAndIgnoresInvalidDestinations() {
+    let router = BentoTabRouter(tabCount: 4)
+    router.select(3)
+    router.paths[3].append("management")
+    router.select(0)
+    router.select(-1)
+    router.select(4)
+    #expect(router.selection == 0)
+    #expect(router.visitedTabs == [0, 3])
+    router.select(3)
+    #expect(router.paths[3].count == 1)
+    router.select(3)
+    #expect(router.paths[3].isEmpty)
+}
+#endif
+
+@Test func splitLayoutReservesSpaceForDetailAndLargeType() {
+    func list(_ width: CGFloat, _ height: CGFloat = 768, scale: CGFloat = 1) -> CGFloat? {
+        BentoWindow(width: width).listWidth(in: CGSize(width: width, height: height), fontScale: scale)
+    }
+    #expect(list(768) == nil)
+    #expect(list(840) == nil)
+    #expect(list(888) == 300)
+    #expect(list(1024, 479) == nil)
+    #expect(list(1024, scale: 2) == nil)
+    #expect(list(1440)?.rounded() == 386)
+    #expect(list(1600) == 400)
+}

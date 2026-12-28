@@ -205,6 +205,8 @@ public enum McFormatters {
         case "live": "当前周目"
         case "persistent": "常驻开放"
         case "archived": "历史归档"
+        case "hibernating": "休眠"
+        case "retired": "已关停"
         case "planned", "upcoming": "筹备中"
         case "ended": "已完结"
         default: state.isEmpty ? "开放中" : state

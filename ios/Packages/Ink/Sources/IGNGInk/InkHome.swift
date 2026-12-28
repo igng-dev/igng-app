@@ -22,8 +22,8 @@ public enum InkDeepLinkResolver {
             case "search": return (nil, .search())
             case "novels": return (1, nil)
             case "manga", "comics": return (2, nil)
-            case "creator": return (3, nil)
-            case "profile": return (4, nil)
+            case "creator": return (3, .creator)
+            case "profile": return (3, nil)
             case "library", "shelf": return (0, nil)
             case "history": return (nil, .history)
             case "downloads", "offline": return (nil, .downloads)
@@ -97,6 +97,7 @@ public struct InkHome: View {
 }
 
 private struct InkSessionHost: View {
+    @Environment(\.scenePhase) private var scenePhase
     let session: IgngSessionManager
 
     @State private var appContext: InkAppContext
@@ -124,6 +125,14 @@ private struct InkSessionHost: View {
                 )
             }
             .task { await appContext.start() }
+            .task(id: scenePhase) {
+                switch scenePhase {
+                case .active: await appContext.uploadQueue?.activate()
+                case .background: appContext.uploadQueue?.suspend()
+                default: break
+                }
+            }
+            .onDisappear { appContext.uploadQueue?.suspend() }
     }
 }
 
@@ -135,7 +144,6 @@ private struct InkTabShell: View {
         BentoTab("书架", "books.vertical"),
         BentoTab("小说", "book.pages"),
         BentoTab("漫画", "photo.on.rectangle.angled"),
-        BentoTab("创作", "square.and.pencil"),
         BentoTab("我的", "person")
     ]
 
@@ -164,8 +172,6 @@ private struct InkTabRootView: View {
                 InkExploreTabView(context: context, workType: "MANUSCRIPT")
             case 2:
                 InkExploreTabView(context: context, workType: "GALLERY")
-            case 3:
-                InkCreatorTabView(context: context, nav: nav)
             default:
                 InkProfileTabView(context: context, nav: nav)
             }
@@ -254,13 +260,13 @@ struct InkRouteDestinationView: View {
             InkAppealsView(context: context, nav: nav)
 
         case .creator:
-            InkCreatorTabView(context: context, nav: nav, isPushedSubpage: true)
+            InkCreatorView(context: context, nav: nav)
 
         case .appSettings:
             InkAppSettingsView(context: context, nav: nav)
 
         case .loginDevices:
-            InkLoginDevicesView(context: context, nav: nav)
+            BentoLoginDevicesView()
 
         case .exploreTag(let workType, let tag):
             InkExploreTabView(

@@ -7,6 +7,8 @@ struct BBSColumnsTab: View {
     @Environment(IgngSessionManager.self) private var session
     @Environment(\.bentoPalette) private var palette
 
+    @Environment(\.bentoListWidth) private var listWidth
+    @State private var selectedColumn: String?
     @State private var mineOnly = false
     @State private var searchText = ""
     @State private var submittedQuery = ""
@@ -19,6 +21,27 @@ struct BBSColumnsTab: View {
     @State private var didLoadInitial = false
 
     var body: some View {
+        HStack(spacing: 0) {
+            columnList.frame(width: listWidth)
+            if listWidth != nil {
+                palette.line.color.frame(width: BentoStroke.hairline)
+                if let selectedColumn {
+                    BBSColumnDetailView(columnIdOrSlug: selectedColumn).id(selectedColumn)
+                } else {
+                    BentoEmptyState(
+                        symbol: "folder",
+                        title: "选择一个专栏",
+                        message: "在这里阅读详情，列表会保留当前位置。"
+                    )
+                    .padding(BentoSpacing.section)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.canvas.color)
+                }
+            }
+        }
+    }
+
+    private var columnList: some View {
         BentoListPage("专栏", onRefresh: { await load(reset: true) }) {
             HStack(spacing: BentoSpacing.small) {
                 BBSFilterChip(title: "全部专栏", selected: !mineOnly) {
@@ -81,10 +104,26 @@ struct BBSColumnsTab: View {
                 }
             } else {
                 ForEach(columns) { column in
-                    NavigationLink {
-                        BBSColumnDetailView(columnIdOrSlug: column.slug.isEmpty ? column.id : column.slug)
-                    } label: {
-                        BBSColumnCard(column: column)
+                    let key = column.slug.isEmpty ? column.id : column.slug
+                    Group {
+                        if listWidth != nil {
+                            Button { selectedColumn = key } label: {
+                                BBSColumnCard(column: column)
+                                    .overlay {
+                                        if selectedColumn == key {
+                                            RoundedRectangle(cornerRadius: BentoRadius.card)
+                                                .strokeBorder(palette.accent.color, lineWidth: BentoStroke.focus)
+                                        }
+                                    }
+                            }
+                            .accessibilityAddTraits(selectedColumn == key ? .isSelected : [])
+                        } else {
+                            NavigationLink {
+                                BBSColumnDetailView(columnIdOrSlug: key)
+                            } label: {
+                                BBSColumnCard(column: column)
+                            }
+                        }
                     }
                     .buttonStyle(BentoCardButtonStyle())
                     .onAppear {

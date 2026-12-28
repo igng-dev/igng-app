@@ -7,7 +7,7 @@ import SwiftUI
 @MainActor
 @Observable
 public final class BentoTabRouter {
-    public var selection: Int = 0
+    public private(set) var selection: Int = 0
     public var paths: [NavigationPath]
     public var visitedTabs: Set<Int> = [0]
     public var reselectCount: Int = 0
@@ -22,7 +22,7 @@ public final class BentoTabRouter {
     }
 
     public func select(_ index: Int) {
-        ensureCapacity(index + 1)
+        guard paths.indices.contains(index) else { return }
         if selection == index {
             if !paths[index].isEmpty {
                 paths[index] = NavigationPath()
@@ -95,48 +95,119 @@ public struct BentoRoot<Content: View>: View {
 
 /// Shared "我的" account & preferences page backed by real `IgngSessionManager` OAuth 2.1 PKCE.
 public struct BentoAccountPreferencesPage<ExtraContent: View>: View {
-    @Environment(IgngSessionManager.self) private var session
-    @Environment(BentoPreferencesStore.self) private var preferences
     @Environment(\.bentoPalette) private var palette
     private let extraContent: ExtraContent
+    private let signInDescription: String
+    private let openSettings: (() -> Void)?
 
-    public init(@ViewBuilder extraContent: () -> ExtraContent) {
+    public init(
+        signInDescription: String = "使用 IGNG 统一账号登录，同步个人资料、收藏与创作内容。",
+        openSettings: (() -> Void)? = nil,
+        @ViewBuilder extraContent: () -> ExtraContent
+    ) {
         self.extraContent = extraContent()
+        self.signInDescription = signInDescription
+        self.openSettings = openSettings
     }
 
     public var body: some View {
-        @Bindable var prefs = preferences
-        BentoPage("我的") {
-            accountCard
-            extraContent
-            BentoCard {
-                Label("外观与交互", systemImage: "paintpalette").bentoType(.cardTitle)
-                Picker("主题", selection: $prefs.appearance) {
-                    Text("跟随系统").tag(BentoAppearance.system)
-                    Text("浅色").tag(BentoAppearance.light)
-                    Text("深色").tag(BentoAppearance.dark)
-                }
-                .pickerStyle(.segmented)
-                HStack {
-                    Text("动效")
-                    Spacer()
-                    Picker("动效", selection: $prefs.motion) {
-                        Text("完整").tag(BentoMotion.full)
-                        Text("舒缓").tag(BentoMotion.calm)
-                        Text("减少").tag(BentoMotion.reduced)
+        BentoPage("") {
+            HStack {
+                Text("我的").bentoType(.pageTitle).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Group {
+                    if let openSettings {
+                        Button(action: openSettings) { settingsIcon }
+                    } else {
+                        NavigationLink { BentoAccountSettings() } label: { settingsIcon }
                     }
-                    .labelsHidden()
                 }
-                BentoDivider()
-                Toggle("触感反馈", isOn: $prefs.haptics)
+                .buttonStyle(.plain)
+                .accessibilityLabel("设置")
             }
+            BentoSessionCard(signInDescription: signInDescription, compact: true)
+            extraContent
         }
     }
 
-    @ViewBuilder
-    private var accountCard: some View {
+    private var settingsIcon: some View {
+        Image(systemName: "gearshape")
+            .font(.system(size: 22))
+            .foregroundStyle(palette.textPrimary.color)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+    }
+}
+
+struct BentoAccountSettings: View {
+    @Environment(IgngSessionManager.self) private var session
+
+    var body: some View {
+        BentoPage("") {
+            BentoSessionCard()
+            if session.isSignedIn {
+                BentoProfileEditor()
+                BentoLink("登录设备管理", "查看、重命名或下线设备", symbol: "iphone.gen3") {
+                    BentoLoginDevicesView()
+                }
+            }
+            BentoAppearanceCard()
+        }
+        .navigationTitle("设置")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+    }
+}
+
+public struct BentoAppearanceCard: View {
+    @Environment(BentoPreferencesStore.self) private var preferences
+    public init() {}
+
+    public var body: some View {
+        @Bindable var prefs = preferences
         BentoCard {
-            Label("IGNG 账号", systemImage: "person.crop.circle").bentoType(.cardTitle)
+            Label("外观与交互", systemImage: "paintpalette").bentoType(.cardTitle)
+            Picker("主题", selection: $prefs.appearance) {
+                Text("跟随系统").tag(BentoAppearance.system)
+                Text("浅色").tag(BentoAppearance.light)
+                Text("深色").tag(BentoAppearance.dark)
+            }
+            .pickerStyle(.segmented)
+            HStack {
+                Text("动效")
+                Spacer()
+                Picker("动效", selection: $prefs.motion) {
+                    Text("完整").tag(BentoMotion.full)
+                    Text("舒缓").tag(BentoMotion.calm)
+                    Text("减少").tag(BentoMotion.reduced)
+                }
+                .labelsHidden()
+            }
+            BentoDivider()
+            Toggle("触感反馈", isOn: $prefs.haptics)
+        }
+    }
+}
+
+public struct BentoSessionCard: View {
+    @Environment(IgngSessionManager.self) private var session
+    @Environment(\.bentoPalette) private var palette
+    @State private var confirmSignOut = false
+    private let signInDescription: String
+    private let compact: Bool
+
+    public init(signInDescription: String = "登录后可同步个人资料与设备。", compact: Bool = false) {
+        self.signInDescription = signInDescription
+        self.compact = compact
+    }
+
+    public var body: some View {
+        BentoCard {
+            if session.activeAccount == nil {
+                Text("登录你的 IGNG 账户").bentoType(.pageTitle)
+            } else if !compact {
+                Label("IGNG 账户与多端切换", systemImage: "person.crop.circle").bentoType(.cardTitle)
+            }
 
             if case .error(let message) = session.authState {
                 BentoErrorBanner(message: message) {
@@ -167,7 +238,7 @@ public struct BentoAccountPreferencesPage<ExtraContent: View>: View {
                     }
                 }
 
-                if session.accounts.count > 1 {
+                if !compact && session.accounts.count > 1 {
                     BentoDivider()
                     Text("已保存账号").bentoType(.sectionLabel).foregroundStyle(palette.textSecondary.color)
                     ForEach(session.accounts) { item in
@@ -188,26 +259,32 @@ public struct BentoAccountPreferencesPage<ExtraContent: View>: View {
                     }
                 }
 
-                BentoDivider()
-                HStack(spacing: BentoSpacing.small) {
-                    if session.authStatus.requiresReauth {
-                        Button("重新登录") {
-                            Task { await session.signIn(forceSwitchAccount: false) }
+                if !compact || session.authStatus.requiresReauth {
+                    BentoDivider()
+                    HStack(spacing: BentoSpacing.small) {
+                        if session.authStatus.requiresReauth {
+                            Button("重新登录") {
+                                Task { await session.signIn(forceSwitchAccount: false) }
+                            }
+                            .buttonStyle(BentoButtonStyle())
+                        } else {
+                            Button("切换账号") {
+                                Task { await session.signIn(forceSwitchAccount: true) }
+                            }
+                            .buttonStyle(BentoSecondaryButtonStyle())
                         }
-                        .buttonStyle(BentoButtonStyle())
-                    } else {
-                        Button("切换账号") {
-                            Task { await session.signIn(forceSwitchAccount: true) }
+                        Button("退出登录") { confirmSignOut = true }
+                        .confirmationDialog("退出当前账户？", isPresented: $confirmSignOut, titleVisibility: .visible) {
+                            Button("退出登录", role: .destructive) {
+                                Task { await session.signOut(removeFromVault: true) }
+                            }
+                            Button("取消", role: .cancel) {}
                         }
                         .buttonStyle(BentoSecondaryButtonStyle())
                     }
-                    Button("退出登录") {
-                        Task { await session.signOut(removeFromVault: true) }
-                    }
-                    .buttonStyle(BentoSecondaryButtonStyle())
                 }
             } else {
-                Text("使用 IGNG 统一账号登录，同步个人资料、收藏与创作内容。")
+                Text(signInDescription)
                     .bentoType(.caption)
                     .foregroundStyle(palette.textSecondary.color)
                 if case .busy(let status) = session.authState {
@@ -244,8 +321,7 @@ public struct BentoTab: Sendable {
 }
 
 /// Adaptive Bento tab container:
-/// - Bottom dock on `.compact` horizontal size class (iPhone / narrow Split View)
-/// - Sleek left navigation rail on `.regular` horizontal size class (iPad)
+/// - Fixed dock, floating pill, rail or sidebar based on usable window width
 /// - Per-tab `NavigationPath` preservation & tap-to-pop-root
 /// - Lazy first-visit tab mounting + `\.bentoTabActive` lifecycle signal
 /// - Coordinated smooth transitions obeying `BentoMotion`
@@ -253,9 +329,10 @@ public struct BentoTabs<Content: View>: View {
     @Environment(\.bentoPalette) private var palette
     @Environment(\.bentoMotion) private var motion
     @Environment(\.bentoHaptics) private var haptics
-    @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var pushedTabs: Set<Int> = []
     @State private var router: BentoTabRouter
     @Namespace private var indicator
+    @ScaledMetric private var fontScale: CGFloat = 1
     @ScaledMetric(relativeTo: .caption2) private var labelSize = 10.5
 
     private let tabs: [BentoTab]
@@ -275,13 +352,26 @@ public struct BentoTabs<Content: View>: View {
     }
 
     public var body: some View {
-        let isWide = sizeClass == .regular
-        HStack(spacing: 0) {
-            if isWide { rail }
-            tabStack
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if !isWide { dock.padding(.top, 4) }
+        GeometryReader { proxy in
+            let window = BentoWindow(width: proxy.size.width)
+            let atRoot = router.paths[router.selection].isEmpty && !pushedTabs.contains(router.selection)
+            HStack(spacing: 0) {
+                if atRoot && window.navigationWidth > 0 {
+                    sideNavigation(window)
                 }
+                tabStack
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if atRoot && window.navigationWidth == 0 {
+                            if window == .medium {
+                                dock.frame(maxWidth: 480).clipShape(Capsule()).padding(.bottom, 3)
+                            } else {
+                                dock.padding(.top, 4)
+                            }
+                        }
+                    }
+            }
+            .environment(\.bentoWindow, window)
+            .environment(\.bentoListWidth, window.listWidth(in: proxy.size, fontScale: fontScale))
         }
         .environment(router)
         .sensoryFeedback(.selection, trigger: router.selection) { _, _ in haptics }
@@ -301,6 +391,9 @@ public struct BentoTabs<Content: View>: View {
                             }
                         }
                         .toolbar(.hidden, for: .navigationBar)
+                        // Direct NavigationLinks do not update NavigationPath.
+                        .onAppear { pushedTabs.remove(index) }
+                        .onDisappear { pushedTabs.insert(index) }
                     }
                     .environment(\.bentoTabActive, isActive)
                     .opacity(isActive ? 1 : 0)
@@ -316,11 +409,9 @@ public struct BentoTabs<Content: View>: View {
     private func pathBinding(for index: Int) -> Binding<NavigationPath> {
         Binding(
             get: {
-                router.ensureCapacity(index + 1)
-                return router.paths[index]
+                router.paths[index]
             },
             set: { newValue in
-                router.ensureCapacity(index + 1)
                 router.paths[index] = newValue
             }
         )
@@ -346,57 +437,66 @@ public struct BentoTabs<Content: View>: View {
                                         .matchedGeometryEffect(id: "pill", in: indicator)
                                 }
                             }
-                        Text(tab.title).font(.system(size: labelSize, weight: .medium))
+                        Text(tab.title)
+                            .font(.system(size: labelSize, weight: selected ? .semibold : .medium))
+                            .lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 58)
+                    .padding(.top, 6)
+                    .frame(maxWidth: .infinity, minHeight: 58, alignment: .top)
                     .contentShape(Rectangle())
                 }
-                .foregroundStyle((selected ? palette.accent : palette.textSecondary).color)
+                .keyboardShortcut(KeyEquivalent(Character(String((index + 1) % 10))), modifiers: .command)
+                .foregroundStyle((selected ? palette.accent : palette.textMuted).color)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
+        .padding(.horizontal, 8)
         .animation(motion.dock, value: router.selection)
         .background(palette.glassBar.color)
         .overlay(alignment: .top) { BentoDivider() }
     }
 
-    private var rail: some View {
-        VStack(spacing: BentoSpacing.small) {
-            ForEach(tabs.indices, id: \.self) { index in
-                let selected = index == router.selection
-                let tab = tabs[index]
-                Button {
-                    router.select(index)
-                } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: tab.icon)
-                            .symbolVariant(selected ? .fill : .none)
-                            .font(.system(size: 20))
-                            .frame(width: 52, height: 32)
-                            .background {
-                                if selected {
-                                    Capsule()
-                                        .fill(palette.accentSoft.color)
-                                        .matchedGeometryEffect(id: "railPill", in: indicator)
-                                }
+    private func sideNavigation(_ window: BentoWindow) -> some View {
+        let sidebar = window == .large
+        let layout = sidebar ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 4))
+        return ScrollView {
+            VStack(spacing: BentoSpacing.small) {
+                ForEach(tabs.indices, id: \.self) { index in
+                    let selected = index == router.selection
+                    let tab = tabs[index]
+                    Button {
+                        router.select(index)
+                    } label: {
+                        layout {
+                            Image(systemName: tab.icon)
+                                .symbolVariant(selected ? .fill : .none)
+                                .font(.system(size: 21))
+                                .frame(width: 24, height: 24)
+                            Text(tab.title)
+                                .bentoType(sidebar ? .body : .caption)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding(.horizontal, sidebar ? 16 : 0)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, minHeight: 48, alignment: sidebar ? .leading : .center)
+                        .background {
+                            if selected {
+                                RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous)
+                                    .fill(palette.accentSoft.color)
+                                    .matchedGeometryEffect(id: "sideSelection", in: indicator)
                             }
-                        Text(tab.title)
-                            .font(.system(size: labelSize, weight: .medium))
-                            .lineLimit(1)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .frame(width: 72)
-                    .frame(minHeight: 56)
-                    .contentShape(Rectangle())
+                    .keyboardShortcut(KeyEquivalent(Character(String((index + 1) % 10))), modifiers: .command)
+                    .foregroundStyle((selected ? palette.accent : palette.textSecondary).color)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                .foregroundStyle((selected ? palette.accent : palette.textSecondary).color)
-                .accessibilityAddTraits(selected ? .isSelected : [])
             }
-            Spacer(minLength: 0)
+            .padding(.vertical, 16)
+            .padding(.horizontal, sidebar ? 12 : 6)
         }
-        .padding(.top, BentoSpacing.inset)
-        .padding(.horizontal, BentoSpacing.tight)
-        .frame(width: 84)
-        .frame(maxHeight: .infinity)
+        .frame(width: window.navigationWidth)
         .animation(motion.dock, value: router.selection)
         .background(palette.glassBar.color)
         .overlay(alignment: .trailing) {

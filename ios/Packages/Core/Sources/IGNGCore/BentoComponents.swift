@@ -100,6 +100,7 @@ public struct BentoCardButtonStyle: ButtonStyle {
 }
 
 public struct BentoPage<Content: View>: View {
+    @Environment(\.bentoWindow) private var window
     @Environment(\.bentoPalette) private var palette
     private let title: String
     private let content: Content
@@ -111,12 +112,13 @@ public struct BentoPage<Content: View>: View {
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: BentoSpacing.gap) {
-                Text(title).bentoType(.pageTitle).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: window.gap) {
+                if !title.isEmpty { Text(title).bentoType(.pageTitle).accessibilityAddTraits(.isHeader) }
                 content
             }
-            .padding(BentoSpacing.inset)
-            .frame(maxWidth: 840)
+            .padding(.horizontal, window.margin)
+            .padding(.vertical, BentoSpacing.inset)
+            .frame(maxWidth: 760)
             .frame(maxWidth: .infinity)
         }
         .background(palette.canvas.color.ignoresSafeArea())
@@ -127,18 +129,19 @@ public struct BentoPage<Content: View>: View {
 /// Lazy-scrolling Bento page designed for unbounded feeds, comments, chapters, and chat lists.
 /// Uses `LazyVStack` to prevent eager row instantiation and supports pull-to-refresh natively.
 public struct BentoListPage<Header: View, Content: View>: View {
+    @Environment(\.bentoWindow) private var window
     @Environment(\.bentoPalette) private var palette
     private let title: String
     private let maxWidth: CGFloat
-    private let spacing: CGFloat
+    private let spacing: CGFloat?
     private let onRefresh: (@Sendable () async -> Void)?
     private let header: Header
     private let content: Content
 
     public init(
         _ title: String,
-        maxWidth: CGFloat = 840,
-        spacing: CGFloat = BentoSpacing.gap,
+        maxWidth: CGFloat = 760,
+        spacing: CGFloat? = nil,
         onRefresh: (@Sendable () async -> Void)? = nil,
         @ViewBuilder header: () -> Header,
         @ViewBuilder content: () -> Content
@@ -153,14 +156,15 @@ public struct BentoListPage<Header: View, Content: View>: View {
 
     public var body: some View {
         let scroll = ScrollView {
-            LazyVStack(alignment: .leading, spacing: spacing) {
+            LazyVStack(alignment: .leading, spacing: spacing ?? window.gap) {
                 if !title.isEmpty {
                     Text(title).bentoType(.pageTitle).accessibilityAddTraits(.isHeader)
                 }
                 header
                 content
             }
-            .padding(BentoSpacing.inset)
+            .padding(.horizontal, window.margin)
+            .padding(.vertical, BentoSpacing.inset)
             .frame(maxWidth: maxWidth)
             .frame(maxWidth: .infinity)
         }
@@ -180,8 +184,8 @@ public struct BentoListPage<Header: View, Content: View>: View {
 public extension BentoListPage where Header == EmptyView {
     init(
         _ title: String,
-        maxWidth: CGFloat = 840,
-        spacing: CGFloat = BentoSpacing.gap,
+        maxWidth: CGFloat = 760,
+        spacing: CGFloat? = nil,
         onRefresh: (@Sendable () async -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) {

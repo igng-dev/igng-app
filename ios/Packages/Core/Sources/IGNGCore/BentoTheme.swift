@@ -46,6 +46,51 @@ extension BentoPalette {
     }
 }
 
+// Width thresholds and spacing mirror IgngAdaptiveScaffold, including Split View.
+enum BentoWindow: Equatable, Sendable {
+    case compact, medium, expanded, large
+
+    init(width: CGFloat) {
+        switch width {
+        case 1200...: self = .large
+        case 840...: self = .expanded
+        case 600...: self = .medium
+        default: self = .compact
+        }
+    }
+
+    var margin: CGFloat {
+        switch self {
+        case .compact: 16
+        case .medium, .expanded: 24
+        case .large: 32
+        }
+    }
+
+    var gap: CGFloat {
+        switch self {
+        case .compact: 12
+        case .medium: 16
+        case .expanded: 20
+        case .large: 24
+        }
+    }
+
+    func listWidth(in size: CGSize, fontScale: CGFloat) -> CGFloat? {
+        let available = size.width - navigationWidth - 2 * margin
+        guard size.height >= 480, available >= 300 + gap + 440, fontScale < 2 else { return nil }
+        return max(300, min(400, available * 0.34, available - gap - 440))
+    }
+
+    var navigationWidth: CGFloat {
+        switch self {
+        case .compact, .medium: 0
+        case .expanded: 80
+        case .large: 240
+        }
+    }
+}
+
 public enum BentoSpacing {
     // Recurring increments in IgngComponents.kt, expressed in points.
     public static let tight: CGFloat = 4
@@ -154,12 +199,13 @@ public final class BentoPreferencesStore {
 }
 
 public extension EnvironmentValues {
+    @Entry internal var bentoWindow: BentoWindow = .compact
+    @Entry var bentoListWidth: CGFloat? = nil
     @Entry var bentoPalette: BentoPalette = .light
     @Entry var bentoMotion: BentoMotion = .full
     @Entry var bentoHaptics = true
     @Entry var bentoTabActive = true
     @Entry var bentoHttpClient: IgngHttpClient? = nil
-    @Entry var bentoPreferences: BentoPreferencesStore? = nil
 }
 
 public struct BentoTheme<Content: View>: View {
@@ -181,7 +227,7 @@ public struct BentoTheme<Content: View>: View {
             .environment(\.bentoPalette, palette)
             .environment(\.bentoMotion, preferences.motion.resolved(reduceMotion: reduced))
             .environment(\.bentoHaptics, preferences.haptics)
-            .environment(\.bentoPreferences, preferences)
+            .environment(preferences)
             .foregroundStyle(palette.textPrimary.color)
             .tint(palette.accent.color)
             .preferredColorScheme(preferences.appearance.scheme)

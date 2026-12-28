@@ -1397,10 +1397,7 @@ public struct InkCreatorRepository: Sendable {
         if let id = id?.nilIfBlank { params["id"] = id }
         do {
             let envelope: InkJSONObject = try await http.get("ink/creator", query: params, requireAuth: true)
-            guard case .object(let result)? = envelope["result"] else {
-                throw ApiError(statusCode: 500, errorCode: "creator.incomplete_response", serverMessage: "服务返回的数据不完整，请刷新")
-            }
-            return result
+            return try Self.result(envelope)
         } catch {
             throw Self.mapCreatorError(error)
         }
@@ -1422,10 +1419,7 @@ public struct InkCreatorRepository: Sendable {
         )
         do {
             let envelope: InkJSONObject = try await http.post("ink/creator", body: payload, requireAuth: true)
-            if case .object(let result)? = envelope["result"] {
-                return result
-            }
-            return envelope
+            return try Self.result(envelope)
         } catch {
             throw Self.mapCreatorError(error)
         }
@@ -1472,10 +1466,7 @@ public struct InkCreatorRepository: Sendable {
                 idempotencyKey: idempotencyKey,
                 requireAuth: true
             )
-            if case .object(let result)? = envelope["result"] {
-                return result
-            }
-            return envelope
+            return try Self.result(envelope)
         } catch {
             throw Self.mapCreatorError(error)
         }
@@ -1496,6 +1487,21 @@ public struct InkCreatorRepository: Sendable {
         } catch {
             throw Self.mapCreatorError(error)
         }
+    }
+
+    static func result(_ envelope: InkJSONObject) throws -> InkJSONObject {
+        guard case .object(let result)? = envelope["result"] else {
+            throw ApiError(statusCode: 200, errorCode: "creator.incomplete_response", serverMessage: "服务返回的数据不完整，请刷新")
+        }
+        return result
+    }
+
+    static func mediaID(_ result: InkJSONObject) throws -> String {
+        let id = result.sub("media").str("id")
+        guard id.utf8.count == 32, id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw ApiError(statusCode: 200, errorCode: "creator.missing_media", serverMessage: "未收到有效的图片编号，请重新上传")
+        }
+        return id
     }
 
     private static func mapCreatorError(_ error: Error) -> ApiError {
@@ -1598,6 +1604,7 @@ public final class InkAppContext {
     public let workRepository: InkWorkRepository
     public let creatorRepository: InkCreatorRepository
     public let creatorDraftShelf: InkCreatorDraftShelf
+    let uploadQueue: InkComicUploadQueue?
 
     public private(set) var bootstrap: InkBootstrapDTO?
     public private(set) var endpoints: InkSiteEndpoints = .production
@@ -1645,6 +1652,14 @@ public final class InkAppContext {
         )
         self.creatorRepository = InkCreatorRepository(http: session.httpClient)
         self.creatorDraftShelf = InkCreatorDraftShelf()
+        if let ownerID {
+            let generation = ownerGeneration
+            self.uploadQueue = InkComicUploadQueue(owner: ownerID, repository: creatorRepository) { [weak session] in
+                session?.signedInUserID == ownerID && session?.sessionGeneration == generation
+            }
+        } else {
+            self.uploadQueue = nil
+        }
         self.downloadManager = InkOfflineDownloadManager(
             storage: storage,
             endpoints: .production,

@@ -334,6 +334,80 @@ public struct McCommunityChannelsView: View {
     }
 }
 
+private struct McChatFilter: Equatable {
+    var query = ""
+    var sender = ""
+    var day: Date?
+    var kind = ""
+    var atAll = false
+    var focusedID: String?
+}
+
+private struct McChatFilterSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let source: String
+    let platform: String
+    let isPrivate: Bool
+    @State var draft: McChatFilter
+    let apply: (McChatFilter) -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("搜索消息") {
+                    TextField("搜索消息关键词…", text: $draft.query)
+                    if !isPrivate {
+                        TextField(source == "server" ? "输入 MC 玩家名" : (platform == "wechat" ? "输入微信昵称、备注或 wxid" : "输入 QQ 号或群昵称"),
+                                  text: $draft.sender)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                }
+                Section("按天浏览") {
+                    HStack {
+                        Button("不限日期") { draft.day = nil }
+                        Spacer()
+                        ForEach(0..<3) { offset in
+                            Button(["今天", "昨天", "前天"][offset]) {
+                                draft.day = Calendar.current.date(byAdding: .day, value: -offset, to: Date())
+                            }
+                        }
+                    }.buttonStyle(.borderless)
+                    DatePicker("选择日期", selection: Binding(get: { draft.day ?? Date() }, set: { draft.day = $0 }),
+                               in: ...Date(), displayedComponents: .date)
+                    if draft.day == nil { Text("不限日期").bentoType(.caption) }
+                }
+                if source == "qq" {
+                    Section("消息类型") {
+                        if !isPrivate {
+                            Toggle(platform == "wechat" ? "@所有人" : "@全体成员", isOn: $draft.atAll)
+                        }
+                        Picker("消息类型", selection: $draft.kind) {
+                            Text("全部").tag("")
+                            Text("含图片").tag("media")
+                            Text("含转发").tag("forward")
+                            if !isPrivate { Text("云萤回复").tag("bot") }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                }
+                HStack {
+                    Button("清除筛选") { apply(.init()); dismiss() }
+                        .buttonStyle(BentoSecondaryButtonStyle())
+                    Button("应用筛选") {
+                        draft.focusedID = nil
+                        apply(draft)
+                        dismiss()
+                    }.buttonStyle(BentoButtonStyle())
+                }
+            }
+            .navigationTitle("筛选消息")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
+        }
+    }
+}
+
 public struct McChatConversationView: View {
     @Environment(IgngSessionManager.self) private var session
     @Environment(\.bentoPalette) private var palette
@@ -353,19 +427,18 @@ public struct McChatConversationView: View {
     @State private var history = McChatHistory()
     @State private var queryGeneration = UUID()
     @State private var latestRequest = UUID()
-    @State private var appliedQuery = ""
-    @State private var appliedAtAll = false
+    @State private var filter = McChatFilter()
+    @State private var effectiveGroupID: String?
     private var messages: [McChatMessageDTO] { history.messages }
     @State private var yunyingStatus: McChatYunyingStatusDTO?
     @State private var loading = true
     @State private var loadingOlder = false
     @State private var errorMessage: String?
 
-    @State private var searchQuery = ""
-    @State private var atAllOnly = false
     @State private var showFilterBar = false
     @State private var forwardDetail: McChatForwardResponse?
     @State private var usageResponse: McChatUsageResponse?
+    @State private var usageError: String?
     @State private var showUsageSheet = false
     @State private var showYunyingSheet = false
 
@@ -394,10 +467,7 @@ public struct McChatConversationView: View {
                     }
                     if source == "qq" && session.isSignedIn {
                         Button {
-                            Task {
-                                usageResponse = try? await services.chat.fetchChatUsage(groupID: targetID)
-                                showUsageSheet = true
-                            }
+                            showUsageSheet = true
                         } label: {
                             Image(systemName: "chart.bar")
                                 .frame(width: 34, height: 34)
@@ -416,18 +486,13 @@ public struct McChatConversationView: View {
                 }
             },
             header: {
-                if showFilterBar {
-                    VStack(spacing: BentoSpacing.small) {
-                        McSearchField($searchQuery, placeholder: "搜索消息关键词…") {
-                            Task { await loadLatest() }
-                        }
-                        if source == "qq" {
-                            Toggle("仅看 @全体成员", isOn: $atAllOnly)
-                                .bentoType(.caption)
-                                .onChange(of: atAllOnly) { _, _ in
-                                    Task { await loadLatest() }
-                                }
-                        }
+                if filter != McChatFilter() {
+                    HStack {
+                        Text(filter.focusedID == nil ? "已应用筛选" : "正在查看原消息")
+                            .bentoType(.caption)
+                        Spacer()
+                        Button("返回最新消息") { filter = McChatFilter() }
+                            .bentoType(.bodyMedium)
                     }
                     .padding(.horizontal, BentoSpacing.inset)
                     .padding(.bottom, BentoSpacing.small)
@@ -443,6 +508,9 @@ public struct McChatConversationView: View {
             } else if messages.isEmpty {
                 BentoEmptyState(symbol: "bubble.left", title: "暂无聊天消息", message: "当前筛选条件下没有消息记录。")
             } else {
+                if let errorMessage {
+                    BentoErrorBanner(message: errorMessage, onDismiss: { self.errorMessage = nil })
+                }
                 if history.hasMore {
                     Button {
                         Task { await loadOlder(proxy) }
@@ -459,8 +527,24 @@ public struct McChatConversationView: View {
                 }
             }
         }
-        .task { await loadLatest() }
-        .bentoForegroundPolling(interval: .seconds(15), enabled: searchQuery.isEmpty && !atAllOnly) {
+        .task(id: filter) {
+            queryGeneration = UUID()
+            history = .init()
+            loadingOlder = false
+            await loadLatest()
+            guard !Task.isCancelled else { return }
+            if let focused = filter.focusedID {
+                proxy.scrollTo(focused, anchor: .center)
+            } else if let id = messages.last?.id {
+                proxy.scrollTo(id, anchor: .bottom)
+            }
+        }
+        .sheet(isPresented: $showFilterBar) {
+            McChatFilterSheet(source: source, platform: platform, isPrivate: isPrivate, draft: filter) {
+                filter = $0
+            }
+        }
+        .bentoForegroundPolling(interval: .seconds(15), enabled: filter == McChatFilter()) {
             await loadLatest()
         }
         .sheet(item: Binding(
@@ -470,7 +554,7 @@ public struct McChatConversationView: View {
             forwardSheet(box.response)
         }
         .sheet(isPresented: $showUsageSheet) {
-            usageSheet
+            usageSheet.task { await loadUsage() }
         }
         .sheet(isPresented: $showYunyingSheet) {
             yunyingSheet
@@ -504,7 +588,10 @@ public struct McChatConversationView: View {
                     }
 
                     if let reply = msg.replyTo, !reply.preview.isEmpty {
-                        Text("回复 \(reply.senderName)：\(reply.preview)")
+                        Button("回复 \(reply.senderName)：\(reply.preview)") {
+                            filter = McChatFilter(focusedID: reply.id)
+                        }
+                            .disabled(reply.id.isEmpty)
                             .bentoType(.caption)
                             .foregroundStyle(palette.textSecondary.color)
                             .padding(.horizontal, 8)
@@ -517,7 +604,7 @@ public struct McChatConversationView: View {
                     }
 
                     ForEach(Array(msg.attachments.enumerated()), id: \.offset) { _, att in
-                        if att.kind == "image", let url = services.chat.http.endpoints.resolveMediaURL(att.previewURL) {
+                        if att.kind == "image" || att.kind == "sticker" || att.mimeType?.hasPrefix("image/") == true, let url = services.chat.http.endpoints.resolveMediaURL(att.previewURL) {
                             BentoAsyncImage(url: url, contentMode: .fit)
                                 .frame(maxWidth: 240, maxHeight: 180)
                                 .clipShape(RoundedRectangle(cornerRadius: BentoRadius.inner, style: .continuous))
@@ -531,7 +618,11 @@ public struct McChatConversationView: View {
                     if msg.hasForward {
                         Button(msg.forwardSummary ?? "查看合并转发详情") {
                             Task {
-                                forwardDetail = try? await services.chat.fetchForwardDetail(messageID: msg.id)
+                                do {
+                                    forwardDetail = try await services.chat.fetchForwardDetail(messageID: msg.id)
+                                } catch {
+                                    errorMessage = McErrorMapper.message(for: error)
+                                }
                             }
                         }
                         .bentoType(.caption)
@@ -581,6 +672,30 @@ public struct McChatConversationView: View {
         }
     }
 
+    private func loadUsage() async {
+        usageError = nil
+        usageResponse = nil
+        do {
+            usageResponse = try await services.chat.fetchChatUsage(groupID: effectiveGroupID ?? targetID)
+        } catch {
+            usageError = McErrorMapper.message(for: error)
+        }
+    }
+
+    private func quotaCard(_ label: String, quota: McChatQuotaSourceDTO?) -> some View {
+        BentoCard {
+            Text(label).bentoType(.cardTitle)
+            if let quota, quota.state == "ok" {
+                if !quota.groupName.isEmpty { Text(quota.groupName).bentoType(.caption) }
+                Text("5小时：\(quota.windows.fiveHour.summary)").bentoType(.body)
+                Text("每周：\(quota.windows.weekly.summary)").bentoType(.body)
+            } else {
+                Text(quota?.unavailableMessage ?? "未配置 Bot 运行时额度来源")
+                    .bentoType(.caption).foregroundStyle(palette.textSecondary.color)
+            }
+        }
+    }
+
     private var usageSheet: some View {
         NavigationStack {
             ScrollView {
@@ -588,18 +703,21 @@ public struct McChatConversationView: View {
                     if let usageResponse {
                         BentoCard {
                             Text("统计日期：\(usageResponse.day)").bentoType(.cardTitle)
-                            if let sessionScope = usageResponse.usage.session {
-                                Text("本会话请求 \(sessionScope.jobs) 次 · Tokens \(IgngFormatters.compactNumber(sessionScope.totalTokens))")
+                            if usageResponse.conversationType != "console" {
+                                let sessionLabel = isPrivate ? "当前私聊会话今日消耗" : "当前群会话今日消耗"
+                                Text("\(sessionLabel)：\(usageResponse.usage.session?.summary ?? "不可用（用量账本查询失败）")")
                                     .bentoType(.body)
                             }
-                            if let totalScope = usageResponse.usage.total {
-                                Text("累计请求 \(totalScope.jobs) 次 · Tokens \(IgngFormatters.compactNumber(totalScope.totalTokens))")
-                                    .bentoType(.caption)
-                                    .foregroundStyle(palette.textSecondary.color)
-                            }
+                            Text("全 bot 聊天模块今日：\(usageResponse.usage.total?.summary ?? "不可用（站点尚未提供全 bot 合计）")")
+                                .bentoType(.caption)
+                                .foregroundStyle(palette.textSecondary.color)
                         }
+                        quotaCard("Codex 运行时账号", quota: usageResponse.codex)
+                        quotaCard("AGY Gemini 运行时账号", quota: usageResponse.agy)
+                    } else if let usageError {
+                        BentoErrorState(message: usageError) { Task { await loadUsage() } }
                     } else {
-                        BentoEmptyState(symbol: "chart.bar", title: "暂无用量数据", message: "当前群聊未开启 AI 用量统计或无权限查看。")
+                        BentoSkeletonCard(lines: 3)
                     }
                 }
                 .padding(BentoSpacing.inset)
@@ -621,10 +739,7 @@ public struct McChatConversationView: View {
                 LazyVStack(alignment: .leading, spacing: BentoSpacing.gap) {
                     if let status = yunyingStatus {
                         BentoCard {
-                            Text(status.base?.label ?? "云萤").bentoType(.sectionTitle)
-                            if !status.summaryLabel.isEmpty {
-                                Text(status.summaryLabel).bentoType(.body)
-                            }
+                            Text(status.headline(fallback: personaLabel)).bentoType(.sectionTitle)
                             if let mood = status.mood {
                                 Text("心情：\(mood.modeLabel) · \(mood.dominantSummary)")
                                     .bentoType(.caption)
@@ -646,27 +761,30 @@ public struct McChatConversationView: View {
         }
     }
 
+    private func fetchPage(beforeID: String? = nil) async throws -> McChatLogsResponse {
+        try await services.chat.fetchMessages(
+            source: source,
+            serverID: source == "server" ? Int(targetID) : nil,
+            groupID: source == "qq" ? (effectiveGroupID ?? targetID) : nil,
+            query: filter.query,
+            senderID: filter.sender,
+            atAll: filter.atAll,
+            kind: filter.kind,
+            beforeID: beforeID,
+            aroundID: beforeID == nil ? filter.focusedID : nil,
+            day: filter.day
+        )
+    }
+
     private func loadLatest() async {
-        if appliedQuery != searchQuery || appliedAtAll != atAllOnly {
-            queryGeneration = UUID()
-            history = .init()
-            loadingOlder = false
-            appliedQuery = searchQuery
-            appliedAtAll = atAllOnly
-        }
         let request = UUID()
         latestRequest = request
         loading = messages.isEmpty
         errorMessage = nil
         do {
-            let resp = try await services.chat.fetchMessages(
-                source: source,
-                serverID: source == "server" ? Int(targetID) : nil,
-                groupID: source == "qq" ? targetID : nil,
-                query: searchQuery,
-                atAll: atAllOnly
-            )
-            guard latestRequest == request else { return }
+            let resp = try await fetchPage()
+            guard latestRequest == request, !Task.isCancelled else { return }
+            if let group = resp.channelGroupID, !group.isEmpty { effectiveGroupID = group }
             history.merge(resp, older: false)
             yunyingStatus = resp.yunyingStatus
         } catch {
@@ -677,24 +795,21 @@ public struct McChatConversationView: View {
     }
 
     private func loadOlder(_ proxy: ScrollViewProxy) async {
-        guard let oldestID = messages.first?.id, !loadingOlder,
-              appliedQuery == searchQuery, appliedAtAll == atAllOnly else { return }
+        guard let oldestID = messages.first?.id, !loadingOlder else { return }
         let generation = queryGeneration
         loadingOlder = true
         defer { if generation == queryGeneration { loadingOlder = false } }
-        if let resp = try? await services.chat.fetchMessages(
-            source: source,
-            serverID: source == "server" ? Int(targetID) : nil,
-            groupID: source == "qq" ? targetID : nil,
-            query: searchQuery,
-            atAll: atAllOnly,
-            beforeID: oldestID
-        ) {
+        do {
+            let resp = try await fetchPage(beforeID: oldestID)
             guard generation == queryGeneration, messages.first?.id == oldestID else { return }
             history.merge(resp, older: true)
             if messages.first?.id != oldestID {
                 proxy.scrollTo(oldestID, anchor: .top)
             }
+            errorMessage = nil
+        } catch {
+            guard generation == queryGeneration else { return }
+            errorMessage = McErrorMapper.message(for: error)
         }
     }
 }

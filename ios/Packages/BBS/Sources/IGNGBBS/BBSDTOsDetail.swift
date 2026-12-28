@@ -1082,3 +1082,37 @@ public struct BBSRulesDTO: Codable, Equatable, Sendable {
         changelog = try c.decodeIfPresent([BBSRuleChangelogDTO].self, forKey: .changelog) ?? []
     }
 }
+
+enum BBSInboxTab: String, CaseIterable {
+    case all, mention, reply, system, column
+
+    var label: String {
+        switch self {
+        case .all: "全部"
+        case .mention: "提及"
+        case .reply: "回复"
+        case .system: "系统"
+        case .column: "专栏"
+        }
+    }
+}
+
+enum BBSCommentSort: String, CaseIterable {
+    case oldest, newest, hot
+
+    var label: String {
+        switch self {
+        case .oldest: "最早"
+        case .newest: "最新"
+        case .hot: "最热"
+        }
+    }
+}
+
+extension BBSCommentsListResponseDTO {
+    func rootID(containing id: String) -> String? {
+        data.first { comment in
+            comment.id == id || comment.replies.contains { $0.id == id }
+        }?.id
+    }
+}

@@ -10,7 +10,7 @@ private enum BBSFeedRoute: Hashable {
 struct BBSFeedTab: View {
     @Environment(BBSService.self) private var bbs
     @Environment(\.bentoPalette) private var palette
-    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.bentoListWidth) private var listWidth
 
     @State private var home: BBSHomeDTO?
     @State private var posts: [BBSPostSummaryDTO] = []
@@ -27,19 +27,19 @@ struct BBSFeedTab: View {
     @State private var loadMoreError: String?
     @State private var selectedPostID: String?
     @State private var didLoadInitial = false
+    @State private var recent: BBSLocalReadingEntry?
     @State private var homeRequest = UUID()
 
     private let sortOptions: [(id: String, label: String)] = [
         ("latest", "最新"),
-        ("hot", "热门"),
-        ("recommended", "推荐")
+        ("hot", "热门")
     ]
 
     var body: some View {
-        let wide = sizeClass == .regular
+        let wide = listWidth != nil
         HStack(spacing: 0) {
             feedList(isTwoPane: wide)
-                .frame(width: wide ? 390 : nil)
+                .frame(width: listWidth)
             if wide {
                 palette.line.color.frame(width: BentoStroke.hairline)
                 if let selectedPostID {
@@ -69,6 +69,10 @@ struct BBSFeedTab: View {
                 await loadAll(force: false)
             }
         }
+        .task(id: bbs.readingRevision) {
+            let cache = await bbs.readingStore.loadCache(userID: bbs.currentUserID)
+            recent = cache.entries.first { !$0.completed && $0.progressRatio > 0 }
+        }
         .onChange(of: sort) { _, _ in
             Task { await loadPosts(reset: true) }
         }
@@ -77,202 +81,206 @@ struct BBSFeedTab: View {
         }
     }
 
-    private func feedList(isTwoPane: Bool) -> some View {
-        BentoListPage(
-            "IGNG BBS",
-            maxWidth: isTwoPane ? 420 : 840,
-            onRefresh: { await loadAll(force: true) }
-        ) {
-            // Top quick actions row
-            HStack(spacing: BentoSpacing.small) {
-                NavigationLink(value: BBSFeedRoute.search) {
-                    HStack(spacing: BentoSpacing.small) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(palette.textMuted.color)
-                        Text("搜索帖子、专栏、用户")
-                            .bentoType(.caption)
-                            .foregroundStyle(palette.textMuted.color)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, BentoSpacing.gap)
-                    .frame(minHeight: 40)
-                    .background(palette.tile.color, in: RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous)
-                            .strokeBorder(palette.line.color, lineWidth: BentoStroke.hairline)
-                    )
-                }
-                .buttonStyle(.plain)
+    private var categories: [BBSCategoryDTO] {
+        if let items = home?.categories, !items.isEmpty { return items }
+        return bbs.categories
+    }
 
-                NavigationLink {
-                    BBSRulesView()
-                } label: {
-                    Image(systemName: "shield.checkered")
-                        .font(.body)
-                        .foregroundStyle(palette.textSecondary.color)
-                        .frame(width: 40, height: 40)
-                        .background(palette.tile.color, in: RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous)
-                                .strokeBorder(palette.line.color, lineWidth: BentoStroke.hairline)
-                        )
-                }
-                .accessibilityLabel("社区规则")
-
-                NavigationLink {
-                    BBSInboxView()
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "bell")
-                            .font(.body)
-                            .foregroundStyle(palette.textSecondary.color)
-                            .frame(width: 40, height: 40)
-                            .background(palette.tile.color, in: RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous)
-                                    .strokeBorder(palette.line.color, lineWidth: BentoStroke.hairline)
-                            )
+    private var toolbar: some View {
+        HStack(spacing: BentoSpacing.small) {
+            Text("IGNG BBS").bentoType(.pageTitle).accessibilityAddTraits(.isHeader)
+            Spacer()
+            NavigationLink(value: BBSFeedRoute.search) {
+                Image(systemName: "magnifyingglass").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("搜索")
+            NavigationLink { BBSInboxView() } label: {
+                Image(systemName: "bell").frame(width: 44, height: 44)
+                    .overlay(alignment: .topTrailing) {
                         if bbs.unreadCount > 0 {
-                            Circle()
-                                .fill(palette.danger.color)
-                                .frame(width: 9, height: 9)
-                                .offset(x: -5, y: 5)
+                            Circle().fill(palette.danger.color).frame(width: 7, height: 7).padding(9)
                         }
                     }
-                }
-                .accessibilityLabel("收件箱")
             }
+            .accessibilityLabel("消息收件箱")
+            .accessibilityValue("\(bbs.unreadCount) 条未读")
+        }
+        .foregroundStyle(palette.textPrimary.color)
+        .padding(.horizontal, BentoSpacing.inset)
+    }
 
-            // Sort pills
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: BentoSpacing.small) {
-                    ForEach(sortOptions, id: \.id) { option in
-                        BBSFilterChip(title: option.label, selected: sort == option.id) {
-                            sort = option.id
-                        }
-                    }
+    private func categoryTab(_ label: String, slug: String?) -> some View {
+        let selected = selectedCategorySlug == slug
+        return Button { selectedCategorySlug = slug } label: {
+            Text(label)
+                .bentoType(.bodyMedium)
+                .foregroundStyle(selected ? palette.accent.color : palette.textSecondary.color)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
+                .overlay(alignment: .bottom) {
+                    if selected { Capsule().fill(palette.accent.color).frame(width: 20, height: 3) }
                 }
-            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
 
-            // Category chips
-            let categories = home?.categories.isEmpty == false ? (home?.categories ?? []) : bbs.categories
+    private func feedList(isTwoPane: Bool) -> some View {
+        VStack(spacing: 0) {
+            toolbar
             if !categories.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: BentoSpacing.small) {
-                        BBSFilterChip(title: "全部", selected: selectedCategorySlug == nil) {
-                            selectedCategorySlug = nil
-                        }
+                    HStack(spacing: 4) {
+                        categoryTab("全部", slug: nil)
                         ForEach(categories) { category in
-                            BBSFilterChip(title: category.name, selected: selectedCategorySlug == category.slug) {
-                                selectedCategorySlug = selectedCategorySlug == category.slug ? nil : category.slug
-                            }
+                            categoryTab(category.name, slug: category.slug)
+                        }
+                    }.padding(.horizontal, BentoSpacing.small)
+                }
+            }
+            BentoListPage("", maxWidth: isTwoPane ? 420 : 760, spacing: 0,
+                          onRefresh: { await loadAll(force: true) }) {
+                if isOffline {
+                    BentoOfflineBanner { Task { await loadAll(force: true) } }
+                }
+                if let recent { resumeCard(recent) }
+                if selectedCategorySlug == nil, let home {
+                    let slots = home.recommendations.filter { $0.post.series == nil }
+                    if !slots.isEmpty { recommendations(slots, isTwoPane: isTwoPane) }
+                }
+                feedHeader
+            } content: {
+                feedContent(isTwoPane: isTwoPane)
+            }
+            .id([sort, selectedCategorySlug])
+        }
+        .background(palette.canvas.color)
+    }
+
+    private func resumeCard(_ entry: BBSLocalReadingEntry) -> some View {
+        let progress = min(max(entry.progressRatio, 0), 1)
+        return VStack(spacing: BentoSpacing.small) {
+            HStack {
+                Text("最近阅读").bentoType(.sectionLabel)
+                Spacer()
+                NavigationLink("全部记录") { BBSReadingHistoryView() }.bentoType(.caption)
+            }
+            NavigationLink { BBSPostDetailView(postId: entry.postId, resumeRatio: progress) } label: {
+                BentoCard {
+                    HStack {
+                        Image(systemName: "bookmark").foregroundStyle(palette.accent.color)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("继续阅读 · \(Int(progress * 100))%").bentoType(.meta).foregroundStyle(palette.accent.color)
+                            Text(entry.title).bentoType(.bodyMedium).lineLimit(1)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(palette.textSecondary.color)
+                    }
+                    ProgressView(value: progress).tint(palette.accent.color)
+                }
+            }.buttonStyle(BentoCardButtonStyle())
+        }.padding(.bottom, 12)
+    }
+
+    private func recommendations(_ slots: [BBSRecommendationSlotDTO], isTwoPane: Bool) -> some View {
+        VStack(spacing: BentoSpacing.small) {
+            HStack {
+                Text("社区精选").bentoType(.sectionLabel)
+                Spacer()
+                NavigationLink("社区规范") { BBSRulesView() }.bentoType(.caption)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 10) {
+                    ForEach(slots) { slot in
+                        postLink(slot.post.id, isTwoPane: isTwoPane) {
+                            BBSRecommendationCard(slot: slot, endpoints: bbs.endpoints)
                         }
                     }
                 }
             }
+        }.padding(.bottom, 14)
+    }
 
-            if isOffline {
-                BentoOfflineBanner {
-                    Task { await loadAll(force: true) }
-                }
+    private var feedHeader: some View {
+        HStack {
+            let name = categories.first { $0.slug == selectedCategorySlug }?.name
+            Text(name ?? (sort == "hot" ? "最热文章" : "最新发布")).bentoType(.sectionLabel)
+            Spacer()
+            Picker("排序", selection: $sort) {
+                ForEach(sortOptions, id: \.id) { option in Text(option.label).tag(option.id) }
             }
-        } content: {
-            // Hot tags strip on default view
-            if selectedCategorySlug == nil, let tags = home?.hotTags, !tags.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: BentoSpacing.small) {
-                        ForEach(tags.prefix(12)) { tag in
-                            NavigationLink {
-                                BBSFilteredPostsView(title: "#\(tag.name)", categorySlug: nil, tag: tag.name)
-                            } label: {
-                                Text("#\(tag.name)")
-                                    .bentoType(.meta)
-                                    .foregroundStyle(palette.textSecondary.color)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(palette.tileSoft.color, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 132)
+        }.padding(.bottom, BentoSpacing.small)
+    }
+
+    @ViewBuilder private func feedContent(isTwoPane: Bool) -> some View {
+        if isLoading && posts.isEmpty {
+            ForEach(0..<4, id: \.self) { _ in BentoSkeletonCard(lines: 3) }
+        } else if let errorMessage, posts.isEmpty {
+            BentoErrorState(message: errorMessage) { Task { await loadAll(force: true) } }
+        } else if posts.isEmpty && !hasMore {
+            BentoEmptyState(symbol: "doc.text", title: "这里还没有文章",
+                            message: "换个分类看看，或者去创作中心发布第一篇内容。", actionTitle: "刷新") {
+                Task { await loadAll(force: true) }
+            }
+        } else {
+            ForEach(posts) { post in
+                postRow(post, isTwoPane: isTwoPane)
+                    .onAppear {
+                        if post.id == posts.last?.id && hasMore && !isLoadingMore {
+                            Task { await loadPosts(reset: false) }
                         }
                     }
-                }
             }
-
-            // Recommendations when viewing "推荐" or default "最新"
-            if selectedCategorySlug == nil && sort == "recommended", let recs = home?.recommendations, !recs.isEmpty {
-                ForEach(recs) { slot in
-                    postRow(slot.post, reasonBadge: slot.reason.isEmpty ? "编辑推荐" : slot.reason, isTwoPane: isTwoPane)
-                }
-            } else if isLoading && posts.isEmpty {
-                ForEach(0..<4, id: \.self) { _ in
-                    BentoSkeletonCard(lines: 3)
-                }
-            } else if let errorMessage, posts.isEmpty {
-                BentoErrorState(message: errorMessage) {
-                    Task { await loadAll(force: true) }
-                }
-            } else if posts.isEmpty {
-                BentoEmptyState(
-                    symbol: "text.page",
-                    title: "暂无帖子",
-                    message: selectedCategorySlug == nil ? "社区里还没有可显示的帖子，下拉刷新试试。" : "该分区下暂时没有帖子。",
-                    actionTitle: "刷新"
-                ) {
-                    Task { await loadAll(force: true) }
-                }
+            if isLoadingMore {
+                BentoPaginationFooter(.loading)
+            } else if let loadMoreError {
+                BentoPaginationFooter(.error(loadMoreError)) { Task { await loadPosts(reset: false) } }
+            } else if hasMore {
+                Button("加载更多") { Task { await loadPosts(reset: false) } }
+                    .buttonStyle(BentoSecondaryButtonStyle())
             } else {
-                if selectedCategorySlug == nil && sort == "latest", let recs = home?.recommendations, !recs.isEmpty {
-                    Text("精选推荐").bentoType(.sectionLabel).foregroundStyle(palette.textSecondary.color)
-                    ForEach(recs.prefix(2)) { slot in
-                        postRow(slot.post, reasonBadge: slot.reason.isEmpty ? "推荐" : slot.reason, isTwoPane: isTwoPane)
-                    }
-                    Text("最新讨论").bentoType(.sectionLabel).foregroundStyle(palette.textSecondary.color)
-                        .padding(.top, BentoSpacing.tight)
-                }
-
-                ForEach(posts) { post in
-                    postRow(post, reasonBadge: nil, isTwoPane: isTwoPane)
-                        .onAppear {
-                            if post.id == posts.last?.id && hasMore && !isLoadingMore {
-                                Task { await loadPosts(reset: false) }
-                            }
-                        }
-                }
-
-                if isLoadingMore {
-                    BentoPaginationFooter(.loading)
-                } else if let loadMoreError {
-                    BentoPaginationFooter(.error(loadMoreError)) {
-                        Task { await loadPosts(reset: false) }
-                    }
-                } else if !hasMore {
-                    BentoPaginationFooter(.end("已显示全部内容"))
-                }
+                BentoPaginationFooter(.end("已显示全部内容"))
             }
         }
     }
 
-    @ViewBuilder
-    private func postRow(_ post: BBSPostSummaryDTO, reasonBadge: String?, isTwoPane: Bool) -> some View {
+    private func postRow(_ post: BBSPostSummaryDTO, isTwoPane: Bool) -> some View {
+        let first = post.id == posts.first?.id
+        let last = post.id == posts.last?.id
+        let selected = isTwoPane && post.id == selectedPostID
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: first ? BentoRadius.card : 0, bottomLeadingRadius: last ? BentoRadius.card : 0,
+            bottomTrailingRadius: last ? BentoRadius.card : 0, topTrailingRadius: first ? BentoRadius.card : 0)
+        return VStack(alignment: .leading, spacing: 8) {
+            postLink(post.id, isTwoPane: isTwoPane) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if post.isPinned { BBSBadge(text: "置顶") }
+                    Text(post.title).bentoType(.cardTitle).lineLimit(2).foregroundStyle(palette.textPrimary.color)
+                    let snippet = post.summary?.isEmpty == false ? post.summary ?? "" : post.excerpt
+                    if !snippet.isEmpty {
+                        Text(snippet).bentoType(.body).lineLimit(2).foregroundStyle(palette.textSecondary.color)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            BBSPostMetadata(post: post, endpoints: bbs.endpoints, showCategory: selectedCategorySlug == nil)
+        }
+        .padding(.horizontal, BentoSpacing.inset)
+        .padding(.vertical, 14)
+        .background(selected ? palette.accentSoft.color : palette.tile.color, in: shape)
+        .overlay(alignment: .bottom) {
+            if !last { BentoDivider().padding(.horizontal, BentoSpacing.inset) }
+        }
+    }
+
+    @ViewBuilder private func postLink<Label: View>(_ id: String, isTwoPane: Bool, @ViewBuilder label: () -> Label) -> some View {
         if isTwoPane {
-            Button {
-                selectedPostID = post.id
-            } label: {
-                BBSPostCard(post: post, endpoints: bbs.endpoints, reasonBadge: reasonBadge)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: BentoRadius.card, style: .continuous)
-                            .strokeBorder(
-                                selectedPostID == post.id ? palette.accent.color : Color.clear,
-                                lineWidth: 1.5
-                            )
-                    )
-            }
-            .buttonStyle(BentoCardButtonStyle())
+            Button { selectedPostID = id } label: { label() }.buttonStyle(BentoCardButtonStyle())
         } else {
-            NavigationLink(value: BBSFeedRoute.post(post.id)) {
-                BBSPostCard(post: post, endpoints: bbs.endpoints, reasonBadge: reasonBadge)
-            }
-            .buttonStyle(BentoCardButtonStyle())
+            NavigationLink(value: BBSFeedRoute.post(id), label: label).buttonStyle(BentoCardButtonStyle())
         }
     }
 
@@ -288,7 +296,7 @@ struct BBSFeedTab: View {
         if let fetchedHome {
             home = fetchedHome
             if posts.isEmpty && selectedCategorySlug == nil && sort == "latest" {
-                posts = fetchedHome.latestPosts
+                posts = fetchedHome.latestPosts.filter { $0.series == nil }
             }
         }
         await loadPosts(reset: true)
@@ -319,22 +327,16 @@ struct BBSFeedTab: View {
             }
         }
         let targetPage = reset ? 1 : page + 1
-        let apiSort = sort == "recommended" ? "hot" : sort
         do {
             let res = try await bbs.feed.listPosts(
                 page: targetPage,
                 pageSize: 20,
-                sort: apiSort,
+                sort: sort,
                 category: selectedCategorySlug,
-                excludeSeries: false
+                excludeSeries: selectedCategorySlug == nil
             )
             guard request == requestID, filter == [sort, selectedCategorySlug], !Task.isCancelled else { return }
-            if reset {
-                posts = res.data
-            } else {
-                let existing = Set(posts.map(\.id))
-                posts.append(contentsOf: res.data.filter { !existing.contains($0.id) })
-            }
+            posts = BBSFeedRepository.mergePosts(reset ? [] : posts, with: res.data, category: selectedCategorySlug)
             page = res.pagination.page
             hasMore = res.pagination.hasMore
             isOffline = false

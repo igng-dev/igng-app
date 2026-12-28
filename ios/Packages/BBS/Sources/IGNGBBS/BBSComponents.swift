@@ -209,3 +209,86 @@ struct BBSAuthRequiredCard: View {
     }
 }
 #endif
+
+#if os(iOS)
+struct BBSRecommendationCard: View {
+    @Environment(\.bentoPalette) private var palette
+    let slot: BBSRecommendationSlotDTO
+    let endpoints: IgngEndpoints
+
+    private var typeLabel: String {
+        switch slot.type {
+        case "hot": "社区热议"
+        case "trending": "本周升温"
+        case "discussed": "讨论正热"
+        case "updated": "刚刚更新"
+        case "newcomer": "新作者首作"
+        default: "最新发布"
+        }
+    }
+
+    private var typeColor: Color {
+        switch slot.type {
+        case "hot": palette.accent.color
+        case "trending": palette.success.color
+        case "discussed": palette.warning.color
+        default: palette.textSecondary.color
+        }
+    }
+
+    var body: some View {
+        BentoCard {
+            HStack(spacing: 8) {
+                Text(typeLabel).bentoType(.badge).foregroundStyle(typeColor).layoutPriority(1)
+                Text(slot.reason).bentoType(.meta).foregroundStyle(palette.textMuted.color)
+            }.lineLimit(1)
+            Text(slot.post.title).bentoType(.cardTitle).lineLimit(2, reservesSpace: true)
+                .foregroundStyle(palette.textPrimary.color)
+            HStack(spacing: 6) {
+                BBSAvatar(slot.post.author?.avatarUrl, size: 18, endpoints: endpoints)
+                Text(slot.post.author?.displayName ?? "匿名用户")
+                Spacer()
+                if let category = slot.post.category { Text(category.name) }
+            }
+            .lineLimit(1).bentoType(.meta).foregroundStyle(palette.textMuted.color)
+        }.frame(width: 256)
+    }
+}
+
+struct BBSPostMetadata: View {
+    @Environment(\.bentoPalette) private var palette
+    let post: BBSPostSummaryDTO
+    let endpoints: IgngEndpoints
+    let showCategory: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if let author = post.author {
+                NavigationLink { BBSUserProfileView(userIdOrUsername: author.id) } label: {
+                    HStack(spacing: 5) {
+                        BBSAvatar(author.avatarUrl, size: 18, endpoints: endpoints)
+                        Text(author.displayName)
+                    }
+                }.buttonStyle(.plain)
+            } else {
+                Text("匿名用户")
+            }
+            if let date = post.createdAt { Text("· \(IgngFormatters.relativeTime(date))") }
+            if showCategory, let category = post.category { Text("· \(category.name)") }
+            if let tag = post.tags.first, !tag.isEmpty {
+                NavigationLink("· #\(tag)") { BBSFilteredPostsView(title: "#\(tag)", categorySlug: nil, tag: tag) }
+            } else if !showCategory, let series = post.series {
+                Text("· \(series.name)")
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 4) {
+                Image(systemName: "hand.thumbsup")
+                Text(IgngFormatters.compactCount(post.likeCount))
+                Image(systemName: "bubble.right").padding(.leading, 6)
+                Text(IgngFormatters.compactCount(post.commentCount))
+            }.fixedSize()
+        }
+        .bentoType(.meta).foregroundStyle(palette.textMuted.color).lineLimit(1)
+    }
+}
+#endif
