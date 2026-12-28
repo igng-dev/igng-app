@@ -72,23 +72,44 @@ struct InkCreatorArtwork: View {
     let workID: Int
     let mediaID: String
     @State private var image: UIImage?
+    @State private var challenge: String?
+    @State private var caption = "图片预览"
+    @State private var refresh = 0
 
     var body: some View {
         Group {
             if let image {
                 Image(uiImage: image).resizable().scaledToFit().accessibilityLabel("作品图片")
+            } else if let challenge, let owner = context.activeUserID {
+                Button("图片限制查看，确认查看") {
+                    if context.creatorRepository.confirmImage(ownerID: owner, workID: workID, id: mediaID, challenge: challenge) {
+                        refresh += 1
+                    }
+                }
             } else {
-                Label("图片预览", systemImage: "photo").bentoType(.caption)
+                Label(caption, systemImage: "photo").bentoType(.caption)
             }
         }
-        .task(id: mediaID) {
+        .task(id: "\(workID):\(mediaID):\(refresh)") {
             image = nil
+            challenge = nil
+            caption = "图片预览"
             guard !mediaID.isEmpty, let owner = context.activeUserID, context.isCurrentAccount,
-                  let data = try? await context.creatorRepository.fetchFileData(
-                    ownerID: owner, op: "image", workID: workID, id: mediaID
-                  ), let raw = await InkImageUploadHelper.prepareJPEG(from: data, maxDimension: 800),
-                  !Task.isCancelled, context.isCurrentAccount else { return }
-            image = UIImage(data: raw)
+                  let response = try? await context.creatorRepository.creatorImage(
+                    ownerID: owner, workID: workID, id: mediaID
+                  ), !Task.isCancelled, context.isCurrentAccount else { return }
+            switch response.state {
+            case "WARN_IMAGE":
+                challenge = response.challenge
+                caption = "图片限制查看"
+            case "LIMITED_PLACEHOLDER": caption = "图片限制查看"
+            case "PENDING_PLACEHOLDER": caption = "图片正在审核"
+            case "IMAGE", nil:
+                guard let raw = await InkImageUploadHelper.prepareJPEG(from: response.data, maxDimension: 800),
+                      !Task.isCancelled, context.isCurrentAccount else { return }
+                image = UIImage(data: raw)
+            default: caption = "图片不可用"
+            }
         }
     }
 }

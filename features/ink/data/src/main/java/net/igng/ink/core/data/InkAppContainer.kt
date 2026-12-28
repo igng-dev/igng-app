@@ -116,17 +116,13 @@ class InkAppContainer(
         errorMessageMapper = InkErrorMapper::map,
     )
 
-    val offlineMediaIndex = InkOfflineMediaIndex()
     val clockCalibrator = InkClockCalibrator()
     val readingEventStream = InkReadingEventStream(httpClient)
     val deviceId: String get() = sessionStore.getOrCreateDeviceId()
     val deviceDisplayName: String = InkClockCalibrator.friendlyDeviceName()
-    val offlineStorage = InkOfflineStorage(
-        context = appContext,
-        endpoints = endpoints,
-        mediaIndex = offlineMediaIndex,
-    )
-    private val offlineMediaInterceptor = InkOfflineMediaInterceptor(offlineMediaIndex)
+    private val offlineMediaInterceptor = InkOfflineMediaInterceptor {
+        if (networkInspector.isConnected()) null else offlineStorage.mediaIndex
+    }
 
     /**
      * Dedicated 48 MB persistent cover cache stored in `filesDir` so heavy manga page reading never
@@ -194,26 +190,55 @@ class InkAppContainer(
 
     val discoverRepository = InkDiscoverRepository(httpClient, swrCache)
     val libraryRepository = InkLibraryRepository(httpClient, swrCache)
-    val workRepository = InkWorkRepository(httpClient, swrCache, offlineStorage)
-
-    val offlineDownloadManager: InkOfflineDownloadManager = InkOfflineDownloadManager(
-        storage = offlineStorage,
-        endpoints = endpoints,
-        remote = DefaultInkOfflineRemoteGateway(workRepository, httpClient.mediaOkHttpClient),
-        network = networkInspector,
-        wifiOnlyProvider = { settingsRepository.isDownloadWifiOnly() },
-        activeUserIdProvider = { activeAccount.value?.userId },
-        onRateLimited = { swrCache.recordRateLimited() },
-        scheduleBackgroundWorker = { requireUnmetered ->
-            val running = InkOfflineDownloadManager.currentActiveInstance()?.isQueueRunningNow() == true
-            InkOfflineDownloadWorker.enqueue(
-                context = appContext,
-                requireUnmetered = requireUnmetered,
-                replacePending = !running && !requireUnmetered,
-            )
-        },
-        appScope = appScope,
+    private class OfflineLibrary(
+        val owner: Long?,
+        val storage: InkOfflineStorage,
+        val repository: InkWorkRepository,
+        val downloads: InkOfflineDownloadManager,
     )
+
+    private var library: OfflineLibrary? = null
+    val offlineStorage: InkOfflineStorage get() = currentLibrary().storage
+    val workRepository: InkWorkRepository get() = currentLibrary().repository
+    val offlineDownloadManager: InkOfflineDownloadManager get() = currentLibrary().downloads
+
+    @Synchronized
+    private fun currentLibrary(): OfflineLibrary {
+        val owner = activeUserIdOrNull()
+        val old = library
+        if (old != null && old.owner == owner) return old
+        old?.downloads?.let { manager ->
+            manager.tasks.value.values.filter { it.isActive }.forEach { manager.pauseDownload(it.workId) }
+            manager.storage.mediaIndex.clearAll()
+        }
+        val storage = InkOfflineStorage(appContext, endpoints, owner)
+        val repository = InkWorkRepository(httpClient, swrCache, storage)
+        val manager = InkOfflineDownloadManager(
+            storage = storage,
+            endpoints = endpoints,
+            remote = DefaultInkOfflineRemoteGateway(repository, httpClient.mediaOkHttpClient),
+            network = networkInspector,
+            wifiOnlyProvider = { settingsRepository.isDownloadWifiOnly() },
+            activeUserIdProvider = { owner },
+            activeOwner = { owner == activeUserIdOrNull() },
+            onRateLimited = { swrCache.recordRateLimited() },
+            scheduleBackgroundWorker = { requireUnmetered ->
+                val running = InkOfflineDownloadManager.currentActiveInstance()?.isQueueRunningNow() == true
+                InkOfflineDownloadWorker.enqueue(
+                    context = appContext,
+                    requireUnmetered = requireUnmetered,
+                    replacePending = !running && !requireUnmetered,
+                )
+            },
+            appScope = appScope,
+        )
+        InkOfflineDownloadManager.attachActiveInstance(manager)
+        if (old != null) {
+            storage.hydrateSync()
+            appScope.launch { storage.warmIndexesAndSweepTempFiles() }
+        }
+        return OfflineLibrary(owner, storage, repository, manager).also { library = it }
+    }
 
     private val sessionStamp = combine(activeAccount, sessionEpoch, sessionAuthStatus) { account, epoch, status ->
         IgngSwrCache.buildSessionStamp(account?.userId, epoch, status.name)
@@ -237,7 +262,7 @@ class InkAppContainer(
     }
 
     init {
-        InkOfflineDownloadManager.attachActiveInstance(offlineDownloadManager)
+        currentLibrary()
         InkProgressSyncWorker.bindContainer(this)
         syncSessionStampNow()
         sessionManager.bindFamilyHandoffIssuerWithOverride { req, tokenOverride ->
@@ -247,6 +272,7 @@ class InkAppContainer(
         registerNetworkReconnectSync()
         appScope.launch {
             sessionStamp.collect {
+                currentLibrary()
                 syncSessionStampNow()
                 maybeMergeGuestHistoryOnLogin()
             }

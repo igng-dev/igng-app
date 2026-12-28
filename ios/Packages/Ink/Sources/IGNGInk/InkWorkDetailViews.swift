@@ -2,6 +2,84 @@
 import IGNGCore
 import SwiftUI
 
+/// A warning contains no readable payload. The action always reruns the original request.
+struct InkRestrictionPrompt: View {
+    let context: InkAppContext
+    let workID: Int
+    let challenge: String?
+    let message: String?
+    var subject: String = ""
+    var webURL: URL? = nil
+    let reload: @MainActor () async -> Void
+    @State private var waiting = false
+    @State private var unusable = false
+
+    var body: some View {
+        BentoCard {
+            Label("限制查看", systemImage: "exclamationmark.triangle.fill").bentoType(.sectionTitle)
+            Text(message?.nilIfBlank ?? "内容可能不适合所有读者。确认后可继续阅读，也可选择返回。").bentoType(.body)
+            if let challenge = challenge?.nilIfBlank, !unusable {
+                Button(waiting ? "正在重新加载…" : "我已知晓，继续阅读") {
+                    guard context.workRepository.confirmReading(workID: workID, challenge: challenge, subject: subject) else {
+                        unusable = true
+                        return
+                    }
+                    waiting = true
+                    Task {
+                        await reload()
+                        waiting = false
+                    }
+                }
+                .buttonStyle(BentoButtonStyle())
+                .disabled(waiting)
+            } else if let url = webURL ?? context.endpoints.workWebURL(workID: workID) {
+                Link("在网页中查看", destination: url)
+            }
+        }
+        .padding(BentoSpacing.inset)
+    }
+}
+
+/// Optional cards and pictures do not block access to the rest of the page.
+struct InkAdditionalWarnings: View {
+    let context: InkAppContext
+    let workID: Int
+    let media: [String: InkMediaDeliveryDTO]
+    var supplemental: [InkSupplementalWarningDTO] = []
+    let reload: @MainActor () async -> Void
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        let pictures = media.keys.filter { media[$0]?.display == "WARN_IMAGE" }.sorted()
+        if !pictures.isEmpty || !supplemental.isEmpty {
+            Menu {
+                ForEach(supplemental) { entry in
+                    Button("确认查看受限资料 · " + (entry.name ?? entry.kind ?? "角色与设定")) {
+                        confirm(entry.warningChallenge, subject: "supplement:" + entry.id)
+                    }
+                }
+                ForEach(Array(pictures.enumerated()), id: \.element) { index, id in
+                    Button("确认查看受限图片 \(index + 1)") {
+                        confirm(media[id]?.warningChallenge, subject: "picture:" + id)
+                    }
+                }
+            } label: {
+                Label(supplemental.isEmpty ? "图片限制查看" : "部分资料限制查看", systemImage: "exclamationmark.triangle")
+            }
+            .buttonStyle(.bordered)
+            .background(.regularMaterial, in: Capsule())
+        }
+    }
+
+    private func confirm(_ challenge: String?, subject: String) {
+        if context.workRepository.confirmReading(workID: workID, challenge: challenge, subject: subject) {
+            Task { await reload() }
+        } else if let url = context.endpoints.workWebURL(workID: workID) {
+            openURL(url)
+        }
+    }
+}
+
 // MARK: - Work Detail Screen
 
 struct InkWorkDetailView: View {
@@ -13,6 +91,7 @@ struct InkWorkDetailView: View {
     let workID: Int
 
     @State private var work: InkWorkDetailDTO?
+    @State private var warning: InkWorkDetailDTO?
     @State private var loading = true
     @State private var errorMessage: String?
     @State private var cloudBookmarks: [InkBookmarkDTO] = []
@@ -115,13 +194,18 @@ struct InkWorkDetailView: View {
             }
 
             BentoListPage("", onRefresh: { await reloadAll(force: true) }) {
-                if loading && work == nil {
+                if let warning {
+                    InkRestrictionPrompt(context: context, workID: workID, challenge: warning.warningChallenge,
+                        message: warning.warningMessage) { await reloadAll(force: true) }
+                } else if loading && work == nil {
                     BentoLoadingView("正在加载作品详情…")
                 } else if let errorMessage, work == nil {
                     BentoErrorState(title: "作品详情加载失败", message: errorMessage) {
                         Task { await reloadAll(force: true) }
                     }
                 } else if let work {
+                    InkAdditionalWarnings(context: context, workID: workID, media: work.mediaDelivery,
+                        supplemental: work.supplementalWarnings) { await reloadAll(force: true) }
                     workHeroCard(work)
                     metricsStrip(work, chapterCount: readableNodes.count)
                     synopsisAndTagsCard(work)
@@ -679,9 +763,12 @@ struct InkWorkDetailView: View {
         }
         do {
             let loaded = try await context.workRepository.getWorkDetail(workID: workID, force: force)
-            work = loaded
+            warning = loaded.requiresWarning ? loaded : nil
+            work = loaded.requiresWarning ? nil : loaded
             favoriteOverride = nil
         } catch {
+            warning = nil
+            work = nil
             errorMessage = InkErrorMapper.describe(error)
         }
         loading = false
@@ -725,6 +812,7 @@ struct InkEssaysListView: View {
     let workID: Int
 
     @State private var response: InkEssaysResponseDTO?
+    @State private var warning: InkWorkDetailDTO?
     @State private var loading = true
     @State private var errorMessage: String?
 
@@ -737,7 +825,10 @@ struct InkEssaysListView: View {
             )
 
             BentoListPage("", onRefresh: { await reload(force: true) }) {
-                if loading && response == nil {
+                if let warning {
+                    InkRestrictionPrompt(context: context, workID: workID, challenge: warning.warningChallenge,
+                        message: warning.warningMessage) { await reload(force: true) }
+                } else if loading && response == nil {
                     BentoLoadingView("正在加载随笔…")
                 } else if let errorMessage, response == nil {
                     BentoErrorState(message: errorMessage) {
@@ -799,8 +890,11 @@ struct InkEssaysListView: View {
         loading = response == nil
         errorMessage = nil
         do {
-            response = try await context.workRepository.listEssays(workID: workID, force: force)
+            let detail = try await context.workRepository.getWorkDetail(workID: workID, force: force)
+            warning = detail.requiresWarning ? detail : nil
+            response = detail.requiresWarning ? nil : try await context.workRepository.listEssays(workID: workID, force: force)
         } catch {
+            response = nil
             errorMessage = InkErrorMapper.describe(error)
         }
         loading = false
@@ -816,7 +910,6 @@ struct InkEssayDetailView: View {
     @State private var essay: InkEssayDetailDTO?
     @State private var loading = true
     @State private var errorMessage: String?
-    @State private var acknowledgedLimited = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -833,18 +926,10 @@ struct InkEssayDetailView: View {
                         Task { await reload(force: true) }
                     }
                 } else if let essay {
-                    if essay.limited && !acknowledgedLimited {
-                        BentoCard {
-                            Text("这篇随笔未通过公开审核")
-                                .bentoType(.sectionTitle)
-                            Text(essay.moderation?.reason?.nilIfBlank ?? "内容可能包含受限内容，已从公开列表中折叠。")
-                                .bentoType(.body)
-                                .foregroundStyle(palette.textSecondary.color)
-                            Button("我已知晓，继续阅读") {
-                                acknowledgedLimited = true
-                            }
-                            .buttonStyle(BentoButtonStyle())
-                        }
+                    if essay.requiresWarning {
+                        InkRestrictionPrompt(context: context, workID: workID, challenge: essay.warningChallenge,
+                            message: essay.warningMessage ?? essay.moderation?.reason,
+                            subject: "essay:\(essayID)") { await reload(force: true) }
                     } else {
                         InkBadge(
                             text: InkFormatters.essayScopeCaption(
@@ -872,6 +957,7 @@ struct InkEssayDetailView: View {
         do {
             essay = try await context.workRepository.getEssay(workID: workID, essayID: essayID, force: force)
         } catch {
+            essay = nil
             errorMessage = InkErrorMapper.describe(error)
         }
         loading = false
@@ -887,6 +973,7 @@ struct InkBackstageView: View {
     let workID: Int
 
     @State private var work: InkWorkDetailDTO?
+    @State private var warning: InkWorkDetailDTO?
     @State private var loading = true
     @State private var errorMessage: String?
 
@@ -920,7 +1007,10 @@ struct InkBackstageView: View {
             InkSubpageHeader("创作声明与幕后资料", subtitle: work?.title)
 
             BentoListPage("", onRefresh: { await reloadWork(force: true) }) {
-                if loading && work == nil {
+                if let warning {
+                    InkRestrictionPrompt(context: context, workID: workID, challenge: warning.warningChallenge,
+                        message: warning.warningMessage) { await reloadWork(force: true) }
+                } else if loading && work == nil {
                     BentoLoadingView("正在加载声明资料…")
                 } else if let errorMessage, work == nil {
                     BentoErrorState(message: errorMessage) {
@@ -1157,11 +1247,14 @@ struct InkBackstageView: View {
         errorMessage = nil
         do {
             let loaded = try await context.workRepository.getWorkDetail(workID: workID, force: force)
-            work = loaded
-            if loaded.metadata.materialRepo.nilIfBlank != nil {
+            warning = loaded.requiresWarning ? loaded : nil
+            work = loaded.requiresWarning ? nil : loaded
+            if !loaded.requiresWarning, loaded.metadata.materialRepo.nilIfBlank != nil {
                 await loadRepoTree(force: force)
             }
         } catch {
+            warning = nil
+            work = nil
             errorMessage = InkErrorMapper.describe(error)
         }
         loading = false
@@ -1219,6 +1312,10 @@ struct InkSupplementalDrawerSheet: View {
                     BentoDivider()
                 }
 
+                if let projectedWork, !projectedWork.requiresWarning {
+                    InkAdditionalWarnings(context: context, workID: workID, media: projectedWork.mediaDelivery,
+                        supplemental: projectedWork.supplementalWarnings) { await loadProjected(force: true) }
+                }
                 if loading && projectedWork == nil {
                     BentoLoadingView("正在按当前章节解锁设定…")
                     Spacer()
@@ -1227,6 +1324,10 @@ struct InkSupplementalDrawerSheet: View {
                         Task { await loadProjected(force: true) }
                     }
                     .padding(BentoSpacing.inset)
+                    Spacer()
+                } else if let warning = projectedWork, warning.requiresWarning {
+                    InkRestrictionPrompt(context: context, workID: workID, challenge: warning.warningChallenge,
+                        message: warning.warningMessage, subject: currentNodeID ?? "") { await loadProjected(force: true) }
                     Spacer()
                 } else if characters.isEmpty && loreList.isEmpty {
                     BentoEmptyState(
@@ -1285,7 +1386,6 @@ struct InkSupplementalDrawerSheet: View {
     private func characterCard(_ ch: InkCharacterDTO) -> some View {
         let portraitURL = ch.mediaID?.nilIfBlank.flatMap { mid in
             projectedWork?.resolveMediaURLString(mediaID: mid, endpoints: context.endpoints)
-                ?? context.endpoints.workMediaURLString(workID: workID, mediaID: mid)
         }
         let unlockedIlls = ch.illustrations.filter { !$0.locked && ($0.mediaID?.nilIfBlank != nil) }
         let unlockedEntries = ch.hiddenEntries.filter { !$0.locked && ($0.body?.nilIfBlank != nil) }
@@ -1346,8 +1446,7 @@ struct InkSupplementalDrawerSheet: View {
                     HStack(spacing: 8) {
                         ForEach(unlockedIlls) { ill in
                             if let mid = ill.mediaID,
-                               let url = projectedWork?.resolveMediaURLString(mediaID: mid, endpoints: context.endpoints)
-                                ?? context.endpoints.workMediaURLString(workID: workID, mediaID: mid) {
+                               let url = projectedWork?.resolveMediaURLString(mediaID: mid, endpoints: context.endpoints) {
                                 Button {
                                     lightboxTarget = (mid, url, ill.title?.nilIfBlank ?? ill.caption?.nilIfBlank ?? ch.name)
                                 } label: {
@@ -1451,6 +1550,7 @@ struct InkSupplementalDrawerSheet: View {
                 force: force
             )
         } catch {
+            projectedWork = nil
             errorMessage = InkErrorMapper.describe(error)
         }
         loading = false

@@ -17,6 +17,51 @@ import net.igng.core.designsystem.*
 
 private val visibilityOptions = mapOf("PRIVATE" to "仅自己", "PARTIAL" to "部分可见", "PUBLIC" to "公开")
 
+@Composable internal fun WorkRestriction(limited: Boolean, update: (Boolean) -> Unit) {
+    Toggle("整部作品限制查看", limited, update)
+    Hint(if (limited) "作品资料与新增内容免内容审核，首次分享也适用。作者和读者打开时都要确认，不会扩大可见范围或跳过转载资格检查。"
+        else "首次对外发布须先完成资料审核。撤销自标后，待补审内容仍会显示警告。")
+}
+
+private val labelOptions = linkedMapOf("KEEP" to "沿用原标记", "YES" to "限制查看", "NO" to "撤销自标")
+
+internal fun Obj.submissionLabels(workLimited: Boolean, batch: String,
+    nodes: Map<String, String>, notes: Map<String, String>): Obj {
+    var payload = change("authorLimited" to workLimited)
+    if (batch != "KEEP") payload = payload.change("selectedAuthorLimited" to (batch == "YES"))
+    fun addOverrides(key: String, overrides: Map<String, String>) {
+        val changed = overrides.filterValues { it == "YES" || it == "NO" }
+        if (changed.isNotEmpty()) payload = payload.change(key to obj(*changed.map { it.key to (it.value == "YES") }.toTypedArray()))
+    }
+    addOverrides("nodeAuthorLimited", nodes)
+    addOverrides("essayAuthorLimited", notes)
+    return payload
+}
+
+internal fun Obj.withIntent(book: Obj): Obj {
+    val sequence = book["intentRevision"] ?: book["stateSeq"] ?: return this
+    return change("intentRevision" to sequence)
+}
+
+internal fun Obj.releaseLabel(): String {
+    val restriction = if (str("effectiveRestriction") == "LIMITED") " · 限制查看" else ""
+    val review = when (str("reviewState")) {
+        "SKIPPED_SELF" -> " · 自标免审"
+        "SKIPPED_PRIVATE" -> " · 私密免审"
+        "QUEUED", "RUNNING", "RETRY" -> " · 审核进行中"
+        "PASSED", "APPROVED" -> " · 已通过"
+        else -> ""
+    }
+    return when (str("publicationState")) {
+        "LIVE" -> "已发布"
+        "WAIT_RIGHTS" -> "需补充转载依据"
+        "WAIT_STRUCTURE" -> if (str("reviewState") == "SKIPPED_PRIVATE") "仅自己可见" else "暂未对外发布，请检查作品资料和目录"
+        "WAIT_REVIEW" -> "等待审核结论"
+        "PRIVATE" -> "仅自己可见"
+        else -> "已提交，请查看发布状态"
+    } + restriction + review
+}
+
 @Composable private fun Studio.Rights(accepted: Boolean, change: (Boolean) -> Unit) {
     val meta = book.sub("metadata")
     Heading("Ink 用户协议与授权说明")
@@ -31,6 +76,10 @@ private val visibilityOptions = mapOf("PRIVATE" to "仅自己", "PARTIAL" to "�
     val first = book.num("publicEditionVersion") == 0
     var scope by remember { mutableStateOf(book.str("visibility").ifBlank { "PRIVATE" }) }
     var metadata by remember { mutableStateOf(first) }
+    var limited by remember { mutableStateOf(book.str("authorLimited") == "true") }
+    var batch by remember { mutableStateOf("KEEP") }
+    val nodeLabels = remember { mutableStateMapOf<String, String>() }
+    val essayLabels = remember { mutableStateMapOf<String, String>() }
     var reviewOnly by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(emptySet<String>()) }
     var notes by remember { mutableStateOf(emptySet<Int>()) }
@@ -55,7 +104,14 @@ private val visibilityOptions = mapOf("PRIVATE" to "仅自己", "PARTIAL" to "�
             Toggle("只送审所选内容，暂不发布", reviewOnly) { reviewOnly = it; metadata = !it }
             if (!reviewOnly) Choices(scope, visibilityOptions) { scope = it; accepted = false }
         } else Hint("当前范围 · " + visibilityOptions[scope])
-        if (!reviewOnly) Toggle("包含作品资料", metadata) { metadata = it }
+        if (!reviewOnly) {
+            Toggle("包含作品资料", metadata) { metadata = it }
+            WorkRestriction(limited) { limited = it; accepted = false }
+            Heading("仅本次所选内容")
+            Choices(batch, labelOptions) { batch = it; nodeLabels.clear(); essayLabels.clear() }
+            Hint("可逐项调整。整作自标期间仍继承整作警告，图片标记独立设置。未自标时，常规更新先发布后审核，需先审的内容按回执等待。")
+        }
+        if (scope != "PRIVATE") Hint("私图不会随作品公开。可在读者权限中按图确认是否转为公开。")
         if (book.gallery) Hint("漫画按整话提交。跨话移动过的画页会连同原话和目标话一起送审。")
         if (dirty.isNotEmpty()) Hint("有 " + dirty.size + " 项尚未同步，请先打开对应内容解决冲突或重试。")
         Strip {
@@ -64,13 +120,23 @@ private val visibilityOptions = mapOf("PRIVATE" to "仅自己", "PARTIAL" to "�
         }
         rows.forEach { row ->
             if (row.id in dirty) Hint(row.name + " · 未同步")
-            else Toggle(row.name, row.id in selected) { selected = if (it) selected + row.id else selected - row.id }
+            else {
+                Toggle(row.name, row.id in selected) { selected = if (it) selected + row.id else selected - row.id }
+                if (!reviewOnly && row.id in selected) {
+                    Choices(nodeLabels[row.id] ?: batch, labelOptions.filterKeys { batch == "KEEP" || it != "KEEP" }) {
+                        nodeLabels[row.id] = it
+                    }
+                }
+            }
         }
         if (essays.isNotEmpty() && !reviewOnly) {
             Heading("随笔")
             essays.forEach { essay ->
                 val id = essay.num("id")
                 Toggle(essay.str("title").ifEmpty { "未命名随笔" }, id in notes) { notes = if (it) notes + id else notes - id }
+                if (id in notes) Choices(essayLabels[essay.id] ?: batch, labelOptions.filterKeys { batch == "KEEP" || it != "KEEP" }) {
+                    essayLabels[essay.id] = it
+                }
             }
         }
         Rights(accepted) { accepted = it }
@@ -79,21 +145,24 @@ private val visibilityOptions = mapOf("PRIVATE" to "仅自己", "PARTIAL" to "�
     }
     if (confirm) Confirm(if (reviewOnly) "仅提交审核？" else "确认提交发布？",
         "内容 " + selected.size + " 项，随笔 " + (if (reviewOnly) 0 else notes.size) + " 篇。" +
-            (if (metadata) "包含作品资料。" else "") + (if (reviewOnly) "暂不发布。" else "范围为" + visibilityOptions[scope] + "。"),
+            (if (metadata) "包含作品资料。" else "") + (if (reviewOnly) "暂不发布。" else "范围为" + visibilityOptions[scope] + "。") +
+            (if (reviewOnly) "" else if (limited) "整作自标，全部跳过内容审核。" else "自标项跳过内容审核，不同项可能分批生效。"),
         { confirm = false }) {
         perform {
             val payload = obj("version" to version, "metadata" to metadata, "nodeIds" to selected,
                 "essayIds" to if (reviewOnly) emptySet() else notes, "rightsAccepted" to accepted,
                 "reviewOnly" to reviewOnly)
-            val selection = if (first && !reviewOnly) payload.change("targetVisibility" to scope) else payload
+            val labels = if (reviewOnly) payload else payload.submissionLabels(limited, batch,
+                nodeLabels.filterKeys { it in selected }, essayLabels.filterKeys { it.toIntOrNull() in notes })
+            val selection = (if (first && !reviewOnly) labels.change("targetVisibility" to scope) else labels).withIntent(book)
             val pendingKey = "submit_$work"
             val last = shelf.read(pendingKey)
             val requestId = if (last?.sub("selection") == selection) last.id else uuid()
             shelf.put(pendingKey, obj("id" to requestId, "selection" to selection))
-            send("submit", selection.change("idempotencyKey" to requestId))
+            lastReceipt = send("submit", selection.change("idempotencyKey" to requestId))
             shelf.put(pendingKey, obj())
             open(target = Panel.REVIEW)
-            notice = "已提交，请查看审核记录与发布状态"
+            notice = if (reviewOnly) "已提交所选内容，暂不发布" else "已提交，以下为本次逐项回执"
         }
     }
 }
@@ -116,6 +185,20 @@ private val visibilityOptions = mapOf("PRIVATE" to "仅自己", "PARTIAL" to "�
     Form {
         val snap = detail
         if (snap == null) {
+            val submitted = lastReceipt.rows("snapshots")
+            if (submitted.isNotEmpty()) {
+                Heading("本次提交回执")
+                submitted.forEach { item ->
+                    val reader = item.str("readerVersion").ifBlank { "尚未开放" }
+                    val candidate = item.str("candidateVersion").ifBlank { item.str("version") }
+                    Hint(item.str("displayName") + " · 候选版 " + candidate + " · 读者版 " + reader)
+                    Hint(item.releaseLabel())
+                }
+                Strip {
+                    Action("调整发布选项", !busy) { panel = Panel.SUBMIT }
+                    Action("编辑授权资料", !busy) { panel = Panel.PROFILE }
+                }
+            }
             Choices(tab, mapOf("processing" to "处理中", "action" to "需处理", "history" to "历史记录")) {
                 if (!busy) { tab = it; cards = emptyList(); perform { reload() } }
             }
@@ -171,6 +254,11 @@ private val visibilityOptions = mapOf("PRIVATE" to "仅自己", "PARTIAL" to "�
 
 @Composable internal fun Studio.Access() {
     var visibility by remember { mutableStateOf(book.str("visibility")) }
+    var limited by remember { mutableStateOf(book.str("authorLimited") == "true") }
+    var access by remember { mutableStateOf(obj()) }
+    var confirmImages by remember { mutableStateOf(false) }
+    var selectedImages by remember { mutableStateOf(emptySet<String>()) }
+    LaunchedEffect(work) { access = runCatching { query("visibility") }.getOrDefault(obj()) }
     var accepted by remember { mutableStateOf(false) }
     var download by remember { mutableStateOf(book.sub("download").str("allowedForReaders") == "true") }
     var consent by remember { mutableStateOf(false) }
@@ -190,12 +278,54 @@ private val visibilityOptions = mapOf("PRIVATE" to "仅自己", "PARTIAL" to "�
     Form {
         Heading("谁可以阅读")
         Choices(visibility, visibilityOptions) { visibility = it; accepted = false }
-        if (visibility != book.str("visibility")) {
+        WorkRestriction(limited) { limited = it; accepted = false }
+        if (access.str("reprintComplianceReason").isNotBlank()) Hint(access.str("reprintComplianceReason"))
+        if (access.str("canRequestRightsVerification") == "true") Action("请求核实转载凭据", !busy) {
+            perform {
+                send("rightsVerification", obj("checkId" to access.num("reprintCheckId")))
+                access = query("visibility")
+                notice = "转载凭据核实请求已提交"
+            }
+        }
+        if (visibility != book.str("visibility") || limited != (book.str("authorLimited") == "true")) {
             Rights(accepted) { accepted = it }
             Action("更新可见范围", !busy && accepted, true) {
                 perform {
-                    send("visibility", obj("visibility" to visibility, "rightsAccepted" to accepted))
+                    val result = send("visibility", obj("visibility" to visibility, "rightsAccepted" to accepted,
+                        "authorLimited" to limited, "expectedVersion" to book.num("version")).withIntent(book))
                     open()
+                    notice = when {
+                        result.str("pendingVisibility").isNotEmpty() -> "已提交，等待发布条件满足后切换范围"
+                        result.str("authorLimited") == "true" -> "已更新，整部作品限制查看"
+                        else -> "已更新阅读设置，待补审的内容仍显示警告"
+                    }
+                }
+            }
+        }
+        val privateMedia = access.rows("privateMedia")
+        if (privateMedia.isNotEmpty()) {
+            Heading("作品引用的私图")
+            Hint("私图不会随作品自动公开。只勾选有权公开的图片，每次最多 50 张。")
+            privateMedia.forEach { media ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Artwork(media.id, Modifier.size(88.dp))
+                    Toggle((if (media.str("authorLimited") == "true") "限制查看 · " else "私图 · ") + media.id.takeLast(8),
+                        media.id in selectedImages) {
+                        if (!it) selectedImages -= media.id
+                        else if (selectedImages.size < 50) selectedImages += media.id
+                    }
+                }
+            }
+            Action("公开已选图片（" + selectedImages.size + "）", !busy && selectedImages.isNotEmpty()) { confirmImages = true }
+            if (confirmImages) Confirm("确认公开这些图片？",
+                "将保留原有限制查看标记。其他文章或作品对同一张图片的引用也会按公开图展示。", { confirmImages = false }) {
+                perform {
+                    send("publishMedia", obj("items" to privateMedia.filter { it.id in selectedImages }.map {
+                        obj("id" to it.id, "accessGeneration" to it["accessGeneration"])
+                    }).withIntent(access))
+                    access = query("visibility")
+                    selectedImages = emptySet()
+                    notice = "已更新图片范围，未选中的图片仍为私密"
                 }
             }
         }

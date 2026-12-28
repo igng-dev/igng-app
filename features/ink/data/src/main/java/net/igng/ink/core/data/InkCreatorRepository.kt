@@ -28,9 +28,14 @@ class InkCreatorRepository(private val http: IgngHttpClient, private val ownerId
             bytes = bytes,
             extraFields = fields + ("owner" to owner), idempotencyKey = key,
         )
-    suspend fun file(op: String, workId: Int, id: String): ByteArray = http.getBytes(
-        http.buildUrl("ink/creator/file", mapOf("op" to op, "owner" to owner, "work" to workId.toString(), "id" to id)),
-    )
+    private fun fileURL(op: String, workId: Int, id: String) =
+        http.buildUrl("ink/creator/file", mapOf("op" to op, "owner" to owner, "work" to workId.toString(), "id" to id))
+
+    fun confirmImage(workId: Int, id: String, challenge: String?): Boolean =
+        http.reviewSession.confirm(fileURL("image", workId, id), challenge)
+
+    suspend fun file(op: String, workId: Int, id: String, onImageState: ((String?, String?) -> Unit)? = null): ByteArray =
+        http.getBytes(fileURL(op, workId, id), onImageState = onImageState)
     suspend fun download(workId: Int, id: String, target: java.io.File) = http.downloadToFile(
         http.buildUrl("ink/creator/file", mapOf("op" to "export", "owner" to owner, "work" to workId.toString(), "id" to id)),
         target,

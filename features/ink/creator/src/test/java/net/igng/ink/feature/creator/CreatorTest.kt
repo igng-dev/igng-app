@@ -4,6 +4,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CreatorTest {
+    @Test fun selectedLabelsPreserveOmittedItemsAndOverrideBatch() {
+        val retained = obj().submissionLabels(true, "KEEP", mapOf("a" to "KEEP"), emptyMap())
+        assertEquals(obj("authorLimited" to true), retained)
+        val mixed = obj().submissionLabels(false, "YES", mapOf("a" to "NO"), mapOf("7" to "YES"))
+            .withIntent(obj("intentRevision" to 19))
+        assertEquals("true", mixed.str("selectedAuthorLimited"))
+        assertEquals("false", mixed.sub("nodeAuthorLimited").str("a"))
+        assertEquals("true", mixed.sub("essayAuthorLimited").str("7"))
+        assertEquals(19, mixed.num("intentRevision"))
+        assertEquals(mapOf("visibility" to "PRIVATE", "authorLimited" to "1"), ImageOptions(true, true).fields)
+    }
+
+    @Test fun receiptsDistinguishLivePendingPrivateAndRights() {
+        assertEquals("已发布 · 审核进行中", obj("publicationState" to "LIVE", "reviewState" to "QUEUED").releaseLabel())
+        assertEquals("需补充转载依据", obj("publicationState" to "WAIT_RIGHTS").releaseLabel())
+        assertTrue(obj("publicationState" to "WAIT_REVIEW").releaseLabel().contains("等待"))
+        assertTrue(obj("publicationState" to "WAIT_STRUCTURE", "reviewState" to "SKIPPED_PRIVATE")
+            .releaseLabel().contains("仅自己可见"))
+    }
+
     @Test fun composingChinesePreservesSurroundingFormatting() {
         val source = paragraph("甲乙丙丁").format(0, 1, "bold", true).format(3, 4, "italic", true)
         val edited = source.typed("甲小河丁", 3)

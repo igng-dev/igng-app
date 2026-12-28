@@ -24,7 +24,7 @@ import net.igng.ink.core.model.InkWorkDetailDto
 /**
  * App-private persistent offline library store for IGNG Ink.
  *
- * Stored under `context.noBackupFilesDir/igngink_offline_v1/` (immune to OS `cacheDir` eviction,
+ * Stored under `context.noBackupFilesDir/igngink_offline_v2/<owner>/` (immune to OS `cacheDir` eviction,
  * excluded from Android Auto Backup, hidden from system media scanners via `.nomedia`, and
  * completely isolated from Settings' "清除缓存" action and account logout).
  */
@@ -36,11 +36,10 @@ class InkOfflineStorage(
     constructor(
         context: Context,
         endpoints: InkSiteEndpoints,
-        mediaIndex: InkOfflineMediaIndex = InkOfflineMediaIndex(),
+        ownerId: Long?,
     ) : this(
-        rootDir = File(context.applicationContext.noBackupFilesDir, OFFLINE_ROOT_DIR),
+        rootDir = accountDirectory(context.applicationContext.noBackupFilesDir, ownerId),
         endpoints = endpoints,
-        mediaIndex = mediaIndex,
     )
 
     private val json = IgngJson.instance
@@ -137,13 +136,21 @@ class InkOfflineStorage(
         if (!file.isFile) return@withContext null
         runCatching {
             json.decodeFromString(InkWorkDetailDto.serializer(), file.readText(Charsets.UTF_8))
-        }.getOrNull()
+        }.getOrNull()?.takeIf { it.id == workId && it.permitsOffline }
     }
 
-    suspend fun readWorkDetailRaw(workId: Int): String? = withContext(Dispatchers.IO) {
-        val file = workDetailFile(workId)
-        if (!file.isFile) return@withContext null
-        runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+    suspend fun readWorkDetailRaw(workId: Int): String? =
+        readWorkDetail(workId)?.let { json.encodeToString(InkWorkDetailDto.serializer(), it) }
+
+    /** A new server decision always wins over the previously downloaded copy. */
+    suspend fun reconcileAccess(workId: Int, work: InkWorkDetailDto) {
+        if (!hasWork(workId)) return
+        if (work.id != workId || !work.permitsOffline) {
+            deleteWork(workId)
+            return
+        }
+        val revoked = downloadedNodeIds(workId).filterNot { work.canDownloadNode(it) }
+        if (revoked.isNotEmpty()) deleteNodes(workId, revoked)
     }
 
     /**
@@ -151,7 +158,7 @@ class InkOfflineStorage(
      * (meaning its JSON and all referenced media files passed verification).
      */
     suspend fun readNode(workId: Int, nodeId: String): InkNodeDetailDto? = withContext(Dispatchers.IO) {
-        if (nodeId.isBlank()) return@withContext null
+        if (nodeId.isBlank() || readWorkDetail(workId)?.canDownloadNode(nodeId) != true) return@withContext null
         val knownComplete = _completedNodesByWork.value[workId]
         if (knownComplete != null && nodeId !in knownComplete) return@withContext null
         if (knownComplete == null) {
@@ -162,6 +169,7 @@ class InkOfflineStorage(
         if (!file.isFile) return@withContext null
         runCatching {
             json.decodeFromString(InkNodeDetailDto.serializer(), file.readText(Charsets.UTF_8))
+                .takeIf { it.node.id == nodeId && it.permitsOffline }
         }.getOrNull()
     }
 
@@ -207,6 +215,7 @@ class InkOfflineStorage(
         nowMs: Long = System.currentTimeMillis(),
     ): InkOfflineWorkManifest = workMutex(work.id).withLock {
         withContext(Dispatchers.IO) {
+            require(work.permitsOffline) { "仅允许离线保存已获准的公开作品" }
             val dir = workDir(work.id)
             if (!dir.exists()) dir.mkdirs()
             writeTextAtomic(
@@ -217,9 +226,7 @@ class InkOfflineStorage(
             val existing = readManifestBlocking(work.id)
             val readableCount = work.readableDirectoryNodes().size
             val cleanCoverId = InkOfflineMediaKeys.normalizeMediaId(coverMediaId)
-                ?: InkOfflineMediaKeys.normalizeMediaId(work.metadata.coverId)
-                ?: existing?.coverMediaId
-            val cleanSupp = (existing?.supplementalMediaIds.orEmpty() + supplementalMediaIds)
+            val cleanSupp = supplementalMediaIds
                 .mapNotNull { InkOfflineMediaKeys.normalizeMediaId(it) }
                 .distinct()
 
@@ -231,7 +238,7 @@ class InkOfflineStorage(
                 downloadedByUserId = downloadedByUserId ?: existing?.downloadedByUserId,
                 editionVersion = work.editionVersion.coerceAtLeast(1),
                 revisionId = work.revisionId.coerceAtLeast(1),
-                coverUrl = work.coverUrl ?: existing?.coverUrl,
+                coverUrl = InkOfflineMediaCollector.collectCoverTarget(work, endpoints)?.primaryUrl,
                 coverMediaId = cleanCoverId,
                 supplementalMediaIds = cleanSupp,
                 totalReadableCount = readableCount,
@@ -258,6 +265,7 @@ class InkOfflineStorage(
     ): InkOfflineWorkManifest? = workMutex(workId).withLock {
         withContext(Dispatchers.IO) {
             val existing = readManifestBlocking(workId) ?: return@withContext null
+            require(node.permitsOffline && readWorkDetail(workId)?.canDownloadNode(node.node.id) == true) { "该章节仅支持在线阅读" }
             val cleanMediaIds = mediaIds.mapNotNull { InkOfflineMediaKeys.normalizeMediaId(it) }.distinct()
             val missing = cleanMediaIds.filterNot { hasValidMedia(workId, it) }
             if (missing.isNotEmpty()) {
@@ -492,19 +500,7 @@ class InkOfflineStorage(
                 mediaMap[mid] = file
             }
         }
-        val coverPairs = mutableListOf<Pair<String, File>>()
-        val coverFile = manifest.coverMediaId?.let { mediaFile(wid, it) }
-            ?.takeIf { it.isFile && it.length() > 0L }
-            ?: mediaFile(wid, COVER_FALLBACK_MEDIA_KEY).takeIf { it.isFile && it.length() > 0L }
-        if (coverFile != null) {
-            manifest.coverUrl?.takeIf { it.isNotBlank() }?.let { raw ->
-                coverPairs.add(raw to coverFile)
-                endpoints.resolveMediaUrl(raw, wid)?.let { resolved ->
-                    coverPairs.add(resolved to coverFile)
-                }
-            }
-        }
-        mediaIndex.replaceWorkEntries(wid, mediaMap, coverPairs)
+        mediaIndex.replaceWorkEntries(wid, mediaMap)
     }
 
     private fun buildSummary(manifest: InkOfflineWorkManifest): InkOfflineWorkSummary {
@@ -560,7 +556,8 @@ class InkOfflineStorage(
         raw.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(80).ifBlank { "item" }
 
     companion object {
-        const val OFFLINE_ROOT_DIR = "igngink_offline_v1"
-        const val COVER_FALLBACK_MEDIA_KEY = "__cover__"
+        // Do not hydrate pre-migration files. They had neither account isolation nor access evidence.
+        fun accountDirectory(parent: File, ownerId: Long?): File =
+            File(File(parent, "igngink_offline_v2"), ownerId?.let { "user_$it" } ?: "guest")
     }
 }

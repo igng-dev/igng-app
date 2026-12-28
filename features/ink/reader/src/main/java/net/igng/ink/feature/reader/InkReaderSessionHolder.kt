@@ -13,7 +13,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import net.igng.ink.core.data.InkAppContainer
-import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.model.InkCanonicalLocatorDto
 import net.igng.ink.core.model.InkDirectoryNodeDto
 import net.igng.ink.core.model.InkFormatters
@@ -237,9 +236,7 @@ internal class InkReaderSessionHolder(
     val frozenImageRegistry = ReaderFrozenImageRegistry()
     val novelPageLayouts = NovelPageLayouts(container.appScope)
 
-    var work: InkWorkDetailDto? by mutableStateOf(
-        container.swrCache.peek<InkWorkDetailDto>(InkCacheKeys.workDetail(workId))?.data,
-    )
+    var work: InkWorkDetailDto? by mutableStateOf(null)
     var workError: String? by mutableStateOf(null)
     private val navigation = ReaderChapterNavigation()
     var transition: ReaderChapterTransition? by mutableStateOf(null)

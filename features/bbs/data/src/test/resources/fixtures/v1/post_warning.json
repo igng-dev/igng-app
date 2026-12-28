@@ -1,0 +1,30 @@
+{
+  "id": "post_2048",
+  "numeric_id": 2048,
+  "title": "示例文章",
+  "format": "markdown",
+  "status": 0,
+  "ban_status": 4,
+  "visibility": "public",
+  "restriction": "restricted",
+  "restricted_warning": true,
+  "restricted_reason": "这篇内容及其附图可能包含敏感或尚未审核的内容。继续后会在本次阅读中显示。",
+  "published_version": 1,
+  "access_state": "WARNING",
+  "warning_challenge": "1700000000.1111111111111111111111111111111111111111111111111111111111111111",
+  "warning_message": "这篇内容及其附图可能包含敏感或尚未审核的内容。继续后会在本次阅读中显示。",
+  "content": "",
+  "summary": null,
+  "excerpt": "",
+  "tags": [],
+  "cover_url": null,
+  "media_urls": {},
+  "media_meta": {},
+  "comments_enabled": false,
+  "collaborators": [],
+  "viewer_state": {
+    "is_owner": false,
+    "can_edit": false
+  },
+  "web_url": "https://www.igngbbs.net/post/2048"
+}

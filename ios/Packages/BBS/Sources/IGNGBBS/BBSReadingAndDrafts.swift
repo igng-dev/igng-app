@@ -514,6 +514,9 @@ public struct BBSLocalDraft: Codable, Equatable, Identifiable, Sendable {
     public var coverMediaId: String?
     public var commentsEnabled: Bool
     public var visibility: String
+    public var authorLimited: Bool?
+    public var limitedUploads: Bool?
+    public var privateUploads: Bool?
     public var updatedAt: Date
     private(set) var editRevision: UUID?
 
@@ -530,6 +533,9 @@ public struct BBSLocalDraft: Codable, Equatable, Identifiable, Sendable {
         coverMediaId: String? = nil,
         commentsEnabled: Bool = true,
         visibility: String = "public",
+        authorLimited: Bool? = nil,
+        limitedUploads: Bool? = nil,
+        privateUploads: Bool? = nil,
         updatedAt: Date = Date()
     ) {
         self.id = id
@@ -544,6 +550,9 @@ public struct BBSLocalDraft: Codable, Equatable, Identifiable, Sendable {
         self.coverMediaId = coverMediaId
         self.commentsEnabled = commentsEnabled
         self.visibility = visibility
+        self.authorLimited = authorLimited
+        self.limitedUploads = limitedUploads
+        self.privateUploads = privateUploads
         self.updatedAt = updatedAt
     }
 
@@ -584,7 +593,7 @@ public struct BBSLocalDraft: Codable, Equatable, Identifiable, Sendable {
             let created = try await create(.init(
                 categoryId: categoryId, title: trimmed, content: content,
                 summary: summary.isEmpty ? nil : summary, tags: tags,
-                visibility: visibility, columnId: columnId, saveAsDraft: true
+                visibility: visibility, columnId: columnId, saveAsDraft: true, authorLimited: authorLimited
             ))
             guard !created.id.isEmpty else { throw DraftError.invalidResponse }
             target = created.id
@@ -595,7 +604,8 @@ public struct BBSLocalDraft: Codable, Equatable, Identifiable, Sendable {
         let result = try await update(target, .init(
             expectedVersion: version, coverMediaId: coverMediaId, commentsEnabled: commentsEnabled,
             title: trimmed, content: content, summary: summary.isEmpty ? nil : summary,
-            tags: tags, format: "markdown", categoryId: categoryId, columnId: columnId, visibility: visibility
+            tags: tags, format: "markdown", categoryId: categoryId, columnId: columnId, visibility: visibility,
+            authorLimited: authorLimited
         ))
         guard result.id == target, result.workspaceVersion >= version else { throw DraftError.invalidResponse }
         linked(result)

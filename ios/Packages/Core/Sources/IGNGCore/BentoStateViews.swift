@@ -424,13 +424,16 @@ public struct BentoAsyncImage: View {
     private let url: URL?
     private let contentMode: ContentMode
     private let fallbackSymbol: String
+    private let offlineFile: URL?
+    @State private var imageNotice: String?
 
     #if canImport(UIKit)
     @State private var loadedImage: UIImage?
     #endif
     @State private var failed = false
 
-    public init(url: URL?, contentMode: ContentMode = .fill, fallbackSymbol: String = "photo") {
+    public init(url: URL?, contentMode: ContentMode = .fill, fallbackSymbol: String = "photo", offlineFile: URL? = nil) {
+        self.offlineFile = offlineFile
         self.url = url
         self.contentMode = contentMode
         self.fallbackSymbol = fallbackSymbol
@@ -445,6 +448,8 @@ public struct BentoAsyncImage: View {
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
                     .transition(motion == .reduced ? .identity : .opacity)
+            } else if let imageNotice {
+                Label(imageNotice, systemImage: "eye.slash").bentoType(.caption)
             } else if failed || url == nil {
                 Image(systemName: fallbackSymbol)
                     .font(.title3)
@@ -475,12 +480,23 @@ public struct BentoAsyncImage: View {
         loadedImage = nil
         #endif
         failed = false
+        imageNotice = nil
         guard let url else { return }
         do {
             let data: Data
             if let httpClient {
-                data = try await httpClient.mediaData(url: url, allowAnonymousFallback: true)
+                let result = try await httpClient.mediaResponse(url: url, allowAnonymousFallback: !url.path.hasPrefix("/api/v1/"))
+                guard !Task.isCancelled else { return }
+                switch result.state {
+                case "PENDING_PLACEHOLDER": imageNotice = "图片正在审核"
+                case "WARN_IMAGE", "LIMITED_PLACEHOLDER": imageNotice = "图片限制查看"
+                case "UNAVAILABLE": imageNotice = "图片不可用"
+                default: break
+                }
+                guard imageNotice == nil else { return }
+                data = result.data
             } else {
+                guard !url.path.hasPrefix("/api/v1/") else { failed = true; return }
                 let (bytes, _) = try await URLSession.shared.data(from: url)
                 data = bytes
             }
@@ -497,7 +513,15 @@ public struct BentoAsyncImage: View {
             if data.isEmpty { failed = true }
             #endif
         } catch {
-            if !Task.isCancelled { failed = true }
+            guard !Task.isCancelled else { return }
+            #if canImport(UIKit)
+            if let error = error as? ApiError, error.statusCode == 0, error.errorCode == "network.offline",
+               let offlineFile, let image = UIImage(contentsOfFile: offlineFile.path) {
+                loadedImage = image
+                return
+            }
+            #endif
+            failed = true
         }
     }
 }

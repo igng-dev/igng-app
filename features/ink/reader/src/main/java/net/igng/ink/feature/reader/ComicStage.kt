@@ -332,8 +332,7 @@ private fun ComicStripScrollStage(
                 val resolvedIdx = readableIds.indexOf(epId).takeIf { it >= 0 } ?: episodeIndex
                 val hasNext = ep.next != null || (resolvedIdx in readableIds.indices && resolvedIdx + 1 < readableIds.size)
                 ep.pages.forEachIndexed { pIdx, page ->
-                    val url = page.url?.let { container.endpoints.resolveMediaUrl(it, workId) }
-                        ?: ep.resolveMediaUrl(workId, page.mediaId, container.endpoints)
+                    val url = ep.resolvePageUrl(workId, page, container.endpoints)
                         ?: ""
                     add(
                         ComicStripRow.PageRow(
@@ -862,8 +861,7 @@ private fun ComicSinglePageStage(
     val episodeTitle = remember(nodeDetail.node) { InkFormatters.displayNodeTitle(nodeDetail.node) }
     val pageUrls = remember(pages, workId, nodeDetail.mediaDelivery, nodeDetail.mediaUrls) {
         pages.map { page ->
-            page.url?.let { container.endpoints.resolveMediaUrl(it, workId) }
-                ?: nodeDetail.resolveMediaUrl(workId, page.mediaId, container.endpoints)
+            nodeDetail.resolvePageUrl(workId, page, container.endpoints)
                 ?: ""
         }
     }

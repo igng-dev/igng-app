@@ -13,7 +13,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
-import kotlinx.serialization.builtins.SetSerializer
 import kotlinx.serialization.builtins.serializer
 import net.igng.core.network.IgngJson
 import net.igng.ink.core.model.InkAppPreferences
@@ -259,7 +258,6 @@ class InkSettingsRepository(
     private val keySearchHistory = stringPreferencesKey("search_history_v1")
     private val keyLocalHistory = stringPreferencesKey("local_read_history_v1")
     private val keySpoilerWorks = stringPreferencesKey("spoiler_works_v1")
-    private val keyLimitedConfirmed = stringPreferencesKey("limited_confirmed_v1")
     private val keyLocalBookmarks = stringPreferencesKey("local_bookmarks_v1")
     private val keyPendingBookmarkDeletes = stringPreferencesKey("pending_bookmark_deletes_v1")
 
@@ -303,19 +301,6 @@ class InkSettingsRepository(
             val map = decodeBoolMap(store[keySpoilerWorks]).toMutableMap()
             map[workId.toString()] = show
             store[keySpoilerWorks] = json.encodeToString(MapSerializer(String.serializer(), Boolean.serializer()), map)
-        }
-    }
-
-    fun isLimitedConfirmedFlow(workId: Int, nodeId: String): Flow<Boolean> = context.inkPrefsDataStore.data.map { store ->
-        val set = decodeStringSet(store[keyLimitedConfirmed])
-        set.contains("$workId:$nodeId")
-    }
-
-    suspend fun confirmLimitedChapter(workId: Int, nodeId: String) {
-        context.inkPrefsDataStore.edit { store ->
-            val set = decodeStringSet(store[keyLimitedConfirmed]).toMutableSet()
-            set.add("$workId:$nodeId")
-            store[keyLimitedConfirmed] = json.encodeToString(SetSerializer(String.serializer()), set)
         }
     }
 
@@ -595,8 +580,6 @@ class InkSettingsRepository(
     private fun decodeBoolMap(raw: String?): Map<String, Boolean> =
         raw?.let { runCatching { json.decodeFromString(MapSerializer(String.serializer(), Boolean.serializer()), it) }.getOrNull() }.orEmpty()
 
-    private fun decodeStringSet(raw: String?): Set<String> =
-        raw?.let { runCatching { json.decodeFromString(SetSerializer(String.serializer()), it) }.getOrNull() }.orEmpty()
 
     private fun decodeBookmarkMap(raw: String?): Map<String, List<InkBookmarkDto>> =
         raw?.let {

@@ -82,6 +82,7 @@ import net.igng.bbs.core.model.ColumnSummaryDto
 import net.igng.bbs.core.model.CreatorPostDetailDto
 import net.igng.bbs.core.model.ListWrapperDto
 import net.igng.bbs.core.model.MediaMetaDto
+import net.igng.bbs.core.model.publicationLabel
 import net.igng.bbs.core.model.PostVersionDto
 import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.rememberSwrResource
@@ -128,6 +129,10 @@ private class EditorSession(postId: String?, initialColumnId: String?) : ViewMod
     val selectedCategoryId = mutableStateOf<String?>(null)
     val selectedColumnId = mutableStateOf(initialColumnId)
     val visibility = mutableStateOf("public")
+    val authorLimited = mutableStateOf(false)
+    val privateUploads = mutableStateOf(false)
+    val limitedUploads = mutableStateOf(false)
+    val allowLateRelease = mutableStateOf(false)
     val summary = mutableStateOf("")
     val tagsInput = mutableStateOf("")
     val requestSummary = mutableStateOf(false)
@@ -188,6 +193,10 @@ fun NativeWysiwygEditorScreen(
     var selectedCategoryId by session.selectedCategoryId
     var selectedColumnId by session.selectedColumnId
     var visibility by session.visibility
+    var authorLimited by session.authorLimited
+    var privateUploads by session.privateUploads
+    var limitedUploads by session.limitedUploads
+    var allowLateRelease by session.allowLateRelease
     var summary by session.summary
     var tagsInput by session.tagsInput
     var requestSummary by session.requestSummary
@@ -289,6 +298,10 @@ fun NativeWysiwygEditorScreen(
         cov,
         copy.trim(),
         comm.toString(),
+        authorLimited.toString(),
+        privateUploads.toString(),
+        limitedUploads.toString(),
+        allowLateRelease.toString(),
     ).joinToString("\u001F")
 
     val currentSignature = currentDocSignature()
@@ -322,7 +335,9 @@ fun NativeWysiwygEditorScreen(
         scope.launch {
             pendingUploads = pendingUploads + (upload.uploadId to upload.copy(failed = false, errorMessage = null))
             controller.retryImageUpload(upload.uploadId)
-            when (val res = container.creatorRepository.uploadMedia(upload.fileName, upload.mimeType, upload.bytes)) {
+            when (val res = container.creatorRepository.uploadMedia(
+                upload.fileName, upload.mimeType, upload.bytes, upload.privateFile, upload.authorLimited,
+            )) {
                 is ApiResult.Success -> {
                     val uploaded = res.data
                     val mdUrl = uploaded.markdownUrl.ifBlank { uploaded.url }
@@ -393,7 +408,7 @@ fun NativeWysiwygEditorScreen(
                 return@launch
             }
             val (bytes, mime, fileName) = payload
-            when (val res = container.creatorRepository.uploadMedia(fileName, mime, bytes)) {
+            when (val res = container.creatorRepository.uploadMedia(fileName, mime, bytes, privateUploads, limitedUploads)) {
                 is ApiResult.Success -> {
                     cover = res.data.id
                     statusBanner = "封面已更新"
@@ -421,7 +436,7 @@ fun NativeWysiwygEditorScreen(
                 return@launch
             }
             val (bytes, mime, fileName) = payload
-            when (val res = container.creatorRepository.uploadMedia(fileName, mime, bytes)) {
+            when (val res = container.creatorRepository.uploadMedia(fileName, mime, bytes, privateUploads, limitedUploads)) {
                 is ApiResult.Success -> {
                     val uploaded = res.data
                     val mdUrl = uploaded.markdownUrl.ifBlank { uploaded.url }
@@ -467,6 +482,8 @@ fun NativeWysiwygEditorScreen(
                     fileName = fileName,
                     mimeType = mime,
                     bytes = bytes,
+                    privateFile = privateUploads,
+                    authorLimited = limitedUploads,
                 )
                 controller.insertUploadingImage(uploadId = uploadId, alt = "")
                 uploadMediaToImageNode(pending)
@@ -504,6 +521,8 @@ fun NativeWysiwygEditorScreen(
                     selectedCategoryId = d.draft?.categoryId ?: d.category?.id ?: selectedCategoryId
                     selectedColumnId = d.column?.id ?: selectedColumnId
                     visibility = d.visibility
+                    authorLimited = d.authorLimited
+                    allowLateRelease = d.allowLateRelease
                     mediaUrlsMap = d.mediaUrls
                     mediaMetaMap = d.mediaMeta
                     val sig = currentDocSignature(
@@ -538,7 +557,10 @@ fun NativeWysiwygEditorScreen(
         if (local != null && (local.title.isNotBlank() || local.content.isNotBlank())) {
             val localNorm = normalizeEditorCompareText(local.content)
             val remoteNorm = normalizeEditorCompareText(content)
-            if (local.title.trim() != title.trim() || localNorm != remoteNorm) {
+            if (local.title.trim() != title.trim() || localNorm != remoteNorm ||
+                local.visibility != visibility || local.authorLimited?.let { it != authorLimited } == true ||
+                local.privateUploads || local.limitedUploads || local.allowLateRelease?.let { it != allowLateRelease } == true
+            ) {
                 recoverableDraft = local
             } else {
                 container.settingsRepository.clearEditorDraft(draftKey)
@@ -580,6 +602,8 @@ fun NativeWysiwygEditorScreen(
         selectedCategoryId = latest.draft?.categoryId ?: latest.category?.id ?: selectedCategoryId
         selectedColumnId = latest.column?.id ?: selectedColumnId
         visibility = latest.visibility
+        authorLimited = latest.authorLimited
+        allowLateRelease = latest.allowLateRelease
         mediaUrlsMap = latest.mediaUrls
         mediaMetaMap = latest.mediaMeta
         controller.setDocument(
@@ -682,6 +706,7 @@ fun NativeWysiwygEditorScreen(
                                 tags = tags,
                                 format = format,
                                 visibility = visibility,
+                                authorLimited = authorLimited,
                                 columnId = selectedColumnId,
                                 saveAsDraft = true,
                             ),
@@ -715,6 +740,7 @@ fun NativeWysiwygEditorScreen(
                             categoryId = if (owner) catId else null,
                             columnId = if (owner) selectedColumnId.orEmpty() else null,
                             visibility = if (owner) visibility else null,
+                            authorLimited = if (owner) authorLimited else null,
                             coverMediaId = if (owner) cover else null,
                             copyright = if (owner) copyright else null,
                             commentsEnabled = if (owner) commentsEnabled else null,
@@ -753,8 +779,10 @@ fun NativeWysiwygEditorScreen(
                         expectedVersion = version ?: return@launch,
                         replaceVersion = planVersion,
                         scheduledAt = if (schedule) time.asUtc() else null,
-                        requestSummary = requestSummary,
-                        requestTags = requestTags,
+                        authorLimited = if (owner) authorLimited else null,
+                        allowLateRelease = if (schedule) allowLateRelease else null,
+                        requestSummary = requestSummary && !authorLimited && visibility != "private",
+                        requestTags = requestTags && !authorLimited && visibility != "private",
                     )
                     when (val sent = container.creatorRepository.articleAction(pid, request)) {
                         is ApiResult.Success -> {
@@ -770,10 +798,10 @@ fun NativeWysiwygEditorScreen(
                             statusBanner = if (schedule) {
                                 "已安排定时发布 · ${planText(time.asUtc())}"
                             } else {
-                                "已提交审核"
+                                sent.data.publicationLabel
                             }
                             statusBannerTone = IgngTone.SUCCESS
-                            if (!schedule && sent.data.provisional) {
+                            if (!schedule && (sent.data.publicationState in setOf("LIVE", "LIMITED") || sent.data.provisional)) {
                                 onPublished(pid)
                             }
                         }
@@ -844,6 +872,10 @@ fun NativeWysiwygEditorScreen(
                 categoryId = selectedCategoryId,
                 columnId = selectedColumnId,
                 visibility = visibility,
+                authorLimited = authorLimited,
+                privateUploads = privateUploads,
+                limitedUploads = limitedUploads,
+                allowLateRelease = allowLateRelease,
                 format = format,
             ),
         )
@@ -1083,6 +1115,10 @@ fun NativeWysiwygEditorScreen(
                         selectedCategoryId = saved.categoryId ?: selectedCategoryId
                         selectedColumnId = saved.columnId
                         visibility = saved.visibility
+                        saved.authorLimited?.let { authorLimited = it }
+                        privateUploads = saved.privateUploads
+                        limitedUploads = saved.limitedUploads
+                        saved.allowLateRelease?.let { allowLateRelease = it }
                         title = saved.title
                         content = saved.content
                         plainLength = saved.content.length
@@ -1452,6 +1488,12 @@ fun NativeWysiwygEditorScreen(
             onSelectColumn = { selectedColumnId = it },
             visibility = visibility,
             onSelectVisibility = { visibility = it },
+            authorLimited = authorLimited,
+            onAuthorLimitedChange = { authorLimited = it },
+            privateUploads = privateUploads,
+            onPrivateUploadsChange = { privateUploads = it },
+            limitedUploads = limitedUploads,
+            onLimitedUploadsChange = { limitedUploads = it },
             commentsEnabled = commentsEnabled,
             onCommentsEnabledChange = { commentsEnabled = it },
             copyright = copyright,
@@ -1495,6 +1537,11 @@ fun NativeWysiwygEditorScreen(
             plainLength = plainLength,
             isOwner = owner,
             schedulingEnabled = bootstrap?.articleSchedulingEnabled == true,
+            authorLimited = authorLimited,
+            onAuthorLimitedChange = { authorLimited = it },
+            privateArticle = visibility == "private",
+            allowLateRelease = allowLateRelease,
+            onAllowLateReleaseChange = { allowLateRelease = it },
             schedule = schedule,
             onScheduleChange = { schedule = it },
             planVersion = planVersion,

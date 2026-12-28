@@ -222,15 +222,12 @@ struct InkCoverView: View {
             .overlay {
                 ZStack {
                     palette.tileSoft.color
-                    if let localFile, let uiImage = UIImage(contentsOfFile: localFile.path) {
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFill()
-                    } else if let remoteURL = resolvedString.flatMap(URL.init(string:)) {
+                    if let remoteURL = resolvedString.flatMap(URL.init(string:)) {
                         BentoAsyncImage(
                             url: remoteURL,
                             contentMode: .fill,
-                            fallbackSymbol: isGallery ? "photo.on.rectangle.angled" : "book.closed"
+                            fallbackSymbol: isGallery ? "photo.on.rectangle.angled" : "book.closed",
+                            offlineFile: localFile
                         )
                     } else {
                         VStack(spacing: 4) {
@@ -297,17 +294,12 @@ struct InkMediaImageView: View {
 
     var body: some View {
         let localFile = mediaIndex?.localFileURL(workID: workID, mediaID: mediaID, remoteURL: remoteURLString)
-        if let localFile, let uiImage = UIImage(contentsOfFile: localFile.path) {
-            Image(uiImage: uiImage)
-                .resizable()
-                .aspectRatio(contentMode: contentMode)
-        } else {
-            BentoAsyncImage(
-                url: remoteURLString.flatMap(URL.init(string:)),
-                contentMode: contentMode,
-                fallbackSymbol: fallbackSymbol
-            )
-        }
+        BentoAsyncImage(
+            url: remoteURLString.flatMap(URL.init(string:)),
+            contentMode: contentMode,
+            fallbackSymbol: fallbackSymbol,
+            offlineFile: localFile
+        )
     }
 }
 
@@ -741,11 +733,14 @@ struct InkOfflineDownloadSheet: View {
 
         NavigationStack {
             VStack(spacing: 0) {
+                Text("仅保存允许离线的公开内容。私密、受限内容和缺少可下载页的漫画请在线查看。离线时无法即时更新权限。")
+                    .bentoType(.caption)
+                    .padding(.horizontal, BentoSpacing.inset)
                 HStack(spacing: BentoSpacing.small) {
                     Button("全选未下") {
                         selectedNodeIDs = Set(
                             readable
-                                .filter { work.reviews[$0.id]?.level != "BANNED" && !downloaded.contains($0.id) }
+                                .filter { work.canDownload($0.id) && !downloaded.contains($0.id) }
                                 .map(\.id)
                         )
                     }
@@ -755,7 +750,7 @@ struct InkOfflineDownloadSheet: View {
                        let startIdx = readable.firstIndex(where: { $0.id == cur }) {
                         Button("从当前往后") {
                             let slice = readable[startIdx...]
-                                .filter { work.reviews[$0.id]?.level != "BANNED" && !downloaded.contains($0.id) }
+                                .filter { work.canDownload($0.id) && !downloaded.contains($0.id) }
                                 .map(\.id)
                             selectedNodeIDs = Set(slice)
                         }
@@ -780,7 +775,7 @@ struct InkOfflineDownloadSheet: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(readable) { node in
-                            let banned = work.reviews[node.id]?.level == "BANNED"
+                            let banned = !work.canDownload(node.id)
                             let isDone = downloaded.contains(node.id)
                             let isSelected = selectedNodeIDs.contains(node.id)
 
@@ -805,7 +800,7 @@ struct InkOfflineDownloadSheet: View {
                                         .lineLimit(1)
                                     Spacer()
                                     if banned {
-                                        InkBadge(text: "禁止下载", tone: .danger)
+                                        InkBadge(text: "仅在线", tone: .warning)
                                     } else if isDone {
                                         InkBadge(text: "已离线", tone: .success)
                                     }
@@ -853,7 +848,7 @@ struct InkOfflineDownloadSheet: View {
                 initialized = true
                 selectedNodeIDs = Set(
                     readable
-                        .filter { work.reviews[$0.id]?.level != "BANNED" && !downloaded.contains($0.id) }
+                        .filter { work.canDownload($0.id) && !downloaded.contains($0.id) }
                         .prefix(20)
                         .map(\.id)
                 )

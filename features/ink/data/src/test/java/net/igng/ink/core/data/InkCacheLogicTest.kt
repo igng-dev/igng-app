@@ -214,7 +214,7 @@ class InkCacheLogicTest {
                                 .body("".toResponseBody(null))
                                 .build()
                         } else {
-                            val body = """{"edition_version":5,"revision_id":10,"node":{"id":"ch_1","name":"第一章","format_version":2,"blocks":[]},"previous":null,"next":"ch_2"}"""
+                            val body = """{"access_state":"ALLOW","edition_version":5,"revision_id":10,"node":{"id":"ch_1","name":"第一章","format_version":2,"blocks":[]},"previous":null,"next":"ch_2"}"""
                             Response.Builder()
                                 .request(req)
                                 .protocol(Protocol.HTTP_1_1)

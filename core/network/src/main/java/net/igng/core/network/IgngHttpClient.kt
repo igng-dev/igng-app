@@ -73,6 +73,10 @@ class IgngHttpClient(
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private class SessionChanged : IOException()
+    val reviewSession = ReviewSession(
+        config.endpoints.apiV1Base,
+        generation = { tokenRefresher?.snapshot()?.generation ?: 0 },
+    )
     val endpoints: IgngCoreEndpoints get() = config.endpoints
 
     private fun configureCoreInterceptors(
@@ -88,7 +92,14 @@ class IgngHttpClient(
             val reqBuilder = original.newBuilder()
                 .tag(RequestSession::class.java, session)
                 .removeHeader(SKIP_AUTH_HEADER)
+                .removeHeader(ReviewSession.SESSION_HEADER)
+                .removeHeader(ReviewSession.ACK_HEADER)
                 .header("User-Agent", config.userAgent)
+            if (!skipAuth) {
+                reviewSession.headers(original.url).forEach { (name, value) ->
+                    if (name == ReviewSession.SESSION_HEADER || original.method == "GET") reqBuilder.header(name, value)
+                }
+            }
 
             val trusted = endpoints.isTrustedAuthHost(urlStr)
             if (trusted) {
@@ -113,6 +124,22 @@ class IgngHttpClient(
                 throw SessionChanged()
             }
             response
+        }
+        .addNetworkInterceptor { chain ->
+            // OkHttp follows redirects after application interceptors. Never forward a grant.
+            val request = chain.request()
+            val first = chain.call().request()
+            if (request.url == first.url) return@addNetworkInterceptor chain.proceed(request)
+            val redirected = request.newBuilder()
+                .removeHeader(ReviewSession.SESSION_HEADER)
+                .removeHeader(ReviewSession.ACK_HEADER)
+            if (request.url.host != first.url.host || request.url.port != first.url.port ||
+                request.url.scheme != first.url.scheme
+            ) {
+                redirected.removeHeader("Authorization").removeHeader("X-Client-Id")
+                    .removeHeader("X-Client-Version").removeHeader("X-Device-Id")
+            }
+            chain.proceed(redirected.build())
         }
         .apply {
             if (extraInterceptor != null) addInterceptor(extraInterceptor)
@@ -734,12 +761,14 @@ class IgngHttpClient(
     suspend fun getBytes(
         url: String,
         allowAnonymousFallback: Boolean = false,
-    ): ByteArray = readBinary(url, allowAnonymousFallback, null)
+        onImageState: ((state: String?, challenge: String?) -> Unit)? = null,
+    ): ByteArray = readBinary(url, allowAnonymousFallback, null, onImageState)
 
     private suspend fun readBinary(
         url: String,
         allowAnonymousFallback: Boolean,
         target: File?,
+        onImageState: ((String?, String?) -> Unit)? = null,
     ): ByteArray = withContext(Dispatchers.IO) {
         val session = tokenRefresher?.snapshot()
         fun buildReq(override: String?, skipAuth: Boolean): Request = Request.Builder()
@@ -762,6 +791,9 @@ class IgngHttpClient(
                     val text = response.body?.string().orEmpty()
                     null to buildFailure(response, text)
                 } else {
+                    if (response.request.url == req.url) {
+                        onImageState?.invoke(response.header("X-IGNG-Image-State"), response.header("X-IGNG-Review-Challenge"))
+                    }
                     val body = response.body
                     if (target == null) {
                         (body?.bytes() ?: ByteArray(0)) to null

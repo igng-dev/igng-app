@@ -42,6 +42,7 @@ import net.igng.bbs.core.data.BbsAppContainer
 import net.igng.bbs.core.model.BbsFormatters
 import net.igng.bbs.core.model.ColumnSummaryDto
 import net.igng.bbs.core.model.CreatorPostDetailDto
+import net.igng.bbs.core.model.publicationLabel
 import net.igng.bbs.core.model.PostCollaboratorDto
 import net.igng.bbs.core.model.PostSummaryDto
 import net.igng.bbs.core.model.SeriesSummaryDto
@@ -104,6 +105,8 @@ internal fun ArticleActions(
     var showCoverPicker by remember { mutableStateOf(false) }
     var copyright by remember { mutableStateOf("") }
     var comments by remember { mutableStateOf(true) }
+    var authorLimited by remember { mutableStateOf<Boolean?>(null) }
+    var allowLateRelease by remember { mutableStateOf(false) }
     var visibility by remember { mutableStateOf<String?>(null) }
     var category by remember { mutableStateOf<String?>(null) }
     var column by remember { mutableStateOf<String?>(null) }
@@ -125,7 +128,7 @@ internal fun ArticleActions(
         "organize" to "应用设置",
         "reschedule" to "修改时间",
         "schedule" to "确认定时",
-        "submit" to "整篇草稿送审",
+        "submit" to "发布整篇草稿",
         "permission" to "更新协作权限",
     )
 
@@ -138,6 +141,8 @@ internal fun ArticleActions(
         summary = (draft?.summary ?: p.summary).orEmpty()
         column = p.column?.id.orEmpty()
         visibility = p.visibility
+        authorLimited = p.authorLimited
+        allowLateRelease = p.allowLateRelease
         comments = p.commentsEnabled
         val nextCover = (if (draft?.categoryId != null) draft.coverMediaId else p.coverMediaId).orEmpty()
         cover = nextCover
@@ -182,7 +187,7 @@ internal fun ArticleActions(
             action == "organize" &&
             category == null &&
             column == null &&
-            visibility == null &&
+            visibility == null && authorLimited == null &&
             tags.isBlank() &&
             seriesId == null
         ) {
@@ -196,17 +201,20 @@ internal fun ArticleActions(
         busy = true
         scope.launch {
             var count = 0
+            var receipt: String? = null
             try {
                 for (p in targets) {
                     val request = ArticleAction(
                         action = action,
                         expectedVersion = detail?.workspaceVersion ?: p.workspaceVersion,
-                        replaceVersion = if (action == "schedule" || action == "submit") {
+                        replaceVersion = if (action in setOf("schedule", "submit", "reschedule", "cancel")) {
                             detail?.scheduleVersion ?: p.scheduleVersion
                         } else {
                             null
                         },
                         scheduledAt = if (action == "schedule" || action == "reschedule") time.asUtc() else null,
+                        authorLimited = if (changes || action == "schedule") authorLimited else null,
+                        allowLateRelease = if (action == "schedule" || action == "reschedule") allowLateRelease else null,
                         confirm = action == "purge",
                         collaboratorId = collaborator?.id,
                         canPublish = collaborator?.canPublish?.not(),
@@ -225,7 +233,10 @@ internal fun ArticleActions(
                         copyright = if (content) copyright else null,
                     )
                     when (val result = repo.articleAction(p.id, request)) {
-                        is ApiResult.Success -> count++
+                        is ApiResult.Success -> {
+                            if (action == "submit") receipt = result.data.publicationLabel
+                            count++
+                        }
                         is ApiResult.Failure -> {
                             if (count > 0) done("已完成 $count 篇，其余未完成：${result.error.message}")
                             else error = result.error.message
@@ -233,7 +244,7 @@ internal fun ArticleActions(
                         }
                     }
                 }
-                done("${names[action]}成功 · $count 篇")
+                done(receipt ?: "${names[action]}成功 · $count 篇")
             } finally {
                 busy = false
             }
@@ -323,7 +334,7 @@ internal fun ArticleActions(
                                     modifier = Modifier.weight(1f),
                                 )
                                 IgngPrimaryButton(
-                                    text = "整篇草稿送审",
+                                    text = "发布整篇草稿",
                                     enabled = !busy,
                                     loading = busy,
                                     onClick = { run("submit") },
@@ -673,6 +684,17 @@ internal fun ArticleActions(
                                 }
                             }
 
+                            if (batch) {
+                                CreatorFieldBlock(label = "限制查看") {
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        listOf(null to "保持原状", true to "自标并跳过审核", false to "撤标并补审").forEach { (value, label) ->
+                                            IgngTagChip(text = label, selected = authorLimited == value, onClick = { authorLimited = value })
+                                        }
+                                    }
+                                }
+                            } else {
+                                ArticleWarningSwitch(authorLimited == true) { authorLimited = it }
+                            }
                             if (!batch && !live) {
                                 IgngHairlineDivider()
                                 IgngSwitchRow(
@@ -752,6 +774,16 @@ internal fun ArticleActions(
                     if (!isFormReady) {
                         if (error == null) IgngLoadingCenter(loading = true)
                     } else {
+                        ArticleWarningSwitch(authorLimited == true) { authorLimited = it }
+                        LateReleaseSwitch(allowLateRelease) { allowLateRelease = it }
+                        if (detail?.scheduleVersion != null && authorLimited == true) {
+                            IgngSecondaryButton(
+                                text = "取消排期，按限制查看立即发布当前草稿",
+                                enabled = !busy,
+                                onClick = { run("submit") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                         detail?.scheduled?.let { plan ->
                             var expanded by remember { mutableStateOf(false) }
                             IgngTile(

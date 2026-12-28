@@ -294,6 +294,11 @@ data class ColumnSummaryDto(
 
 @Serializable
 data class MediaMetaDto(
+    val display: String? = null,
+    @SerialName("access_state") val accessState: String? = null,
+    @SerialName("warning_challenge") val warningChallenge: String? = null,
+    @SerialName("warning_message") val warningMessage: String? = null,
+    @SerialName("restricted_warning") val restrictedWarning: Boolean = false,
     val width: Int = 0,
     val height: Int = 0,
     @SerialName("mime_type") val mimeType: String? = null,
@@ -331,6 +336,9 @@ data class PostDetailDto(
     @SerialName("reading_minutes") val readingMinutes: Int = 1,
     @SerialName("restricted_warning") val restrictedWarning: Boolean = false,
     @SerialName("restricted_reason") val restrictedReason: String? = null,
+    @SerialName("access_state") val accessState: String? = null,
+    @SerialName("warning_challenge") val warningChallenge: String? = null,
+    @SerialName("warning_message") val warningMessage: String? = null,
     val author: UserBriefDto? = null,
     val category: CategoryDto? = null,
     val collaborators: List<PostCollaboratorDto> = emptyList(),
@@ -345,7 +353,10 @@ data class PostDetailDto(
     @SerialName("created_at") val createdAt: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
     @SerialName("web_url") val webUrl: String? = null,
-)
+) {
+    val requiresWarning: Boolean
+        get() = accessState?.let { it != "ALLOW" } ?: (restrictedWarning || banStatus == 4)
+}
 
 @Serializable
 data class CommentModerationDto(
@@ -790,6 +801,10 @@ data class CreatorPostDetailDto(
     @SerialName("risk_at_submission") val riskAtSubmission: Boolean = false,
     @SerialName("media_urls") val mediaUrls: Map<String, String> = emptyMap(),
     @SerialName("media_meta") val mediaMeta: Map<String, MediaMetaDto> = emptyMap(),
+    @SerialName("author_limited") val authorLimited: Boolean = false,
+    @SerialName("allow_late_release") val allowLateRelease: Boolean = false,
+    @SerialName("publication_state") val publicationState: String? = null,
+    @SerialName("review_state") val reviewState: String? = null,
 )
 
 @Serializable
@@ -800,6 +815,10 @@ data class PostSubmitResponseDto(
     @SerialName("risk_at_submission") val riskAtSubmission: Boolean = false,
     val rejected: Boolean = false,
     @SerialName("moderation_status") val moderationStatus: String = "pending",
+    @SerialName("author_limited") val authorLimited: Boolean = false,
+    @SerialName("allow_late_release") val allowLateRelease: Boolean = false,
+    @SerialName("publication_state") val publicationState: String? = null,
+    @SerialName("review_state") val reviewState: String? = null,
 )
 
 @Serializable
@@ -957,6 +976,15 @@ data class MediaQuotaDto(
 
 @Serializable
 data class CreatorMediaFileDto(
+    val visibility: String = "PUBLIC",
+    @SerialName("author_limited") val authorLimited: Boolean = false,
+    @SerialName("access_generation") val accessGeneration: Long? = null,
+    @SerialName("access_state") val accessState: String? = null,
+    @SerialName("restricted_warning") val restrictedWarning: Boolean = false,
+    @SerialName("warning_challenge") val warningChallenge: String? = null,
+    @SerialName("warning_message") val warningMessage: String? = null,
+    @SerialName("review_state") val reviewState: String? = null,
+    val display: String? = null,
     val id: String = "",
     @SerialName("raw_id") val rawId: String = "",
     val url: String = "",
@@ -973,7 +1001,18 @@ data class CreatorMediaFileDto(
     @SerialName("appeal_status") val appealStatus: String = "none",
     @SerialName("expires_at") val expiresAt: String? = null,
     @SerialName("created_at") val createdAt: String? = null,
-)
+) {
+    val needsWarning: Boolean
+        get() = accessState == "WARNING" || display == "WARN_IMAGE" ||
+            (accessState != "ALLOW" && (authorLimited || restrictedWarning || auditStatus == "rejected"))
+    val isPrivate: Boolean get() = visibility.equals("PRIVATE", ignoreCase = true)
+    val accessLabel: String get() = buildString {
+        append(if (isPrivate) "仅自己" else "公开")
+        if (authorLimited) append(" · 自标限制查看")
+        else if (needsWarning) append(" · 限制查看")
+        else if (reviewState == "PENDING" || auditStatus == "pending") append(" · 待审核")
+    }
+}
 
 @Serializable
 data class CreatorMediaListDto(
@@ -1107,4 +1146,19 @@ data class ArticleActionResult(
     @SerialName("copy_id") val copyId: String? = null,
     @SerialName("schedule_version") val scheduleVersion: Int? = null,
     val provisional: Boolean = false,
+    @SerialName("author_limited") val authorLimited: Boolean = false,
+    @SerialName("allow_late_release") val allowLateRelease: Boolean = false,
+    @SerialName("publication_state") val publicationState: String? = null,
+    @SerialName("review_state") val reviewState: String? = null,
 )
+
+val ArticleActionResult.publicationLabel: String
+    get() = when (publicationState) {
+        "LIVE" -> if (reviewState == "PENDING") "已发布，后台审核中" else "已发布"
+        "LIMITED" -> if (reviewState == "SKIPPED_SELF") "已按限制查看发布，跳过审核" else "已按限制查看发布"
+        "PRIVATE" -> if (authorLimited) "仅自己可见，打开前会有提醒" else "仅自己可见"
+        "WAIT_REVIEW" -> "等待审核，当前版本尚未发布"
+        "SCHEDULED" -> "已安排定时发布"
+        "DRAFT" -> "已保存草稿"
+        else -> if (provisional) "已发布，后台审核中" else "已提交，请在文章管理查看发布状态"
+    }

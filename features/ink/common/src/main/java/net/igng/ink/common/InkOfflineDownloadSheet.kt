@@ -189,7 +189,7 @@ fun InkOfflineDownloadSheet(
         work.readableDirectoryNodes()
     }
     val selectableNodes = remember(readableNodes, work.reviews) {
-        readableNodes.filter { work.reviews[it.id]?.level != "BANNED" }
+        readableNodes.filter { work.canDownloadNode(it.id) }
     }
     val currentReadableIndex = remember(readableNodes, currentNodeId) {
         if (currentNodeId.isNullOrBlank()) 0
@@ -199,11 +199,11 @@ fun InkOfflineDownloadSheet(
     fun idsForPreset(preset: DownloadPreset): Set<String> = when (preset) {
         DownloadPreset.ALL -> selectableNodes.map { it.id }.toSet()
         DownloadPreset.UNREAD_REMAINING -> readableNodes.drop(currentReadableIndex)
-            .filter { work.reviews[it.id]?.level != "BANNED" }
+            .filter { work.canDownloadNode(it.id) }
             .map { it.id }
             .toSet()
         DownloadPreset.NEXT_50 -> readableNodes.drop(currentReadableIndex)
-            .filter { work.reviews[it.id]?.level != "BANNED" }
+            .filter { work.canDownloadNode(it.id) }
             .take(50)
             .map { it.id }
             .toSet()
@@ -252,7 +252,7 @@ fun InkOfflineDownloadSheet(
                 byParent[null].orEmpty().forEach { add(DownloadPickerRow.Chapter(it, indented = false)) }
                 volumes.forEach { vol ->
                     val kids = byParent[vol.id].orEmpty()
-                    val selectableKids = kids.filter { work.reviews[it.id]?.level != "BANNED" }.map { it.id }
+                    val selectableKids = kids.filter { work.canDownloadNode(it.id) }.map { it.id }
                     val collapsed = collapsedVolumes[vol.id] == true
                     add(DownloadPickerRow.Volume(vol, selectableKids, collapsed))
                     if (!collapsed) {
@@ -381,7 +381,7 @@ fun InkOfflineDownloadSheet(
                     }
                 } else {
                     Text(
-                        text = "封面与设定插图会一并离线保存",
+                        text = "仅保存已获准离线的公开内容与图片。私密、受限内容和含不可下载页的漫画请在线阅读。",
                         style = IgngTheme.type.meta,
                         color = colors.textMuted,
                     )
@@ -411,7 +411,7 @@ fun InkOfflineDownloadSheet(
         // Volume / chapter picker list
         if (pickerRows.isEmpty()) {
             Box(Modifier.padding(vertical = 20.dp)) {
-                IgngEmptyTile(title = "暂无可下载章节", subtitle = "作品尚未发布可读内容。")
+                IgngEmptyTile(title = "暂无可下载章节", subtitle = "当前没有可离线的公开章节。")
             }
         } else {
             LazyColumn(
@@ -490,7 +490,7 @@ fun InkOfflineDownloadSheet(
 
                         is DownloadPickerRow.Chapter -> {
                             val nid = row.node.id
-                            val isBanned = work.reviews[nid]?.level == "BANNED"
+                            val isBanned = !work.canDownloadNode(nid)
                             val isDownloaded = nid in downloadedIds
                             val isChecked = nid in selectedIds
                             Row(
@@ -533,7 +533,7 @@ fun InkOfflineDownloadSheet(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     val meta = when {
-                                        isBanned -> "该章节当前禁止查看"
+                                        isBanned -> "当前章节不支持离线保存"
                                         work.isGallery && (row.node.imageCount ?: 0) > 0 -> "${row.node.imageCount} 页"
                                         !work.isGallery && (row.node.chars ?: 0) > 0 -> "${InkFormatters.formatCount(row.node.chars ?: 0)} 字"
                                         else -> null

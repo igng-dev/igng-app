@@ -6,6 +6,7 @@ struct InkComicBatch: Codable, Identifiable, Equatable, Sendable {
     struct Page: Codable, Identifiable, Equatable, Sendable {
         let id: UUID
         var mediaID: String?
+        var imageOptions: InkImageOptions?
     }
 
     enum Status: String, Codable, Sendable {
@@ -231,7 +232,8 @@ final class InkComicUploadQueue {
                 guard !Task.isCancelled, canRun(job) else { throw CancellationError() }
                 let result = try await repository.uploadImage(
                     ownerID: owner, fileName: "\(page.uuidString).jpg", mimeType: "image/jpeg",
-                    data: data, idempotencyKey: page.uuidString.lowercased()
+                    data: data, fields: (job.pages[index].imageOptions ?? InkImageOptions()).fields,
+                    idempotencyKey: page.uuidString.lowercased()
                 )
                 job.pages[index].mediaID = try InkCreatorRepository.mediaID(result)
                 try await checkpoint(job)
@@ -283,6 +285,8 @@ struct InkComicOrderSheet: View {
     @Binding var items: [PhotosPickerItem]
     @Environment(\.dismiss) private var dismiss
     @State private var unmetered = false
+    @State private var defaults = InkImageOptions()
+    @State private var overrides: [PhotosPickerItem: InkImageOptions] = [:]
     @State private var busy = false
     @State private var errorMessage: String?
 
@@ -294,6 +298,8 @@ struct InkComicOrderSheet: View {
             }
             BentoListPage("") {
                 Toggle("仅在非计费网络上传", isOn: $unmetered)
+                Text("本批图片默认设置").bentoType(.cardTitle)
+                InkImageOptionsForm(options: $defaults).onChange(of: defaults) { _, _ in overrides = [:] }
                 if busy { ProgressView() }
                 if let errorMessage { Text(errorMessage).bentoType(.caption) }
                 ForEach(Array(items.enumerated()), id: \.element) { index, item in
@@ -306,6 +312,9 @@ struct InkComicOrderSheet: View {
                             Button("下移") { move(item, by: 1) }.disabled(index == items.count - 1)
                             Button("移除", role: .destructive) { items.removeAll { $0 == item } }
                         }
+                        InkImageOptionsForm(options: Binding(
+                            get: { overrides[item] ?? defaults }, set: { overrides[item] = $0 }
+                        ))
                     }
                 }
             }
@@ -334,7 +343,7 @@ struct InkComicOrderSheet: View {
                     else { throw InkTransferError("图片解码失败") }
                 let id = UUID()
                 try await queue.store.stage(jpeg, page: id)
-                pages.append(InkComicBatch.Page(id: id))
+                pages.append(InkComicBatch.Page(id: id, imageOptions: overrides[item] ?? defaults))
             }
             let job = InkComicBatch(id: UUID(), work: work, folder: folder, title: title,
                                     unmeteredOnly: unmetered, pages: pages)

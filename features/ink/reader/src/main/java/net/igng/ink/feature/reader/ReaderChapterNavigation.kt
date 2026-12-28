@@ -131,7 +131,8 @@ internal fun isPreparedChapterPeekEligible(
     workReviewLevel: String?,
     confirmedLimited: Boolean = false,
 ): Boolean {
-    if (candidate.redirectNodeId != null) return false
+    if (candidate.redirectNodeId != null || candidate.requiresWarning) return false
+    if (candidate.limited && !confirmedLimited) return false
     if (candidate.review.level != "PASSED" &&
         !(candidate.review.level == "LIMITED" && confirmedLimited)
     ) return false

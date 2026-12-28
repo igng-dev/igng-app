@@ -34,6 +34,8 @@ class ReaderOfflineLoadTest {
             val storage = InkOfflineStorage(rootDir = root, endpoints = endpoints)
             val work = InkWorkDetailDto(
                 id = 77,
+                visibility = "PUBLIC",
+                accessState = "ALLOW",
                 type = "MANUSCRIPT",
                 editionVersion = 1,
                 metadata = InkWorkMetadataDto(title = "无网测试小说"),
@@ -44,6 +46,7 @@ class ReaderOfflineLoadTest {
                 readingSequence = listOf("ch1", "ch2"),
             )
             val ch1 = InkNodeDetailDto(
+                accessState = "ALLOW",
                 editionVersion = 1,
                 node = InkNodePayloadDto(
                     id = "ch1",

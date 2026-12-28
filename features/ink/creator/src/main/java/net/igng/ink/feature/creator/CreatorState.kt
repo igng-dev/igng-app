@@ -99,6 +99,7 @@ internal class Studio(
     var filter by mutableStateOf("ALL")
     var cursor by mutableStateOf("")
     var book by mutableStateOf(obj())
+    var lastReceipt by mutableStateOf(obj())
     var editor by mutableStateOf<WritingSession?>(null)
     val work get() = book.num("id")
     var folder by mutableStateOf("")
@@ -165,6 +166,7 @@ internal class Studio(
             offline = true
             shelf.read(key) ?: throw e
         }
+        if (work != id) lastReceipt = obj()
         book = draft
         if (book.children().none { it.id == folder }) folder = ""
         panel = target

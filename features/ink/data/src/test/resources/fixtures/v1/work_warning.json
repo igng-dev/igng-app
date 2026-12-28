@@ -1,0 +1,27 @@
+{
+  "id": 101,
+  "type": "MANUSCRIPT",
+  "title": "星海残卷",
+  "visibility": "PUBLIC",
+  "edition_version": 7,
+  "revision_id": 7,
+  "metadata": {
+    "title": "星海残卷"
+  },
+  "nodes": [],
+  "reviews": {},
+  "reading_sequence": [],
+  "directory_sequence": [],
+  "media_urls": {},
+  "media_meta": {},
+  "media_delivery": {},
+  "characters": [],
+  "lore": [],
+  "moderation": {
+    "level": "LIMITED"
+  },
+  "access_state": "WARNING",
+  "warning_challenge": "1700000000.3333333333333333333333333333333333333333333333333333333333333333",
+  "warning_message": "这篇内容及其附图可能包含敏感或尚未审核的内容。继续后会在本次阅读中显示。",
+  "limited": true
+}

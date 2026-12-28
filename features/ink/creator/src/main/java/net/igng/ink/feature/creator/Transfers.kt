@@ -139,6 +139,8 @@ private suspend fun Studio.transfer(initial: Obj): Obj {
     var type by remember { mutableStateOf(job.str("detectedType").ifBlank { "MANUSCRIPT" }) }
     var gallery by remember { mutableStateOf(preview.str("galleryFormat").ifBlank { "COMIC" }) }
     var origin by remember { mutableStateOf("ORIGINAL") }
+    var limited by remember { mutableStateOf(false) }
+    var mediaLimited by remember { mutableStateOf(false) }
     var author by remember { mutableStateOf(preview.sub("metadata").str("originalAuthor")) }
     var cover by remember { mutableStateOf(preview.sub("cover").str("available") == "true") }
     val units = preview.rows(if (type == "GALLERY") "episodes" else "chapters").ifEmpty {
@@ -153,6 +155,9 @@ private suspend fun Studio.transfer(initial: Obj): Obj {
     if (type == "GALLERY") Choices(gallery, mapOf("COMIC" to "漫画", "COLLECTION" to "画集")) { gallery = it }
     Choices(origin, mapOf("ORIGINAL" to "原创", "REPRINT" to "转载")) { origin = it }
     if (origin == "REPRINT") IgngTextField(author, { author = it }, "原作者")
+    WorkRestriction(limited) { limited = it }
+    Toggle("同时将本次导入的私图标为限制查看", mediaLimited) { mediaLimited = it }
+    Hint("作品和图片将私密保存。公开作品不会自动公开私图，转载需在资料页补全来源与依据。")
     if (preview.sub("cover").str("available") == "true") Toggle("自动裁剪书中封面", cover) { cover = it }
     Heading("选择导入内容 · " + (units.size - excluded.size) + " 项")
     val indices = units.mapIndexed { i, item -> item.str("index").toIntOrNull() ?: i }
@@ -168,6 +173,7 @@ private suspend fun Studio.transfer(initial: Obj): Obj {
     Action("确认导入", !busy && title.isNotBlank() && (units.isEmpty() || excluded.size < units.size), true) {
         perform {
             update(send("importCommit", obj("title" to title, "description" to description, "type" to type,
+                "authorLimited" to limited, "mediaAuthorLimited" to mediaLimited,
                 "galleryFormat" to gallery, "visibility" to "PRIVATE", "creationOrigin" to origin, "reprintOriginalAuthor" to author,
                 "coverMode" to if (cover) "AUTO_CROP" else "NONE", "includedIndices" to indices.filterNot { it in excluded }.ifEmpty { null },
                 "renameMap" to JsonObject(rename.mapValues { JsonPrimitive(it.value) })), job.id).sub("job"))

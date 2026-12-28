@@ -39,6 +39,10 @@ data class LocalEditorDraft(
     val categoryId: String? = null,
     val columnId: String? = null,
     val visibility: String = "public",
+    val authorLimited: Boolean? = null,
+    val privateUploads: Boolean = false,
+    val limitedUploads: Boolean = false,
+    val allowLateRelease: Boolean? = null,
     val format: String = "markdown",
     val updatedAtMs: Long = System.currentTimeMillis(),
 )

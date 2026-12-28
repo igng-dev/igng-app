@@ -1,6 +1,7 @@
 #if os(iOS)
 import IGNGCore
 import SwiftUI
+import PhotosUI
 
 struct BBSCreatorTab: View {
     @Environment(BBSService.self) private var bbs
@@ -756,7 +757,171 @@ struct BBSCreatorReviewsView: View {
     }
 }
 
+struct BBSMediaAccessOptions: View {
+    @Binding var privateFile: Bool
+    @Binding var limited: Bool
+
+    var body: some View {
+        Toggle("图片仅自己可见", isOn: $privateFile)
+        Text("引用到公开内容时，其他人也无法看到私密图片。").bentoType(.caption)
+        Toggle("图片限制查看", isOn: $limited)
+        Text("跳过图片审核，单独打开前会有提醒，自己也需要确认。").bentoType(.caption)
+    }
+}
+
+private struct BBSMediaChoice: Equatable {
+    var privateFile = false
+    var limited = false
+}
+
+private struct BBSMediaUploadSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(BBSService.self) private var bbs
+    @Environment(IgngSessionManager.self) private var session
+    let images: [PhotosPickerItem]
+    let finished: () async -> Void
+    @State private var defaults = BBSMediaChoice()
+    @State private var overrides: [Int: BBSMediaChoice] = [:]
+    @State private var results: [Int: String] = [:]
+    @State private var busy = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("本次上传的默认设置") {
+                    BBSMediaAccessOptions(privateFile: $defaults.privateFile, limited: $defaults.limited)
+                }
+                ForEach(images.indices, id: \.self) { index in
+                    Section("第 \(index + 1) 张") {
+                        if let result = results[index] {
+                            Text(result)
+                        } else if images.count > 1 {
+                            if overrides[index] != nil {
+                                let option = Binding(get: { overrides[index] ?? defaults }, set: { overrides[index] = $0 })
+                                BBSMediaAccessOptions(privateFile: option.privateFile, limited: option.limited)
+                                Button("恢复默认") { overrides[index] = nil }
+                            } else {
+                                Button("单独设置") { overrides[index] = defaults }
+                            }
+                        }
+                    }
+                }
+            }
+            .disabled(busy || !results.isEmpty)
+            .interactiveDismissDisabled(busy)
+            .navigationTitle("上传图片")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(results.isEmpty ? "取消" : "完成") { dismiss() }.disabled(busy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if results.isEmpty || busy {
+                        Button(busy ? "上传中…" : "上传 \(images.count) 张") { Task { await upload() } }.disabled(busy)
+                    }
+                }
+            }
+        }
+    }
+
+    private func upload() async {
+        guard !busy else { return }
+        let generation = session.sessionGeneration
+        busy = true
+        defer { busy = false }
+        for (index, item) in images.enumerated() {
+            let option = overrides[index] ?? defaults
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    results[index] = "无法读取所选图片"
+                    continue
+                }
+                guard !Task.isCancelled, generation == session.sessionGeneration else { return }
+                let type = item.supportedContentTypes.first
+                let ext = type?.preferredFilenameExtension ?? "jpg"
+                let result = try await bbs.creator.uploadMedia(
+                    fileName: "image_\(index + 1).\(ext)", mimeType: type?.preferredMIMEType ?? "image/jpeg", data: data,
+                    privateFile: option.privateFile, authorLimited: option.limited
+                )
+                results[index] = result.accessLabel
+            } catch {
+                results[index] = BBSErrorMapper.friendlyMessage(for: error)
+            }
+        }
+        await finished()
+    }
+}
+
+private struct BBSMediaDetailSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(BBSService.self) private var bbs
+    let file: BBSCreatorMediaFileDTO
+    let refresh: () async -> Void
+    @State private var confirmed = false
+    @State private var privateFile = false
+    @State private var limited = false
+    @State private var errorMessage: String?
+    @State private var saving = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if file.needsWarning && !confirmed {
+                        Label("图片限制查看", systemImage: "exclamationmark.triangle")
+                        Text(file.warningMessage ?? "这张图片可能包含敏感内容，继续后可查看原图。")
+                        Button("继续查看") {
+                            guard let url = bbs.endpoints.resolveMediaURL(file.url),
+                                  bbs.creator.http.reviewSession.confirm(url, challenge: file.warningChallenge)
+                            else { errorMessage = "请刷新媒体库后重试。"; return }
+                            confirmed = true
+                        }
+                    } else {
+                        BentoAsyncImage(url: bbs.endpoints.resolveMediaURL(file.url), contentMode: .fit)
+                            .frame(maxWidth: .infinity, minHeight: 220)
+                    }
+                }
+                Section("图片设置") {
+                    BBSMediaAccessOptions(privateFile: $privateFile, limited: $limited)
+                    Text("修改会影响引用这张图片的所有内容。已下载的副本无法收回。").bentoType(.caption)
+                    if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
+                }
+            }
+            .disabled(saving)
+            .interactiveDismissDisabled(saving)
+            .navigationTitle(file.accessLabel)
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear { privateFile = file.isPrivate; limited = file.authorLimited == true }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("返回") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { Task { await save() } }.disabled(saving || file.accessGeneration == nil)
+                }
+            }
+        }
+    }
+
+    private func save() async {
+        guard let generation = file.accessGeneration, !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            _ = try await bbs.creator.changeMediaAccess(file.id, generation: generation,
+                                                        privateFile: privateFile, authorLimited: limited)
+            await refresh()
+            dismiss()
+        } catch {
+            errorMessage = BBSErrorMapper.friendlyMessage(for: error)
+            await refresh()
+        }
+    }
+}
+
 struct BBSCreatorMediaView: View {
+    @Environment(IgngSessionManager.self) private var session
+    @State private var selectedFiles: [PhotosPickerItem] = []
+    @State private var showUpload = false
+    @State private var selectedMedia: BBSCreatorMediaFileDTO?
     @Environment(BBSService.self) private var bbs
     @Environment(\.bentoPalette) private var palette
     @State private var media: BBSCreatorMediaListDTO?
@@ -786,10 +951,21 @@ struct BBSCreatorMediaView: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: BentoSpacing.small)], spacing: BentoSpacing.small) {
                         ForEach(media.data) { file in
                             BentoCard {
-                                BentoAsyncImage(url: bbs.endpoints.resolveMediaURL(file.url), contentMode: .fill)
-                                    .aspectRatio(4 / 3, contentMode: .fill)
-                                    .frame(maxWidth: .infinity)
-                                    .clipShape(RoundedRectangle(cornerRadius: BentoRadius.inner, style: .continuous))
+                                Button {
+                                    selectedMedia = file
+                                } label: {
+                                    VStack {
+                                        if file.needsWarning {
+                                            Label("限制查看", systemImage: "eye.slash").frame(minHeight: 80)
+                                        } else {
+                                            BentoAsyncImage(url: bbs.endpoints.resolveMediaURL(file.url), contentMode: .fill)
+                                                .aspectRatio(4 / 3, contentMode: .fill)
+                                                .frame(maxWidth: .infinity)
+                                                .clipShape(RoundedRectangle(cornerRadius: BentoRadius.inner, style: .continuous))
+                                        }
+                                        Text(file.accessLabel + " · 设置").bentoType(.caption)
+                                    }
+                                }.buttonStyle(.plain)
                                 Text("\(file.width)×\(file.height)")
                                     .bentoType(.meta)
                                     .foregroundStyle(palette.textMuted.color)
@@ -826,7 +1002,27 @@ struct BBSCreatorMediaView: View {
         }
         .navigationTitle("媒体库")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: page) { await load() }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                PhotosPicker(selection: $selectedFiles, maxSelectionCount: 10, selectionBehavior: .ordered, matching: .images) {
+                    Label("上传图片", systemImage: "photo.badge.plus")
+                }
+            }
+        }
+        .onChange(of: selectedFiles) { _, files in showUpload = !files.isEmpty }
+        .sheet(isPresented: $showUpload, onDismiss: { selectedFiles = [] }) {
+            BBSMediaUploadSheet(images: selectedFiles) { await load() }
+        }
+        .sheet(item: $selectedMedia) { file in
+            BBSMediaDetailSheet(file: file) { await load() }
+        }
+        .task(id: "\(page):\(session.sessionGeneration)") {
+            media = nil
+            selectedMedia = nil
+            appealTarget = nil
+            selectedFiles = []
+            await load()
+        }
     }
 
     private func load() async {

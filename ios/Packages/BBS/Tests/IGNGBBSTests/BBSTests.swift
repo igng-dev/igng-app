@@ -127,7 +127,8 @@ import IGNGCore
         endpoints: .production
     )
     #expect(resolved.contains("https://www.igng.net/api/v1/media/med_abc123/content?post_id=p1"))
-    #expect(resolved.contains("https://www.igng.net/api/v1/media/med_xyz789/content"))
+    #expect(resolved.contains("about:blank#unavailable"))
+    #expect(!resolved.contains("med_xyz789/content"))
     #expect(!resolved.contains("igng://media/"))
 }
 

@@ -123,6 +123,8 @@ public struct BBSUpsertBlockRuleRequest: Codable, Equatable, Sendable {
 // MARK: - Creator Requests
 
 public struct BBSCreateCreatorPostRequest: Codable, Equatable, Sendable {
+    public let authorLimited: Bool?
+    public let allowLateRelease: Bool?
     public let categoryId: String
     public let title: String
     public let content: String
@@ -133,14 +135,19 @@ public struct BBSCreateCreatorPostRequest: Codable, Equatable, Sendable {
     public let columnId: String?
     public let saveAsDraft: Bool
     enum CodingKeys: String, CodingKey {
+        case authorLimited = "author_limited"
+        case allowLateRelease = "allow_late_release"
         case categoryId = "category_id"; case title, content, summary, tags, format, visibility
         case columnId = "column_id"; case saveAsDraft = "save_as_draft"
     }
     public init(
         categoryId: String, title: String, content: String, summary: String? = nil,
         tags: [String]? = nil, format: String = "markdown", visibility: String = "public",
-        columnId: String? = nil, saveAsDraft: Bool = false
+        columnId: String? = nil, saveAsDraft: Bool = false,
+        authorLimited: Bool? = nil, allowLateRelease: Bool? = nil
     ) {
+        self.authorLimited = authorLimited
+        self.allowLateRelease = allowLateRelease
         self.categoryId = categoryId; self.title = title; self.content = content
         self.summary = summary; self.tags = tags; self.format = format
         self.visibility = visibility; self.columnId = columnId; self.saveAsDraft = saveAsDraft
@@ -148,6 +155,8 @@ public struct BBSCreateCreatorPostRequest: Codable, Equatable, Sendable {
 }
 
 public struct BBSUpdateCreatorPostRequest: Codable, Equatable, Sendable {
+    public let authorLimited: Bool?
+    public let allowLateRelease: Bool?
     public let expectedVersion: Int?
     public let coverMediaId: String?
     public let commentsEnabled: Bool?
@@ -161,6 +170,8 @@ public struct BBSUpdateCreatorPostRequest: Codable, Equatable, Sendable {
     public let columnId: String?
     public let visibility: String?
     enum CodingKeys: String, CodingKey {
+        case authorLimited = "author_limited"
+        case allowLateRelease = "allow_late_release"
         case expectedVersion = "expected_version"
         case coverMediaId = "cover_media_id"
         case commentsEnabled = "comments_enabled"
@@ -173,8 +184,11 @@ public struct BBSUpdateCreatorPostRequest: Codable, Equatable, Sendable {
         expectedVersion: Int? = nil, coverMediaId: String? = nil, commentsEnabled: Bool? = nil,
         copyright: String? = nil, title: String? = nil, content: String? = nil,
         summary: String? = nil, tags: [String]? = nil, format: String? = nil,
-        categoryId: String? = nil, columnId: String? = nil, visibility: String? = nil
+        categoryId: String? = nil, columnId: String? = nil, visibility: String? = nil,
+        authorLimited: Bool? = nil, allowLateRelease: Bool? = nil
     ) {
+        self.authorLimited = authorLimited
+        self.allowLateRelease = allowLateRelease
         self.expectedVersion = expectedVersion; self.coverMediaId = coverMediaId
         self.commentsEnabled = commentsEnabled; self.copyright = copyright
         self.title = title; self.content = content; self.summary = summary
@@ -184,12 +198,23 @@ public struct BBSUpdateCreatorPostRequest: Codable, Equatable, Sendable {
 }
 
 public struct BBSSubmitCreatorPostRequest: Codable, Equatable, Sendable {
+    public let authorLimited: Bool?
+    public let allowLateRelease: Bool?
     public let title: String?
     public let content: String?
     public let summary: String?
     public let tags: [String]?
     public let format: String?
-    public init(title: String? = nil, content: String? = nil, summary: String? = nil, tags: [String]? = nil, format: String? = nil) {
+    enum CodingKeys: String, CodingKey {
+        case authorLimited = "author_limited"
+        case allowLateRelease = "allow_late_release"
+        case title, content, summary, tags, format
+    }
+    public init(title: String? = nil, content: String? = nil, summary: String? = nil, tags: [String]? = nil, format: String? = nil,
+        authorLimited: Bool? = nil, allowLateRelease: Bool? = nil
+    ) {
+        self.authorLimited = authorLimited
+        self.allowLateRelease = allowLateRelease
         self.title = title; self.content = content; self.summary = summary; self.tags = tags; self.format = format
     }
 }
@@ -294,13 +319,15 @@ enum BBSAdminColumnPatch: Encodable, Sendable {
 
 struct BBSArticleAction: Encodable, Sendable {
     enum Action: String, Encodable, Sendable {
-        case trash, restore, copy, unpublish, cancel, schedule, reschedule, permission
+        case trash, restore, copy, unpublish, cancel, schedule, reschedule, permission, submit
     }
 
     let action: Action
     let expectedVersion: Int
     var replaceVersion: Int?
     var scheduledAt: String?
+    var authorLimited: Bool?
+    var allowLateRelease: Bool?
     var collaboratorID: String?
     var canPublish: Bool?
 
@@ -309,6 +336,8 @@ struct BBSArticleAction: Encodable, Sendable {
         case expectedVersion = "expected_version"
         case replaceVersion = "replace_version"
         case scheduledAt = "scheduled_at"
+        case authorLimited = "author_limited"
+        case allowLateRelease = "allow_late_release"
         case collaboratorID = "collaborator_id"
         case canPublish = "can_publish"
     }
@@ -318,10 +347,32 @@ struct BBSArticleActionResult: Decodable, Sendable {
     let postID: String
     let workspaceVersion: Int
     let copyID: String?
+    let authorLimited: Bool?
+    let allowLateRelease: Bool?
+    let publicationState: String?
+    let reviewState: String?
+    let provisional: Bool?
+
+    var publicationLabel: String {
+        switch publicationState {
+        case "LIVE": reviewState == "PENDING" ? "已发布，后台审核中" : "已发布"
+        case "LIMITED": reviewState == "SKIPPED_SELF" ? "已按限制查看发布，跳过审核" : "已按限制查看发布"
+        case "PRIVATE": authorLimited == true ? "仅自己可见，打开前会有提醒" : "仅自己可见"
+        case "WAIT_REVIEW": "等待审核，当前版本尚未发布"
+        case "SCHEDULED": "已安排定时发布"
+        case "DRAFT": "已保存草稿"
+        default: provisional == true ? "已发布，后台审核中" : "已提交，请在文章管理查看发布状态"
+        }
+    }
     enum CodingKeys: String, CodingKey {
         case postID = "post_id"
         case workspaceVersion = "workspace_version"
         case copyID = "copy_id"
+        case authorLimited = "author_limited"
+        case allowLateRelease = "allow_late_release"
+        case publicationState = "publication_state"
+        case reviewState = "review_state"
+        case provisional
     }
 }
 
@@ -334,5 +385,17 @@ struct BBSInviteRequest: Encodable, Sendable {
         case targetUserID = "target_user_id"
         case roleTitle = "role_title"
         case permission
+    }
+}
+
+struct BBSMediaAccessRequest: Encodable, Sendable {
+    let visibility: String
+    let authorLimited: Bool
+    let expectedGeneration: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case visibility
+        case authorLimited = "author_limited"
+        case expectedGeneration = "expected_generation"
     }
 }

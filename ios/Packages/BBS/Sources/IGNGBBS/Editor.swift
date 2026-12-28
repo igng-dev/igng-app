@@ -36,6 +36,11 @@ struct Editor: View {
     @State private var coverMediaId: String?
     @State private var commentsEnabled = true
     @State private var visibility = "public"
+    @State private var authorLimited = false
+    @State private var privateUploads = false
+    @State private var limitedUploads = false
+    @State private var scheduleVersion: Int?
+    @State private var isOwner = true
     @State private var mediaUrls: [String: String] = [:]
 
     @State private var mode: EditorMode = .compose
@@ -133,7 +138,9 @@ struct Editor: View {
 
                 Menu {
                     Button("保存草稿") { Task { await saveDraft(showFeedback: true) } }
-                    Button("提交发布") { Task { await submitPost() } }
+                    Button(scheduleVersion == nil ? "提交发布" : "替换定时计划并立即发布") {
+                        Task { await submitPost() }
+                    }
                     if moderationStatus == "pending" {
                         Button("撤回审核", role: .destructive) { Task { await withdraw() } }
                     }
@@ -326,9 +333,19 @@ struct Editor: View {
                     BentoDivider()
                     Picker("可见性", selection: $visibility) {
                         Text("公开").tag("public")
-                        Text("仅关注者").tag("followers")
+                        Text("仅粉丝").tag("followers")
+                        Text("仅关注").tag("following")
+                        Text("仅自己").tag("private")
                     }
                     .pickerStyle(.segmented)
+                    .disabled(!isOwner)
+                    if isOwner {
+                        Toggle("限制查看本文", isOn: $authorLimited)
+                        Text("跳过本文审核，打开前会有提醒。仅自己可见时也会提醒，不修改已上传图片。").bentoType(.caption)
+                    }
+                    BentoDivider()
+                    Text("接下来上传的插图和封面").bentoType(.sectionLabel)
+                    BBSMediaAccessOptions(privateFile: $privateUploads, limited: $limitedUploads)
                 }
             }
             .navigationTitle("文章设置")
@@ -389,6 +406,8 @@ struct Editor: View {
             do {
                 let detail = try await bbs.creator.getPostDetail(remotePostId)
                 guard detail.id == remotePostId else { throw BBSLocalDraft.DraftError.invalidResponse }
+                isOwner = detail.isOwner
+                scheduleVersion = detail.scheduleVersion
                 if let latest = bbs.draftStore.localForReload(id: draftId, detail: detail) {
                     applyLocalDraft(latest)
                     guard (latest.expectedVersion ?? -1) <= detail.workspaceVersion else { return }
@@ -420,6 +439,9 @@ struct Editor: View {
         coverMediaId = draft.coverMediaId
         commentsEnabled = draft.commentsEnabled
         visibility = draft.visibility
+        authorLimited = draft.authorLimited ?? false
+        limitedUploads = draft.limitedUploads ?? false
+        privateUploads = draft.privateUploads ?? false
     }
 
     private func applyRemoteDetail(_ detail: BBSCreatorPostDetailDTO) {
@@ -437,6 +459,9 @@ struct Editor: View {
         coverMediaId = detail.draft?.coverMediaId ?? detail.coverMediaId
         commentsEnabled = detail.commentsEnabled
         visibility = detail.visibility
+        isOwner = detail.isOwner
+        scheduleVersion = detail.scheduleVersion
+        authorLimited = detail.authorLimited ?? false
         mediaUrls = detail.mediaUrls
     }
 
@@ -447,6 +472,7 @@ struct Editor: View {
             categoryId: selectedCategoryId.isEmpty ? nil : selectedCategoryId,
             columnId: selectedColumnId, coverMediaId: coverMediaId,
             commentsEnabled: commentsEnabled, visibility: visibility,
+            authorLimited: isOwner ? authorLimited : nil, limitedUploads: limitedUploads, privateUploads: privateUploads,
             updatedAt: .distantPast
         )
     }
@@ -483,7 +509,7 @@ struct Editor: View {
             let uploaded = try await bbs.creator.uploadMedia(
                 fileName: prepared.fileName,
                 mimeType: prepared.mimeType,
-                data: prepared.data
+                data: prepared.data, privateFile: privateUploads, authorLimited: limitedUploads
             )
             mediaUrls[uploaded.id] = uploaded.url
             mediaUrls[uploaded.rawId] = uploaded.url
@@ -559,6 +585,7 @@ struct Editor: View {
                     bbs.draftStore.link(detail, to: submitted.id)
                     remotePostId = detail.id
                     expectedVersion = detail.workspaceVersion
+                    scheduleVersion = detail.scheduleVersion
                     moderationStatus = detail.moderationStatus
                     mediaUrls.merge(detail.mediaUrls) { _, new in new }
                 }
@@ -595,21 +622,13 @@ struct Editor: View {
         isSaving = true
         defer { isSaving = false }
         do {
-            let res = try await bbs.creator.submitPost(
-                postID,
-                request: BBSSubmitCreatorPostRequest(
-                    title: saved.title.trimmingCharacters(in: .whitespacesAndNewlines),
-                    content: saved.content, summary: saved.summary.isEmpty ? nil : saved.summary,
-                    tags: saved.tags, format: "markdown"
-                )
-            )
-            guard generation == session.sessionGeneration, res.postId == postID else {
+            guard let version = saved.expectedVersion else { throw BBSLocalDraft.DraftError.invalidResponse }
+            let res = try await bbs.creator.articleAction(postID, .init(
+                action: .submit, expectedVersion: version, replaceVersion: scheduleVersion,
+                authorLimited: saved.authorLimited
+            ))
+            guard generation == session.sessionGeneration, res.postID == postID else {
                 errorMessage = "未确认发布结果，已保留本机草稿。"
-                return
-            }
-            moderationStatus = res.moderationStatus
-            guard !res.rejected, res.moderationStatus != "rejected" else {
-                errorMessage = "发布未通过，已保留本机草稿。"
                 return
             }
             guard saved.sameEdits(as: draftSnapshot), bbs.draftStore.deleteSubmitted(saved) else {
@@ -617,11 +636,7 @@ struct Editor: View {
                 return
             }
             finished = true
-            if res.moderationStatus == "approved" || res.provisional {
-                bbs.showToast("已提交发布", kind: .success)
-            } else {
-                bbs.showToast("已提交审核", kind: .info)
-            }
+            bbs.showToast(res.publicationLabel, kind: res.publicationState == "WAIT_REVIEW" ? .info : .success)
             dismiss()
         } catch {
             errorMessage = BBSErrorMapper.friendlyMessage(for: error)

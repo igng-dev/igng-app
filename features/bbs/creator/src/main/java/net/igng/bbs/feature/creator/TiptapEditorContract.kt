@@ -131,6 +131,8 @@ internal data class PendingImageUpload(
     val fileName: String,
     val mimeType: String,
     val bytes: ByteArray,
+    val privateFile: Boolean,
+    val authorLimited: Boolean,
     val failed: Boolean = false,
     val errorMessage: String? = null,
 )

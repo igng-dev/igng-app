@@ -133,15 +133,20 @@ internal fun Obj.summary(): String = listOf(name, str("summary"), str("authorNot
         replace(active + 1, 0, listOf(item, next))
         jump(next.id, 0)
     }
-    val image = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) perform {
+    var pickedImage by remember { mutableStateOf<android.net.Uri?>(null) }
+    val image = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { pickedImage = it }
+    pickedImage?.let { uri ->
+        NewImageOptions({ pickedImage = null }) { options ->
+            pickedImage = null
             val after = block.id
-            val media = upload(context, uri)
-            val latest = session.node.rows("blocks").ifEmpty { listOf(empty) }
-            val index = latest.indexOfFirst { it.id == after }
-            check(index >= 0) { "原段落已移动，请重新选择插图位置" }
-            val imageBlock = obj("id" to uuid(), "type" to "image", "mediaId" to media)
-            setBlocks(latest.take(index + 1) + imageBlock + paragraph() + latest.drop(index + 1))
+            perform {
+                val media = upload(context, uri, options)
+                val latest = session.node.rows("blocks").ifEmpty { listOf(empty) }
+                val index = latest.indexOfFirst { it.id == after }
+                check(index >= 0) { "原段落已移动，请重新选择插图位置" }
+                val imageBlock = obj("id" to uuid(), "type" to "image", "mediaId" to media)
+                setBlocks(latest.take(index + 1) + imageBlock + paragraph() + latest.drop(index + 1))
+            }
         }
     }
     if (splitting) Confirm("从光标处拆成两章？", "后面的内容将移入新章节，原稿会保存在历史版本中。", { splitting = false }) {

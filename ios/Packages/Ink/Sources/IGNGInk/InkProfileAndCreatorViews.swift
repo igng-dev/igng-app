@@ -740,6 +740,15 @@ struct InkCreatorView: View {
     @State private var searchQuery = ""
     @State private var statusFilter = "ALL"
     @State private var showCreateWorkSheet = false
+    @State private var createLimited = false
+    @State private var illustrationOptions = InkImageOptions()
+    @State private var coverOptions = InkImageOptions()
+    @State private var submissionOptions = InkSubmissionOptions(limited: false)
+    @State private var lastReceipt: InkJSONObject = [:]
+    @State private var accessInfo: InkJSONObject = [:]
+    @State private var accessLimited = false
+    @State private var selectedPrivateImages = Set<String>()
+    @State private var confirmImages = false
     @State private var createTitle = ""
     @State private var createType = "MANUSCRIPT"
     @State private var createReqID = UUID().uuidString
@@ -979,6 +988,7 @@ struct InkCreatorView: View {
             HStack {
                 Button("新建作品") {
                     createTitle = ""
+                    createLimited = false
                     createType = "MANUSCRIPT"
                     createReqID = UUID().uuidString
                     showCreateWorkSheet = true
@@ -1036,6 +1046,7 @@ struct InkCreatorView: View {
                     actionTitle: "新建私密作品"
                 ) {
                     createTitle = ""
+                    createLimited = false
                     createReqID = UUID().uuidString
                     showCreateWorkSheet = true
                 }
@@ -1110,7 +1121,10 @@ struct InkCreatorView: View {
                         }
                         .pickerStyle(.segmented)
 
+                        InkWorkRestriction(limited: $createLimited)
+                            .onChange(of: createLimited) { _, _ in createReqID = UUID().uuidString }
                         TextField("输入作品名称…", text: $createTitle)
+                            .onChange(of: createTitle) { _, _ in createReqID = UUID().uuidString }
                             .padding(10)
                             .background(palette.tileSoft.color, in: RoundedRectangle(cornerRadius: BentoRadius.control, style: .continuous))
                     }
@@ -1176,6 +1190,9 @@ struct InkCreatorView: View {
                         visibilityAccepted = false
                         downloadConsent = false
                         accessVisibility = book.str("visibility").nilIfBlank ?? "PRIVATE"
+                        accessLimited = book.flag("authorLimited")
+                        selectedPrivateImages = []
+                        accessInfo = [:]
                         accessAllowDownload = book.sub("download").flag("allowedForReaders")
                         panel = .access
                     }
@@ -1475,6 +1492,9 @@ struct InkCreatorView: View {
             }
         } content: {
             if kind == "CHAPTER" {
+                DisclosureGroup("新插图的可见范围") {
+                    InkImageOptionsForm(options: $illustrationOptions)
+                }
                 ForEach(Array(blocks.enumerated()), id: \.offset) { idx, blk in
                     let bType = blk.str("type")
                     BentoCard {
@@ -1654,7 +1674,7 @@ struct InkCreatorView: View {
                     ownerID: source.owner,
                     fileName: "illustration.jpg",
                     mimeType: "image/jpeg",
-                    data: jpeg
+                    data: jpeg, fields: illustrationOptions.fields
                 )
                 guard !Task.isCancelled, let live = draftSnapshot, source.matchesEditor(live) else { return }
                 let mid = try InkCreatorRepository.mediaID(uploaded)
@@ -1683,6 +1703,7 @@ struct InkCreatorView: View {
                         .frame(maxWidth: .infinity, maxHeight: 180)
                     Button("移除封面") { metaDraft["coverId"] = .string("") }
                 }
+                InkImageOptionsForm(options: $coverOptions)
                 HStack {
                     PhotosPicker(selection: $coverUploadPhoto, matching: .images) { [palette, metaDraft] in
                         Text(metaDraft.str("coverId").isEmpty ? "上传作品封面" : "更换封面（已设置）")
@@ -1735,6 +1756,7 @@ struct InkCreatorView: View {
                 .pickerStyle(.segmented)
             }
 
+            InkRightsEditor(metadata: $metaDraft, locked: book.flag("originLocked"))
             BentoCard {
                 Text("AI 披露与许可协议").bentoType(.cardTitle)
                 Picker(
@@ -1767,12 +1789,18 @@ struct InkCreatorView: View {
                         set: { v in metaDraft = metaDraft.changing(["license": .string(v)]) }
                     )
                 ) {
-                    Text("保留权利").tag("RESERVED")
+                    if metaDraft.str("creationOrigin") == "REPRINT" {
+                        Text("CC BY").tag("BY")
+                    } else {
+                        Text("保留权利").tag("RESERVED")
+                    }
                     Text("CC BY-NC-ND").tag("BY-NC-ND")
                     Text("CC BY-NC-SA").tag("BY-NC-SA")
                     Text("CC BY-SA").tag("BY-SA")
                 }
                 .pickerStyle(.menu)
+                .disabled(book.flag("licenseLocked") ||
+                          (metaDraft.str("creationOrigin") == "REPRINT" && metaDraft.str("reprintBasis") != "OPEN_LICENSE"))
 
                 TextField(
                     "公开素材仓库 URL（GitHub / Gitee，可选）",
@@ -1807,7 +1835,7 @@ struct InkCreatorView: View {
             guard !Task.isCancelled, uid == ownerID, work == activeWorkID else { return }
             do {
                 let uploaded = try await context.creatorRepository.uploadImage(
-                    ownerID: uid, fileName: "cover.jpg", mimeType: "image/jpeg", data: jpeg
+                    ownerID: uid, fileName: "cover.jpg", mimeType: "image/jpeg", data: jpeg, fields: coverOptions.fields
                 )
                 guard !Task.isCancelled, uid == ownerID, work == activeWorkID else { return }
                 metaDraft["coverId"] = .string(try InkCreatorRepository.mediaID(uploaded))
@@ -1946,6 +1974,19 @@ struct InkCreatorView: View {
                 }
                 if !submitReviewOnly {
                     Toggle("包含作品基本资料更新", isOn: $submitIncludeMetadata)
+                    InkWorkRestriction(limited: $submissionOptions.limited)
+                        .onChange(of: submissionOptions.limited) { _, _ in submitAcceptedRights = false }
+                    Text("仅本次所选内容").bentoType(.cardTitle)
+                    InkItemLabelPicker(name: "批量限制查看", batch: .keep, choice: $submissionOptions.batch)
+                        .onChange(of: submissionOptions.batch) { _, _ in
+                            submissionOptions.nodes.removeAll()
+                            submissionOptions.essays.removeAll()
+                        }
+                    Text("可逐项调整。整作自标期间仍继承整作警告，图片单独设置。常规更新先发布后审核，需先审的内容按回执等待。")
+                        .bentoType(.caption)
+                    if submitVisibility != "PRIVATE" {
+                        Text("私图不会随作品公开。可在读者权限中按图确认是否转为公开。").bentoType(.caption)
+                    }
                 }
                 HStack {
                     Button("全选章节") {
@@ -1979,6 +2020,12 @@ struct InkCreatorView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!submissionReady || dirtyNodes.contains(rid))
+                if checked && !submitReviewOnly {
+                    InkItemLabelPicker(name: "当前内容", batch: submissionOptions.batch, choice: Binding(
+                        get: { submissionOptions.nodes[rid] ?? submissionOptions.batch },
+                        set: { submissionOptions.nodes[rid] = $0 }
+                    ))
+                }
             }
 
             if !submitReviewOnly {
@@ -1990,6 +2037,12 @@ struct InkCreatorView: View {
                             if value { submitEssayIDs.insert(id) } else { submitEssayIDs.remove(id) }
                         }
                     ))
+                    if submitEssayIDs.contains(id) {
+                        InkItemLabelPicker(name: "随笔", batch: submissionOptions.batch, choice: Binding(
+                            get: { submissionOptions.essays[String(id)] ?? submissionOptions.batch },
+                            set: { submissionOptions.essays[String(id)] = $0 }
+                        ))
+                    }
                 }
             }
 
@@ -2009,7 +2062,7 @@ struct InkCreatorView: View {
             Button("确认") { Task { await executeCreatorSubmit(firstPublish: firstPublish) } }
         } message: {
             let scope = ["PUBLIC": "公开", "PRIVATE": "仅自己", "PARTIAL": "部分可见"][submitVisibility] ?? submitVisibility
-            Text("内容 \(submitNodeIDs.count) 项，随笔 \(submitReviewOnly ? 0 : submitEssayIDs.count) 篇。\((!submitReviewOnly && submitIncludeMetadata) ? "包含作品资料。" : "")\(submitReviewOnly ? "暂不发布。" : "范围为" + scope + "。")")
+            Text("内容 \(submitNodeIDs.count) 项，随笔 \(submitReviewOnly ? 0 : submitEssayIDs.count) 篇。\((!submitReviewOnly && submitIncludeMetadata) ? "包含作品资料。" : "")\(submitReviewOnly ? "暂不发布。" : "范围为" + scope + "。自标项跳过内容审核，分项生效。")")
         }
     }
 
@@ -2027,6 +2080,19 @@ struct InkCreatorView: View {
                 Task { await loadCreatorReviews() }
             }
         } content: {
+            if !lastReceipt.rows("snapshots").isEmpty {
+                BentoCard {
+                    Text("本次提交回执").bentoType(.cardTitle)
+                    ForEach(Array(lastReceipt.rows("snapshots").enumerated()), id: \.offset) { _, item in
+                        let candidate = item.str("candidateVersion").nilIfBlank ?? item.str("version")
+                        let reader = item.str("readerVersion").nilIfBlank ?? "尚未开放"
+                        Text(item.str("displayName") + " · 候选版 " + candidate + " · 读者版 " + reader).bentoType(.caption)
+                        Text(item.releaseLabel).bentoType(.body)
+                    }
+                    Button("调整发布选项") { prepareSubmitPanel() }
+                    Button("编辑授权资料") { prepareMetadataPanel() }
+                }
+            }
             if reviewCards.isEmpty && !busy {
                 BentoEmptyState(symbol: "checkmark.circle", title: "当前分类暂无审核记录")
             } else {
@@ -2058,6 +2124,71 @@ struct InkCreatorView: View {
         }
     }
 
+    private func loadAccessInfo() async {
+        guard let ownerID else { return }
+        let work = activeWorkID
+        do {
+            let result = try await context.creatorRepository.query(ownerID: ownerID, op: "visibility", workID: work)
+            guard !Task.isCancelled, self.ownerID == ownerID, activeWorkID == work else { return }
+            accessInfo = result
+        } catch { noticeMessage = InkErrorMapper.describe(error) }
+    }
+
+    @ViewBuilder private var rightsAndMediaCard: some View {
+        let images = accessInfo.rows("privateMedia")
+        if let reason = accessInfo.str("reprintComplianceReason").nilIfBlank {
+            Text(reason).bentoType(.caption)
+        }
+        if accessInfo.flag("canRequestRightsVerification") {
+            Button("请求核实转载凭据") {
+                Task {
+                    guard let id = accessInfo["reprintCheckId"],
+                          await runCreatorCommand(op: "rightsVerification", input: ["checkId": id]) else { return }
+                    await loadAccessInfo()
+                    noticeMessage = "转载凭据核实请求已提交"
+                }
+            }
+        }
+        if !images.isEmpty {
+            BentoCard {
+                Text("作品引用的私图").bentoType(.cardTitle)
+                Text("私图不会随作品自动公开。只勾选有权公开的图片，每次最多 50 张。").bentoType(.caption)
+                ForEach(Array(images.enumerated()), id: \.offset) { _, item in
+                    let id = item.str("id")
+                    HStack {
+                        InkCreatorArtwork(context: context, workID: activeWorkID, mediaID: id).frame(width: 92, height: 92)
+                        Toggle((item.flag("authorLimited") ? "限制查看 · " : "私图 · ") + String(id.suffix(8)), isOn: Binding(
+                            get: { selectedPrivateImages.contains(id) },
+                            set: { active in
+                                if active, selectedPrivateImages.count < 50 { selectedPrivateImages.insert(id) }
+                                if !active { selectedPrivateImages.remove(id) }
+                            }
+                        ))
+                    }
+                }
+                Button("公开已选图片（\(selectedPrivateImages.count)）") { confirmImages = true }
+                    .disabled(selectedPrivateImages.isEmpty)
+                    .alert("确认公开这些图片？", isPresented: $confirmImages) {
+                        Button("取消", role: .cancel) {}
+                        Button("确认公开") {
+                            Task {
+                                let selected = images.filter { selectedPrivateImages.contains($0.str("id")) }
+                                let items = selected.map { InkJSONValue.object([
+                                    "id": .string($0.str("id")), "accessGeneration": $0["accessGeneration"] ?? .null
+                                ]) }
+                                guard await runCreatorCommand(op: "publishMedia", input: ["items": .array(items)].withIntent(accessInfo)) else { return }
+                                selectedPrivateImages = []
+                                await loadAccessInfo()
+                                noticeMessage = "已更新图片范围，未选中的图片仍为私密"
+                            }
+                        }
+                    } message: {
+                        Text("保留原有限制查看标记。其他文章或作品对同一张图片的引用也会按公开图展示。")
+                    }
+            }
+        }
+    }
+
     private var studioAccessView: some View {
         BentoListPage("") {
             BentoCard {
@@ -2071,16 +2202,25 @@ struct InkCreatorView: View {
 
                 .onChange(of: accessVisibility) { _, _ in visibilityAccepted = false }
 
-                if accessVisibility != book.str("visibility") {
+                InkWorkRestriction(limited: $accessLimited)
+                    .onChange(of: accessLimited) { _, _ in visibilityAccepted = false }
+                if accessVisibility != book.str("visibility") || accessLimited != book.flag("authorLimited") {
                     Toggle("我确认拥有本作的发布与授权权利", isOn: $visibilityAccepted)
                     Button("保存可见范围") {
                         Task {
                             guard await runCreatorCommand(
                                 op: "visibility",
-                                input: ["visibility": .string(accessVisibility), "rightsAccepted": .bool(visibilityAccepted)]
+                                input: ["visibility": .string(accessVisibility), "rightsAccepted": .bool(visibilityAccepted),
+                                        "authorLimited": .bool(accessLimited),
+                                        "expectedVersion": .int(Int64(book.num("version")))].withIntent(book)
                             ) else { return }
                             visibilityAccepted = false
                             await openWorkDraft(workID: activeWorkID, targetPanel: .access)
+                            accessLimited = book.flag("authorLimited")
+                            accessVisibility = book.str("visibility")
+                            await loadAccessInfo()
+                            noticeMessage = book.str("pendingVisibility").isEmpty
+                                ? "阅读设置已更新，待补审内容仍会显示警告" : "等待发布条件满足后切换范围"
                         }
                     }
                     .buttonStyle(BentoButtonStyle())
@@ -2088,6 +2228,7 @@ struct InkCreatorView: View {
                 }
             }
 
+            rightsAndMediaCard
             if book.str("visibility") == "PARTIAL" {
                 BentoCard {
                     Text("已授权读者").bentoType(.cardTitle)
@@ -2167,6 +2308,7 @@ struct InkCreatorView: View {
             viewers = []
             invites = []
             links = []
+            await loadAccessInfo()
             if book.str("visibility") == "PARTIAL" { await loadAccess() }
         }
         .alert("确认下架作品？", isPresented: $confirmUnpublish) {
@@ -2343,6 +2485,7 @@ struct InkCreatorView: View {
                 op: "create",
                 input: [
                     "creationRequestId": .string(createReqID),
+                    "authorLimited": .bool(createLimited),
                     "visibility": .string("PRIVATE"),
                     "type": .string(isNovel ? "MANUSCRIPT" : "GALLERY"),
                     "metadata": .object(meta)
@@ -2361,6 +2504,11 @@ struct InkCreatorView: View {
     }
 
     private func openWorkDraft(workID: Int, targetPanel: StudioPanel) async {
+        if activeWorkID != workID {
+            lastReceipt = [:]
+            illustrationOptions = InkImageOptions()
+            coverOptions = InkImageOptions()
+        }
         guard let uid = ownerID, workID > 0 else { return }
         busy = true
         noticeMessage = nil
@@ -2697,6 +2845,7 @@ struct InkCreatorView: View {
             $0.str("kind") != "IMAGE" && (isGal || $0.str("kind") != "FOLDER")
         }
         submitVisibility = book.str("visibility").nilIfBlank ?? "PRIVATE"
+        submissionOptions = InkSubmissionOptions(limited: book.flag("authorLimited"))
         submitIncludeMetadata = book.num("publicEditionVersion") == 0
         submitReviewOnly = false
         submissionReady = false
@@ -2744,9 +2893,11 @@ struct InkCreatorView: View {
             "rightsAccepted": .bool(submitAcceptedRights),
             "reviewOnly": .bool(submitReviewOnly)
         ]
-        if firstPublish && !submitReviewOnly {
-            payload["targetVisibility"] = .string(submitVisibility)
+        if firstPublish && !submitReviewOnly { payload["targetVisibility"] = .string(submitVisibility) }
+        if !submitReviewOnly {
+            payload = payload.changing(submissionOptions.fields(selected: submitNodeIDs, notes: submitEssayIDs))
         }
+        payload = payload.withIntent(book)
         do {
             let key = "submit_\(activeWorkID)"
             let pending = await context.creatorDraftShelf.read(ownerID: uid, key: key)
@@ -2757,14 +2908,14 @@ struct InkCreatorView: View {
             ])
             guard ownerID == uid else { return }
             payload["idempotencyKey"] = .string(id)
-            _ = try await context.creatorRepository.command(
+            lastReceipt = try await context.creatorRepository.command(
                 ownerID: uid,
                 op: "submit",
                 workID: activeWorkID,
                 input: payload
             )
             await context.creatorDraftShelf.delete(ownerID: uid, key: key)
-            nav.showToast("已提交审核", kind: .success)
+            nav.showToast(submitReviewOnly ? "已提交所选内容，暂不发布" : "提交完成，请查看逐项回执", kind: .success)
             await openWorkDraft(workID: activeWorkID, targetPanel: .reviews)
             reviewTab = "processing"
             panel = .reviews

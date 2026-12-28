@@ -1,0 +1,30 @@
+{
+  "id": "ch_00000005",
+  "node_id": "ch_00000005",
+  "work_id": 101,
+  "edition_version": 7,
+  "revision_id": 7,
+  "resource_version": 3,
+  "units": [],
+  "pages": [],
+  "comment_counts": {},
+  "node": {
+    "id": "ch_00000005",
+    "space": "BODY",
+    "kind": "CHAPTER",
+    "name": "熄灭的信标",
+    "blocks": [],
+    "parent_id": "vol_00000001",
+    "resource_version": 3
+  },
+  "media_urls": {},
+  "media_meta": {},
+  "media_delivery": {},
+  "review": {
+    "level": "LIMITED"
+  },
+  "access_state": "WARNING",
+  "warning_challenge": "1700000000.4444444444444444444444444444444444444444444444444444444444444444",
+  "warning_message": "这篇内容及其附图可能包含敏感或尚未审核的内容。继续后会在本次阅读中显示。",
+  "limited": true
+}

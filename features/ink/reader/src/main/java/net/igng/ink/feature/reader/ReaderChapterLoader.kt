@@ -58,7 +58,7 @@ internal class ReaderChapterLoader(
                 // A foreground request may have joined a speculative revalidation.
                 // Give it the same offline fallback as a request that started the flight.
                 if (!forceRefresh && result.error.isNetworkOrServer) {
-                    repository.peekNode(workId, nodeId)?.let { return ApiResult.Success(it) }
+                    repository.peekNode(workId, nodeId)?.takeIf { it.permitsOffline }?.let { return ApiResult.Success(it) }
                 }
             }
             return result
@@ -73,12 +73,7 @@ internal class ReaderChapterLoader(
     private suspend fun fetchNode(nodeId: String, forceRefresh: Boolean, speculative: Boolean): ApiResult<InkNodeDetailDto> {
         return try {
             val offline = if (forceRefresh) null else repository.hydrateNode(workId, nodeId)
-            if (offline != null) {
-                if (repository.isNodeOfflineAvailable(workId, nodeId)) {
-                    return ApiResult.Success(offline)
-                }
-                repository.peekFreshNode(workId, nodeId)?.let { return ApiResult.Success(it) }
-            }
+            // A downloaded chapter is a fallback only. An online visit always asks the gateway first.
             if (speculative && !mayPrefetch()) {
                 return ApiResult.Failure(ApiException(-1, "reader.prefetch_busy", "正在准备相邻章节"))
             }

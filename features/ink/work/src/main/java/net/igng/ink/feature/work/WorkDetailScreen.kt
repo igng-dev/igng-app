@@ -92,6 +92,9 @@ import net.igng.ink.common.InkDiscussionSheet
 import net.igng.ink.common.InkOfflineDownloadSheet
 import net.igng.ink.common.InkReportSheet
 import net.igng.ink.common.InkTocSheet
+import net.igng.ink.common.InkAdditionalWarnings
+import net.igng.ink.common.InkReadingWarning
+import net.igng.ink.common.rememberInkReadingVisit
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCachePolicies
@@ -141,17 +144,13 @@ fun WorkDetailScreen(
         container.settingsRepository.localReadHistoryFlow(scopedUserId)
     }.collectAsState(initial = emptyList())
 
-    val (workState, workHandle) = rememberConditionalSwrResource<InkWorkDetailDto>(
-        cache = container.swrCache,
-        cacheKey = InkCacheKeys.workDetail(workId),
-        scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.WorkDetail,
-        tags = setOf(InkCacheTags.WORKS, InkCacheTags.work(workId)),
-        diskCodec = InkDiskCodecs.workDetail(workId),
-        legacyRawProvider = { container.workRepository.readOfflineWorkDetailRaw(workId) },
-        slotKey = "ink_work_detail_$workId",
-    ) { etag ->
-        container.workRepository.getWorkDetailConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
+    val workState = rememberInkReadingVisit(container, "work:$workId") {
+        container.workRepository.getWorkDetailCached(workId)
+    }
+    val warning = workState.data?.takeIf { it.requiresWarning }
+    if (warning != null) {
+        InkReadingWarning(container, workId, warning.warningChallenge, warning.warningMessage, onBack, workState::refresh)
+        return
     }
 
     val offlineCatalog by container.offlineStorage.catalog.collectAsState()
@@ -219,19 +218,9 @@ fun WorkDetailScreen(
     // Non-blocking SWR-backed secondary previews shared with WorkEssaysListScreen & InkDiscussionSheet.
     // Novel essays live directly inside the novel reader (chapter/volume/book endings); only comics
     // keep the detail-page essays entry until the comic reader renders essays inline.
-    val (essaysState, essaysHandle) = rememberConditionalSwrResource<InkEssaysResponseDto>(
-        cache = container.swrCache,
-        cacheKey = InkCacheKeys.essays(workId),
-        scope = IgngCacheScope.SESSION_AWARE,
-        policy = InkCachePolicies.Essays,
-        tags = setOf(InkCacheTags.ESSAYS, InkCacheTags.work(workId)),
-        diskCodec = InkDiskCodecs.essays(workId),
-        enabled = work?.isGallery == true,
-        slotKey = "ink_work_detail_essays_$workId",
-    ) { etag ->
-        container.workRepository.listEssaysConditional(workId, ifNoneMatch = etag).toConditionalFetchResult()
+    val essaysState = rememberInkReadingVisit(container, "essays:$workId", enabled = work?.isGallery == true) {
+        container.workRepository.listEssays(workId)
     }
-
     val (reviewsState, reviewsHandle) = rememberSwrResource<InkCommentsResponseDto>(
         cache = container.swrCache,
         cacheKey = InkCacheKeys.comments(workId = workId, targetType = "WORK", includeSpoilers = false),
@@ -406,8 +395,8 @@ fun WorkDetailScreen(
                                 container.syncPendingLocalProgress(workIdFilter = workId)
                                 container.syncPendingLocalBookmarks(workIdFilter = workId)
                             }
-                            workHandle.refresh()
-                            if (work?.isGallery == true) essaysHandle.silentRefresh()
+                            workState.refresh()
+                            if (work?.isGallery == true) essaysState.refresh()
                             reviewsHandle.silentRefresh()
                             if (authed) cloudBookmarksHandle.silentRefresh()
                         }
@@ -417,7 +406,7 @@ fun WorkDetailScreen(
                     when {
                         workState.isInitialLoading && work == null -> IgngLoadingCenter(loading = true)
                         workState.error != null && work == null -> Box(Modifier.padding(16.dp)) {
-                            IgngErrorTile(message = workState.error!!, onRetry = { workHandle.refresh() })
+                            IgngErrorTile(message = workState.error!!, onRetry = { workState.refresh() })
                         }
                         work != null -> LazyColumn(
                             modifier = Modifier.fillMaxSize(),
@@ -431,6 +420,7 @@ fun WorkDetailScreen(
                         ) {
                             // 1. De-forumized Reading Stage Header
                             item(key = "hero") {
+                                InkAdditionalWarnings(container, workId, work.mediaDelivery, work.supplementalWarnings, workState::refresh)
                                 WorkHeroStage(
                                     work = work,
                                     endpoints = container.endpoints,
@@ -696,7 +686,7 @@ fun WorkDetailScreen(
             onRequireLogin = onRequireLogin,
             onDismiss = { showReviewsSheet = false },
             onCommentPosted = {
-                workHandle.silentRefresh()
+                workState.refresh()
                 reviewsHandle.silentRefresh()
             },
         )
