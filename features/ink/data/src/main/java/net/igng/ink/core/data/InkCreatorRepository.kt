@@ -6,6 +6,20 @@ import kotlinx.serialization.json.put
 import net.igng.core.network.ApiResult
 import net.igng.core.network.IgngHttpClient
 
+// A legacy gateway validates the envelope strictly but passes input through.
+// Never retry a rejected publication without this marker.
+private val reviewOperations = setOf("create", "submit", "visibility", "importCommit", "publishMedia", "rightsVerification", "essayShow")
+
+internal fun creatorCommandBody(owner: String, op: String, workId: Int?, id: String?, input: JsonObject) =
+    buildJsonObject {
+        put("owner", owner)
+        put("op", op)
+        if (op in reviewOperations) put("review_policy", 1)
+        workId?.let { put("work", it) }
+        id?.let { put("id", it) }
+        put("input", input)
+    }
+
 class InkCreatorRepository(private val http: IgngHttpClient, private val ownerId: Long) {
     private val owner get() = ownerId.toString()
     suspend fun query(op: String, workId: Int? = null, id: String? = null, extra: Map<String, String?> = emptyMap()): ApiResult<JsonObject> =
@@ -14,9 +28,7 @@ class InkCreatorRepository(private val http: IgngHttpClient, private val ownerId
             workId?.let { put("work", it.toString()) }; id?.let { put("id", it) }; putAll(extra)
         }, requireAuth = true)
     suspend fun command(op: String, workId: Int? = null, id: String? = null, input: JsonObject = buildJsonObject {}): ApiResult<JsonObject> =
-        http.post("ink/creator", buildJsonObject {
-            put("owner", owner); put("op", op); workId?.let { put("work", it) }; id?.let { put("id", it) }; put("input", input)
-        }, requireAuth = true)
+        http.post("ink/creator", creatorCommandBody(owner, op, workId, id, input), requireAuth = true)
     suspend fun saveNode(workId: Int, nodeId: String, version: Int, node: JsonObject): ApiResult<JsonObject> =
         command("edit", workId, nodeId, buildJsonObject { put("baseVersion", version); put("bodyFormatVersion", 2); put("node", node) })
     suspend fun uploadImage(fileName: String, mimeType: String, bytes: ByteArray, key: String = java.util.UUID.randomUUID().toString(), fields: Map<String, String> = emptyMap()): ApiResult<JsonObject> =

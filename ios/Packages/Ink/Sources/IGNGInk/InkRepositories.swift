@@ -1248,12 +1248,28 @@ public struct InkWorkRepository: Sendable {
 
 // MARK: - Creator Repository & Atomic Local Draft Shelf
 
-private struct InkCreatorCommandBody: Encodable, Sendable {
+struct InkCreatorCommandBody: Encodable, Sendable {
     let owner: String
     let op: String
     let work: Int?
     let id: String?
     let input: InkJSONObject
+    let review_policy: Int?
+
+    init(owner: String, op: String, work: Int?, id: String?, input: InkJSONObject) {
+        self.owner = owner
+        self.op = op
+        self.work = work
+        self.id = id
+        self.input = input
+        // Legacy gateways must reject these commands before processing input.
+        switch op {
+        case "create", "submit", "visibility", "importCommit", "publishMedia", "rightsVerification", "essayShow":
+            review_policy = 1
+        default:
+            review_policy = nil
+        }
+    }
 }
 
 public struct InkCreatorRepository: Sendable {

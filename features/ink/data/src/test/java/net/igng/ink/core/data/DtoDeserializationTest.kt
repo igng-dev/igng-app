@@ -33,6 +33,17 @@ import org.junit.Test
 
 class DtoDeserializationTest {
     @Test
+    fun privacyAwareCommandsRequireExplicitGatewaySupport() {
+        val input = buildJsonObject { put("authorLimited", true) }
+        for (op in listOf("create", "submit", "visibility", "importCommit", "publishMedia", "rightsVerification", "essayShow")) {
+            val body = creatorCommandBody("7", op, 42, null, input)
+            assertEquals(JsonPrimitive(1), body["review_policy"])
+            assertEquals(input, body["input"])
+        }
+        assertFalse("review_policy" in creatorCommandBody("7", "edit", 42, "chapter", input))
+    }
+
+    @Test
     fun creatorChapterHasIndependentVersionAndRichText() {
         val response = json.parseToJsonElement(loadFixture("creator_node.json")).jsonObject.getValue("result").jsonObject
         assertEquals(4, response.getValue("version").jsonPrimitive.int)

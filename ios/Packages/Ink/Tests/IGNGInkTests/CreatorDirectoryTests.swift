@@ -3,6 +3,19 @@ import IGNGCore
 import Testing
 @testable import IGNGInk
 
+@Test func privacyAwareCommandsRequireExplicitGatewaySupport() throws {
+    func payload(_ op: String) throws -> [String: Any] {
+        let body = InkCreatorCommandBody(owner: "7", op: op, work: 42, id: nil, input: ["authorLimited": .bool(true)])
+        return try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(body)) as? [String: Any])
+    }
+    for op in ["create", "submit", "visibility", "importCommit", "publishMedia", "rightsVerification", "essayShow"] {
+        let body = try payload(op)
+        #expect(body["review_policy"] as? Int == 1)
+        #expect((body["input"] as? [String: Bool])?["authorLimited"] == true)
+    }
+    #expect(try payload("edit")["review_policy"] == nil)
+}
+
 @Test func creatorSelectionSurvivesFilteringAndRejectsInvalidMoves() throws {
     let chapter: InkJSONObject = ["id": .string("a"), "kind": .string("CHAPTER"), "order": .int(0)]
     let folder: InkJSONObject = ["id": .string("b"), "kind": .string("FOLDER"), "order": .int(1)]
