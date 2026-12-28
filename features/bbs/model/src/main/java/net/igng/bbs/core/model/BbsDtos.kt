@@ -723,6 +723,8 @@ data class CreatorOverviewDto(
 
 @Serializable
 data class PostDraftDto(
+    val visibility: String? = null,
+    @SerialName("author_limited") val authorLimited: Boolean? = null,
     @SerialName("category_id") val categoryId: String? = null,
     @SerialName("cover_media_id") val coverMediaId: String? = null,
     val copyright: String? = null,
@@ -805,7 +807,10 @@ data class CreatorPostDetailDto(
     @SerialName("allow_late_release") val allowLateRelease: Boolean = false,
     @SerialName("publication_state") val publicationState: String? = null,
     @SerialName("review_state") val reviewState: String? = null,
-)
+) {
+    val draftVisibility: String get() = draft?.visibility ?: visibility
+    val draftAuthorLimited: Boolean get() = draft?.authorLimited ?: authorLimited
+}
 
 @Serializable
 data class PostSubmitResponseDto(

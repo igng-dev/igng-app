@@ -122,6 +122,17 @@ public struct BBSMediaMetaDTO: Codable, Equatable, Sendable {
         case restrictedWarning = "restricted_warning"
     }
 
+    public init(upload: BBSCreatorMediaFileDTO) {
+        width = upload.width
+        height = upload.height
+        mimeType = upload.mimeType
+        display = upload.needsWarning ? "WARN_IMAGE" : upload.display
+        accessState = upload.accessState
+        warningChallenge = upload.warningChallenge
+        warningMessage = upload.warningMessage
+        restrictedWarning = upload.restrictedWarning
+    }
+
     public init(width: Int = 0, height: Int = 0, mimeType: String? = nil) {
         self.width = width; self.height = height; self.mimeType = mimeType
         display = nil; accessState = nil; warningChallenge = nil

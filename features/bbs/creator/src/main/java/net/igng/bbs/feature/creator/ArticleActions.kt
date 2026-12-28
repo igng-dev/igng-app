@@ -102,6 +102,7 @@ internal fun ArticleActions(
     var summary by remember { mutableStateOf("") }
     var cover by remember { mutableStateOf("") }
     var coverPreviewUrl by remember { mutableStateOf<String?>(null) }
+    var coverWarning by remember { mutableStateOf<net.igng.bbs.core.model.MediaMetaDto?>(null) }
     var showCoverPicker by remember { mutableStateOf(false) }
     var copyright by remember { mutableStateOf("") }
     var comments by remember { mutableStateOf(true) }
@@ -140,13 +141,14 @@ internal fun ArticleActions(
         category = draft?.categoryId ?: p.category?.id
         summary = (draft?.summary ?: p.summary).orEmpty()
         column = p.column?.id.orEmpty()
-        visibility = p.visibility
-        authorLimited = p.authorLimited
+        visibility = draft?.visibility ?: p.visibility
+        authorLimited = draft?.authorLimited ?: p.authorLimited
         allowLateRelease = p.allowLateRelease
         comments = p.commentsEnabled
         val nextCover = (if (draft?.categoryId != null) draft.coverMediaId else p.coverMediaId).orEmpty()
         cover = nextCover
-        coverPreviewUrl = container.endpoints.resolveMediaIdPreviewUrl(nextCover, p.id)
+        coverPreviewUrl = container.endpoints.resolveMediaIdPreviewUrl(nextCover, mediaUrls = p.mediaUrls)
+        coverWarning = p.mediaMeta[nextCover.removePrefix("med_")]?.takeIf { it.needsConfirmation() }
         copyright = (if (draft?.categoryId != null) draft.copyright else p.copyright).orEmpty()
     }
 
@@ -483,10 +485,19 @@ internal fun ArticleActions(
                                     CreatorCoverPickerField(
                                         coverMediaId = cover,
                                         previewUrl = coverPreviewUrl,
+                                        onConfirmCover = coverWarning?.let { warning -> {
+                                            val url = coverPreviewUrl
+                                            if (url != null && container.httpClient.reviewSession.confirm(url, warning.warningChallenge)) {
+                                                coverWarning = null
+                                            } else {
+                                                error = "图片确认已失效，请重新打开设置。"
+                                            }
+                                        } },
                                         onPickFromMediaLibrary = { showCoverPicker = true },
                                         onRemoveCover = {
                                             cover = ""
                                             coverPreviewUrl = null
+                                            coverWarning = null
                                         },
                                     )
                                 }
@@ -874,6 +885,7 @@ internal fun ArticleActions(
             onSelect = { file ->
                 cover = file.id
                 coverPreviewUrl = container.endpoints.resolveMediaUrl(file.url)
+                coverWarning = file.previewMeta().takeIf { it.needsConfirmation() }
                 showCoverPicker = false
             },
             onDismiss = { showCoverPicker = false },

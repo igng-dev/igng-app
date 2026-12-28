@@ -197,3 +197,26 @@ import IGNGCore
     reloaded.delete(id: "d1")
     #expect(reloaded.drafts.isEmpty)
 }
+
+@Test func bbsCoverAndCreatorPreviewKeepTheGatewayContext() throws {
+    let cover = "https://www.igng.net/api/v1/media/med_abc/content?post_id=post_2&version=7"
+    let summary = try JSONDecoder().decode(BBSPostSummaryDTO.self,
+        from: Data(#"{"id":"post_2","cover_url":"\#(cover)"}"#.utf8))
+    #expect(summary.coverUrl == cover)
+    #expect(summary.coverMediaId == nil)
+    let personal = "https://www.igng.net/api/v1/media/med_abc/content?access_generation=4"
+    let upload = try JSONDecoder().decode(BBSCreatorMediaFileDTO.self, from: Data(
+        #"{"id":"med_abc","raw_id":"abc","url":"\#(personal)","author_limited":true,"visibility":"PRIVATE","access_state":"WARNING","warning_challenge":"fixture-warning"}"#.utf8))
+    let metadata = BBSMediaMetaDTO(upload: upload)
+    #expect(metadata.display == "WARN_IMAGE")
+    #expect(metadata.warningChallenge == "fixture-warning")
+    let source = "![](/api/media/files/abc/content)"
+    #expect(BBSMediaResolver.resolveMarkdown(source, mediaUrls: ["abc": upload.url], endpoints: IgngEndpoints()) == "![](\(personal))")
+}
+
+@Test func creatorDraftPreservesItsAudienceAndWarningSeparatelyFromPublishedContent() throws {
+    let value = try JSONDecoder().decode(BBSCreatorPostDetailDTO.self, from: Data(
+        #"{"visibility":"public","author_limited":false,"draft":{"visibility":"private","author_limited":true}}"#.utf8))
+    #expect(value.draftVisibility == "private")
+    #expect(value.draftAuthorLimited)
+}

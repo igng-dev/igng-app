@@ -124,6 +124,8 @@ public struct BBSCreatorOverviewDTO: Codable, Equatable, Sendable {
 }
 
 public struct BBSPostDraftDTO: Codable, Equatable, Sendable {
+    public let visibility: String?
+    public let authorLimited: Bool?
     public let categoryId: String?
     public let coverMediaId: String?
     public let copyright: String?
@@ -135,6 +137,8 @@ public struct BBSPostDraftDTO: Codable, Equatable, Sendable {
     public let updatedAt: String?
 
     enum CodingKeys: String, CodingKey {
+        case visibility
+        case authorLimited = "author_limited"
         case categoryId = "category_id"
         case coverMediaId = "cover_media_id"
         case copyright, title, content, summary, tags, format
@@ -143,6 +147,8 @@ public struct BBSPostDraftDTO: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        visibility = try c.decodeIfPresent(String.self, forKey: .visibility)
+        authorLimited = try c.decodeIfPresent(Bool.self, forKey: .authorLimited)
         categoryId = try c.decodeIfPresent(String.self, forKey: .categoryId)
         coverMediaId = try c.decodeIfPresent(String.self, forKey: .coverMediaId)
         copyright = try c.decodeIfPresent(String.self, forKey: .copyright)
@@ -211,6 +217,8 @@ public struct BBSCreatorInvitesDTO: Codable, Equatable, Sendable {
 }
 
 public struct BBSCreatorPostDetailDTO: Codable, Equatable, Identifiable, Sendable {
+    public var draftVisibility: String { draft?.visibility ?? visibility }
+    public var draftAuthorLimited: Bool { draft?.authorLimited ?? authorLimited ?? false }
     public let authorLimited: Bool?
     public let reviewState: String?
     public let allowLateRelease: Bool?

@@ -248,7 +248,7 @@ struct BBSArticleManager: View {
             let value = try await bbs.creator.getPostDetail(post.id)
             guard !Task.isCancelled else { return }
             detail = value
-            authorLimited = value.authorLimited ?? false
+            authorLimited = value.draftAuthorLimited
             allowLateRelease = value.allowLateRelease ?? false
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = Self.beijing

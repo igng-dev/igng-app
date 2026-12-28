@@ -335,7 +335,7 @@ internal class BbsEditorRequestInterceptor(
                 null,
                 200,
                 "OK",
-                mapOf("Cache-Control" to "max-age=300"),
+                mapOf("Cache-Control" to "private, no-store"),
                 ByteArrayInputStream(bytes),
             )
         }.getOrElse {

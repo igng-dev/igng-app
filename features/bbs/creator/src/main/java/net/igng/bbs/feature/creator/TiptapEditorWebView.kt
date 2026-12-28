@@ -250,6 +250,12 @@ internal class TiptapEditorController(
         }
     }
 
+    /** Re-fetch the newly confirmed preview without replacing the document or its undo history. */
+    fun retryImagePreview(mediaId: String) {
+        val id = quoteJsArg(mediaId)
+        runOrQueue("document.querySelectorAll('img').forEach(img => { if (img.src.includes($id)) img.src = img.src; });")
+    }
+
     private fun runOrQueue(script: String) {
         if (!pageLoaded || !bridgeReady || webView == null) {
             queuedCommands.addLast(script)

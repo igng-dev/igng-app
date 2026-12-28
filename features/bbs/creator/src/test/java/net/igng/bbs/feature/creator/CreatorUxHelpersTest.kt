@@ -1,11 +1,28 @@
 package net.igng.bbs.feature.creator
 
+import net.igng.bbs.core.model.CreatorMediaFileDto
 import net.igng.bbs.core.model.SiteEndpoints
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class CreatorUxHelpersTest {
+    @Test
+    fun creatorPreviewUsesExactPersonalUrlAndPreservesItsIndependentWarning() {
+        val endpoints = SiteEndpoints()
+        val id = "0123456789abcdef0123456789abcdef"
+        val url = "https://www.igng.net/api/v1/media/med_$id/content?access_generation=4"
+        val file = CreatorMediaFileDto(
+            id = "med_$id", rawId = id, url = url, visibility = "PRIVATE", authorLimited = true,
+            warningChallenge = "fixture-warning", accessState = "WARNING",
+        )
+        val urls = mapOf(id to url)
+        assertEquals(url, endpoints.resolveMediaIdPreviewUrl(file.id, "post_7", urls))
+        assertEquals(url, endpoints.resolvePostMediaUrl("/api/media/files/$id/content", "post_7", urls))
+        assertEquals(true, file.previewMeta().needsConfirmation())
+        assertEquals("fixture-warning", file.previewMeta().warningChallenge)
+    }
+
 
     @Test
     fun moveItemInListMovesForwardBackwardAndIgnoresOutOfBounds() {

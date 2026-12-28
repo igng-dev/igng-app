@@ -34,6 +34,8 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -80,6 +82,7 @@ import net.igng.bbs.core.model.AppPreferences
 import net.igng.bbs.core.model.BbsFormatters
 import net.igng.bbs.core.model.ColumnSummaryDto
 import net.igng.bbs.core.model.CreatorPostDetailDto
+import net.igng.bbs.core.model.CreatorMediaFileDto
 import net.igng.bbs.core.model.ListWrapperDto
 import net.igng.bbs.core.model.MediaMetaDto
 import net.igng.bbs.core.model.publicationLabel
@@ -272,7 +275,9 @@ fun NativeWysiwygEditorScreen(
             context = context.applicationContext,
             container = container,
             postIdProvider = { currentPostId },
-            mediaUrlsProvider = { mediaUrlsMap },
+            mediaUrlsProvider = {
+                mediaUrlsMap.filterKeys { mediaMetaMap[it]?.needsConfirmation() != true }
+            },
         )
     }
 
@@ -331,6 +336,27 @@ fun NativeWysiwygEditorScreen(
         }
     }
 
+    fun registerUpload(file: CreatorMediaFileDto) {
+        val id = file.rawId.ifBlank { file.id.removePrefix("med_") }.lowercase()
+        if (id.isBlank()) return
+        container.endpoints.resolveMediaUrl(file.url)?.let { url ->
+            mediaUrlsMap = mediaUrlsMap + (id to url)
+        }
+        mediaMetaMap = mediaMetaMap + (id to file.previewMeta())
+    }
+
+    fun confirmPreview(id: String) {
+        val url = container.endpoints.resolveMediaUrl(mediaUrlsMap[id])
+        val metadata = mediaMetaMap[id] ?: return
+        if (url != null && container.httpClient.reviewSession.confirm(url, metadata.warningChallenge)) {
+            mediaMetaMap = mediaMetaMap + (id to metadata.copy(display = "IMAGE", accessState = "ALLOW", warningChallenge = null))
+            controller.retryImagePreview(id)
+        } else {
+            statusBanner = "图片确认已失效，请保存草稿并重新打开。"
+            statusBannerTone = IgngTone.WARNING
+        }
+    }
+
     fun uploadMediaToImageNode(upload: PendingImageUpload) {
         scope.launch {
             pendingUploads = pendingUploads + (upload.uploadId to upload.copy(failed = false, errorMessage = null))
@@ -341,25 +367,7 @@ fun NativeWysiwygEditorScreen(
                 is ApiResult.Success -> {
                     val uploaded = res.data
                     val mdUrl = uploaded.markdownUrl.ifBlank { uploaded.url }
-                    val hexId = uploaded.rawId.trim().lowercase().takeIf { it.length == 32 }
-                        ?: net.igng.bbs.core.model.SiteEndpoints.extractMediaHexId(mdUrl)
-                        ?: net.igng.bbs.core.model.SiteEndpoints.extractMediaHexId(uploaded.url)
-                    if (hexId != null) {
-                        if (uploaded.url.isNotBlank()) {
-                            mediaUrlsMap = mediaUrlsMap + (
-                                hexId to (container.endpoints.resolveMediaUrl(uploaded.url, currentPostId) ?: uploaded.url)
-                            )
-                        }
-                        if (uploaded.width > 0 && uploaded.height > 0) {
-                            mediaMetaMap = mediaMetaMap + (
-                                hexId to MediaMetaDto(
-                                    width = uploaded.width,
-                                    height = uploaded.height,
-                                    mimeType = uploaded.mimeType ?: uploaded.contentType,
-                                )
-                            )
-                        }
-                    }
+                    registerUpload(uploaded)
                     controller.resolveImageUpload(
                         uploadId = upload.uploadId,
                         src = mdUrl,
@@ -410,6 +418,7 @@ fun NativeWysiwygEditorScreen(
             val (bytes, mime, fileName) = payload
             when (val res = container.creatorRepository.uploadMedia(fileName, mime, bytes, privateUploads, limitedUploads)) {
                 is ApiResult.Success -> {
+                    registerUpload(res.data)
                     cover = res.data.id
                     statusBanner = "封面已更新"
                     statusBannerTone = IgngTone.ACCENT
@@ -440,14 +449,7 @@ fun NativeWysiwygEditorScreen(
                 is ApiResult.Success -> {
                     val uploaded = res.data
                     val mdUrl = uploaded.markdownUrl.ifBlank { uploaded.url }
-                    val hexId = uploaded.rawId.trim().lowercase().takeIf { it.length == 32 }
-                        ?: net.igng.bbs.core.model.SiteEndpoints.extractMediaHexId(mdUrl)
-                        ?: net.igng.bbs.core.model.SiteEndpoints.extractMediaHexId(uploaded.url)
-                    if (hexId != null && uploaded.url.isNotBlank()) {
-                        mediaUrlsMap = mediaUrlsMap + (
-                            hexId to (container.endpoints.resolveMediaUrl(uploaded.url, currentPostId) ?: uploaded.url)
-                        )
-                    }
+                    registerUpload(uploaded)
                     controller.updateImageAt(pos = pos, src = mdUrl)
                     statusBanner = "图片已替换"
                     statusBannerTone = IgngTone.ACCENT
@@ -520,8 +522,8 @@ fun NativeWysiwygEditorScreen(
                     tagsInput = (d.draft?.tags ?: d.tags).joinToString(", ")
                     selectedCategoryId = d.draft?.categoryId ?: d.category?.id ?: selectedCategoryId
                     selectedColumnId = d.column?.id ?: selectedColumnId
-                    visibility = d.visibility
-                    authorLimited = d.authorLimited
+                    visibility = d.draftVisibility
+                    authorLimited = d.draftAuthorLimited
                     allowLateRelease = d.allowLateRelease
                     mediaUrlsMap = d.mediaUrls
                     mediaMetaMap = d.mediaMeta
@@ -601,8 +603,8 @@ fun NativeWysiwygEditorScreen(
         tagsInput = (latest.draft?.tags ?: latest.tags).joinToString(", ")
         selectedCategoryId = latest.draft?.categoryId ?: latest.category?.id ?: selectedCategoryId
         selectedColumnId = latest.column?.id ?: selectedColumnId
-        visibility = latest.visibility
-        authorLimited = latest.authorLimited
+        visibility = latest.draftVisibility
+        authorLimited = latest.draftAuthorLimited
         allowLateRelease = latest.allowLateRelease
         mediaUrlsMap = latest.mediaUrls
         mediaMetaMap = latest.mediaMeta
@@ -986,11 +988,12 @@ fun NativeWysiwygEditorScreen(
             previewText = content
         }
         val doc = remember(previewText, format, currentPostId, mediaUrlsMap, mediaMetaMap) {
+            val visibleMedia = mediaUrlsMap.filterKeys { mediaMetaMap[it]?.needsConfirmation() != true }
             MarkdownParser.parse(
                 source = previewText,
                 format = format,
                 resolveUrl = { raw ->
-                    container.endpoints.resolvePostMediaUrl(raw, currentPostId, mediaUrlsMap)
+                    container.endpoints.resolvePostMediaUrl(raw, currentPostId, visibleMedia)
                 },
                 resolveImageAspectRatio = { raw, resolved ->
                     container.endpoints.resolvePostMediaAspectRatio(raw, mediaMetaMap)
@@ -1136,6 +1139,24 @@ fun NativeWysiwygEditorScreen(
                         recoverableDraft = null
                     },
                 )
+            }
+        }
+
+        val warnings = remember(content, mediaMetaMap) {
+            mediaMetaMap.filter { (id, info) -> info.needsConfirmation() && content.contains(id) }
+        }
+        if (warnings.isNotEmpty()) {
+            var showImageWarnings by remember { mutableStateOf(false) }
+            Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                IgngSecondaryButton(text = "部分插图限制查看", onClick = { showImageWarnings = true })
+                DropdownMenu(expanded = showImageWarnings, onDismissRequest = { showImageWarnings = false }) {
+                    warnings.keys.forEach { id ->
+                        DropdownMenuItem(
+                            text = { Text("确认查看受限图片 · " + id.takeLast(6)) },
+                            onClick = { showImageWarnings = false; confirmPreview(id) },
+                        )
+                    }
+                }
             }
         }
 
@@ -1499,8 +1520,9 @@ fun NativeWysiwygEditorScreen(
             copyright = copyright,
             onCopyrightChange = { copyright = it },
             coverMediaId = cover,
-            endpoints = container.endpoints,
-            currentPostId = currentPostId,
+            coverPreviewUrl = container.endpoints.resolveMediaIdPreviewUrl(cover, mediaUrls = mediaUrlsMap),
+            onConfirmCover = cover.removePrefix("med_").takeIf { mediaMetaMap[it]?.needsConfirmation() == true }
+                ?.let { id -> { confirmPreview(id) } },
             uploadingCover = uploadingCover,
             onPickCover = { coverPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
             onPickCoverFromLibrary = { showCoverLibraryPicker = true },
@@ -1632,6 +1654,7 @@ fun NativeWysiwygEditorScreen(
             container = container,
             selectedMediaId = cover,
             onSelect = { file ->
+                registerUpload(file)
                 cover = file.id
                 showCoverLibraryPicker = false
                 statusBanner = "已从媒体库选定封面"

@@ -51,6 +51,7 @@ import net.igng.bbs.core.data.BbsAppContainer
 import net.igng.bbs.core.model.BbsFormatters
 import net.igng.bbs.core.model.CreatorMediaFileDto
 import net.igng.bbs.core.model.SiteEndpoints
+import net.igng.bbs.core.model.MediaMetaDto
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngDetailSheet
@@ -78,12 +79,30 @@ internal val BBS_VISIBILITY_OPTIONS: List<Pair<String, String>> = listOf(
     "private" to "仅自己",
 )
 
+internal fun CreatorMediaFileDto.previewMeta(): MediaMetaDto = MediaMetaDto(
+    display = if (needsWarning) "WARN_IMAGE" else display,
+    accessState = accessState,
+    warningChallenge = warningChallenge,
+    warningMessage = warningMessage,
+    restrictedWarning = restrictedWarning,
+    width = width,
+    height = height,
+    mimeType = mimeType ?: contentType,
+)
+
+internal fun MediaMetaDto.needsConfirmation(): Boolean = display == "WARN_IMAGE" || accessState == "WARNING"
+
 internal fun SiteEndpoints.resolveMediaIdPreviewUrl(
     mediaId: String?,
     postId: String? = null,
+    mediaUrls: Map<String, String> = emptyMap(),
 ): String? {
     val clean = mediaId?.trim().orEmpty()
     if (clean.isEmpty()) return null
+    val id = clean.removePrefix("med_")
+    // A creator's personal URL is already scoped. The edited post may not contain this upload yet.
+    val supplied = mediaUrls[id] ?: mediaUrls[clean]
+    if (supplied != null) return resolveMediaUrl(supplied)
     if (clean.startsWith("http://") || clean.startsWith("https://") || clean.startsWith("/")) {
         return resolveMediaUrl(clean, postId)
     }
@@ -181,6 +200,7 @@ internal fun CreatorCoverPickerField(
     onRemoveCover: () -> Unit,
     onUploadFromGallery: (() -> Unit)? = null,
     uploading: Boolean = false,
+    onConfirmCover: (() -> Unit)? = null,
 ) {
     val colors = IgngTheme.colors
     var lightboxUrl by remember { mutableStateOf<String?>(null) }
@@ -189,7 +209,9 @@ internal fun CreatorCoverPickerField(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (coverMediaId.isNotBlank() && !previewUrl.isNullOrBlank()) {
+        if (onConfirmCover != null) {
+            IgngSecondaryButton("封面已限制查看，确认显示", onClick = onConfirmCover)
+        } else if (coverMediaId.isNotBlank() && !previewUrl.isNullOrBlank()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()

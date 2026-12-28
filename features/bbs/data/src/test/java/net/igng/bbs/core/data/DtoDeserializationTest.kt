@@ -45,6 +45,15 @@ class DtoDeserializationTest {
     }
 
     @Test
+    fun creatorDraftKeepsItsOwnAudienceAndWarningWhenAnotherVersionIsLiveOrScheduled() {
+        val value = json.decodeFromString(CreatorPostDetailDto.serializer(),
+            """{"visibility":"public","author_limited":false,"draft":{"visibility":"private","author_limited":true}}""")
+        assertEquals("private", value.draftVisibility)
+        assertEquals(true, value.draftAuthorLimited)
+        assertEquals(false, value.copy(draft = null).draftAuthorLimited)
+    }
+
+    @Test
     fun restrictionWarningsDoNotLeakBodyOrExposePrivateFiles() {
         val post = json.decodeFromString(PostDetailDto.serializer(), readFixture("post_warning.json"))
         assertTrue(post.requiresWarning)

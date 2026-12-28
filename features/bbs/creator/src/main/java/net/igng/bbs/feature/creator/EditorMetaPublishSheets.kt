@@ -49,7 +49,6 @@ import net.igng.bbs.core.model.BbsFormatters
 import net.igng.bbs.core.model.ColumnSummaryDto
 import net.igng.bbs.core.model.CreatorPostDetailDto
 import net.igng.bbs.core.model.PostVersionDto
-import net.igng.bbs.core.model.SiteEndpoints
 import net.igng.core.designsystem.IgngButton
 import net.igng.core.designsystem.IgngButtonStyle
 import net.igng.core.designsystem.IgngDetailSheet
@@ -106,8 +105,8 @@ internal fun ArticleSettingsSheet(
     copyright: String,
     onCopyrightChange: (String) -> Unit,
     coverMediaId: String,
-    endpoints: SiteEndpoints,
-    currentPostId: String?,
+    coverPreviewUrl: String?,
+    onConfirmCover: (() -> Unit)?,
     uploadingCover: Boolean,
     onPickCover: () -> Unit,
     onPickCoverFromLibrary: (() -> Unit)? = null,
@@ -163,7 +162,8 @@ internal fun ArticleSettingsSheet(
                     CreatorFieldBlock(label = "文章封面") {
                         CreatorCoverPickerField(
                             coverMediaId = coverMediaId,
-                            previewUrl = endpoints.resolveMediaIdPreviewUrl(coverMediaId, currentPostId),
+                            previewUrl = coverPreviewUrl,
+                            onConfirmCover = onConfirmCover,
                             onPickFromMediaLibrary = { onPickCoverFromLibrary?.invoke() ?: onPickCover() },
                             onUploadFromGallery = onPickCover,
                             onRemoveCover = onRemoveCover,
