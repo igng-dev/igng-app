@@ -858,6 +858,7 @@ private struct BBSMediaDetailSheet: View {
     let file: BBSCreatorMediaFileDTO
     let refresh: () async -> Void
     @State private var confirmed = false
+    @State private var syncNotice: String?
     @State private var privateFile = false
     @State private var limited = false
     @State private var errorMessage: String?
@@ -890,6 +891,13 @@ private struct BBSMediaDetailSheet: View {
             .disabled(saving)
             .interactiveDismissDisabled(saving)
             .navigationTitle(file.accessLabel)
+            .alert("图片设置已保存", isPresented: Binding(
+                get: { syncNotice != nil }, set: { if !$0 { syncNotice = nil } }
+            )) {
+                Button("知道了") { dismiss() }
+            } message: {
+                Text(syncNotice ?? "")
+            }
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { privateFile = file.isPrivate; limited = file.authorLimited == true }
             .toolbar {
@@ -906,10 +914,15 @@ private struct BBSMediaDetailSheet: View {
         saving = true
         defer { saving = false }
         do {
-            _ = try await bbs.creator.changeMediaAccess(file.id, generation: generation,
-                                                        privateFile: privateFile, authorLimited: limited)
+            let saved = try await bbs.creator.changeMediaAccess(
+                file.id, generation: generation, privateFile: privateFile, authorLimited: limited
+            )
             await refresh()
-            dismiss()
+            if let message = saved.accessSyncNotice {
+                syncNotice = message
+            } else {
+                dismiss()
+            }
         } catch {
             errorMessage = BBSErrorMapper.friendlyMessage(for: error)
             await refresh()

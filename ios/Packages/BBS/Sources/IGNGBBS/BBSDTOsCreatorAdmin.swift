@@ -682,6 +682,7 @@ public struct BBSCreatorMediaFileDTO: Codable, Equatable, Identifiable, Sendable
     public let visibility: String?
     public let display: String?
     public let accessGeneration: Int64?
+    public let accessSyncStatus: String?
     public let accessState: String?
     public let warningChallenge: String?
     public let warningMessage: String?
@@ -707,6 +708,7 @@ public struct BBSCreatorMediaFileDTO: Codable, Equatable, Identifiable, Sendable
         case visibility
         case display
         case accessGeneration = "access_generation"
+        case accessSyncStatus = "access_sync_status"
         case accessState = "access_state"
         case warningChallenge = "warning_challenge"
         case warningMessage = "warning_message"
@@ -732,6 +734,7 @@ public struct BBSCreatorMediaFileDTO: Codable, Equatable, Identifiable, Sendable
         visibility = try c.decodeIfPresent(String.self, forKey: .visibility)
         display = try c.decodeIfPresent(String.self, forKey: .display)
         accessGeneration = try c.decodeIfPresent(Int64.self, forKey: .accessGeneration)
+        accessSyncStatus = try c.decodeIfPresent(String.self, forKey: .accessSyncStatus)
         accessState = try c.decodeIfPresent(String.self, forKey: .accessState)
         warningChallenge = try c.decodeIfPresent(String.self, forKey: .warningChallenge)
         warningMessage = try c.decodeIfPresent(String.self, forKey: .warningMessage)
@@ -758,6 +761,14 @@ public struct BBSCreatorMediaFileDTO: Codable, Equatable, Identifiable, Sendable
     }
 
     public var isPrivate: Bool { visibility?.uppercased() == "PRIVATE" }
+
+    public var accessSyncNotice: String? {
+        switch accessSyncStatus {
+        case "PENDING": "存储节点正在同步，此前公开的链接可能仍可访问。"
+        case "CACHE_EXPIRY": "此前公开的链接可能仍可访问，缓存到期后将失效。"
+        default: nil
+        }
+    }
 
     public var accessLabel: String {
         let prefix = isPrivate ? "仅自己" : "公开"

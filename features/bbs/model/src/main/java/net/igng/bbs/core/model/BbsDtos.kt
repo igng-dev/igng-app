@@ -984,6 +984,7 @@ data class CreatorMediaFileDto(
     val visibility: String = "PUBLIC",
     @SerialName("author_limited") val authorLimited: Boolean = false,
     @SerialName("access_generation") val accessGeneration: Long? = null,
+    @SerialName("access_sync_status") val accessSyncStatus: String? = null,
     @SerialName("access_state") val accessState: String? = null,
     @SerialName("restricted_warning") val restrictedWarning: Boolean = false,
     @SerialName("warning_challenge") val warningChallenge: String? = null,
@@ -1011,6 +1012,11 @@ data class CreatorMediaFileDto(
         get() = accessState == "WARNING" || display == "WARN_IMAGE" ||
             (accessState != "ALLOW" && (authorLimited || restrictedWarning || auditStatus == "rejected"))
     val isPrivate: Boolean get() = visibility.equals("PRIVATE", ignoreCase = true)
+    val accessSyncNotice: String? get() = when (accessSyncStatus) {
+        "PENDING" -> "存储节点正在同步，此前公开的链接可能仍可访问。"
+        "CACHE_EXPIRY" -> "此前公开的链接可能仍可访问，缓存到期后将失效。"
+        else -> null
+    }
     val accessLabel: String get() = buildString {
         append(if (isPrivate) "仅自己" else "公开")
         if (authorLimited) append(" · 自标限制查看")

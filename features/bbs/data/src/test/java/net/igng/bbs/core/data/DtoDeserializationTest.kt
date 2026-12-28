@@ -64,6 +64,11 @@ class DtoDeserializationTest {
         val media = json.decodeFromString(CreatorMediaFileDto.serializer(), readFixture("creator_media_limited.json"))
         assertTrue(media.isPrivate && media.needsWarning && media.authorLimited)
         assertEquals(5L, media.accessGeneration)
+        assertEquals("PENDING", media.accessSyncStatus)
+        assertTrue(media.accessSyncNotice.orEmpty().contains("同步"))
+        assertTrue(media.copy(accessSyncStatus = "CACHE_EXPIRY").accessSyncNotice.orEmpty().contains("到期"))
+        assertTrue(media.copy(accessSyncStatus = "SYNCED").accessSyncNotice == null)
+        assertTrue(media.copy(accessSyncStatus = null).accessSyncNotice == null)
         assertTrue(media.url.contains("access_generation=5"))
     }
 

@@ -449,6 +449,7 @@ private fun MediaLibrary(container: BbsAppContainer, onBack: () -> Unit) {
     var lightboxFileId by remember { mutableStateOf<String?>(null) }
     var pendingWarning by remember { mutableStateOf<CreatorMediaFileDto?>(null) }
     var accessEditor by remember { mutableStateOf<CreatorMediaFileDto?>(null) }
+    var syncNotice by remember { mutableStateOf<String?>(null) }
     fun open(file: CreatorMediaFileDto) {
         if (file.needsWarning) pendingWarning = file else lightboxFileId = file.id
     }
@@ -577,6 +578,13 @@ private fun MediaLibrary(container: BbsAppContainer, onBack: () -> Unit) {
                 )
             },
         )
+        syncNotice?.let { message ->
+            IgngInfoBanner(
+                "图片设置已保存", message, IgngTone.WARNING,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                actionLabel = "知道了", onAction = { syncNotice = null },
+            )
+        }
         IgngPullToRefreshBox(
             isRefreshing = loading && currentPage != null,
             isRevalidating = false,
@@ -895,7 +903,10 @@ private fun MediaLibrary(container: BbsAppContainer, onBack: () -> Unit) {
                 scope.launch {
                     val result = container.creatorRepository.changeMediaAccess(file.id, generation, privateFile, limited)
                     notice = when (result) {
-                        is ApiResult.Success -> "已保存 · " + result.data.accessLabel
+                        is ApiResult.Success -> {
+                            syncNotice = result.data.accessSyncNotice
+                            if (syncNotice == null) "已保存 · " + result.data.accessLabel else null
+                        }
                         is ApiResult.Failure -> result.error.message
                     }
                     accessEditor = null
