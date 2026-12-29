@@ -855,6 +855,14 @@ public enum NovelPaginator {
 // MARK: - Bounded LRU Novel Pagination Cache
 
 public actor NovelPaginationCache {
+    // A warning, a revoked image or an account preference change can replace the
+    // resolved URL without changing the chapter revision or pagination settings.
+    private struct Illustration: Hashable, Sendable {
+        let mediaID: String
+        let url: String?
+        let aspectRatio: Double?
+    }
+
     private struct CacheKey: Hashable, Sendable {
         let workID: Int
         let nodeID: String
@@ -862,6 +870,7 @@ public actor NovelPaginationCache {
         let revisionID: Int
         let spec: NovelPaginationSpec
         let essayIDs: [Int]
+        let illustrations: [Illustration]
     }
 
     private var entries: [CacheKey: NovelPreparedChapter] = [:]
@@ -886,7 +895,16 @@ public actor NovelPaginationCache {
             editionVersion: nodeDetail.editionVersion,
             revisionID: nodeDetail.revisionID,
             spec: spec,
-            essayIDs: trailingEssays.map(\.id)
+            essayIDs: trailingEssays.map(\.id),
+            illustrations: nodeDetail.node.blocks.compactMap { block in
+                guard block.type == "image" else { return nil }
+                let mediaID = block.mediaID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return Illustration(
+                    mediaID: mediaID,
+                    url: nodeDetail.resolveMediaURLString(workID: workID, mediaID: mediaID, endpoints: endpoints),
+                    aspectRatio: nodeDetail.mediaMeta[mediaID]?.aspectRatio
+                )
+            }
         )
         if let cached = entries[key] {
             order.removeAll { $0 == key }

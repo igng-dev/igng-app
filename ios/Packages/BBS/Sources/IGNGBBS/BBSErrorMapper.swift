@@ -118,6 +118,62 @@ public enum BBSCachePolicies {
 }
 
 public enum BBSFormatters {
+    static func creatorStatus(_ post: BBSPostSummaryDTO) -> String {
+        if post.status == 3 { return "已删除" }
+        if post.banStatus == 2 { return "已禁止查看" }
+        switch post.scheduleState {
+        case "missed": return "已错过"
+        case "failed": return "发布失败"
+        case "rejected": return "计划已取消"
+        case "waiting": return "到点待结论"
+        case .some: return "定时发布"
+        case nil: break
+        }
+        switch post.publicationState {
+        case "SCHEDULED": return "定时发布"
+        case "WAIT_REVIEW": return "等待结论"
+        case "PRIVATE": return "仅自己可见"
+        case "LIMITED": return "限制查看"
+        case "LIVE": return "已发布"
+        case "DRAFT": return "草稿"
+        default: return postStatusLabel(post.status, lifecycle: post.lifecycle)
+        }
+    }
+
+    static func planDate(_ iso: String?) -> Date? {
+        guard let iso else { return nil }
+        return (try? Date(iso, strategy: .iso8601.time(includingFractionalSeconds: true)))
+            ?? (try? Date(iso, strategy: .iso8601))
+    }
+
+    static func creatorProgress(_ post: BBSPostSummaryDTO) -> String? {
+        guard post.status != 3, post.banStatus != 2 else { return nil }
+        var parts = [String]()
+        if let version = post.readerVersion, version > 0 { parts.append("读者版 v\(version)") }
+        if post.banStatus == 4 && post.publicationState != "LIMITED" { parts.append("当前版限制查看") }
+        if post.scheduleState != nil, let date = planDate(post.scheduledAt) {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+            formatter.dateFormat = "yyyy-MM-dd HH:mm"
+            parts.append(formatter.string(from: date) + " 北京时间")
+        }
+        if ["missed", "failed", "rejected"].contains(post.scheduleState ?? "") {
+            parts.append("不会自动补发，请核对后重新安排")
+        } else if post.scheduleState == "waiting" {
+            parts.append("原定时间后 15 分钟内有结论可发布")
+        } else {
+            switch post.reviewState {
+            case "SKIPPED_SELF": parts.append("已标为限制查看，免内容审核")
+            case "PRIVATE": parts.append("私密免审")
+            case "PENDING": parts.append(post.publicationState == "LIVE" ? "后台审核中" : "审核中，未通过时限制查看")
+            case "LIMITED": parts.append(post.scheduleState != nil ? "定时版将以限制查看方式发布" : "未通过审核，读者确认提示后可查看")
+            default: break
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     public static func postStatusLabel(_ status: Int, lifecycle: String = "") -> String {
         if !lifecycle.isEmpty {
             switch lifecycle {

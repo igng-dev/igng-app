@@ -18,6 +18,7 @@ import net.igng.ink.core.model.InkLibraryFavoriteDto
 import net.igng.ink.core.model.InkLocalReadRecord
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNodePayloadDto
+import net.igng.ink.core.model.InkBookmarkDto
 import net.igng.ink.core.model.InkNodeReviewStatusDto
 import net.igng.ink.core.model.InkSiteEndpoints
 import net.igng.ink.core.model.InkWorkDetailDto
@@ -33,6 +34,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InkCacheLogicTest {
+    @Test
+    fun previouslySavedExcerptsDoNotBypassAChangedAncestorOrSession() {
+        val chapter = InkDirectoryNodeDto(id = "ch", parentId = "vol")
+        val volume = InkDirectoryNodeDto(id = "vol", kind = "FOLDER")
+        val bookmark = InkBookmarkDto(workId = 11, nodeId = "ch", charOffset = 88, excerpt = "stored text")
+        val passed = InkNodeReviewStatusDto("PASSED")
+        val work = InkWorkDetailDto(id = 11, nodes = listOf(volume, chapter), accessState = "ALLOW",
+            reviews = mapOf("ch" to passed, "vol" to passed))
+        val entries = listOf(bookmark, bookmark.copy(workId = 12), bookmark.copy(nodeId = "gone"))
+        assertEquals(listOf(bookmark), work.visibleBookmarks(entries))
+        assertTrue(work.copy(accessState = "WARNING").visibleBookmarks(entries).isEmpty())
+        fun withVolume(review: InkNodeReviewStatusDto) = work.copy(reviews = work.reviews + ("vol" to review))
+        for (blocked in listOf("BANNED", "HIDDEN", "LIMITED")) {
+            assertTrue(withVolume(InkNodeReviewStatusDto(blocked)).visibleBookmarks(entries).isEmpty())
+        }
+        val allowed = withVolume(InkNodeReviewStatusDto("LIMITED", accessState = "ALLOW"))
+        assertFalse(allowed.mayKeepExcerpt("ch"))
+        assertEquals(listOf(bookmark.copy(excerpt = "")), allowed.visibleBookmarks(entries))
+        assertEquals("", work.copy(visibility = "PRIVATE").visibleBookmarks(entries).single().excerpt)
+    }
+
 
     private fun testHttpClient(handler: Interceptor): IgngHttpClient = IgngHttpClient(
         config = IgngClientConfig(
@@ -47,16 +69,169 @@ class InkCacheLogicTest {
     )
 
     @Test
+    fun bundleRevocationSurvivesOfflineReopenAndKeepsUnrelatedWorks() = runTest {
+        val root = Files.createTempDirectory("ink_bundle_access").toFile()
+        try {
+            val storage = InkOfflineStorage(rootDir = root, endpoints = InkSiteEndpoints())
+            val swr = IgngSwrCache(cacheScope = backgroundScope)
+            val ids = listOf("first", "second")
+            val work = InkWorkDetailDto(id = 101, accessState = "ALLOW", offlineAllowed = true,
+                nodes = ids.map { InkDirectoryNodeDto(id = it) })
+            val nodes = ids.map { InkNodeDetailDto(node = InkNodePayloadDto(id = it), accessState = "ALLOW") }
+            var status = 404
+            var code = "ink.node_not_found"
+            val repo = InkWorkRepository(testHttpClient { chain ->
+                val payload = if (status == 200) {
+                    """{"work":{"id":101,"access_state":"ALLOW","offline_allowed":true,"nodes":[{"id":"first"},{"id":"second"}]},"node":{"node":{"id":"first"},"access_state":"ALLOW","revision_id":2}}"""
+                } else """{"error":{"code":"$code","message":"test denial"}}"""
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(status).message("Fixture").body(payload.toResponseBody("application/json".toMediaType())).build()
+            }, swr, storage)
+            suspend fun save() {
+                storage.saveWorkDetailSnapshot(work, 8L, null, emptyList())
+                for (node in nodes) {
+                    storage.saveCompleteNode(101, node, node.node.id, emptyList())
+                    repo.updateCachedNode(101, node.node.id, node)
+                }
+            }
+            save()
+            repo.updateCachedNode(102, "first", nodes.first())
+            assertTrue(repo.getReaderBundle(101, "first") is ApiResult.Failure)
+            assertEquals(setOf("second"), storage.downloadedNodeIds(101))
+            assertTrue(repo.peekNode(101, "first") == null)
+            assertNotNull(repo.peekNode(101, "second"))
+            save()
+            status = 200
+            assertTrue(repo.getReaderBundle(101, "first") is ApiResult.Success)
+            assertEquals(setOf("second"), storage.downloadedNodeIds(101))
+            assertEquals(2, repo.peekNode(101, "first")?.revisionId)
+            for ((denied, reason) in listOf(404 to "ink.work_not_found", 403 to "ink.work_forbidden", 410 to "gone")) {
+                status = denied
+                code = reason
+                save()
+                assertTrue(repo.getReaderBundle(101, "first") is ApiResult.Failure)
+                assertTrue(repo.peekNode(101, "second") == null)
+                assertTrue(repo.hydrateNode(101, "first") == null)
+                assertTrue(storage.readWorkDetail(101) == null)
+                assertTrue(InkOfflineStorage(rootDir = root, endpoints = InkSiteEndpoints()).readNode(101, "second") == null)
+                assertNotNull(repo.peekNode(102, "first"))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun scrollPromptFollowsTheCurrentChapterAndEachAncestorWithoutGrantingDownloads() {
+        val work = InkWorkDetailDto(id = 5, accessState = "ALLOW", offlineAllowed = true, nodes = listOf(
+            InkDirectoryNodeDto(id = "vol"), InkDirectoryNodeDto(id = "ch", parentId = "vol")))
+        val allowed = InkNodeReviewStatusDto("LIMITED", accessState = "ALLOW")
+        val pending = InkNodeReviewStatusDto("LIMITED", accessState = "WARNING")
+        val approved = work.copy(reviews = mapOf("vol" to allowed, "ch" to allowed))
+        assertFalse(approved.needsChapterPrompt("ch"))
+        assertFalse(approved.canDownloadNode("ch"))
+        assertTrue(work.copy(reviews = mapOf("vol" to pending, "ch" to allowed)).needsChapterPrompt("ch"))
+        assertTrue(work.copy(reviews = mapOf("vol" to allowed, "ch" to pending)).needsChapterPrompt("ch"))
+        assertTrue(work.copy(reviews = mapOf("ch" to InkNodeReviewStatusDto("LIMITED"))).needsChapterPrompt("ch"))
+    }
+
+    @Test
+    fun directoryRefreshRetainsOnlyTheSamePublicTextForOfflineFallback() = runTest {
+        val swr = IgngSwrCache(cacheScope = backgroundScope)
+        val plain = InkNodeDetailDto(accessState = "ALLOW", node = InkNodePayloadDto(id = "next"))
+        val key = InkCacheKeys.nodeDetail(5, "next")
+        var level = "PASSED"
+        val repo = InkWorkRepository(testHttpClient { chain ->
+            val json = """{"id":5,"access_state":"ALLOW","offline_allowed":true,"nodes":[{"id":"next"}],"reviews":{"next":{"level":"$level"}}}"""
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(json.toResponseBody("application/json".toMediaType())).build()
+        }, swr)
+        repo.updateCachedNode(5, "next", plain)
+        swr.markKeyStale(key)
+        assertTrue(repo.getWorkDetail(5) is ApiResult.Success)
+        assertEquals(plain, repo.peekNode(5, "next"))
+        assertEquals(null, repo.peekFreshNode(5, "next"))
+        for (invalid in listOf(plain.copy(mediaUrls = mapOf("a" to "/media/a")), plain.copy(editionVersion = 2),
+            plain.copy(limited = true), plain.copy(accessState = "WARNING"))) {
+            repo.updateCachedNode(5, "next", invalid)
+            assertTrue(repo.getWorkDetail(5) is ApiResult.Success)
+            assertEquals(null, repo.peekNode(5, "next"))
+        }
+        level = "LIMITED"
+        repo.updateCachedNode(5, "next", plain)
+        assertTrue(repo.getWorkDetail(5) is ApiResult.Success)
+        assertEquals(null, repo.peekNode(5, "next"))
+    }
+
+    @Test
+    fun coldTextNeedsAnExplicitFreshVerdictInTheSameSession() = runTest {
+        val root = Files.createTempDirectory("ink_cold_text").toFile()
+        try {
+            val disk = IgngLocalJsonCache(root)
+            val stamp = "u43:e:7:ACTIVE"
+            val volume = InkDirectoryNodeDto(id = "vol", kind = "FOLDER")
+            val chapter = InkDirectoryNodeDto(id = "ch", parentId = "vol")
+            val work = InkWorkDetailDto(id = 5, accessState = "ALLOW", offlineAllowed = true, nodes = listOf(volume, chapter),
+                reviews = mapOf("ch" to InkNodeReviewStatusDto("PASSED")))
+            val plain = InkNodeDetailDto(accessState = "ALLOW", node = InkNodePayloadDto(id = "ch"))
+            val key = InkCacheKeys.nodeDetail(5, "ch")
+            fun cache(session: String = stamp) = IgngSwrCache(contentDiskCache = disk, cacheScope = backgroundScope)
+                .also { it.updateSessionStamp(session) }
+            val client = testHttpClient { chain ->
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(403).message("Denied")
+                    .body("""{"error":{"code":"ink.work_forbidden","message":"denied"}}"""
+                        .toResponseBody("application/json".toMediaType())).build()
+            }
+            suspend fun write(node: InkNodeDetailDto = plain, age: Long = 0L) {
+                cache().put(key, node, fetchedAtMs = System.currentTimeMillis() - age,
+                    diskCodec = InkDiskCodecs.chapterNode(5, "ch", stamp))
+                backgroundScope.coroutineContext.job.children.toList().joinAll()
+            }
+            suspend fun refuse(directory: InkWorkDetailDto? = work, session: String = stamp) {
+                val reader = InkWorkRepository(client, cache(session))
+                assertEquals(null, reader.hydrateNode(5, "ch", directory))
+                assertEquals(null, reader.peekNode(5, "ch"))
+            }
+            write()
+            refuse(null)
+            refuse(work.copy(visibility = "PRIVATE"))
+            refuse(work.copy(reviews = emptyMap()))
+            refuse(work.copy(reviews = work.reviews + ("vol" to InkNodeReviewStatusDto("LIMITED"))))
+            refuse(work.copy(editionVersion = 2))
+            refuse(session = "u43:e:8:ACTIVE")
+            refuse(session = "u44:e:7:ACTIVE")
+            val reader = InkWorkRepository(client, cache())
+            assertEquals(plain, reader.hydrateNode(5, "ch", work))
+            assertTrue(reader.getReaderBundle(5, "ch") is ApiResult.Failure)
+            refuse()
+            write(age = 16_000L)
+            refuse()
+            for (bad in listOf(plain.copy(limited = true), plain.copy(accessState = "WARNING"),
+                plain.copy(mediaUrls = mapOf("x" to "/media/x")), plain.copy(redirectNodeId = "other"),
+                plain.copy(node = InkNodePayloadDto(id = "other")))) {
+                write(bad)
+                refuse()
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun reuseIsBoundToTheCurrentPublicEditionAndEveryParent() = runTest {
         val swr = IgngSwrCache(cacheScope = backgroundScope)
         val repo = InkWorkRepository(testHttpClient { error("no network expected") }, swr)
         val volume = InkDirectoryNodeDto(id = "vol", kind = "FOLDER")
         val chapter = InkDirectoryNodeDto(id = "ch", parentId = "vol")
-        val work = InkWorkDetailDto(id = 5, accessState = "ALLOW", nodes = listOf(volume, chapter))
+        val work = InkWorkDetailDto(id = 5, accessState = "ALLOW", offlineAllowed = true, nodes = listOf(volume, chapter))
         val plain = InkNodeDetailDto(accessState = "ALLOW", node = InkNodePayloadDto(id = "ch"))
         fun reuse(w: InkWorkDetailDto = work) = repo.peekRecentPublicText(5, "ch", w)
         repo.updateCachedNode(5, "ch", plain)
         assertEquals(plain, reuse())
+        val onlineOnly = work.copy(offlineAllowed = false)
+        assertFalse(onlineOnly.canDownloadNode("ch"))
+        assertTrue(onlineOnly.canPreviewNode("ch"))
+        assertEquals(plain, reuse(onlineOnly))
         assertEquals(null, reuse(work.copy(editionVersion = 2)))
         assertEquals(null, reuse(work.copy(accessState = "WARNING")))
         assertEquals(null, reuse(work.copy(visibility = "PRIVATE")))
@@ -95,7 +270,7 @@ class InkCacheLogicTest {
 
         // Heavy content buckets route into bounded cacheDir LRU
         assertTrue(InkDiskCodecs.workDetail(101).useContentDisk)
-        assertTrue(InkDiskCodecs.chapterNode(101, "ch_1").useContentDisk)
+        assertTrue(InkDiskCodecs.chapterNode(101, "ch_1", "guest:e:0").useContentDisk)
         assertTrue(InkDiskCodecs.authorPage(12).useContentDisk)
         assertTrue(InkDiskCodecs.essays(101).useContentDisk)
         assertTrue(InkDiskCodecs.essayDetail(101, 5).useContentDisk)
@@ -264,7 +439,7 @@ class InkCacheLogicTest {
                         batchHits.incrementAndGet()
                         val ids = req.url.queryParameter("ids").orEmpty()
                         batchRequestedIds += ids
-                        val body = """{"edition_version":5,"revision_id":10,"total":1,"has_more":false,"nodes":{"ch_2":{"edition_version":5,"revision_id":11,"node":{"id":"ch_2","name":"第二章","format_version":2,"blocks":[]},"previous":"ch_1","next":"ch_3"}}}"""
+                        val body = """{"edition_version":5,"revision_id":10,"total":1,"has_more":false,"nodes":{"ch_2":{"access_state":"ALLOW","edition_version":5,"revision_id":11,"node":{"id":"ch_2","name":"第二章","format_version":2,"blocks":[]},"previous":"ch_1","next":"ch_3"}}}"""
                         Response.Builder()
                             .request(req)
                             .protocol(Protocol.HTTP_1_1)

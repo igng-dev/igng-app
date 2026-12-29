@@ -205,6 +205,30 @@ private final class BBSQueueProtocol: URLProtocol, @unchecked Sendable {
     #expect(body["target_user_id"] == nil)
 }
 
+@Test func creatorPublicationAndScheduleAreSeparateFromReview() throws {
+    let wire = #"{"status":0,"publication_state":"LIVE","review_state":"PENDING","reader_version":2}"#
+    let live = try IgngJSON.makeDecoder().decode(BBSPostSummaryDTO.self, from: Data(wire.utf8))
+    #expect(BBSFormatters.creatorStatus(live) == "已发布")
+    #expect(BBSFormatters.creatorProgress(live) == "读者版 v2 · 后台审核中")
+    let limited = BBSPostSummaryDTO(banStatus: 4, publicationState: "PRIVATE", reviewState: "SKIPPED_SELF")
+    #expect(BBSFormatters.creatorStatus(limited) == "仅自己可见")
+    #expect(BBSFormatters.creatorProgress(limited)?.contains("限制查看") == true)
+    let iso = "2026-12-29T22:00:00.000Z"
+    #expect(BBSFormatters.planDate(iso) != nil)
+    #expect(BBSFormatters.planDate(iso) == BBSFormatters.planDate("2026-12-29T22:00:00Z"))
+    let waiting = BBSPostSummaryDTO(scheduledAt: iso, scheduleState: "waiting", publicationState: "WAIT_REVIEW")
+    #expect(BBSFormatters.creatorStatus(waiting) == "到点待结论")
+    #expect(BBSFormatters.creatorProgress(waiting)?.contains("2026-12-30 06:00 北京时间") == true)
+    #expect(BBSFormatters.creatorProgress(waiting)?.contains("15 分钟") == true)
+    let planned = BBSPostSummaryDTO(scheduleState: "ready", publicationState: "SCHEDULED", reviewState: "LIMITED")
+    #expect(BBSFormatters.creatorStatus(planned) == "定时发布")
+    #expect(BBSFormatters.creatorProgress(planned)?.contains("限制查看") == true)
+    let missed = BBSPostSummaryDTO(scheduleState: "missed", publicationState: "SCHEDULED")
+    #expect(BBSFormatters.creatorStatus(missed) == "已错过")
+    #expect(BBSFormatters.creatorProgress(missed)?.contains("重新安排") == true)
+    #expect(BBSFormatters.creatorStatus(BBSPostSummaryDTO(status: 1, lifecycle: "draft")) == "草稿")
+}
+
 @Test func bbsSeriesOrderPreservesAllPostIDs() throws {
     let wire = #"{"posts":[{"order":2,"post":{"id":"post_2","title":"第二章"}},{"order":1,"post":{"id":"post_1","title":"第一章"}}]}"#
     let detail = try IgngJSON.makeDecoder().decode(BBSSeriesDetail.self, from: Data(wire.utf8))

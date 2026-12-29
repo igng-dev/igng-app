@@ -242,6 +242,7 @@ internal fun NovelStage(
     onToggleChrome: () -> Unit,
     onCloseChrome: () -> Unit,
     onAppendNextScrollChapter: () -> Unit,
+    onOpenScrollWarning: (() -> Unit)?,
     onActiveScrollChapterChanged: (InkNodeDetailDto) -> Unit,
     onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
     onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
@@ -305,6 +306,7 @@ internal fun NovelStage(
             onToggleChrome = onToggleChrome,
             onCloseChrome = onCloseChrome,
             onAppendNextScrollChapter = onAppendNextScrollChapter,
+            onOpenScrollWarning = onOpenScrollWarning,
             onActiveScrollChapterChanged = onActiveScrollChapterChanged,
             onConsumeRestore = onConsumeRestore,
             onConsumeJumpAnchor = onConsumeJumpAnchor,
@@ -424,6 +426,7 @@ private fun NovelScrollStage(
     onToggleChrome: () -> Unit,
     onCloseChrome: () -> Unit,
     onAppendNextScrollChapter: () -> Unit,
+    onOpenScrollWarning: (() -> Unit)?,
     onActiveScrollChapterChanged: (InkNodeDetailDto) -> Unit,
     onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
     onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
@@ -1153,6 +1156,18 @@ private fun NovelScrollStage(
                     }
                 }
 
+                if (onOpenScrollWarning != null && !loadingNextScrollChapter) {
+                    item(key = "next_reading_warning") {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
+                            IgngButton(
+                                text = "查看下一章的阅读提示",
+                                style = IgngButtonStyle.Secondary,
+                                compact = true,
+                                onClick = onOpenScrollWarning,
+                            )
+                        }
+                    }
+                }
                 if (loadingNextScrollChapter) {
                     item(key = "scroll_next_loading") {
                         Box(

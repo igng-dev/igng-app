@@ -1,8 +1,20 @@
 package net.igng.ink.feature.reader
 
 import kotlinx.coroutines.CompletableDeferred
+import net.igng.core.network.ApiException
+import net.igng.ink.core.data.revokesInkWork
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNovelFlipMode
+
+internal enum class ReaderRevocation { NONE, WORK, VISIBLE_NODE, OTHER_NODE }
+
+internal fun readerRevocation(error: ApiException, requestedId: String, visibleId: String?): ReaderRevocation =
+    when {
+        error.revokesInkWork -> ReaderRevocation.WORK
+        error.statusCode !in setOf(403, 404) -> ReaderRevocation.NONE
+        requestedId == visibleId -> ReaderRevocation.VISIBLE_NODE
+        else -> ReaderRevocation.OTHER_NODE
+    }
 
 internal sealed interface NovelTurnGesture {
     data class Tap(val yFraction: Float) : NovelTurnGesture

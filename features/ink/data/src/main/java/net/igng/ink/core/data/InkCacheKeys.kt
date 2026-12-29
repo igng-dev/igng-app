@@ -150,8 +150,11 @@ object InkDiskCodecs {
         useContentDisk = true,
     )
 
-    fun chapterNode(workId: Int, nodeId: String) = jsonDiskCodec(
-        diskKey = "ink_ch_${workId}_${sanitizeSegment(nodeId)}",
+    // A previous account epoch or an old unverified chapter file must never be reused.
+    fun chapterPrefix(workId: Int) = "ink_text_v2_${workId}_"
+
+    fun chapterNode(workId: Int, nodeId: String, sessionStamp: String) = jsonDiskCodec(
+        diskKey = "${chapterPrefix(workId)}${shortHash(nodeId)}_${shortHash(sessionStamp)}",
         serializer = InkNodeDetailDto.serializer(),
         useContentDisk = true,
     )

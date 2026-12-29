@@ -94,6 +94,7 @@ class ReaderChapterDeviceTest {
     private lateinit var container: InkAppContainer
     private val secondChapter = AtomicReference(SecondChapter.READY)
     @Volatile private var multipageFirst = false
+    @Volatile private var secondDirectoryWarning = false
     private val secondRequests = AtomicInteger()
     private val chapterOpens = ConcurrentLinkedQueue<String>()
     private val releaseSecond = CountDownLatch(1)
@@ -110,7 +111,11 @@ class ReaderChapterDeviceTest {
                     InkWorkDetailDto(
                         id = workId,
                         accessState = "ALLOW",
-                        reviews = listOf(FIRST, SECOND, THIRD).associateWith { InkNodeReviewStatusDto("PASSED", null) },
+                        offlineAllowed = true,
+                        reviews = listOf(FIRST, SECOND, THIRD).associateWith {
+                            if (it == SECOND && secondDirectoryWarning) InkNodeReviewStatusDto("LIMITED", accessState = "WARNING")
+                            else InkNodeReviewStatusDto("PASSED", null)
+                        },
                         nodes = listOf(
                             InkDirectoryNodeDto(id = FIRST, name = "Alpha", order = 1),
                             InkDirectoryNodeDto(id = SECOND, name = "Beta", order = 2),
@@ -258,6 +263,24 @@ class ReaderChapterDeviceTest {
     }
 
     @Test
+    fun scrollStopsBeforeAnIndependentWarningUntilTheReaderOpensIt() {
+        secondDirectoryWarning = true
+        secondChapter.set(SecondChapter.LIMITED)
+        setFlipMode(InkNovelFlipMode.SCROLL)
+        openReader()
+        val open = "查看下一章的阅读提示"
+        waitForText(open)
+        compose.onNodeWithText("Fixture beta", substring = true).assertDoesNotExist()
+        assertEquals(0, secondRequests.get())
+        compose.onNodeWithText(open).performClick()
+        val confirm = "我已知晓，继续阅读"
+        waitForText(confirm)
+        compose.onNodeWithText("Fixture beta", substring = true).assertDoesNotExist()
+        compose.onNodeWithText(confirm).performClick()
+        waitForText("Fixture beta")
+    }
+
+    @Test
     fun continuousScrollStillAppendsTheNextChapter() {
         setFlipMode(InkNovelFlipMode.SCROLL)
         openReader()
@@ -326,13 +349,21 @@ class ReaderChapterDeviceTest {
                     }
                 }
             }
+            // Finish processing the fling and any live text reflow before dispatching Back.
+            compose.waitForIdle()
             when (round % 3) {
                 0 -> compose.onNodeWithContentDescription("关闭").performClick()
                 1 -> instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
                 else -> dialog.performTouchInput { click(Offset(width * 0.50f, height * 0.047f)) }
             }
-            compose.waitUntil(4_000) {
-                compose.onAllNodesWithText(title).fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()
+            try {
+                compose.waitUntil(4_000) {
+                    compose.onAllNodesWithText(title).fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()
+                }
+            } catch (failure: androidx.compose.ui.test.ComposeTimeoutException) {
+                val gesture = listOf("close", "back", "scrim")[round % 3]
+                val tree = runCatching { dialog.printToString(maxDepth = 4) }.getOrNull()
+                throw AssertionError("Settings stayed open after $gesture in round ${round + 1}\n$tree", failure)
             }
             compose.onNodeWithText("Fixture alpha", substring = true).assertExists()
             jitterTap(0.5f, 0f)
@@ -746,7 +777,7 @@ class ReaderChapterDeviceTest {
             writer.updateSessionStamp(container.swrCache.sessionStamp.value)
             writer.fetchConditional(
                 key = InkCacheKeys.nodeDetail(workId, SECOND),
-                diskCodec = InkDiskCodecs.chapterNode(workId, SECOND),
+                diskCodec = InkDiskCodecs.chapterNode(workId, SECOND, writer.sessionStamp.value),
             ) {
                 Result.success(IgngConditionalFetchResult.Modified(
                     payload(SECOND, "Beta", "Fixture beta", FIRST, THIRD, extraBlocks = 400),

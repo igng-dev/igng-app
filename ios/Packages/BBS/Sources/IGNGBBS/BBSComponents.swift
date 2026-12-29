@@ -122,8 +122,8 @@ struct BBSPostCard: View {
                 }
                 if showStatusBadge {
                     BBSBadge(
-                        text: BBSFormatters.postStatusLabel(post.status, lifecycle: post.lifecycle),
-                        tone: post.status == 0 ? .success : (post.status == 3 ? .danger : .warning)
+                        text: BBSFormatters.creatorStatus(post),
+                        tone: post.status == 3 || post.banStatus == 2 ? .danger : (post.publicationState == "LIVE" ? .success : .warning)
                     )
                 }
             }

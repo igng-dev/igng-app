@@ -207,6 +207,9 @@ struct BBSCreatorPostsView: View {
                         } else {
                             card
                         }
+                        if let progress = BBSFormatters.creatorProgress(post) {
+                            Text(progress).bentoType(.caption)
+                        }
                         HStack {
                             if filter != "trash", post.status == 0 {
                                 NavigationLink("预览帖子") { BBSPostDetailView(postId: post.id) }

@@ -59,6 +59,42 @@ object BbsFormatters {
     fun visiblePostTags(tags: List<String>, category: CategoryDto?): List<String> =
         if (isEssayCategory(category)) tags.filterNot(::isEssayLabel) else tags
 
+    fun creatorStatus(post: PostSummaryDto): String = when {
+        post.status == 3 -> "已删除"
+        post.banStatus == 2 -> "已禁止查看"
+        post.scheduleState == "missed" -> "已错过"
+        post.scheduleState == "failed" -> "发布失败"
+        post.scheduleState == "rejected" -> "计划已取消"
+        post.scheduleState == "waiting" -> "到点待结论"
+        post.scheduleState != null || post.publicationState == "SCHEDULED" -> "定时发布"
+        post.publicationState == "WAIT_REVIEW" -> "等待结论"
+        post.publicationState == "PRIVATE" -> "仅自己可见"
+        post.publicationState == "LIMITED" -> "限制查看"
+        post.publicationState == "LIVE" -> "已发布"
+        post.publicationState == "DRAFT" -> "草稿"
+        else -> postStatusLabel(post.status, post.banStatus, post.moderationStatus)
+    }
+
+    fun creatorProgress(post: PostSummaryDto): String? {
+        if (post.status == 3 || post.banStatus == 2) return null
+        val stopped = post.scheduleState in listOf("missed", "failed", "rejected")
+        return listOfNotNull(
+            post.readerVersion?.takeIf { it > 0 }?.let { "读者版 v$it" },
+            if (post.banStatus == 4 && post.publicationState != "LIMITED") "当前版限制查看" else null,
+            when {
+                stopped -> "不会自动补发，请核对后重新安排"
+                post.scheduleState == "waiting" -> "原定时间后 15 分钟内有结论可发布"
+                post.reviewState == "SKIPPED_SELF" -> "已标为限制查看，免内容审核"
+                post.reviewState == "PRIVATE" -> "私密免审"
+                post.reviewState == "PENDING" && post.publicationState == "LIVE" -> "后台审核中"
+                post.reviewState == "PENDING" -> "审核中，未通过时限制查看"
+                post.reviewState == "LIMITED" && post.scheduleState != null -> "定时版将以限制查看方式发布"
+                post.reviewState == "LIMITED" -> "未通过审核，读者确认提示后可查看"
+                else -> null
+            },
+        ).joinToString(" · ").ifEmpty { null }
+    }
+
     fun postStatusLabel(status: Int, banStatus: Int, moderationStatus: String? = null): String = when {
         status == 3 -> "已删除"
         status == 1 -> "草稿"

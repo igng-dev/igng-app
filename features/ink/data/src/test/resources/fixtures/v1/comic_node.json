@@ -1,6 +1,8 @@
 {
   "edition_version": 3,
   "revision_id": 3,
+  "access_state": "ALLOW",
+  "limited": false,
   "node": {
     "id": "ep_00000001",
     "space": "BODY",

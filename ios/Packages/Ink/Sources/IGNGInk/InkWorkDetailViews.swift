@@ -120,7 +120,7 @@ struct InkWorkDetailView: View {
         let offlineSummary = context.downloadManager.catalog[workID]
         let downloadedNodeIDs = context.downloadManager.completedNodesByWork[workID] ?? []
         let activeDownloadTask = context.downloadManager.tasks[workID]
-        let mergedBookmarks = context.mergedBookmarks(workID: workID, cloud: cloudBookmarks)
+        let mergedBookmarks = work?.visibleBookmarks(context.mergedBookmarks(workID: workID, cloud: cloudBookmarks)) ?? []
 
         let resolvedTarget = InkReaderResumeResolver.resolveInitialTarget(
             explicitNode: false,

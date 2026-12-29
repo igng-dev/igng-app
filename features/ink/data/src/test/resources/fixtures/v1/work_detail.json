@@ -3,6 +3,9 @@
   "type": "MANUSCRIPT",
   "visibility": "PUBLIC",
   "is_owner": false,
+  "access_state": "ALLOW",
+  "limited": false,
+  "offline_allowed": true,
   "edition_version": 7,
   "revision_id": 7,
   "metadata": {

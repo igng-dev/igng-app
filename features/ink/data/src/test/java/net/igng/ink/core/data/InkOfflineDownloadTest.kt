@@ -53,6 +53,7 @@ class InkOfflineDownloadTest {
         type = "GALLERY",
         visibility = "PUBLIC",
         accessState = "ALLOW",
+        offlineAllowed = true,
         mediaDelivery = listOf("cov1111", "char_portrait_1", "char_ill_unlocked", "lore_ill_unlocked",
             "char_ill_locked", "lore_ill_locked").associateWith {
             InkMediaDeliveryDto(url = variant(workId, it), cacheable = true, display = "IMAGE")
@@ -155,7 +156,7 @@ class InkOfflineDownloadTest {
             val work = sampleComicWork(202)
             val node = sampleComicEpisode("ep1", listOf("page1"))
             val image = node.mediaDelivery.getValue("page1")
-            for (denied in listOf(work.copy(accessState = null), work.copy(visibility = "PRIVATE"),
+            for (denied in listOf(work.copy(offlineAllowed = false), work.copy(accessState = null), work.copy(visibility = "PRIVATE"),
                 work.copy(limited = true), work.copy(accessState = "WARNING"))) {
                 assertTrue(runCatching { storage.saveWorkDetailSnapshot(denied, 9L, null, emptyList()) }.isFailure)
             }
@@ -171,6 +172,48 @@ class InkOfflineDownloadTest {
             storage.saveWorkDetailSnapshot(work, 9L, null, emptyList())
             storage.reconcileAccess(202, work.copy(limited = true))
             assertNull(storage.readWorkDetail(202))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun replacementEditionAndMediaGrantsRevokeTheOldCopyEvenBeforeIndexHydration() = runTest {
+        val root = tempRoot()
+        try {
+            val storage = InkOfflineStorage(rootDir = root, endpoints = endpoints)
+            val work = sampleComicWork()
+            val node = sampleComicEpisode("ep1", listOf("img"))
+            val cover = work.mediaDelivery.getValue("cov1111")
+            val newGrant = cover.copy(url = variant(101, "cov1111").replace("&g=1", "&g=2"))
+            suspend fun store() {
+                storage.saveWorkDetailSnapshot(work, 99L, null, emptyList())
+                storage.saveCompleteNode(101, node, "第一话", emptyList())
+                storage.reconcileAccess(101, work)
+                storage.reconcileNode(101, "ep1", node)
+                assertNotNull(storage.readNode(101, "ep1"))
+            }
+            for (changed in listOf(
+                work.copy(offlineAllowed = false), work.copy(editionVersion = 3), work.copy(revisionId = 3),
+                work.copy(coverUrl = newGrant.url),
+                work.copy(mediaDelivery = work.mediaDelivery + ("cov1111" to newGrant)),
+                work.copy(mediaUrls = mapOf("img" to "changed")),
+            )) {
+                store()
+                InkOfflineStorage(rootDir = root, endpoints = endpoints).reconcileAccess(101, changed)
+                assertNull(storage.readWorkDetail(101))
+            }
+            for (changed in listOf(
+                node.copy(revisionId = 3), node.copy(accessState = "WARNING"),
+                node.copy(mediaUrls = mapOf("img" to "changed")),
+                node.copy(mediaDelivery = mapOf("img" to newGrant)),
+            )) {
+                store()
+                storage.reconcileNode(101, "ep1", changed)
+                assertNull(storage.readNode(101, "ep1"))
+            }
+            store()
+            assertTrue(runCatching { storage.saveCompleteNode(101, node.copy(editionVersion = 3), "old", emptyList()) }.isFailure)
         } finally {
             root.deleteRecursively()
         }
@@ -356,6 +399,7 @@ class InkOfflineDownloadTest {
                 type = "MANUSCRIPT",
                 visibility = "PUBLIC",
                 accessState = "ALLOW",
+                offlineAllowed = true,
                 editionVersion = 1,
                 metadata = InkWorkMetadataDto(title = "离线小说"),
                 nodes = listOf(InkDirectoryNodeDto(id = "ch1", kind = "CHAPTER", name = "第一章", chars = 2500)),

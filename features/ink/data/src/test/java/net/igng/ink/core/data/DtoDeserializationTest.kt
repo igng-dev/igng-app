@@ -97,6 +97,17 @@ class DtoDeserializationTest {
     }
 
     @Test
+    fun readingIsIndependentOfExplicitEditionDownloadPermission() {
+        for (flag in listOf("", ""","offline_allowed":false""", ""","offline_allowed":true""")) {
+            val work = json.decodeFromString(InkWorkDetailDto.serializer(),
+                """{"id":10,"access_state":"ALLOW","nodes":[{"id":"ch"}]$flag}""")
+            assertTrue(work.canPreviewNode("ch"))
+            assertEquals(flag.endsWith("true"), work.canDownloadNode("ch"))
+            assertTrue(!work.copy(limited = true).permitsOffline)
+        }
+    }
+
+    @Test
     fun warningsExcludeReaderDataAndCannotSeedOffline() {
         val work = json.decodeFromString(InkWorkDetailDto.serializer(), loadFixture("work_warning.json"))
         assertTrue(work.requiresWarning && !work.permitsOffline)
@@ -128,6 +139,7 @@ class DtoDeserializationTest {
 
         val detail = json.decodeFromString(InkWorkDetailDto.serializer(), loadFixture("work_detail.json"))
         assertEquals(101, detail.id)
+        assertTrue(detail.offlineAllowed && detail.canDownloadNode("ch_00000005"))
         assertEquals(1, detail.metadata.characters.size)
         assertEquals(2, detail.metadata.characters[0].illustrations.size)
         assertTrue(detail.metadata.characters[0].illustrations[1].locked)
@@ -154,6 +166,8 @@ class DtoDeserializationTest {
 
         val bundle = json.decodeFromString(InkReaderBundleDto.serializer(), loadFixture("reader_bundle.json"))
         assertEquals(101, bundle.work.id)
+        assertEquals(detail.offlineAllowed, bundle.work.offlineAllowed)
+        assertTrue(bundle.node?.permitsOffline == true)
         assertEquals("ch_00000005", bundle.resolvedNodeId)
         assertEquals("ch_00000005", bundle.node?.node?.id)
         assertEquals(2, bundle.node?.node?.blocks?.size)
@@ -169,6 +183,7 @@ class DtoDeserializationTest {
         assertEquals(2, enrichedNode.imageCount)
 
         val novel = json.decodeFromString(InkNodeDetailDto.serializer(), loadFixture("novel_node.json"))
+        assertTrue(novel.permitsOffline)
         assertEquals(2, novel.node.formatVersion)
         assertEquals(5, novel.node.blocks.size)
         assertEquals(5, novel.commentCounts.blocks["blk_002"])
@@ -195,6 +210,7 @@ class DtoDeserializationTest {
         )
 
         val comic = json.decodeFromString(InkNodeDetailDto.serializer(), loadFixture("comic_node.json"))
+        assertTrue(comic.permitsOffline)
         assertEquals(2, comic.pages.size)
         assertEquals(1080, comic.pages[0].width)
         assertEquals(3, comic.commentCounts.images["pg_00000001"])

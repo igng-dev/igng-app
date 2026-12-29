@@ -221,6 +221,35 @@ func resolvesMediaEndpointsAndDomainErrors() {
 // MARK: - 2. CoreText Pagination, Locator Preservation & Book Progress Tests
 
 @Test
+func paginationUsesCurrentImageAccessEvenWithoutChapterChanges() async {
+    let spec = NovelPaginationSpec(viewportSize: CGSize(width: 390, height: 680), preferences: InkReaderPreferences())
+    let cache = NovelPaginationCache()
+    let image = "https://www.igng.net/api/v1/ink/works/42/media/img?v=2&g=7"
+    let placeholder = image + "&display=LIMITED_PLACEHOLDER"
+    func page(_ display: String, _ url: String?) async -> String? {
+        let detail = InkNodeDetailDTO(
+            editionVersion: 2, revisionID: 5,
+            node: InkNodePayloadDTO(id: "chapter", kind: "CHAPTER", blocks: [
+                InkBodyBlockDTO(id: "cover", type: "image", mediaID: "img")
+            ]),
+            mediaDelivery: ["img": InkMediaDeliveryDTO(url: url, display: display)]
+        )
+        let result = await cache.prepare(workID: 42, nodeDetail: detail, chapterTitle: "附图", spec: spec)
+        for item in result.pages.flatMap(\.items) {
+            if case .image(_, _, _, let resolved, _, _, _, _) = item { return resolved }
+        }
+        Issue.record("未找到章节插图")
+        return nil
+    }
+    #expect(await page("WARN_IMAGE", image) == nil)
+    #expect(await page("IMAGE", image) == image)
+    #expect(await page("LIMITED_PLACEHOLDER", placeholder) == placeholder)
+    #expect(await page("UNAVAILABLE", nil) == nil)
+    #expect(await page("IMAGE", image) == image)
+    #expect(await page("WARN_IMAGE", image) == nil)
+}
+
+@Test
 func preservesExactReadingLocatorAcrossFontResizeThemeAndRotation() async {
     let blocks: [InkBodyBlockDTO] = (1...18).map { idx in
         let sentence = String(
@@ -426,6 +455,7 @@ func persistsAtomicOfflineWorkChapterAndMediaIndex() async throws {
     )
 
     work.accessState = "ALLOW"
+    work.offlineAllowed = true
     work.visibility = "PUBLIC"
     let coverURL = "https://www.igng.net/api/v1/ink/works/202/media/cccccccccccccccccccccccccccccccc?v=3&g=2&a=1"
     let variant = InkOfflineMediaKeys.variant(coverURL)
@@ -478,6 +508,141 @@ func persistsAtomicOfflineWorkChapterAndMediaIndex() async throws {
     // Deleting last downloaded node cleans up work entry
     await storage.deleteNodes(workID: 202, nodeIDs: ["ch_1"])
     #expect(!(await storage.hasWork(202)))
+}
+
+@Test
+func freshDirectoryAndBundleDecisionsRevokeOfflineWorkAndNodeAccess() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("ink-access-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let storage = InkOfflineStorage(rootDirectory: root)
+    let swr = IgngSwrCache(diskCache: nil)
+    let id = UUID().uuidString
+    defer { InkTestURLProtocol.unregister(id: id) }
+    let repo = InkWorkRepository(http: makeTestHTTPClient(testID: id), swrCache: swr, offlineStorage: storage)
+    let directory = [InkDirectoryNodeDTO(id: "first"), InkDirectoryNodeDTO(id: "second")]
+    var work = InkWorkDetailDTO(id: 101, nodes: directory)
+    work.accessState = "ALLOW"
+    work.offlineAllowed = true
+    let key = InkCacheKeys.nodeDetail(101, nodeID: "second")
+    func seed() async throws {
+        try await storage.saveWorkDetailSnapshot(work: work, downloadedByUserID: 8, coverMediaID: nil, supplementalMediaIDs: [])
+        for entry in directory {
+            var node = InkNodeDetailDTO(node: InkNodePayloadDTO(id: entry.id))
+            node.accessState = "ALLOW"
+            _ = try await storage.saveCompleteNode(workID: 101, node: node, nodeTitle: entry.id, mediaIDs: [])
+            await swr.put(owner: swr.owner(), key: InkCacheKeys.nodeDetail(101, nodeID: entry.id), data: node,
+                          scope: .sessionAware, tags: [InkCacheTags.work(101)])
+        }
+    }
+    try await seed()
+    var changed = work
+    changed.offlineAllowed = false
+    #expect(changed.canPreview("first") && !changed.canDownload("first"))
+    await storage.reconcileAccess(workID: 101, work: changed)
+    #expect(await storage.readNode(workID: 101, nodeID: "first") == nil)
+    try await seed()
+    changed = work
+    changed.mediaURLs["cover"] = "/api/v1/ink/works/101/media/cover?v=1&g=2&a=1"
+    await storage.reconcileAccess(workID: 101, work: changed)
+    #expect(await storage.readWorkDetail(workID: 101) == nil)
+    try await seed()
+    changed = work
+    changed.editionVersion += 1
+    await storage.reconcileAccess(workID: 101, work: changed)
+    #expect(await storage.readNode(workID: 101, nodeID: "first") == nil)
+    try await seed()
+    var first = try #require(await storage.readNode(workID: 101, nodeID: "first"))
+    first.revisionID += 1
+    await storage.reconcileNode(workID: 101, nodeID: "first", node: first)
+    #expect(await storage.downloadedNodeIDs(workID: 101) == ["second"])
+    for (status, code) in [(404, "ink.node_not_found"), (404, "ink.work_not_found"), (403, "ink.work_forbidden"), (410, "gone")] {
+        try await seed()
+        InkTestURLProtocol.register(id: id) { request in
+            let reply = try #require(HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil))
+            return (reply, Data(#"{"error":{"code":"\#(code)","message":"denied"}}"#.utf8))
+        }
+        do {
+            _ = try await repo.getReaderBundle(workID: 101, nodeID: "first")
+            Issue.record("Revoked response cannot use a downloaded bundle")
+        } catch {
+            #expect(InkErrorMapper.wrap(error).statusCode == status)
+        }
+        #expect(await storage.readNode(workID: 101, nodeID: "first") == nil)
+        let sibling = await swr.peek(key: key, as: InkNodeDetailDTO.self, scope: .sessionAware)
+        #expect((sibling != nil) == (code == "ink.node_not_found"))
+        let cold = InkOfflineStorage(rootDirectory: root)
+        let saved = await cold.readNode(workID: 101, nodeID: "second")
+        #expect((saved != nil) == (code == "ink.node_not_found"))
+    }
+}
+
+@Test
+func continuousScrollStopsForOutstandingAncestorOrChapterPrompts() throws {
+    var work = InkWorkDetailDTO(id: 101, nodes: [
+        InkDirectoryNodeDTO(id: "vol", kind: "FOLDER"), InkDirectoryNodeDTO(id: "next", parentID: "vol"),
+    ])
+    work.accessState = "ALLOW"
+    work.offlineAllowed = true
+    let allowed = try JSONDecoder().decode(InkNodeReviewStatusDTO.self,
+        from: Data(#"{"level":"LIMITED","access_state":"ALLOW"}"#.utf8))
+    let pending = InkNodeReviewStatusDTO(level: "LIMITED", accessState: "WARNING")
+    work.reviews = ["vol": allowed, "next": allowed]
+    #expect(!work.needsChapterPrompt("next"))
+    #expect(!work.canDownload("next"))
+    work.reviews = ["vol": pending, "next": allowed]
+    #expect(work.needsChapterPrompt("next"))
+    work.reviews = ["vol": allowed, "next": pending]
+    #expect(work.needsChapterPrompt("next"))
+    work.reviews = ["next": InkNodeReviewStatusDTO(level: "LIMITED")]
+    #expect(work.needsChapterPrompt("next"))
+}
+
+@Test
+func neighborPreviewRequiresANewBatchGrantWithCurrentEditionAndAllowedParents() async throws {
+    let id = UUID().uuidString
+    defer { InkTestURLProtocol.unregister(id: id) }
+    let swr = IgngSwrCache(diskCache: nil)
+    let repo = InkWorkRepository(http: makeTestHTTPClient(testID: id), swrCache: swr)
+    var work = InkWorkDetailDTO(id: 101, nodes: [
+        InkDirectoryNodeDTO(id: "vol", kind: "FOLDER"), InkDirectoryNodeDTO(id: "next", parentID: "vol"),
+    ])
+    work.accessState = "ALLOW"
+    work.offlineAllowed = true
+    let key = InkCacheKeys.nodeDetail(101, nodeID: "next")
+    var stale = InkNodeDetailDTO(node: InkNodePayloadDTO(id: "next"))
+    stale.accessState = "ALLOW"
+    let allowed = #"{"edition_version":1,"nodes":{"next":{"node":{"id":"next"},"access_state":"ALLOW","edition_version":1}}}"#
+    for (body, readable) in [
+        (allowed, true), (#"{"nodes":{}}"#, false), ("offline", false),
+        (allowed.replacingOccurrences(of: "ALLOW", with: "WARNING"), false),
+        (allowed.replacingOccurrences(of: #""edition_version":1"#, with: #""edition_version":2"#), false),
+        (allowed.replacingOccurrences(of: #""id":"next""#, with: #""id":"different""#), false),
+    ] {
+        await swr.put(owner: swr.owner(), key: key, data: stale, scope: .sessionAware, tags: [InkCacheTags.work(101)])
+        InkTestURLProtocol.register(id: id) { request in
+            if body == "offline" { throw URLError(.notConnectedToInternet) }
+            let reply = try #require(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (reply, Data(body.utf8))
+        }
+        let previews = try await repo.prefetchNodes(work: work, nodeIDs: ["next"])
+        #expect((previews["next"] != nil) == readable)
+    }
+    InkTestURLProtocol.register(id: id) { request in
+        let reply = try #require(HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil))
+        return (reply, Data(#"{"error":{"code":"ink.work_not_found","message":"denied"}}"#.utf8))
+    }
+    do {
+        _ = try await repo.prefetchNodes(work: work, nodeIDs: ["next"])
+        Issue.record("整部撤权必须通知当前阅读页")
+    } catch {
+        #expect(InkErrorMapper.wrap(error).revokesEntireInkWork)
+    }
+    work.reviews["vol"] = InkNodeReviewStatusDTO(level: "LIMITED")
+    InkTestURLProtocol.register(id: id) { _ in
+        Issue.record("Do not prefetch chapters inside a restricted volume")
+        throw URLError(.cancelled)
+    }
+    #expect(try await repo.prefetchNodes(work: work, nodeIDs: ["next"]).isEmpty)
 }
 
 // MARK: - 4. Reading Sync, Conflict Arbitration, Bookmarks & Heartbeat Normalization Tests
@@ -888,6 +1053,7 @@ func pausingCoverDownloadDoesNotReselectStoppedWork() async throws {
     )
     work.visibility = "PUBLIC"
     work.accessState = "ALLOW"
+    work.offlineAllowed = true
     work.mediaDelivery[cover] = InkMediaDeliveryDTO(url: work.coverURL, cacheable: true, display: "IMAGE")
     let data = try JSONEncoder().encode(work)
     InkTestURLProtocol.register(id: id) { req in
@@ -1017,6 +1183,9 @@ func comicQueueRestoresOnlyIncompletePagesForItsAccount() async throws {
 
 @Test
 func restrictionDecisionsAndMediaVariantsAreRequiredForOffline() throws {
+    let authorized = try JSONDecoder().decode(InkWorkDetailDTO.self,
+        from: Data(#"{"id":42,"access_state":"ALLOW","offline_allowed":true}"#.utf8))
+    #expect(authorized.permitsOffline)
     let warning = Data(#"{"id":42,"access_state":"WARNING","warning_challenge":"challenge","limited":true}"#.utf8)
     let dto = try JSONDecoder().decode(InkWorkDetailDTO.self, from: warning)
     #expect(dto.requiresWarning && !dto.permitsOffline && dto.warningChallenge == "challenge")
@@ -1028,6 +1197,8 @@ func restrictionDecisionsAndMediaVariantsAreRequiredForOffline() throws {
     unlocked.visibility = "PRIVATE"
     #expect(!unlocked.permitsOffline)
     unlocked.visibility = "PUBLIC"
+    #expect(!unlocked.permitsOffline && unlocked.permitsOnlinePreview)
+    unlocked.offlineAllowed = true
     #expect(unlocked.permitsOffline)
     unlocked.nodes = [.init(id: "vol", kind: "FOLDER"), .init(id: "ch", parentID: "vol")]
     #expect(unlocked.canDownload("ch"))
@@ -1118,4 +1289,28 @@ func readingRequiresExplicitConfirmationAndCarriesScopeOnlyToSameWork() async th
     let image = try await http.mediaResponse(url: url)
     #expect(!image.cacheable)
     _ = try await http.mediaData(url: http.buildURL(path: "ink/works/420/media/img"))
+}
+
+@Test func bookmarksRecheckTheCurrentWorkAndAncestorsBeforeShowingSnippets() {
+    var work = InkWorkDetailDTO(id: 11, nodes: [.init(id: "vol", kind: "FOLDER"), .init(id: "ch", parentID: "vol")])
+    work.accessState = "ALLOW"
+    work.reviews = ["vol": .init(level: "PASSED"), "ch": .init(level: "PASSED")]
+    let bookmark = InkBookmarkDTO(workID: 11, nodeID: "ch", charOffset: 88, excerpt: "stored text")
+    let entries = [bookmark, InkBookmarkDTO(workID: 12, nodeID: "ch"), InkBookmarkDTO(workID: 11, nodeID: "gone")]
+    #expect(work.visibleBookmarks(entries) == [bookmark])
+    work.accessState = "WARNING"
+    #expect(work.visibleBookmarks(entries).isEmpty)
+    work.accessState = "ALLOW"
+    for blocked in ["BANNED", "HIDDEN", "LIMITED"] {
+        work.reviews["vol"] = .init(level: blocked)
+        #expect(work.visibleBookmarks(entries).isEmpty)
+    }
+    work.reviews["vol"] = .init(level: "LIMITED", accessState: "ALLOW")
+    #expect(!work.mayKeepExcerpt("ch"))
+    var position = bookmark
+    position.excerpt = ""
+    #expect(work.visibleBookmarks(entries) == [position])
+    work.reviews["vol"] = .init(level: "PASSED")
+    work.visibility = "PRIVATE"
+    #expect(work.visibleBookmarks(entries) == [position])
 }

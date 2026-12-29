@@ -808,7 +808,8 @@ class InkOfflineDownloadManager(
                     failedSet.add(nid)
                     continue
                 }
-                if (!payload.permitsOffline || payload.node.id != nid) {
+                if (!payload.permitsOffline || payload.node.id != nid || payload.redirectNodeId != null ||
+                    payload.editionVersion != workDetail.editionVersion) {
                     skippedSet.add(nid)
                     continue
                 }

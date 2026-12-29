@@ -174,6 +174,7 @@ struct InkReaderView: View {
     @State private var nextNeighborChapter: InkNodeDetailDTO?
     @State private var scrollEpisodes: [InkNodeDetailDTO] = []
     @State private var appendingNextScroll = false
+    @State private var unexpectedScrollWarning: String?
 
     @State private var preparedCurrent: NovelPreparedChapter?
     @State private var preparedPrev: NovelPreparedChapter?
@@ -185,6 +186,9 @@ struct InkReaderView: View {
     @State private var loadingInitial = true
     @State private var loadingTransition = false
     @State private var chapterRequest = 0
+    @State private var neighborRequest = 0
+    @State private var previewDeadline: ContinuousClock.Instant?
+    @State private var primaryGeneration = 0
     @State private var fatalError: String?
     @State private var transitionError: String?
 
@@ -289,7 +293,7 @@ struct InkReaderView: View {
     }
 
     private var mergedBookmarks: [InkBookmarkDTO] {
-        context.mergedBookmarks(workID: workID, cloud: cloudBookmarks)
+        work?.visibleBookmarks(context.mergedBookmarks(workID: workID, cloud: cloudBookmarks)) ?? []
     }
 
     private var currentBookmarkSnapshot: InkCurrentBookmarkSnapshot? {
@@ -416,7 +420,7 @@ struct InkReaderView: View {
 
                 // Non-blocking transition / notice pills
                 VStack(spacing: 8) {
-                    if chromeVisible, workWarning == nil, let chapter = currentChapter, !chapter.requiresWarning {
+                    if chromeVisible, workWarning == nil, let chapter = visibleEpisode, !chapter.requiresWarning {
                         InkAdditionalWarnings(context: context, workID: workID, media: chapter.mediaDelivery) {
                             await loadChapter(nodeID: chapter.node.id, startFromEnd: false, forceNetwork: true, preserveAnchors: true)
                         }
@@ -470,6 +474,11 @@ struct InkReaderView: View {
                 }
             }
         }
+        .task(id: previewDeadline) {
+            guard let deadline = previewDeadline else { return }
+            do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+            if previewDeadline == deadline { clearNeighborPreviews() }
+        }
         .task(id: tracker.mutationSeq) {
             guard tracker.mutationSeq > 0 else { return }
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
@@ -495,6 +504,7 @@ struct InkReaderView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
+                clearNeighborPreviews()
                 let modeStr = isGallery ? prefs.comicReadMode.rawValue : prefs.novelFlipMode.rawValue
                 Task { await tracker.flushAllOnExit(isGallery: isGallery, readingMode: modeStr) }
             }
@@ -769,6 +779,7 @@ struct InkReaderView: View {
                 .frame(height: footerReserve)
             }
             .task(id: NovelPrepareTaskTrigger(
+                primaryGeneration: primaryGeneration,
                 nodeID: chapter.node.id,
                 editionVersion: chapter.editionVersion,
                 revisionID: chapter.revisionID,
@@ -783,6 +794,7 @@ struct InkReaderView: View {
     }
 
     private struct NovelPrepareTaskTrigger: Equatable {
+        let primaryGeneration: Int
         let nodeID: String
         let editionVersion: Int
         let revisionID: Int
@@ -870,7 +882,13 @@ struct InkReaderView: View {
                             }
                         }
 
-                        if appendingNextScroll {
+                        if let target = scrollPromptNodeID {
+                            Button("查看下一章的阅读提示") { openScrollWarning(target) }
+                                .buttonStyle(.bordered)
+                                .tint(accentColor)
+                                .disabled(loadingTransition)
+                                .padding(.vertical, 16)
+                        } else if appendingNextScroll {
                             HStack {
                                 Spacer()
                                 ProgressView().tint(accentColor)
@@ -1189,7 +1207,13 @@ struct InkReaderView: View {
                             }
                         }
 
-                        if appendingNextScroll {
+                        if let target = scrollPromptNodeID {
+                            Button("查看下一话的阅读提示") { openScrollWarning(target) }
+                                .buttonStyle(.bordered)
+                                .tint(.white)
+                                .disabled(loadingTransition)
+                                .padding(.vertical, 16)
+                        } else if appendingNextScroll {
                             ProgressView()
                                 .tint(.white)
                                 .padding(.vertical, 20)
@@ -1760,13 +1784,17 @@ struct InkReaderView: View {
         let refreshedLocal = context.localStore.localReadHistory(userID: uid).first { $0.workID == workID }
 
         func acceptWork(_ detail: InkWorkDetailDTO) -> Bool {
+            clearNeighborPreviews()
             workWarning = detail.requiresWarning ? detail : nil
             if !detail.requiresWarning {
                 work = detail
                 return true
             }
+            chapterRequest += 1
             work = nil
             currentChapter = nil
+            preparedCurrent = nil
+            workEssays = []
             scrollEpisodes = []
             loadingInitial = false
             return false
@@ -1819,6 +1847,10 @@ struct InkReaderView: View {
                 await loadChapter(nodeID: targetEpisodeID, startFromEnd: false, forceNetwork: force, preserveAnchors: true)
             }
         } catch {
+            if InkErrorMapper.wrap(error).revokesEntireInkWork {
+                revokeReaderContent(error)
+                return
+            }
             do {
                 let loadedWork = try await context.workRepository.getWorkDetail(workID: workID, force: force)
                 guard acceptWork(loadedWork) else { return }
@@ -1846,6 +1878,10 @@ struct InkReaderView: View {
                     fatalError = "该作品暂无可读章节"
                 }
             } catch {
+                if InkErrorMapper.wrap(error).revokesInkAccess {
+                    revokeReaderContent(error)
+                    return
+                }
                 fatalError = InkErrorMapper.describe(error)
             }
         }
@@ -1927,6 +1963,12 @@ struct InkReaderView: View {
         } catch {
             guard chapterRequest == request else { return }
             loadingTransition = false
+            let denied = InkErrorMapper.wrap(error)
+            if denied.revokesEntireInkWork || (denied.revokesInkAccess && visibleEpisode?.node.id == cleanID) {
+                revokeReaderContent(error)
+                return
+            }
+            if denied.revokesInkAccess { clearNeighborPreviews() }
             retryChapter = (cleanID, startFromEnd, preserveAnchors, target)
             let msg = InkErrorMapper.describe(error)
             if currentChapter == nil {
@@ -1937,16 +1979,38 @@ struct InkReaderView: View {
         }
     }
 
+    private func clearNeighborPreviews() {
+        neighborRequest += 1
+        previewDeadline = nil
+        prevNeighborChapter = nil
+        nextNeighborChapter = nil
+        preparedPrev = nil
+        preparedNext = nil
+    }
+
+    private func revokeReaderContent(_ error: Error) {
+        clearNeighborPreviews()
+        chapterRequest += 1
+        currentChapter = nil
+        preparedCurrent = nil
+        scrollEpisodes = []
+        work = nil
+        workEssays = []
+        workWarning = nil
+        loadingInitial = false
+        fatalError = InkErrorMapper.describe(error)
+    }
+
     private func applyLoadedPrimaryChapter(_ chapter: InkNodeDetailDTO) {
-        if currentChapter?.node.id != chapter.node.id {
-            prevNeighborChapter = nil
-            nextNeighborChapter = nil
-            preparedPrev = nil
-            preparedNext = nil
+        clearNeighborPreviews()
+        if currentChapter != chapter {
+            preparedCurrent = nil
+            primaryGeneration += 1
         }
         currentChapter = chapter
         activeNodeID = chapter.node.id.nilIfBlank ?? activeNodeID
         scrollEpisodes = [chapter]
+        unexpectedScrollWarning = nil
         if chapter.requiresWarning {
             preparedCurrent = nil
             preparedPrev = nil
@@ -1980,41 +2044,31 @@ struct InkReaderView: View {
     }
 
     private func prefetchNeighbors(around chapter: InkNodeDetailDTO) async {
-        guard !chapter.requiresWarning else { return }
+        guard currentChapter == chapter else { return }
+        clearNeighborPreviews()
+        let request = neighborRequest
+        guard let directory = work, chapter.permitsOffline, directory.canPreview(chapter.node.id),
+              chapter.editionVersion == directory.editionVersion else { return }
         let prevID = resolveNeighborID(from: chapter, direction: -1)
         let nextID = resolveNeighborID(from: chapter, direction: 1)
 
-        var batchIDs: [String] = []
-        if let nextID { batchIDs.append(nextID) }
-        if let prevID { batchIDs.append(prevID) }
-        let readable = readableNodes.map(\.id)
-        if let curIdx = readable.firstIndex(of: chapter.node.id) {
-            for step in 2...3 where readable.indices.contains(curIdx + step) {
-                batchIDs.append(readable[curIdx + step])
+        let batchIDs = [prevID, nextID].compactMap { $0 }
+        let nodes: [String: InkNodeDetailDTO]
+        do {
+            nodes = try await context.workRepository.prefetchNodes(work: directory, nodeIDs: batchIDs)
+        } catch {
+            if request == neighborRequest, !Task.isCancelled, InkErrorMapper.wrap(error).revokesEntireInkWork {
+                revokeReaderContent(error)
             }
+            return
         }
-        if !batchIDs.isEmpty {
-            _ = await context.workRepository.prefetchNodes(workID: workID, nodeIDs: batchIDs)
-        }
-
-        if let prevID,
-           work?.reviews[prevID]?.level != "BANNED",
-           let loadedPrev = await context.workRepository.hydrateNode(workID: workID, nodeID: prevID),
-           !loadedPrev.requiresWarning && loadedPrev.review.level != "BANNED" && loadedPrev.accessState == "ALLOW" {
-            guard currentChapter?.node.id == chapter.node.id else { return }
-            prevNeighborChapter = loadedPrev
-        } else if currentChapter?.node.id == chapter.node.id {
-            prevNeighborChapter = nil
-        }
-
-        if let nextID,
-           work?.reviews[nextID]?.level != "BANNED",
-           let loadedNext = await context.workRepository.hydrateNode(workID: workID, nodeID: nextID),
-           !loadedNext.requiresWarning && loadedNext.review.level != "BANNED" && loadedNext.accessState == "ALLOW" {
-            guard currentChapter?.node.id == chapter.node.id else { return }
-            nextNeighborChapter = loadedNext
-        } else if currentChapter?.node.id == chapter.node.id {
-            nextNeighborChapter = nil
+        guard !Task.isCancelled, request == neighborRequest, currentChapter == chapter,
+              work?.editionVersion == directory.editionVersion else { return }
+        if let prevID, work?.canPreview(prevID) == true { prevNeighborChapter = nodes[prevID] }
+        if let nextID, work?.canPreview(nextID) == true { nextNeighborChapter = nodes[nextID] }
+        // Keep a short-lived neighbor preview, never a permanent grant to turn into a stale chapter.
+        if prevNeighborChapter != nil || nextNeighborChapter != nil {
+            previewDeadline = .now.advanced(by: .seconds(15))
         }
     }
 
@@ -2033,7 +2087,7 @@ struct InkReaderView: View {
             trailingEssays: curEssays
         )
 
-        guard !Task.isCancelled, currentChapter?.node.id == chapter.node.id else { return }
+        guard !Task.isCancelled, currentChapter == chapter else { return }
         let targetIdx: Int
         if startFromChapterEnd && activeBlockID == nil {
             targetIdx = max(0, prepared.pageCount - 1)
@@ -2072,7 +2126,7 @@ struct InkReaderView: View {
                 endpoints: context.endpoints,
                 trailingEssays: pEssays
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, prevNeighborChapter == prev, work?.canPreview(prev.node.id) == true else { return }
             preparedPrev = prior
         } else {
             preparedPrev = nil
@@ -2091,7 +2145,7 @@ struct InkReaderView: View {
                 endpoints: context.endpoints,
                 trailingEssays: nEssays
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, nextNeighborChapter == next, work?.canPreview(next.node.id) == true else { return }
             preparedNext = following
         } else {
             preparedNext = nil
@@ -2107,10 +2161,11 @@ struct InkReaderView: View {
             if let ch = currentChapter {
                 recordNovelSliceProgress(chapter: ch, slice: slice, countedTurn: true)
             }
-        } else if let next = nextNeighborChapter, nodeID == next.node.id, let prepNext = preparedNext {
+        } else if let next = nextNeighborChapter, nodeID == next.node.id, let prepNext = preparedNext,
+                  let deadline = previewDeadline, ContinuousClock.now < deadline,
+                  work?.canPreview(nodeID) == true, work?.editionVersion == next.editionVersion {
             // Seamless cross-chapter turn forward!
-            prevNeighborChapter = currentChapter
-            preparedPrev = preparedCurrent
+            clearNeighborPreviews()
             currentChapter = next
             scrollEpisodes = [next]
             preparedCurrent = prepNext
@@ -2123,10 +2178,11 @@ struct InkReaderView: View {
             activeChapterProgress = slice.chapterProgress
             recordNovelSliceProgress(chapter: next, slice: slice, countedTurn: true)
             Task { await prefetchNeighbors(around: next) }
-        } else if let prev = prevNeighborChapter, nodeID == prev.node.id, let prepPrev = preparedPrev {
+        } else if let prev = prevNeighborChapter, nodeID == prev.node.id, let prepPrev = preparedPrev,
+                  let deadline = previewDeadline, ContinuousClock.now < deadline,
+                  work?.canPreview(nodeID) == true, work?.editionVersion == prev.editionVersion {
             // Seamless cross-chapter turn backward!
-            nextNeighborChapter = currentChapter
-            preparedNext = preparedCurrent
+            clearNeighborPreviews()
             currentChapter = prev
             scrollEpisodes = [prev]
             preparedCurrent = prepPrev
@@ -2153,8 +2209,22 @@ struct InkReaderView: View {
         await loadChapter(nodeID: neighborID, startFromEnd: startFromEnd)
     }
 
+    private var scrollPromptNodeID: String? {
+        guard let tail = scrollEpisodes.last ?? currentChapter,
+              let id = resolveNeighborID(from: tail, direction: 1),
+              !scrollEpisodes.contains(where: { $0.node.id == id }),
+              work?.needsChapterPrompt(id) == true || unexpectedScrollWarning == id else { return nil }
+        return id
+    }
+
+    private func openScrollWarning(_ nodeID: String) {
+        guard !loadingTransition, scrollPromptNodeID == nodeID else { return }
+        tracker.recordUserInteraction()
+        Task { await loadChapter(nodeID: nodeID, startFromEnd: false, forceNetwork: true) }
+    }
+
     private func appendNextScrollEpisodeIfPossible() async {
-        guard !appendingNextScroll else { return }
+        guard !appendingNextScroll, scrollPromptNodeID == nil else { return }
         let tail = scrollEpisodes.last ?? currentChapter
         guard let tail,
               let nextID = resolveNeighborID(from: tail, direction: 1),
@@ -2163,9 +2233,18 @@ struct InkReaderView: View {
             return
         }
         appendingNextScroll = true
-        if let nextNode = try? await context.workRepository.getNode(workID: workID, nodeID: nextID),
-           (scrollEpisodes.last ?? currentChapter)?.node.id == tail.node.id,
-           !nextNode.requiresWarning && nextNode.review.level != "BANNED" && nextNode.accessState == "ALLOW" {
+        defer { appendingNextScroll = false }
+        let request = chapterRequest
+        do {
+            let nextNode = try await context.workRepository.getNode(workID: workID, nodeID: nextID)
+            guard request == chapterRequest, !Task.isCancelled,
+                  (scrollEpisodes.last ?? currentChapter)?.node.id == tail.node.id,
+                  nextNode.node.id == nextID, nextNode.redirectNodeID?.nilIfBlank == nil,
+                  !["BANNED", "HIDDEN"].contains(nextNode.review.level) else { return }
+            if nextNode.requiresWarning || nextNode.accessState != "ALLOW" {
+                unexpectedScrollWarning = nextID
+                return
+            }
             var updated = scrollEpisodes.isEmpty ? [tail] : scrollEpisodes
             updated.append(nextNode)
             // The oldest chapter can still be visible when several short chapters fit.
@@ -2173,8 +2252,11 @@ struct InkReaderView: View {
                 updated.removeFirst()
             }
             scrollEpisodes = updated
+        } catch {
+            if request == chapterRequest, !Task.isCancelled, InkErrorMapper.wrap(error).revokesEntireInkWork {
+                revokeReaderContent(error)
+            }
         }
-        appendingNextScroll = false
     }
 
     private func jumpToTarget(_ target: InkResolvedReaderTarget) async {
@@ -2287,7 +2369,8 @@ struct InkReaderView: View {
             intraBlockOffset: activeBlockID == slice.anchorBlockID ? slice.blockFraction : 0,
             charOffset: activeBlockID == nil ? slice.anchorCharOffset : activeCharOffset,
             pageIndex: slice.pageIndex,
-            textQuote: activeBlockID == slice.anchorBlockID && activeCharOffset == slice.anchorCharOffset ? slice.textQuote : nil,
+            textQuote: work?.mayKeepExcerpt(chapter.node.id) == true && chapter.permitsOffline &&
+                activeBlockID == slice.anchorBlockID && activeCharOffset == slice.anchorCharOffset ? slice.textQuote : nil,
             chapterProgress: slice.chapterProgress,
             bookProgress: bookSnap.percent / 100.0
         )
@@ -2391,7 +2474,11 @@ struct InkReaderView: View {
     }
 
     private func toggleCurrentBookmark() async {
-        guard let snap = currentBookmarkSnapshot else { return }
+        guard var snap = currentBookmarkSnapshot else { return }
+        if work?.mayKeepExcerpt(snap.nodeID) != true || visibleEpisode?.node.id != snap.nodeID ||
+            visibleEpisode?.permitsOffline != true {
+            snap.excerpt = ""
+        }
         bookmarkBusy = true
         let matches = matchingCurrentBookmarks
         if !matches.isEmpty {
