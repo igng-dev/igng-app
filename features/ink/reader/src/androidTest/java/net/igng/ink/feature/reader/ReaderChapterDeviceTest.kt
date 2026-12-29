@@ -111,6 +111,7 @@ class ReaderChapterDeviceTest {
                     InkWorkDetailDto(
                         id = workId,
                         accessState = "ALLOW",
+                        offlineAllowed = true,
                         reviews = listOf(FIRST, SECOND, THIRD).associateWith {
                             if (it == SECOND && secondDirectoryWarning) InkNodeReviewStatusDto("LIMITED", accessState = "WARNING")
                             else InkNodeReviewStatusDto("PASSED", null)

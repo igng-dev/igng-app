@@ -455,6 +455,7 @@ func persistsAtomicOfflineWorkChapterAndMediaIndex() async throws {
     )
 
     work.accessState = "ALLOW"
+    work.offlineAllowed = true
     work.visibility = "PUBLIC"
     let coverURL = "https://www.igng.net/api/v1/ink/works/202/media/cccccccccccccccccccccccccccccccc?v=3&g=2&a=1"
     let variant = InkOfflineMediaKeys.variant(coverURL)
@@ -521,6 +522,7 @@ func freshDirectoryAndBundleDecisionsRevokeOfflineWorkAndNodeAccess() async thro
     let directory = [InkDirectoryNodeDTO(id: "first"), InkDirectoryNodeDTO(id: "second")]
     var work = InkWorkDetailDTO(id: 101, nodes: directory)
     work.accessState = "ALLOW"
+    work.offlineAllowed = true
     let key = InkCacheKeys.nodeDetail(101, nodeID: "second")
     func seed() async throws {
         try await storage.saveWorkDetailSnapshot(work: work, downloadedByUserID: 8, coverMediaID: nil, supplementalMediaIDs: [])
@@ -534,6 +536,12 @@ func freshDirectoryAndBundleDecisionsRevokeOfflineWorkAndNodeAccess() async thro
     }
     try await seed()
     var changed = work
+    changed.offlineAllowed = false
+    #expect(changed.canPreview("first") && !changed.canDownload("first"))
+    await storage.reconcileAccess(workID: 101, work: changed)
+    #expect(await storage.readNode(workID: 101, nodeID: "first") == nil)
+    try await seed()
+    changed = work
     changed.mediaURLs["cover"] = "/api/v1/ink/works/101/media/cover?v=1&g=2&a=1"
     await storage.reconcileAccess(workID: 101, work: changed)
     #expect(await storage.readWorkDetail(workID: 101) == nil)
@@ -574,6 +582,7 @@ func continuousScrollStopsForOutstandingAncestorOrChapterPrompts() throws {
         InkDirectoryNodeDTO(id: "vol", kind: "FOLDER"), InkDirectoryNodeDTO(id: "next", parentID: "vol"),
     ])
     work.accessState = "ALLOW"
+    work.offlineAllowed = true
     let allowed = try JSONDecoder().decode(InkNodeReviewStatusDTO.self,
         from: Data(#"{"level":"LIMITED","access_state":"ALLOW"}"#.utf8))
     let pending = InkNodeReviewStatusDTO(level: "LIMITED", accessState: "WARNING")
@@ -598,6 +607,7 @@ func neighborPreviewRequiresANewBatchGrantWithCurrentEditionAndAllowedParents() 
         InkDirectoryNodeDTO(id: "vol", kind: "FOLDER"), InkDirectoryNodeDTO(id: "next", parentID: "vol"),
     ])
     work.accessState = "ALLOW"
+    work.offlineAllowed = true
     let key = InkCacheKeys.nodeDetail(101, nodeID: "next")
     var stale = InkNodeDetailDTO(node: InkNodePayloadDTO(id: "next"))
     stale.accessState = "ALLOW"
@@ -1043,6 +1053,7 @@ func pausingCoverDownloadDoesNotReselectStoppedWork() async throws {
     )
     work.visibility = "PUBLIC"
     work.accessState = "ALLOW"
+    work.offlineAllowed = true
     work.mediaDelivery[cover] = InkMediaDeliveryDTO(url: work.coverURL, cacheable: true, display: "IMAGE")
     let data = try JSONEncoder().encode(work)
     InkTestURLProtocol.register(id: id) { req in
@@ -1172,6 +1183,9 @@ func comicQueueRestoresOnlyIncompletePagesForItsAccount() async throws {
 
 @Test
 func restrictionDecisionsAndMediaVariantsAreRequiredForOffline() throws {
+    let authorized = try JSONDecoder().decode(InkWorkDetailDTO.self,
+        from: Data(#"{"id":42,"access_state":"ALLOW","offline_allowed":true}"#.utf8))
+    #expect(authorized.permitsOffline)
     let warning = Data(#"{"id":42,"access_state":"WARNING","warning_challenge":"challenge","limited":true}"#.utf8)
     let dto = try JSONDecoder().decode(InkWorkDetailDTO.self, from: warning)
     #expect(dto.requiresWarning && !dto.permitsOffline && dto.warningChallenge == "challenge")
@@ -1183,6 +1197,8 @@ func restrictionDecisionsAndMediaVariantsAreRequiredForOffline() throws {
     unlocked.visibility = "PRIVATE"
     #expect(!unlocked.permitsOffline)
     unlocked.visibility = "PUBLIC"
+    #expect(!unlocked.permitsOffline && unlocked.permitsOnlinePreview)
+    unlocked.offlineAllowed = true
     #expect(unlocked.permitsOffline)
     unlocked.nodes = [.init(id: "vol", kind: "FOLDER"), .init(id: "ch", parentID: "vol")]
     #expect(unlocked.canDownload("ch"))
@@ -1273,4 +1289,28 @@ func readingRequiresExplicitConfirmationAndCarriesScopeOnlyToSameWork() async th
     let image = try await http.mediaResponse(url: url)
     #expect(!image.cacheable)
     _ = try await http.mediaData(url: http.buildURL(path: "ink/works/420/media/img"))
+}
+
+@Test func bookmarksRecheckTheCurrentWorkAndAncestorsBeforeShowingSnippets() {
+    var work = InkWorkDetailDTO(id: 11, nodes: [.init(id: "vol", kind: "FOLDER"), .init(id: "ch", parentID: "vol")])
+    work.accessState = "ALLOW"
+    work.reviews = ["vol": .init(level: "PASSED"), "ch": .init(level: "PASSED")]
+    let bookmark = InkBookmarkDTO(workID: 11, nodeID: "ch", charOffset: 88, excerpt: "stored text")
+    let entries = [bookmark, InkBookmarkDTO(workID: 12, nodeID: "ch"), InkBookmarkDTO(workID: 11, nodeID: "gone")]
+    #expect(work.visibleBookmarks(entries) == [bookmark])
+    work.accessState = "WARNING"
+    #expect(work.visibleBookmarks(entries).isEmpty)
+    work.accessState = "ALLOW"
+    for blocked in ["BANNED", "HIDDEN", "LIMITED"] {
+        work.reviews["vol"] = .init(level: blocked)
+        #expect(work.visibleBookmarks(entries).isEmpty)
+    }
+    work.reviews["vol"] = .init(level: "LIMITED", accessState: "ALLOW")
+    #expect(!work.mayKeepExcerpt("ch"))
+    var position = bookmark
+    position.excerpt = ""
+    #expect(work.visibleBookmarks(entries) == [position])
+    work.reviews["vol"] = .init(level: "PASSED")
+    work.visibility = "PRIVATE"
+    #expect(work.visibleBookmarks(entries) == [position])
 }

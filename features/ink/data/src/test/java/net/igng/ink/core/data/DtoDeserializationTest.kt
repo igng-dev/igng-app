@@ -97,6 +97,17 @@ class DtoDeserializationTest {
     }
 
     @Test
+    fun readingIsIndependentOfExplicitEditionDownloadPermission() {
+        for (flag in listOf("", ""","offline_allowed":false""", ""","offline_allowed":true""")) {
+            val work = json.decodeFromString(InkWorkDetailDto.serializer(),
+                """{"id":10,"access_state":"ALLOW","nodes":[{"id":"ch"}]$flag}""")
+            assertTrue(work.canPreviewNode("ch"))
+            assertEquals(flag.endsWith("true"), work.canDownloadNode("ch"))
+            assertTrue(!work.copy(limited = true).permitsOffline)
+        }
+    }
+
+    @Test
     fun warningsExcludeReaderDataAndCannotSeedOffline() {
         val work = json.decodeFromString(InkWorkDetailDto.serializer(), loadFixture("work_warning.json"))
         assertTrue(work.requiresWarning && !work.permitsOffline)

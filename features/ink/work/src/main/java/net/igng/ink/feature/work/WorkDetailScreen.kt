@@ -203,7 +203,7 @@ fun WorkDetailScreen(
     val pendingDeletedBookmarkIds by remember(bookmarkScopeKey, workId) {
         container.settingsRepository.pendingBookmarkDeletesFlow(scopeKey = bookmarkScopeKey, workId = workId)
     }.collectAsState(initial = emptySet())
-    val bookmarks = remember(authed, cloudBookmarksState.data?.bookmarks, localScopedBookmarks, pendingDeletedBookmarkIds) {
+    val mergedBookmarks = remember(authed, cloudBookmarksState.data?.bookmarks, localScopedBookmarks, pendingDeletedBookmarkIds) {
         if (authed) {
             InkOfflineBookmarkLogic.mergeBookmarks(
                 cloud = cloudBookmarksState.data?.bookmarks.orEmpty(),
@@ -215,6 +215,7 @@ fun WorkDetailScreen(
         }
     }
 
+    val bookmarks = remember(work, mergedBookmarks) { work?.visibleBookmarks(mergedBookmarks).orEmpty() }
     // Non-blocking SWR-backed secondary previews shared with WorkEssaysListScreen & InkDiscussionSheet.
     // Novel essays live directly inside the novel reader (chapter/volume/book endings); only comics
     // keep the detail-page essays entry until the comic reader renders essays inline.

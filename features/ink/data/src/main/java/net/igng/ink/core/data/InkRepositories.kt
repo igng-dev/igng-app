@@ -750,13 +750,13 @@ class InkWorkRepository(
     }
 
     fun peekRecentPublicText(workId: Int, nodeId: String, work: InkWorkDetailDto?): InkNodeDetailDto? {
-        if (work == null || work.id != workId || !work.canDownloadNode(nodeId) || work.isGallery) return null
+        if (work == null || work.id != workId || !work.canPreviewNode(nodeId) || work.isGallery) return null
         val snapshot = swrCache.peek<InkNodeDetailDto>(InkCacheKeys.nodeDetail(workId, nodeId), IgngCacheScope.SESSION_AWARE)
             ?: return null
         if (!snapshot.isFresh(System.currentTimeMillis(), IgngFreshnessPolicy.Realtime)) return null
         // A local download is a fallback, not a fresh server decision. A disk hit
         // also needs an explicit, current directory verdict for this chapter.
-        if (isNodeOfflineAvailable(workId, nodeId) || (snapshot.isFromDisk && work.reviews[nodeId]?.level != "PASSED")) return null
+        if (isNodeOfflineAvailable(workId, nodeId) || (snapshot.isFromDisk && (!work.offlineAllowed || work.reviews[nodeId]?.level != "PASSED"))) return null
         return snapshot.data.takeIf {
             it.node.id == nodeId && it.editionVersion == work.editionVersion && it.permitsOffline &&
                 it.review.level == "PASSED" && it.redirectNodeId == null &&

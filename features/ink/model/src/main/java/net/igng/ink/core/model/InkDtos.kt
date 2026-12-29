@@ -525,10 +525,12 @@ data class InkWorkDetailDto(
     @SerialName("warning_message") val warningMessage: String? = null,
     @SerialName("supplemental_warnings") val supplementalWarnings: List<InkSupplementalWarningDto> = emptyList(),
     @SerialName("supplemental_limited") val supplementalLimited: Boolean = false,
+    @SerialName("offline_allowed") val offlineAllowed: Boolean = false,
 ) {
     val requiresWarning: Boolean
         get() = accessState?.let { it != "ALLOW" } ?: (limited || moderation.level == "LIMITED")
-    val permitsOffline: Boolean
+    val permitsOffline: Boolean get() = offlineAllowed && permitsOnlinePreview
+    val permitsOnlinePreview: Boolean
         get() = visibility == "PUBLIC" && !supplementalLimited && supplementalWarnings.isEmpty() &&
             accessState == "ALLOW" && !limited && warningChallenge == null &&
             mediaDelivery.values.none { it.warningChallenge != null } &&
@@ -548,12 +550,41 @@ data class InkWorkDetailDto(
         return false
     }
 
-    fun canDownloadNode(id: String): Boolean {
-        if (!permitsOffline || id.isBlank()) return false
+    fun mayKeepExcerpt(nodeId: String): Boolean =
+        reviews[nodeId]?.level == "PASSED" && canPreviewNode(nodeId)
+
+    /** Old bookmarks and cloud results may predate a withdrawal or a warning. */
+    fun visibleBookmarks(entries: List<InkBookmarkDto>): List<InkBookmarkDto> {
+        if (entries.isEmpty() || accessState != "ALLOW" || requiresWarning) return emptyList()
+        val byId = nodes.associateBy { it.id }
+        return entries.mapNotNull { entry ->
+            if (entry.workId != id || entry.nodeId.isBlank()) return@mapNotNull null
+            var current = entry.nodeId
+            val seen = mutableSetOf<String>()
+            var keep = permitsOnlinePreview
+            while (current.isNotBlank()) {
+                if (!seen.add(current)) return@mapNotNull null
+                val node = byId[current] ?: return@mapNotNull null
+                val review = reviews[current]
+                if (review?.level in setOf("HIDDEN", "BANNED") ||
+                    review?.accessState == "WARNING" ||
+                    (review?.level == "LIMITED" && review.accessState != "ALLOW")) return@mapNotNull null
+                if (review?.level != "PASSED") keep = false
+                current = node.parentId.orEmpty()
+            }
+            if (keep) entry else entry.copy(excerpt = "")
+        }
+    }
+
+    fun canDownloadNode(id: String): Boolean = offlineAllowed && canPreviewNode(id)
+
+    fun canPreviewNode(id: String): Boolean {
+        if (!permitsOnlinePreview || id.isBlank()) return false
         val seen = mutableSetOf<String>()
         var current = id
         while (current.isNotBlank()) {
-            if (!seen.add(current) || reviews[current]?.level in setOf("LIMITED", "BANNED", "HIDDEN")) return false
+            if (!seen.add(current) || reviews[current]?.accessState == "WARNING" ||
+                reviews[current]?.level in setOf("LIMITED", "BANNED", "HIDDEN")) return false
             val entry = nodes.firstOrNull { it.id == current } ?: return false
             current = entry.parentId.orEmpty()
         }

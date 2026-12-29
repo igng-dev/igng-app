@@ -293,7 +293,7 @@ struct InkReaderView: View {
     }
 
     private var mergedBookmarks: [InkBookmarkDTO] {
-        context.mergedBookmarks(workID: workID, cloud: cloudBookmarks)
+        work?.visibleBookmarks(context.mergedBookmarks(workID: workID, cloud: cloudBookmarks)) ?? []
     }
 
     private var currentBookmarkSnapshot: InkCurrentBookmarkSnapshot? {
@@ -2047,7 +2047,7 @@ struct InkReaderView: View {
         guard currentChapter == chapter else { return }
         clearNeighborPreviews()
         let request = neighborRequest
-        guard let directory = work, chapter.permitsOffline, directory.canDownload(chapter.node.id),
+        guard let directory = work, chapter.permitsOffline, directory.canPreview(chapter.node.id),
               chapter.editionVersion == directory.editionVersion else { return }
         let prevID = resolveNeighborID(from: chapter, direction: -1)
         let nextID = resolveNeighborID(from: chapter, direction: 1)
@@ -2064,8 +2064,8 @@ struct InkReaderView: View {
         }
         guard !Task.isCancelled, request == neighborRequest, currentChapter == chapter,
               work?.editionVersion == directory.editionVersion else { return }
-        if let prevID, work?.canDownload(prevID) == true { prevNeighborChapter = nodes[prevID] }
-        if let nextID, work?.canDownload(nextID) == true { nextNeighborChapter = nodes[nextID] }
+        if let prevID, work?.canPreview(prevID) == true { prevNeighborChapter = nodes[prevID] }
+        if let nextID, work?.canPreview(nextID) == true { nextNeighborChapter = nodes[nextID] }
         // Keep a short-lived neighbor preview, never a permanent grant to turn into a stale chapter.
         if prevNeighborChapter != nil || nextNeighborChapter != nil {
             previewDeadline = .now.advanced(by: .seconds(15))
@@ -2126,7 +2126,7 @@ struct InkReaderView: View {
                 endpoints: context.endpoints,
                 trailingEssays: pEssays
             )
-            guard !Task.isCancelled, prevNeighborChapter == prev, work?.canDownload(prev.node.id) == true else { return }
+            guard !Task.isCancelled, prevNeighborChapter == prev, work?.canPreview(prev.node.id) == true else { return }
             preparedPrev = prior
         } else {
             preparedPrev = nil
@@ -2145,7 +2145,7 @@ struct InkReaderView: View {
                 endpoints: context.endpoints,
                 trailingEssays: nEssays
             )
-            guard !Task.isCancelled, nextNeighborChapter == next, work?.canDownload(next.node.id) == true else { return }
+            guard !Task.isCancelled, nextNeighborChapter == next, work?.canPreview(next.node.id) == true else { return }
             preparedNext = following
         } else {
             preparedNext = nil
@@ -2163,7 +2163,7 @@ struct InkReaderView: View {
             }
         } else if let next = nextNeighborChapter, nodeID == next.node.id, let prepNext = preparedNext,
                   let deadline = previewDeadline, ContinuousClock.now < deadline,
-                  work?.canDownload(nodeID) == true, work?.editionVersion == next.editionVersion {
+                  work?.canPreview(nodeID) == true, work?.editionVersion == next.editionVersion {
             // Seamless cross-chapter turn forward!
             clearNeighborPreviews()
             currentChapter = next
@@ -2180,7 +2180,7 @@ struct InkReaderView: View {
             Task { await prefetchNeighbors(around: next) }
         } else if let prev = prevNeighborChapter, nodeID == prev.node.id, let prepPrev = preparedPrev,
                   let deadline = previewDeadline, ContinuousClock.now < deadline,
-                  work?.canDownload(nodeID) == true, work?.editionVersion == prev.editionVersion {
+                  work?.canPreview(nodeID) == true, work?.editionVersion == prev.editionVersion {
             // Seamless cross-chapter turn backward!
             clearNeighborPreviews()
             currentChapter = prev
@@ -2369,7 +2369,8 @@ struct InkReaderView: View {
             intraBlockOffset: activeBlockID == slice.anchorBlockID ? slice.blockFraction : 0,
             charOffset: activeBlockID == nil ? slice.anchorCharOffset : activeCharOffset,
             pageIndex: slice.pageIndex,
-            textQuote: activeBlockID == slice.anchorBlockID && activeCharOffset == slice.anchorCharOffset ? slice.textQuote : nil,
+            textQuote: work?.mayKeepExcerpt(chapter.node.id) == true && chapter.permitsOffline &&
+                activeBlockID == slice.anchorBlockID && activeCharOffset == slice.anchorCharOffset ? slice.textQuote : nil,
             chapterProgress: slice.chapterProgress,
             bookProgress: bookSnap.percent / 100.0
         )
@@ -2473,7 +2474,11 @@ struct InkReaderView: View {
     }
 
     private func toggleCurrentBookmark() async {
-        guard let snap = currentBookmarkSnapshot else { return }
+        guard var snap = currentBookmarkSnapshot else { return }
+        if work?.mayKeepExcerpt(snap.nodeID) != true || visibleEpisode?.node.id != snap.nodeID ||
+            visibleEpisode?.permitsOffline != true {
+            snap.excerpt = ""
+        }
         bookmarkBusy = true
         let matches = matchingCurrentBookmarks
         if !matches.isEmpty {

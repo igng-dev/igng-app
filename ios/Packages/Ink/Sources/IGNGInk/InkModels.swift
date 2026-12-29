@@ -2016,7 +2016,9 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var limited = false
-    public var permitsOffline: Bool {
+    public var offlineAllowed = false
+    public var permitsOffline: Bool { offlineAllowed && permitsOnlinePreview }
+    public var permitsOnlinePreview: Bool {
         visibility == "PUBLIC" && !supplementalLimited && supplementalWarnings.isEmpty &&
             accessState == "ALLOW" && !limited && warningChallenge == nil &&
             !mediaDelivery.values.contains(where: { $0.warningChallenge != nil }) &&
@@ -2037,12 +2039,42 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
         return false
     }
 
-    public func canDownload(_ nodeID: String) -> Bool {
-        guard permitsOffline, !nodeID.isEmpty else { return false }
+    public func mayKeepExcerpt(_ nodeID: String) -> Bool {
+        reviews[nodeID]?.level == "PASSED" && canPreview(nodeID)
+    }
+
+    /// Cached and pending bookmarks may predate a withdrawal or a warning.
+    public func visibleBookmarks(_ entries: [InkBookmarkDTO]) -> [InkBookmarkDTO] {
+        guard !entries.isEmpty, accessState == "ALLOW", !requiresWarning else { return [] }
+        let byID = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return entries.compactMap { entry in
+            guard entry.workID == id, !entry.nodeID.isEmpty else { return nil }
+            var current = entry.nodeID
+            var seen = Set<String>()
+            var keep = permitsOnlinePreview
+            while !current.isEmpty {
+                guard seen.insert(current).inserted, let node = byID[current] else { return nil }
+                let review = reviews[current]
+                guard !["BANNED", "HIDDEN"].contains(review?.level ?? ""),
+                      review?.accessState != "WARNING",
+                      review?.level != "LIMITED" || review?.accessState == "ALLOW" else { return nil }
+                if review?.level != "PASSED" { keep = false }
+                current = node.parentID ?? ""
+            }
+            var output = entry
+            if !keep { output.excerpt = "" }
+            return output
+        }
+    }
+
+    public func canDownload(_ nodeID: String) -> Bool { offlineAllowed && canPreview(nodeID) }
+
+    public func canPreview(_ nodeID: String) -> Bool {
+        guard permitsOnlinePreview, !nodeID.isEmpty else { return false }
         var seen = Set<String>()
         var current = nodeID
         while !current.isEmpty {
-            guard seen.insert(current).inserted,
+            guard seen.insert(current).inserted, reviews[current]?.accessState != "WARNING",
                   !["LIMITED", "BANNED", "HIDDEN"].contains(reviews[current]?.level ?? ""),
                   let entry = nodes.first(where: { $0.id == current }) else { return false }
             current = entry.parentID ?? ""
@@ -2057,6 +2089,7 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
         case limited
         case supplementalWarnings = "supplemental_warnings"
         case supplementalLimited = "supplemental_limited"
+        case offlineAllowed = "offline_allowed"
         case id, type, visibility, metadata, nodes, reviews, moderation, rights, author, rating, stats, favorite, position, reading
         case isOwner = "is_owner"
         case editionVersion = "edition_version"
@@ -2217,6 +2250,7 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
         limited = try c.decodeIfPresent(Bool.self, forKey: .limited) ?? false
         supplementalWarnings = try c.decodeIfPresent([InkSupplementalWarningDTO].self, forKey: .supplementalWarnings) ?? []
         supplementalLimited = try c.decodeIfPresent(Bool.self, forKey: .supplementalLimited) ?? false
+        offlineAllowed = try c.decodeIfPresent(Bool.self, forKey: .offlineAllowed) ?? false
         id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
         type = try c.decodeIfPresent(String.self, forKey: .type) ?? "MANUSCRIPT"
         visibility = try c.decodeIfPresent(String.self, forKey: .visibility) ?? "PUBLIC"

@@ -36,6 +36,7 @@ class ReaderOfflineLoadTest {
                 id = 77,
                 visibility = "PUBLIC",
                 accessState = "ALLOW",
+                offlineAllowed = true,
                 type = "MANUSCRIPT",
                 editionVersion = 1,
                 metadata = InkWorkMetadataDto(title = "无网测试小说"),

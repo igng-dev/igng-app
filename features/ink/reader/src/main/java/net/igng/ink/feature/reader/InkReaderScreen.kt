@@ -381,7 +381,7 @@ fun InkReaderScreen(
     val pendingDeletedBookmarkIds by remember(bookmarkScopeKey, workId) {
         container.settingsRepository.pendingBookmarkDeletesFlow(scopeKey = bookmarkScopeKey, workId = workId)
     }.collectAsState(initial = emptySet())
-    val bookmarks = remember(authed, cloudBookmarksState.data?.bookmarks, localScopedBookmarks, pendingDeletedBookmarkIds) {
+    val mergedBookmarks = remember(authed, cloudBookmarksState.data?.bookmarks, localScopedBookmarks, pendingDeletedBookmarkIds) {
         if (authed) {
             InkOfflineBookmarkLogic.mergeBookmarks(
                 cloud = cloudBookmarksState.data?.bookmarks.orEmpty(),
@@ -392,6 +392,7 @@ fun InkReaderScreen(
             localScopedBookmarks
         }
     }
+    val bookmarks = remember(work, mergedBookmarks) { work?.visibleBookmarks(mergedBookmarks).orEmpty() }
     val bannerController = remember(workId) { ReaderBannerController() }
     var activeBanner by remember(workId) { mutableStateOf<ReaderBannerMessage?>(null) }
 
@@ -487,7 +488,7 @@ fun InkReaderScreen(
     ): Boolean {
         if (holder.previewSessionStamp != container.swrCache.sessionStamp.value) return false
         val current = holder.nodeDetail?.node?.id
-        if (!confirmedLimited && (holder.work?.canDownloadNode(chapter.node.id) != true ||
+        if (!confirmedLimited && (holder.work?.canPreviewNode(chapter.node.id) != true ||
                 holder.work?.editionVersion != chapter.editionVersion)) return false
         val knownLevel = holder.work?.reviews?.get(chapter.node.id)?.level
         val cached = if (requireFresh) container.workRepository.peekFreshNode(workId, chapter.node.id)
@@ -1059,7 +1060,7 @@ fun InkReaderScreen(
             val id = neighborId(direction) ?: continue
             if (id == current.node.id) continue
             val knownLevel = holder.work?.reviews?.get(id)?.level
-            if (knownLevel == "LIMITED" || knownLevel == "BANNED" || holder.work?.canDownloadNode(id) != true) continue
+            if (knownLevel == "LIMITED" || knownLevel == "BANNED" || holder.work?.canPreviewNode(id) != true) continue
             val existing = if (direction > 0) holder.pagedPeekNext else holder.pagedPeekPrev
             val candidate = existing?.chapter?.takeIf { it.node.id == id && canPreview(it) }
                 ?: when (val result = withTimeoutOrNull(5_000L) { chapterLoader.load(id, speculative = true) }) {
@@ -1826,7 +1827,9 @@ fun InkReaderScreen(
                                 validUnitBlockIds = validBlockId?.let(::setOf).orEmpty(),
                                 intraBlockOffset = report.offset,
                                 charOffset = report.charOffset,
-                                textQuote = report.textQuote,
+                                textQuote = report.textQuote.takeIf {
+                                    holder.work?.mayKeepExcerpt(chId) == true && holder.nodeDetail?.permitsOffline == true
+                                },
                                 chapterProgress = report.chapterProgress,
                                 bookProgress = report.bookProgress,
                             )
@@ -1891,7 +1894,9 @@ fun InkReaderScreen(
                         pageIndex = snap.pageIndex,
                         progressRatio = snap.progressRatio,
                         chapterTitle = chapterTitle,
-                        excerpt = snap.excerpt,
+                        excerpt = if (holder.work?.mayKeepExcerpt(nid) == true &&
+                            holder.nodeDetail?.let { it.node.id == nid && it.permitsOffline } == true
+                        ) snap.excerpt else "",
                     )
                     when (val res = container.createBookmark(workId, req)) {
                         is ApiResult.Success -> {

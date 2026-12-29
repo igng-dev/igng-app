@@ -983,9 +983,9 @@ public struct InkWorkRepository: Sendable {
     /// Never promote earlier cache entries to page-turn previews after an error or a partial batch.
     public func prefetchNodes(work: InkWorkDetailDTO, nodeIDs: [String]) async throws -> [String: InkNodeDetailDTO] {
         let owner = await swrCache.owner()
-        guard work.permitsOffline, await swrCache.isPrefetchAllowed() else { return [:] }
+        guard work.permitsOnlinePreview, await swrCache.isPrefetchAllowed() else { return [:] }
         var seen = Set<String>()
-        let ids = Array(nodeIDs.filter { seen.insert($0).inserted && work.canDownload($0) }.prefix(12))
+        let ids = Array(nodeIDs.filter { seen.insert($0).inserted && work.canPreview($0) }.prefix(12))
         guard !ids.isEmpty else { return [:] }
         let batch: InkNodesBatchDTO
         do {
