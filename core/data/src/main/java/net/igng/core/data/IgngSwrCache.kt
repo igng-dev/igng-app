@@ -740,13 +740,15 @@ class IgngSwrCache(
     }
 
     /** Remove the values themselves on access revocation. Dirty values can still be rendered. */
-    fun evictByTag(tag: String, vararg matching: String) {
+    fun evictByTag(tag: String, vararg matching: String, retain: ((Any) -> Boolean)? = null) {
         synchronized(lock) {
             val iter = slots.values.iterator()
             while (iter.hasNext()) {
                 val slot = iter.next()
-                val tags = slot.flow.value?.tags ?: continue
+                val entry = slot.flow.value ?: continue
+                val tags = entry.tags
                 if (tag !in tags || (matching.isNotEmpty() && matching.none { it in tags })) continue
+                if (retain?.invoke(entry.data) == true) continue
                 slot.flow.value = null
                 if (slot.flow.subscriptionCount.value == 0) iter.remove()
             }
@@ -802,6 +804,32 @@ class IgngSwrCache(
         contentDiskCache?.deleteByPrefix(prefix)
     }
 
+    /** Allow only current, validated content to enter the observable slot on a cold start. */
+    suspend fun <T : Any> hydrateVerifiedContent(
+        key: String, tags: Set<String>, codec: IgngSwrDiskCodec<T>, stamp: String,
+        policy: IgngFreshnessPolicy, accepts: (T) -> Boolean,
+    ): IgngCacheEntry<T>? {
+        val scope = IgngCacheScope.SESSION_AWARE
+        if (!codec.useContentDisk || !canUseDisk(scope, codec, stamp) || stamp != _sessionStamp.value) return null
+        val diskKey = scopedDiskKey(codec.diskKey, scope, stamp)
+        val raw = resolveDiskCache(codec)?.read(diskKey) ?: return null
+        // A copy, disk write or LRU touch is not a new server verdict. Require the envelope timestamp.
+        return finishHydration(key, scope, tags, codec, stamp, raw, 0L) { entry ->
+            entry.isFresh(clockMs(), policy) && accepts(entry.data)
+        }
+    }
+
+    /** Drain writes issued before the denial so they cannot recreate a revoked file. */
+    suspend fun removeSessionContent(prefix: String, stamp: String, byPrefix: Boolean = false) {
+        require(prefix.isNotBlank())
+        val target = contentDiskCache ?: diskCache ?: return
+        val diskPrefix = scopedDiskKey(prefix, IgngCacheScope.SESSION_AWARE, stamp)
+        val lockPrefix = "${System.identityHashCode(target)}:$diskPrefix"
+        val pending = synchronized(lock) { latestDiskWriteJobs.filterKeys { it.startsWith(lockPrefix) }.values.toList() }
+        pending.forEach { it.join() }
+        if (byPrefix) target.deleteByPrefix(diskPrefix) else target.delete(diskPrefix)
+    }
+
     suspend fun clearContentDiskCache() {
         contentDiskCache?.clearAll()
     }
@@ -818,6 +846,7 @@ class IgngSwrCache(
         stampAtStart: String,
         rawText: String,
         fileMtimeMs: Long,
+        accept: ((IgngCacheEntry<T>) -> Boolean)? = null,
     ): IgngCacheEntry<T>? {
         val now = clockMs()
         val snapshot = decodeDiskEnvelope(rawText, fileMtimeMs, now)
@@ -836,6 +865,7 @@ class IgngSwrCache(
             dirty = invalidatedByTag,
             etag = snapshot.etag,
         )
+        if (accept != null && !accept(entry as IgngCacheEntry<T>)) return null
         synchronized(lock) {
             if (scope != IgngCacheScope.PUBLIC && _sessionStamp.value != stampAtStart) return null
             val slot = slots.getOrPut(key) { CacheSlot(scope = scope) }

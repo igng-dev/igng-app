@@ -506,20 +506,17 @@ fun InkReaderScreen(
         val entry = remember(container, workId, nodeId) {
             container.swrCache.observe<InkNodeDetailDto>(InkCacheKeys.nodeDetail(workId, nodeId))
         }.collectAsState().value
-        var expired by remember(entry) { mutableStateOf(false) }
-        LaunchedEffect(entry) {
-            if (entry != null) {
-                val deadline = entry.fetchedAtMs + IgngFreshnessPolicy.Realtime.freshTtlMs
-                delay((deadline - System.currentTimeMillis()).coerceAtLeast(0L))
-                expired = true
+        LaunchedEffect(entry, nodeId) {
+            if (entry == null) return@LaunchedEffect
+            // Preview expiry follows the cache wall clock. It must not hide a foreground turn
+            // or leave its completion signal waiting for an animation that cannot be drawn.
+            val deadline = entry.fetchedAtMs + IgngFreshnessPolicy.Realtime.freshTtlMs
+            withContext(Dispatchers.Default) { delay((deadline - System.currentTimeMillis()).coerceAtLeast(0L)) }
+            if (container.workRepository.peekFreshNode(workId, nodeId) == null) {
+                holder.retirePreview(nodeId)
             }
         }
-        // The foreground loader may explicitly approve an offline fallback.
-        // Expiry only retires a speculative preview. Cache invalidation still wins.
-        val acceptedOffline = preparedTurn?.let {
-            !it.requireFresh && it.request.nodeId == nodeId && it.request.token == loading?.request?.token
-        } == true
-        entry?.takeUnless { expired && !acceptedOffline }
+        entry
     } else null
 
     val nextEntry = observeNeighbor(peekNextId)

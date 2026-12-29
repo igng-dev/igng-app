@@ -746,7 +746,7 @@ class ReaderChapterDeviceTest {
             writer.updateSessionStamp(container.swrCache.sessionStamp.value)
             writer.fetchConditional(
                 key = InkCacheKeys.nodeDetail(workId, SECOND),
-                diskCodec = InkDiskCodecs.chapterNode(workId, SECOND),
+                diskCodec = InkDiskCodecs.chapterNode(workId, SECOND, writer.sessionStamp.value),
             ) {
                 Result.success(IgngConditionalFetchResult.Modified(
                     payload(SECOND, "Beta", "Fixture beta", FIRST, THIRD, extraBlocks = 400),

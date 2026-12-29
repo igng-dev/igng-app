@@ -346,6 +346,11 @@ internal class InkReaderSessionHolder(
         pagedPeekNext = null
     }
 
+    fun retirePreview(nodeId: String) {
+        if (pagedPeekPrev?.chapter?.node?.id == nodeId) pagedPeekPrev = null
+        if (pagedPeekNext?.chapter?.node?.id == nodeId) pagedPeekNext = null
+    }
+
     fun rememberPagedPeek(direction: Int, peek: NovelChapterPeek) {
         when {
             direction > 0 -> pagedPeekNext = peek
@@ -404,8 +409,7 @@ internal class InkReaderSessionHolder(
                     transition = ReaderChapterTransition.Failed(request ?: navigation.start(nodeId).request, error.message)
                 }
                 ReaderRevocation.OTHER_NODE -> {
-                    if (pagedPeekPrev?.chapter?.node?.id == nodeId) pagedPeekPrev = null
-                    if (pagedPeekNext?.chapter?.node?.id == nodeId) pagedPeekNext = null
+                    retirePreview(nodeId)
                     scrollNovelChapters = scrollNovelChapters.filterNot { it.node.id == nodeId }
                     scrollComicEpisodes = scrollComicEpisodes.filterNot { it.node.id == nodeId }
                     if (request != null) fail(request, error.message)

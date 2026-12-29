@@ -80,7 +80,7 @@ internal class ReaderChapterLoader(
     }
     private suspend fun fetchNode(nodeId: String, forceRefresh: Boolean, speculative: Boolean): ApiResult<InkNodeDetailDto> {
         return try {
-            val offline = if (forceRefresh) null else repository.hydrateNode(workId, nodeId)
+            val offline = if (forceRefresh) null else repository.hydrateNode(workId, nodeId, currentWork())
                 ?.takeIf { permitsFallback(nodeId, it) }
             if (offline != null && repository.peekRecentPublicText(workId, nodeId, currentWork()) == offline) {
                 return ApiResult.Success(offline)
