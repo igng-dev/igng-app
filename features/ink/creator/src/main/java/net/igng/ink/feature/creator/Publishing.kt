@@ -111,7 +111,7 @@ internal fun Obj.releaseLabel(): String {
             Choices(batch, labelOptions) { batch = it; nodeLabels.clear(); essayLabels.clear() }
             Hint("可逐项调整。整作自标期间仍继承整作警告，图片标记独立设置。未自标时，常规更新先发布后审核，需先审的内容按回执等待。")
         }
-        if (scope != "PRIVATE") Hint("私图不会随作品公开。可在读者权限中按图确认是否转为公开。")
+        if (scope != "PRIVATE") Hint("有阅读权限的人可在作品中查看私图。仅在需要单独公开图片时更改图片权限。")
         if (book.gallery) Hint("漫画按整话提交。跨话移动过的画页会连同原话和目标话一起送审。")
         if (dirty.isNotEmpty()) Hint("有 " + dirty.size + " 项尚未同步，请先打开对应内容解决冲突或重试。")
         Strip {
@@ -305,7 +305,7 @@ internal fun Obj.releaseLabel(): String {
         val privateMedia = access.rows("privateMedia")
         if (privateMedia.isNotEmpty()) {
             Heading("作品引用的私图")
-            Hint("私图不会随作品自动公开。只勾选有权公开的图片，每次最多 50 张。")
+            Hint("获准阅读的人可在作品中查看私图。只勾选需要单独公开的图片，每次最多 50 张。")
             privateMedia.forEach { media ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Artwork(media.id, Modifier.size(88.dp))

@@ -1985,7 +1985,7 @@ struct InkCreatorView: View {
                     Text("可逐项调整。整作自标期间仍继承整作警告，图片单独设置。常规更新先发布后审核，需先审的内容按回执等待。")
                         .bentoType(.caption)
                     if submitVisibility != "PRIVATE" {
-                        Text("私图不会随作品公开。可在读者权限中按图确认是否转为公开。").bentoType(.caption)
+                        Text("有阅读权限的人可在作品中查看私图。仅在需要单独公开图片时更改图片权限。").bentoType(.caption)
                     }
                 }
                 HStack {
@@ -2152,7 +2152,7 @@ struct InkCreatorView: View {
         if !images.isEmpty {
             BentoCard {
                 Text("作品引用的私图").bentoType(.cardTitle)
-                Text("私图不会随作品自动公开。只勾选有权公开的图片，每次最多 50 张。").bentoType(.caption)
+                Text("获准阅读的人可在作品中查看私图。只勾选需要单独公开的图片，每次最多 50 张。").bentoType(.caption)
                 ForEach(Array(images.enumerated()), id: \.offset) { _, item in
                     let id = item.str("id")
                     HStack {

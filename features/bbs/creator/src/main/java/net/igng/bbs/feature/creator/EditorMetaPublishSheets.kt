@@ -754,8 +754,8 @@ internal fun MediaAccessSwitches(
     authorLimited: Boolean, changeLimited: (Boolean) -> Unit,
 ) {
     IgngSwitchRow(
-        title = "图片仅自己可见",
-        subtitle = "引用到公开内容时，其他人也无法看到私密图片。",
+        title = "图片设为私密",
+        subtitle = "仅你可单独查看。文章公开或部分可见时，获准阅读的人仍能看到封面和文内配图。",
         checked = privateFile,
         onCheckedChange = changePrivacy,
     )

@@ -71,9 +71,9 @@ internal data class ImageOptions(val privateOnly: Boolean = false, val limited: 
 
 @Composable
 internal fun ImageOptionsForm(options: ImageOptions, update: (ImageOptions) -> Unit) {
-    Toggle("图片仅自己可见", options.privateOnly) { update(options.copy(privateOnly = it)) }
+    Toggle("图片设为私密", options.privateOnly) { update(options.copy(privateOnly = it)) }
     Toggle("图片限制查看", options.limited) { update(options.copy(limited = it)) }
-    if (options.privateOnly) Hint("其他人无法查看私图，即使作品已公开或读者已确认警告。")
+    if (options.privateOnly) Hint("仅你可单独查看。分享作品后，获准阅读的人仍能看到封面和文内插图。")
     if (options.limited) Hint("图片将跳过内容审核，单独打开时你也会看到警告。")
 }
 
