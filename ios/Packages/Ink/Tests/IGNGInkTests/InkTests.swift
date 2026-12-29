@@ -480,6 +480,102 @@ func persistsAtomicOfflineWorkChapterAndMediaIndex() async throws {
     #expect(!(await storage.hasWork(202)))
 }
 
+@Test
+func freshDirectoryAndBundleDecisionsRevokeOfflineWorkAndNodeAccess() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("ink-access-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let storage = InkOfflineStorage(rootDirectory: root)
+    let swr = IgngSwrCache(diskCache: nil)
+    let id = UUID().uuidString
+    defer { InkTestURLProtocol.unregister(id: id) }
+    let repo = InkWorkRepository(http: makeTestHTTPClient(testID: id), swrCache: swr, offlineStorage: storage)
+    let directory = [InkDirectoryNodeDTO(id: "first"), InkDirectoryNodeDTO(id: "second")]
+    var work = InkWorkDetailDTO(id: 101, nodes: directory)
+    work.accessState = "ALLOW"
+    let key = InkCacheKeys.nodeDetail(101, nodeID: "second")
+    func seed() async throws {
+        try await storage.saveWorkDetailSnapshot(work: work, downloadedByUserID: 8, coverMediaID: nil, supplementalMediaIDs: [])
+        for entry in directory {
+            var node = InkNodeDetailDTO(node: InkNodePayloadDTO(id: entry.id))
+            node.accessState = "ALLOW"
+            _ = try await storage.saveCompleteNode(workID: 101, node: node, nodeTitle: entry.id, mediaIDs: [])
+            await swr.put(owner: swr.owner(), key: InkCacheKeys.nodeDetail(101, nodeID: entry.id), data: node,
+                          scope: .sessionAware, tags: [InkCacheTags.work(101)])
+        }
+    }
+    try await seed()
+    var changed = work
+    changed.mediaURLs["cover"] = "/api/v1/ink/works/101/media/cover?v=1&g=2&a=1"
+    await storage.reconcileAccess(workID: 101, work: changed)
+    #expect(await storage.readWorkDetail(workID: 101) == nil)
+    try await seed()
+    changed = work
+    changed.editionVersion += 1
+    await storage.reconcileAccess(workID: 101, work: changed)
+    #expect(await storage.readNode(workID: 101, nodeID: "first") == nil)
+    try await seed()
+    var first = try #require(await storage.readNode(workID: 101, nodeID: "first"))
+    first.revisionID += 1
+    await storage.reconcileNode(workID: 101, nodeID: "first", node: first)
+    #expect(await storage.downloadedNodeIDs(workID: 101) == ["second"])
+    for (status, code) in [(404, "ink.node_not_found"), (404, "ink.work_not_found"), (403, "ink.work_forbidden"), (410, "gone")] {
+        try await seed()
+        InkTestURLProtocol.register(id: id) { request in
+            let reply = try #require(HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil))
+            return (reply, Data(#"{"error":{"code":"\#(code)","message":"denied"}}"#.utf8))
+        }
+        do {
+            _ = try await repo.getReaderBundle(workID: 101, nodeID: "first")
+            Issue.record("Revoked response cannot use a downloaded bundle")
+        } catch {
+            #expect(InkErrorMapper.wrap(error).statusCode == status)
+        }
+        #expect(await storage.readNode(workID: 101, nodeID: "first") == nil)
+        let sibling = await swr.peek(key: key, as: InkNodeDetailDTO.self, scope: .sessionAware)
+        #expect((sibling != nil) == (code == "ink.node_not_found"))
+        let cold = InkOfflineStorage(rootDirectory: root)
+        let saved = await cold.readNode(workID: 101, nodeID: "second")
+        #expect((saved != nil) == (code == "ink.node_not_found"))
+    }
+}
+
+@Test
+func neighborPreviewRequiresANewBatchGrantWithCurrentEditionAndAllowedParents() async throws {
+    let id = UUID().uuidString
+    defer { InkTestURLProtocol.unregister(id: id) }
+    let swr = IgngSwrCache(diskCache: nil)
+    let repo = InkWorkRepository(http: makeTestHTTPClient(testID: id), swrCache: swr)
+    var work = InkWorkDetailDTO(id: 101, nodes: [
+        InkDirectoryNodeDTO(id: "vol", kind: "FOLDER"), InkDirectoryNodeDTO(id: "next", parentID: "vol"),
+    ])
+    work.accessState = "ALLOW"
+    let key = InkCacheKeys.nodeDetail(101, nodeID: "next")
+    var stale = InkNodeDetailDTO(node: InkNodePayloadDTO(id: "next"))
+    stale.accessState = "ALLOW"
+    let allowed = #"{"edition_version":1,"nodes":{"next":{"node":{"id":"next"},"access_state":"ALLOW","edition_version":1}}}"#
+    for (body, readable) in [
+        (allowed, true), (#"{"nodes":{}}"#, false), ("offline", false),
+        (allowed.replacingOccurrences(of: "ALLOW", with: "WARNING"), false),
+        (allowed.replacingOccurrences(of: #""edition_version":1"#, with: #""edition_version":2"#), false),
+        (allowed.replacingOccurrences(of: #""id":"next""#, with: #""id":"different""#), false),
+    ] {
+        await swr.put(owner: swr.owner(), key: key, data: stale, scope: .sessionAware, tags: [InkCacheTags.work(101)])
+        InkTestURLProtocol.register(id: id) { request in
+            if body == "offline" { throw URLError(.notConnectedToInternet) }
+            let reply = try #require(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (reply, Data(body.utf8))
+        }
+        let previews = await repo.prefetchNodes(work: work, nodeIDs: ["next"])
+        #expect((previews["next"] != nil) == readable)
+    }
+    work.reviews["vol"] = InkNodeReviewStatusDTO(level: "LIMITED")
+    InkTestURLProtocol.register(id: id) { _ in
+        Issue.record("Do not prefetch chapters inside a restricted volume")
+        throw URLError(.cancelled)
+    }
+    #expect(await repo.prefetchNodes(work: work, nodeIDs: ["next"]).isEmpty)
+}
+
 // MARK: - 4. Reading Sync, Conflict Arbitration, Bookmarks & Heartbeat Normalization Tests
 
 @Test

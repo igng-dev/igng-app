@@ -47,6 +47,59 @@ class InkCacheLogicTest {
     )
 
     @Test
+    fun bundleRevocationSurvivesOfflineReopenAndKeepsUnrelatedWorks() = runTest {
+        val root = Files.createTempDirectory("ink_bundle_access").toFile()
+        try {
+            val storage = InkOfflineStorage(rootDir = root, endpoints = InkSiteEndpoints())
+            val swr = IgngSwrCache(cacheScope = backgroundScope)
+            val ids = listOf("first", "second")
+            val work = InkWorkDetailDto(id = 101, accessState = "ALLOW",
+                nodes = ids.map { InkDirectoryNodeDto(id = it) })
+            val nodes = ids.map { InkNodeDetailDto(node = InkNodePayloadDto(id = it), accessState = "ALLOW") }
+            var status = 404
+            var code = "ink.node_not_found"
+            val repo = InkWorkRepository(testHttpClient { chain ->
+                val payload = if (status == 200) {
+                    """{"work":{"id":101,"access_state":"ALLOW","nodes":[{"id":"first"},{"id":"second"}]},"node":{"node":{"id":"first"},"access_state":"ALLOW","revision_id":2}}"""
+                } else """{"error":{"code":"$code","message":"test denial"}}"""
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(status).message("Fixture").body(payload.toResponseBody("application/json".toMediaType())).build()
+            }, swr, storage)
+            suspend fun save() {
+                storage.saveWorkDetailSnapshot(work, 8L, null, emptyList())
+                for (node in nodes) {
+                    storage.saveCompleteNode(101, node, node.node.id, emptyList())
+                    repo.updateCachedNode(101, node.node.id, node)
+                }
+            }
+            save()
+            repo.updateCachedNode(102, "first", nodes.first())
+            assertTrue(repo.getReaderBundle(101, "first") is ApiResult.Failure)
+            assertEquals(setOf("second"), storage.downloadedNodeIds(101))
+            assertTrue(repo.peekNode(101, "first") == null)
+            assertNotNull(repo.peekNode(101, "second"))
+            save()
+            status = 200
+            assertTrue(repo.getReaderBundle(101, "first") is ApiResult.Success)
+            assertEquals(setOf("second"), storage.downloadedNodeIds(101))
+            assertEquals(2, repo.peekNode(101, "first")?.revisionId)
+            for ((denied, reason) in listOf(404 to "ink.work_not_found", 403 to "ink.work_forbidden", 410 to "gone")) {
+                status = denied
+                code = reason
+                save()
+                assertTrue(repo.getReaderBundle(101, "first") is ApiResult.Failure)
+                assertTrue(repo.peekNode(101, "second") == null)
+                assertTrue(repo.hydrateNode(101, "first") == null)
+                assertTrue(storage.readWorkDetail(101) == null)
+                assertTrue(InkOfflineStorage(rootDir = root, endpoints = InkSiteEndpoints()).readNode(101, "second") == null)
+                assertNotNull(repo.peekNode(102, "first"))
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun reuseIsBoundToTheCurrentPublicEditionAndEveryParent() = runTest {
         val swr = IgngSwrCache(cacheScope = backgroundScope)
         val repo = InkWorkRepository(testHttpClient { error("no network expected") }, swr)
@@ -264,7 +317,7 @@ class InkCacheLogicTest {
                         batchHits.incrementAndGet()
                         val ids = req.url.queryParameter("ids").orEmpty()
                         batchRequestedIds += ids
-                        val body = """{"edition_version":5,"revision_id":10,"total":1,"has_more":false,"nodes":{"ch_2":{"edition_version":5,"revision_id":11,"node":{"id":"ch_2","name":"第二章","format_version":2,"blocks":[]},"previous":"ch_1","next":"ch_3"}}}"""
+                        val body = """{"edition_version":5,"revision_id":10,"total":1,"has_more":false,"nodes":{"ch_2":{"access_state":"ALLOW","edition_version":5,"revision_id":11,"node":{"id":"ch_2","name":"第二章","format_version":2,"blocks":[]},"previous":"ch_1","next":"ch_3"}}}"""
                         Response.Builder()
                             .request(req)
                             .protocol(Protocol.HTTP_1_1)

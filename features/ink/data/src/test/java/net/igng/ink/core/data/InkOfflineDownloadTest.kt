@@ -177,6 +177,48 @@ class InkOfflineDownloadTest {
     }
 
     @Test
+    fun replacementEditionAndMediaGrantsRevokeTheOldCopyEvenBeforeIndexHydration() = runTest {
+        val root = tempRoot()
+        try {
+            val storage = InkOfflineStorage(rootDir = root, endpoints = endpoints)
+            val work = sampleComicWork()
+            val node = sampleComicEpisode("ep1", listOf("img"))
+            val cover = work.mediaDelivery.getValue("cov1111")
+            val newGrant = cover.copy(url = variant(101, "cov1111").replace("&g=1", "&g=2"))
+            suspend fun store() {
+                storage.saveWorkDetailSnapshot(work, 99L, null, emptyList())
+                storage.saveCompleteNode(101, node, "第一话", emptyList())
+                storage.reconcileAccess(101, work)
+                storage.reconcileNode(101, "ep1", node)
+                assertNotNull(storage.readNode(101, "ep1"))
+            }
+            for (changed in listOf(
+                work.copy(editionVersion = 3), work.copy(revisionId = 3),
+                work.copy(coverUrl = newGrant.url),
+                work.copy(mediaDelivery = work.mediaDelivery + ("cov1111" to newGrant)),
+                work.copy(mediaUrls = mapOf("img" to "changed")),
+            )) {
+                store()
+                InkOfflineStorage(rootDir = root, endpoints = endpoints).reconcileAccess(101, changed)
+                assertNull(storage.readWorkDetail(101))
+            }
+            for (changed in listOf(
+                node.copy(revisionId = 3), node.copy(accessState = "WARNING"),
+                node.copy(mediaUrls = mapOf("img" to "changed")),
+                node.copy(mediaDelivery = mapOf("img" to newGrant)),
+            )) {
+                store()
+                storage.reconcileNode(101, "ep1", changed)
+                assertNull(storage.readNode(101, "ep1"))
+            }
+            store()
+            assertTrue(runCatching { storage.saveCompleteNode(101, node.copy(editionVersion = 3), "old", emptyList()) }.isFailure)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun imagePayloadValidationRejectsHtmlAndJson() {
         val html = "<!DOCTYPE html><html><body>502</body></html>".toByteArray()
         val jsonErr = "{\"error\":\"forbidden\"}".toByteArray()

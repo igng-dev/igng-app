@@ -144,13 +144,29 @@ class InkOfflineStorage(
 
     /** A new server decision always wins over the previously downloaded copy. */
     suspend fun reconcileAccess(workId: Int, work: InkWorkDetailDto) {
-        if (!hasWork(workId)) return
-        if (work.id != workId || !work.permitsOffline) {
+        val saved = readWorkDetail(workId)
+        if (saved == null && !hasWork(workId)) return
+        if (saved == null || work.id != workId || !work.permitsOffline ||
+            saved.editionVersion != work.editionVersion || saved.revisionId != work.revisionId ||
+            saved.coverUrl != work.coverUrl || saved.metadata.coverId != work.metadata.coverId ||
+            saved.mediaDelivery != work.mediaDelivery || saved.mediaUrls != work.mediaUrls
+        ) {
             deleteWork(workId)
             return
         }
-        val revoked = downloadedNodeIds(workId).filterNot { work.canDownloadNode(it) }
+        val revoked = (readManifest(workId)?.nodes?.keys ?: downloadedNodeIds(workId)).filterNot { work.canDownloadNode(it) }
         if (revoked.isNotEmpty()) deleteNodes(workId, revoked)
+    }
+
+    /** A chapter ID can survive a text edit or a change of media access generation. */
+    suspend fun reconcileNode(workId: Int, nodeId: String, node: InkNodeDetailDto) {
+        if (!isNodeDownloaded(workId, nodeId) && readManifest(workId)?.nodes?.get(nodeId)?.complete != true) return
+        val saved = readNode(workId, nodeId)
+        if (saved == null || !node.permitsOffline || node.node.id != nodeId || node.redirectNodeId != null ||
+            saved.editionVersion != node.editionVersion || saved.revisionId != node.revisionId ||
+            saved.mediaDelivery != node.mediaDelivery || saved.mediaUrls != node.mediaUrls ||
+            saved.pages != node.pages
+        ) deleteNodes(workId, listOf(nodeId))
     }
 
     /**
@@ -158,7 +174,8 @@ class InkOfflineStorage(
      * (meaning its JSON and all referenced media files passed verification).
      */
     suspend fun readNode(workId: Int, nodeId: String): InkNodeDetailDto? = withContext(Dispatchers.IO) {
-        if (nodeId.isBlank() || readWorkDetail(workId)?.canDownloadNode(nodeId) != true) return@withContext null
+        val work = readWorkDetail(workId) ?: return@withContext null
+        if (!work.canDownloadNode(nodeId)) return@withContext null
         val knownComplete = _completedNodesByWork.value[workId]
         if (knownComplete != null && nodeId !in knownComplete) return@withContext null
         if (knownComplete == null) {
@@ -169,7 +186,7 @@ class InkOfflineStorage(
         if (!file.isFile) return@withContext null
         runCatching {
             json.decodeFromString(InkNodeDetailDto.serializer(), file.readText(Charsets.UTF_8))
-                .takeIf { it.node.id == nodeId && it.permitsOffline }
+                .takeIf { it.node.id == nodeId && it.permitsOffline && it.editionVersion == work.editionVersion && it.redirectNodeId == null }
         }.getOrNull()
     }
 
@@ -264,8 +281,10 @@ class InkOfflineStorage(
         nowMs: Long = System.currentTimeMillis(),
     ): InkOfflineWorkManifest? = workMutex(workId).withLock {
         withContext(Dispatchers.IO) {
-            val existing = readManifestBlocking(workId) ?: return@withContext null
-            require(node.permitsOffline && readWorkDetail(workId)?.canDownloadNode(node.node.id) == true) { "该章节仅支持在线阅读" }
+            val existing = checkNotNull(readManifestBlocking(workId)) { "离线内容已失效，请刷新作品" }
+            val work = readWorkDetail(workId)
+            require(node.permitsOffline && node.redirectNodeId == null &&
+                work?.canDownloadNode(node.node.id) == true && work.editionVersion == node.editionVersion) { "该章节仅支持在线阅读" }
             val cleanMediaIds = mediaIds.mapNotNull { InkOfflineMediaKeys.normalizeMediaId(it) }.distinct()
             val missing = cleanMediaIds.filterNot { hasValidMedia(workId, it) }
             if (missing.isNotEmpty()) {
@@ -340,6 +359,7 @@ class InkOfflineStorage(
         workMutex(workId).withLock {
             withContext(Dispatchers.IO) {
                 val existing = readManifestBlocking(workId) ?: return@withContext
+                if (targetSet.none { it in existing.nodes }) return@withContext
                 val nextNodes = existing.nodes.filterKeys { it !in targetSet }
                 targetSet.forEach { nid -> runCatching { nodeFile(workId, nid).delete() } }
                 if (nextNodes.values.none { it.complete }) {

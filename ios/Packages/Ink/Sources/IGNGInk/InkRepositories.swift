@@ -765,6 +765,13 @@ public struct InkLibraryRepository: Sendable {
 
 // MARK: - Work Repository
 
+extension ApiError {
+    var revokesInkAccess: Bool { [403, 404, 410].contains(statusCode) }
+    var revokesEntireInkWork: Bool {
+        revokesInkAccess && (statusCode == 410 || errorCode == "ink.work_forbidden" || errorCode == "ink.work_not_found")
+    }
+}
+
 public struct InkWorkRepository: Sendable {
     private let http: IgngHttpClient
     private let swrCache: IgngSwrCache
@@ -789,6 +796,21 @@ public struct InkWorkRepository: Sendable {
         return http.reviewSession.confirm(url, challenge: challenge, subject: subject)
     }
 
+    private func reconcileDenial(_ error: ApiError, workID: Int, nodeIDs: [String] = []) async {
+        guard error.revokesInkAccess else { return }
+        if nodeIDs.isEmpty || error.revokesEntireInkWork {
+            await swrCache.evict(tag: InkCacheTags.work(workID))
+        } else {
+            for id in nodeIDs { await swrCache.evict(key: InkCacheKeys.nodeDetail(workID, nodeID: id)) }
+        }
+        await offlineStorage?.reconcileDenial(error, workID: workID, nodeIDs: nodeIDs)
+    }
+
+    private func reconcileWork(_ work: InkWorkDetailDTO, workID: Int) async {
+        await swrCache.evict(tag: InkCacheTags.work(workID), matching: [InkCacheTags.works, InkCacheTags.nodes])
+        await offlineStorage?.reconcileAccess(workID: workID, work: work)
+    }
+
     public func getWorkDetail(
         workID: Int,
         atNode: String? = nil,
@@ -799,7 +821,8 @@ public struct InkWorkRepository: Sendable {
         let query: [String: String?] = (atNode?.nilIfBlank != nil) ? ["at_node": atNode] : [:]
         do {
             let dto: InkWorkDetailDTO = try await http.get("ink/works/\(workID)", query: query, requireAuth: false)
-            await offlineStorage?.reconcileAccess(workID: workID, work: dto)
+            guard await swrCache.owner() == cacheOwner else { throw CancellationError() }
+            await reconcileWork(dto, workID: workID)
             await swrCache.put(owner: cacheOwner, key: key, data: dto, scope: .sessionAware,
                                tags: [InkCacheTags.works, InkCacheTags.work(workID)])
             if atNode?.nilIfBlank == nil, let offlineStorage {
@@ -812,7 +835,8 @@ public struct InkWorkRepository: Sendable {
             return dto
         } catch {
             let mapped = InkErrorMapper.wrap(error)
-            if [403, 404, 410].contains(mapped.statusCode) { await offlineStorage?.deleteWork(workID) }
+            guard await swrCache.owner() == cacheOwner else { throw CancellationError() }
+            await reconcileDenial(mapped, workID: workID)
             if !force, atNode?.nilIfBlank == nil, mapped.isNetworkOrServer,
                let offlineWork = await offlineStorage?.readWorkDetail(workID: workID) {
                 await swrCache.put(
@@ -844,7 +868,8 @@ public struct InkWorkRepository: Sendable {
                 query: query,
                 requireAuth: false
             )
-            await offlineStorage?.reconcileAccess(workID: workID, work: bundle.work)
+            guard await swrCache.owner() == cacheOwner else { throw CancellationError() }
+            await reconcileWork(bundle.work, workID: workID)
             guard !bundle.work.requiresWarning else { return bundle }
             await swrCache.put(owner: cacheOwner, key: InkCacheKeys.workDetail(workID), data: bundle.work,
                                scope: .sessionAware, tags: [InkCacheTags.works, InkCacheTags.work(workID)])
@@ -868,6 +893,8 @@ public struct InkWorkRepository: Sendable {
             return bundle
         } catch {
             let mapped = InkErrorMapper.wrap(error)
+            guard await swrCache.owner() == cacheOwner else { throw CancellationError() }
+            await reconcileDenial(mapped, workID: workID, nodeIDs: [nodeID?.nilIfBlank].compactMap { $0 })
             if mapped.isNetworkOrServer,
                let offlineWork = await offlineStorage?.readWorkDetail(workID: workID) {
                 let targetNodeID = nodeID?.nilIfBlank
@@ -891,16 +918,6 @@ public struct InkWorkRepository: Sendable {
         }
     }
 
-    public func hydrateNode(workID: Int, nodeID: String) async -> InkNodeDetailDTO? {
-        guard let cleanID = nodeID.nilIfBlank else { return nil }
-        let key = InkCacheKeys.nodeDetail(workID, nodeID: cleanID)
-        if let entry = await swrCache.peek(key: key, as: InkNodeDetailDTO.self, scope: .sessionAware),
-           entry.data.permitsOffline && entry.isFresh(policy: InkCachePolicies.node) {
-            return entry.data
-        }
-        return nil
-    }
-
     public func getNode(workID: Int, nodeID: String, force: Bool = false) async throws -> InkNodeDetailDTO {
         let cacheOwner = await swrCache.owner()
         let cleanID = nodeID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -910,15 +927,15 @@ public struct InkWorkRepository: Sendable {
             let node: InkNodeDetailDTO = try await http.get(
                 "ink/works/\(workID)/nodes/\(cleanID)", requireAuth: false
             )
+            guard await swrCache.owner() == cacheOwner else { throw CancellationError() }
             await offlineStorage?.reconcileNode(workID: workID, nodeID: cleanID, node: node)
             await swrCache.put(owner: cacheOwner, key: key, data: node, scope: .sessionAware,
                                tags: [InkCacheTags.nodes, InkCacheTags.work(workID)])
             return node
         } catch {
             let mapped = InkErrorMapper.wrap(error)
-            if [403, 404, 410].contains(mapped.statusCode) {
-                await offlineStorage?.deleteNodes(workID: workID, nodeIDs: [cleanID])
-            }
+            guard await swrCache.owner() == cacheOwner else { throw CancellationError() }
+            await reconcileDenial(mapped, workID: workID, nodeIDs: [cleanID])
             if !force, mapped.isNetworkOrServer,
                let offline = await offlineStorage?.readNode(workID: workID, nodeID: cleanID) {
                 return offline
@@ -935,46 +952,47 @@ public struct InkWorkRepository: Sendable {
             if clean.count >= 35 { break }
         }
         guard !clean.isEmpty else { return InkNodesBatchDTO() }
+        let cacheOwner = await swrCache.owner()
         do {
-            return try await http.get(
+            let batch: InkNodesBatchDTO = try await http.get(
                 "ink/works/\(workID)/nodes",
                 query: ["ids": clean.joined(separator: ",")],
                 requireAuth: false
             )
+            guard await swrCache.owner() == cacheOwner else { throw CancellationError() }
+            for id in clean {
+                guard let node = batch.nodes[id] else {
+                    // Omission is not a fresh grant. It may be a partial response, so keep explicit downloads.
+                    await swrCache.evict(key: InkCacheKeys.nodeDetail(workID, nodeID: id))
+                    continue
+                }
+                await offlineStorage?.reconcileNode(workID: workID, nodeID: id, node: node)
+                if node.node.id != id || !node.permitsOffline || node.redirectNodeID != nil {
+                    await swrCache.evict(key: InkCacheKeys.nodeDetail(workID, nodeID: id))
+                }
+            }
+            return batch
         } catch {
-            throw InkErrorMapper.wrap(error)
+            guard await swrCache.owner() == cacheOwner else { throw CancellationError() }
+            let mapped = InkErrorMapper.wrap(error)
+            await reconcileDenial(mapped, workID: workID, nodeIDs: clean)
+            throw mapped
         }
     }
 
-    @discardableResult
-    public func prefetchNodes(workID: Int, nodeIDs: [String]) async -> Bool {
-        let cacheOwner = await swrCache.owner()
-        guard await swrCache.isPrefetchAllowed() else { return false }
+    /// Never promote earlier cache entries to page-turn previews after an error or a partial batch.
+    public func prefetchNodes(work: InkWorkDetailDTO, nodeIDs: [String]) async -> [String: InkNodeDetailDTO] {
+        let owner = await swrCache.owner()
+        guard work.permitsOffline, await swrCache.isPrefetchAllowed() else { return [:] }
         var seen = Set<String>()
-        var candidates: [String] = []
-        for id in nodeIDs.compactMap(\.nilIfBlank) where seen.insert(id).inserted {
-            candidates.append(id)
-            if candidates.count >= 12 { break }
+        let ids = Array(nodeIDs.filter { seen.insert($0).inserted && work.canDownload($0) }.prefix(12))
+        guard !ids.isEmpty, let batch = try? await fetchNodesBatch(workID: work.id, nodeIDs: ids),
+              !Task.isCancelled, owner == (await swrCache.owner()), batch.editionVersion == work.editionVersion else {
+            return [:]
         }
-        guard !candidates.isEmpty else { return true }
-
-        var targets: [String] = []
-        for nid in candidates {
-            targets.append(nid)
-        }
-        guard !targets.isEmpty else { return true }
-
-        do {
-            let batch = try await fetchNodesBatch(workID: workID, nodeIDs: targets)
-            let tags: Set<String> = [InkCacheTags.nodes, InkCacheTags.work(workID)]
-            for (nid, payload) in batch.nodes where targets.contains(nid) {
-                await offlineStorage?.reconcileNode(workID: workID, nodeID: nid, node: payload)
-                let key = InkCacheKeys.nodeDetail(workID, nodeID: nid)
-                await swrCache.put(owner: cacheOwner, key: key, data: payload, scope: .sessionAware, tags: tags)
-            }
-            return true
-        } catch {
-            return false
+        return batch.nodes.filter { id, node in
+            ids.contains(id) && node.node.id == id && node.redirectNodeID == nil &&
+            node.editionVersion == work.editionVersion && node.permitsOffline && node.review.level == "PASSED"
         }
     }
 

@@ -494,6 +494,13 @@ public actor IgngSwrCache {
         entries.removeValue(forKey: key)
     }
 
+    /// Remove the values themselves on access revocation. Dirty entries are still readable.
+    public func evict(tag: String, matching: Set<String> = []) {
+        entries = entries.filter { entry in
+            !entry.value.tags.contains(tag) || (!matching.isEmpty && entry.value.tags.isDisjoint(with: matching))
+        }
+    }
+
     public func recordRateLimited(backoffSeconds: TimeInterval = 60) {
         rateLimitBackoffUntil = max(rateLimitBackoffUntil, clock().addingTimeInterval(backoffSeconds))
     }

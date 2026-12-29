@@ -739,6 +739,20 @@ class IgngSwrCache(
         }
     }
 
+    /** Remove the values themselves on access revocation. Dirty values can still be rendered. */
+    fun evictByTag(tag: String, vararg matching: String) {
+        synchronized(lock) {
+            val iter = slots.values.iterator()
+            while (iter.hasNext()) {
+                val slot = iter.next()
+                val tags = slot.flow.value?.tags ?: continue
+                if (tag !in tags || (matching.isNotEmpty() && matching.none { it in tags })) continue
+                slot.flow.value = null
+                if (slot.flow.subscriptionCount.value == 0) iter.remove()
+            }
+        }
+    }
+
     /**
      * Releases unsubscribed cold entries under OS memory pressure (`Application.onTrimMemory`).
      */

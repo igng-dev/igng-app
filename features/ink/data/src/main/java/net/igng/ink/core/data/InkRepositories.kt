@@ -594,19 +594,39 @@ class InkWorkRepository(
     private val swrCache: IgngSwrCache,
     private val offlineStorage: InkOfflineStorage? = null,
 ) {
-    suspend fun getWorkDetail(workId: Int, atNode: String? = null): ApiResult<InkWorkDetailDto> =
-        http.get<InkWorkDetailDto>(
+    private suspend fun reconcileDenial(workId: Int, nodeIds: List<String>, error: ApiException) {
+        if (error.statusCode !in setOf(403, 404, 410)) return
+        val wholeWork = error.statusCode == 410 || nodeIds.isEmpty() ||
+            error.errorCode in setOf("ink.work_not_found", "ink.work_forbidden")
+        if (wholeWork) {
+            swrCache.evictByTag(InkCacheTags.work(workId))
+            offlineStorage?.deleteWork(workId)
+        } else {
+            nodeIds.forEach { swrCache.evict(InkCacheKeys.nodeDetail(workId, it)) }
+            offlineStorage?.deleteNodes(workId, nodeIds)
+        }
+    }
+
+    private suspend fun reconcileWork(workId: Int, work: InkWorkDetailDto) {
+        // Work replies are authoritative for all ancestors, including previously loaded volumes.
+        swrCache.evictByTag(InkCacheTags.work(workId), InkCacheTags.WORKS, InkCacheTags.NODES)
+        offlineStorage?.reconcileAccess(workId, work)
+    }
+
+    suspend fun getWorkDetail(workId: Int, atNode: String? = null): ApiResult<InkWorkDetailDto> {
+        val stamp = swrCache.sessionStamp.value
+        return http.get<InkWorkDetailDto>(
             path = "ink/works/$workId",
             query = if (!atNode.isNullOrBlank()) mapOf("at_node" to atNode) else emptyMap(),
             requireAuth = false,
         ).also { result ->
+            if (stamp != swrCache.sessionStamp.value) return@also
             when (result) {
-                is ApiResult.Success -> offlineStorage?.reconcileAccess(workId, result.data)
-                is ApiResult.Failure -> if (result.error.statusCode in setOf(403, 404, 410)) {
-                    offlineStorage?.deleteWork(workId)
-                }
+                is ApiResult.Success -> reconcileWork(workId, result.data)
+                is ApiResult.Failure -> reconcileDenial(workId, emptyList(), result.error)
             }
         }
+    }
 
     private val speculativeNodeFetch = Semaphore(1)
 
@@ -638,9 +658,12 @@ class InkWorkRepository(
             query = query,
             requireAuth = false,
         )
-        if (res is ApiResult.Success && stamp == swrCache.sessionStamp.value) {
+        if (stamp != swrCache.sessionStamp.value) return@withContext res
+        if (res is ApiResult.Failure) {
+            reconcileDenial(workId, listOfNotNull(nodeId?.takeIf { it.isNotBlank() }), res.error)
+        } else if (res is ApiResult.Success) {
             val bundle = res.data
-            offlineStorage?.reconcileAccess(workId, bundle.work)
+            reconcileWork(workId, bundle.work)
             if (bundle.work.requiresWarning) return@withContext res
             swrCache.put(
                 key = InkCacheKeys.workDetail(workId),
@@ -652,6 +675,7 @@ class InkWorkRepository(
             val bundleNode = bundle.node
             val actualNodeId = bundleNode?.node?.id?.takeIf { it.isNotBlank() } ?: bundle.resolvedNodeId
             if (bundleNode != null && !actualNodeId.isNullOrBlank()) {
+                offlineStorage?.reconcileNode(workId, actualNodeId, bundleNode)
                 swrCache.put(
                     key = InkCacheKeys.nodeDetail(workId, actualNodeId),
                     scope = IgngCacheScope.SESSION_AWARE,
@@ -702,11 +726,7 @@ class InkWorkRepository(
             ?.takeIf { it.isFresh(System.currentTimeMillis(), InkCachePolicies.Node) }
             ?.data
 
-    /**
-     * Returns cached chapter payload from memory, then persistent offline library storage,
-     * falling back to bounded content disk cache so adjacent chapter previews and offline
-     * cross-chapter page turns work seamlessly with zero network latency.
-     */
+    /** No legacy chapter cache here. Only current-session values or explicit downloads can be reused. */
     suspend fun hydrateNode(workId: Int, nodeId: String): InkNodeDetailDto? = withContext(Dispatchers.Default) {
         if (nodeId.isBlank()) return@withContext null
         peekNode(workId, nodeId)?.takeIf { it.permitsOffline }?.let { return@withContext it }
@@ -714,12 +734,7 @@ class InkWorkRepository(
             seedInMemoryNode(workId, nodeId, offlineNode)
             return@withContext offlineNode
         }
-        swrCache.hydrateFromDisk(
-            key = InkCacheKeys.nodeDetail(workId, nodeId),
-            scope = IgngCacheScope.SESSION_AWARE,
-            tags = setOf(InkCacheTags.NODES, InkCacheTags.work(workId)),
-            diskCodec = InkDiskCodecs.chapterNode(workId, nodeId),
-        )?.data?.takeIf { it.permitsOffline }
+        null
     }
 
     private fun seedInMemoryNode(workId: Int, nodeId: String, payload: InkNodeDetailDto) {
@@ -747,13 +762,21 @@ class InkWorkRepository(
         workId: Int,
         atNode: String? = null,
         ifNoneMatch: String? = null,
-    ): ApiResult<ConditionalJsonResponse<InkWorkDetailDto>> =
-        http.getConditional(
+    ): ApiResult<ConditionalJsonResponse<InkWorkDetailDto>> {
+        val stamp = swrCache.sessionStamp.value
+        return http.getConditional<InkWorkDetailDto>(
             path = "ink/works/$workId",
             query = if (!atNode.isNullOrBlank()) mapOf("at_node" to atNode) else emptyMap(),
             ifNoneMatch = ifNoneMatch,
             requireAuth = false,
-        )
+        ).also { result ->
+            if (stamp != swrCache.sessionStamp.value) return@also
+            when (result) {
+                is ApiResult.Success -> (result.data as? ConditionalJsonResponse.Modified)?.let { reconcileWork(workId, it.data) }
+                is ApiResult.Failure -> reconcileDenial(workId, emptyList(), result.error)
+            }
+        }
+    }
 
     suspend fun getWorkDetailCached(
         workId: Int,
@@ -773,6 +796,7 @@ class InkWorkRepository(
         forceRefresh: Boolean = false,
         speculative: Boolean = false,
     ): ApiResult<InkNodeDetailDto> = withContext(Dispatchers.Default) {
+        val stamp = swrCache.sessionStamp.value
         val key = InkCacheKeys.nodeDetail(workId, nodeId)
         val fetched = swrCache.fetchConditional(
             key = key,
@@ -798,16 +822,10 @@ class InkWorkRepository(
             }
         }
         val apiRes = fetched.toApiResult("章节加载失败")
-        if (apiRes is ApiResult.Failure && apiRes.error.statusCode in setOf(403, 404, 410)) {
-            swrCache.evict(key)
-        }
-        if (offlineStorage?.isNodeDownloaded(workId, nodeId) == true) {
-            val revoked = when (apiRes) {
-                is ApiResult.Success -> !apiRes.data.permitsOffline ||
-                    offlineStorage.readNode(workId, nodeId)?.mediaDelivery != apiRes.data.mediaDelivery
-                is ApiResult.Failure -> apiRes.error.statusCode in setOf(403, 404, 410)
-            }
-            if (revoked) offlineStorage.deleteNodes(workId, listOf(nodeId))
+        if (stamp != swrCache.sessionStamp.value) return@withContext apiRes
+        when (apiRes) {
+            is ApiResult.Success -> offlineStorage?.reconcileNode(workId, nodeId, apiRes.data)
+            is ApiResult.Failure -> reconcileDenial(workId, listOf(nodeId), apiRes.error)
         }
         if (apiRes is ApiResult.Failure && !forceRefresh && apiRes.error.isNetworkOrServer) {
             offlineStorage?.readNode(workId, nodeId)?.takeIf { it.permitsOffline }?.let { offlineNode ->
@@ -828,11 +846,25 @@ class InkWorkRepository(
     ): ApiResult<InkNodesBatchDto> {
         val clean = nodeIds.filter { it.isNotBlank() }.distinct().take(35)
         if (clean.isEmpty()) return ApiResult.Success(InkNodesBatchDto())
-        return http.get(
+        val stamp = swrCache.sessionStamp.value
+        return http.get<InkNodesBatchDto>(
             path = "ink/works/$workId/nodes",
             query = mapOf("ids" to clean.joinToString(",")),
             requireAuth = false,
-        )
+        ).also { result ->
+            if (stamp != swrCache.sessionStamp.value) return@also
+            when (result) {
+                is ApiResult.Success -> clean.forEach { id ->
+                    val node = result.data.nodes[id]
+                    if (node == null || node.node.id != id || !node.permitsOffline) {
+                        swrCache.evict(InkCacheKeys.nodeDetail(workId, id))
+                    }
+                    // A missing batch item can be a partial response. Only explicit decisions revoke a download.
+                    if (node != null) offlineStorage?.reconcileNode(workId, id, node)
+                }
+                is ApiResult.Failure -> reconcileDenial(workId, clean, result.error)
+            }
+        }
     }
 
     /**
@@ -862,7 +894,8 @@ class InkWorkRepository(
         val res = fetchNodesBatch(workId, targets)
         if (res is ApiResult.Success && stamp == swrCache.sessionStamp.value) {
             res.data.nodes.forEach { (nid, payload) ->
-                if (nid in targets && !payload.requiresWarning && !payload.limited) {
+                if (nid in targets && nid == payload.node.id && payload.permitsOffline && payload.redirectNodeId == null &&
+                    payload.editionVersion == res.data.editionVersion) {
                     // Never mix a sibling chapter's delivery or access context into this node.
                     seedInMemoryNode(workId, nid, payload)
                 }

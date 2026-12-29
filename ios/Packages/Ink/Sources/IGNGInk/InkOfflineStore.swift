@@ -616,17 +616,40 @@ public actor InkOfflineStorage {
         return work
     }
 
+    public func reconcileDenial(_ error: ApiError, workID: Int, nodeIDs: [String] = []) {
+        guard error.revokesInkAccess else { return }
+        if nodeIDs.isEmpty || error.revokesEntireInkWork {
+            deleteWork(workID)
+        } else {
+            deleteNodes(workID: workID, nodeIDs: nodeIDs)
+        }
+    }
+
     public func reconcileAccess(workID: Int, work: InkWorkDetailDTO) {
-        guard hasWork(workID) else { return }
-        guard work.id == workID, work.permitsOffline else { deleteWork(workID); return }
-        let revoked = downloadedNodeIDs(workID: workID).filter { !work.canDownload($0) }
+        let saved = readWorkDetail(workID: workID)
+        guard saved != nil || hasWork(workID) else { return }
+        guard let saved, work.id == workID, work.permitsOffline,
+              saved.editionVersion == work.editionVersion, saved.revisionID == work.revisionID,
+              saved.coverURL == work.coverURL, saved.metadata.coverID == work.metadata.coverID,
+              saved.mediaDelivery == work.mediaDelivery, saved.mediaURLs == work.mediaURLs else {
+            deleteWork(workID)
+            return
+        }
+        let ids = readManifest(workID: workID).map { Set($0.nodes.keys) } ?? downloadedNodeIDs(workID: workID)
+        let revoked = ids.filter { !work.canDownload($0) }
         if !revoked.isEmpty { deleteNodes(workID: workID, nodeIDs: Array(revoked)) }
     }
 
     public func reconcileNode(workID: Int, nodeID: String, node: InkNodeDetailDTO) {
-        guard isNodeDownloaded(workID: workID, nodeID: nodeID) else { return }
-        if !node.permitsOffline || readNode(workID: workID, nodeID: nodeID)?.mediaDelivery != node.mediaDelivery {
+        guard isNodeDownloaded(workID: workID, nodeID: nodeID) ||
+                readManifest(workID: workID)?.nodes[nodeID]?.complete == true else { return }
+        guard let saved = readNode(workID: workID, nodeID: nodeID),
+              node.permitsOffline, node.node.id == nodeID, node.redirectNodeID == nil,
+              saved.editionVersion == node.editionVersion, saved.revisionID == node.revisionID,
+              saved.mediaDelivery == node.mediaDelivery, saved.mediaURLs == node.mediaURLs,
+              saved.pages == node.pages else {
             deleteNodes(workID: workID, nodeIDs: [nodeID])
+            return
         }
     }
 
@@ -640,9 +663,10 @@ public actor InkOfflineStorage {
                 return nil
             }
         }
-        guard readWorkDetail(workID: workID)?.canDownload(nodeID) == true,
+        guard let work = readWorkDetail(workID: workID), work.canDownload(nodeID),
               let node = decodeFile(InkNodeDetailDTO.self, at: nodeFile(workID, nodeID: nodeID)),
-              node.node.id == nodeID && node.permitsOffline else { return nil }
+              node.node.id == nodeID && node.permitsOffline && node.redirectNodeID == nil,
+              node.editionVersion == work.editionVersion else { return nil }
         return node
     }
 
@@ -711,10 +735,11 @@ public actor InkOfflineStorage {
         mediaIDs: [String],
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> InkOfflineWorkManifest? {
-        guard node.permitsOffline, readWorkDetail(workID: workID)?.canDownload(node.node.id) == true else {
+        guard node.permitsOffline, node.redirectNodeID == nil, let work = readWorkDetail(workID: workID),
+              work.editionVersion == node.editionVersion, work.canDownload(node.node.id) else {
             throw CocoaError(.fileWriteNoPermission)
         }
-        guard var existing = readManifest(workID: workID) else { return nil }
+        guard var existing = readManifest(workID: workID) else { throw CocoaError(.fileReadNoSuchFile) }
         var seen = Set<String>()
         var cleanMediaIDs: [String] = []
         for raw in mediaIDs {
@@ -769,6 +794,7 @@ public actor InkOfflineStorage {
     public func deleteNodes(workID: Int, nodeIDs: [String]) {
         let targets = Set(nodeIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         guard !targets.isEmpty, var existing = readManifest(workID: workID) else { return }
+        guard targets.contains(where: { existing.nodes[$0] != nil }) else { return }
         for nid in targets {
             existing.nodes.removeValue(forKey: nid)
             try? fileManager.removeItem(at: nodeFile(workID, nodeID: nid))
@@ -1152,8 +1178,14 @@ public final class InkOfflineDownloadManager {
     ) async throws -> Int {
         let version = revisions[workID, default: 0]
         guard activeUserIDProvider() == ownerID else { throw CancellationError() }
-        let detail: InkWorkDetailDTO = try await IgngHttpClient.$unmeteredOnly.withValue(wifiOnlyProvider() && !allowMeteredOnce) {
-            try await http.get("ink/works/\(workID)", requireAuth: false)
+        let detail: InkWorkDetailDTO
+        do {
+            detail = try await IgngHttpClient.$unmeteredOnly.withValue(wifiOnlyProvider() && !allowMeteredOnce) {
+                try await http.get("ink/works/\(workID)", requireAuth: false)
+            }
+        } catch {
+            await storage.reconcileDenial(InkErrorMapper.wrap(error), workID: workID)
+            throw error
         }
         await storage.reconcileAccess(workID: workID, work: detail)
         guard detail.permitsOffline else {
@@ -1321,6 +1353,7 @@ public final class InkOfflineDownloadManager {
         do {
             workDetail = try await http.get("ink/works/\(workID)", requireAuth: false)
         } catch {
+            await storage.reconcileDenial(InkErrorMapper.wrap(error), workID: workID)
             guard !isStopped(workID, revision) else { return }
             task.status = .partialFailed
             task.failedNodeIDs = task.targetNodeIDs
@@ -1426,12 +1459,21 @@ public final class InkOfflineDownloadManager {
             idx = end
 
             var fetchedNodes: [String: InkNodeDetailDTO] = [:]
-            if let batch: InkNodesBatchDTO = try? await http.get(
-                "ink/works/\(workID)/nodes",
-                query: ["ids": chunk.joined(separator: ",")],
-                requireAuth: false
-            ) {
+            do {
+                let batch: InkNodesBatchDTO = try await http.get(
+                    "ink/works/\(workID)/nodes",
+                    query: ["ids": chunk.joined(separator: ",")],
+                    requireAuth: false
+                )
                 fetchedNodes = batch.nodes
+            } catch {
+                let denial = InkErrorMapper.wrap(error)
+                await storage.reconcileDenial(denial, workID: workID, nodeIDs: chunk)
+                if denial.revokesInkAccess {
+                    failedIDs.append(contentsOf: chunk)
+                    lastError = InkErrorMapper.describe(error)
+                    continue
+                }
             }
 
             for nid in chunk {
@@ -1443,6 +1485,7 @@ public final class InkOfflineDownloadManager {
                     do {
                         nodePayload = try await http.get("ink/works/\(workID)/nodes/\(nid)", requireAuth: false)
                     } catch {
+                        await storage.reconcileDenial(InkErrorMapper.wrap(error), workID: workID, nodeIDs: [nid])
                         failedIDs.append(nid)
                         lastError = InkErrorMapper.describe(error)
                         continue
@@ -1451,7 +1494,8 @@ public final class InkOfflineDownloadManager {
 
                 guard !isStopped(workID, revision) else { return }
                 await storage.reconcileNode(workID: workID, nodeID: nid, node: nodePayload)
-                guard nodePayload.permitsOffline, nodePayload.node.id == nid else {
+                guard nodePayload.permitsOffline, nodePayload.node.id == nid, nodePayload.redirectNodeID == nil,
+                      nodePayload.editionVersion == workDetail.editionVersion else {
                     skippedSet.insert(nid)
                     continue
                 }

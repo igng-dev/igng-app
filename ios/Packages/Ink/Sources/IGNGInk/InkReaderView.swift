@@ -185,6 +185,8 @@ struct InkReaderView: View {
     @State private var loadingInitial = true
     @State private var loadingTransition = false
     @State private var chapterRequest = 0
+    @State private var neighborRequest = 0
+    @State private var primaryGeneration = 0
     @State private var fatalError: String?
     @State private var transitionError: String?
 
@@ -769,6 +771,7 @@ struct InkReaderView: View {
                 .frame(height: footerReserve)
             }
             .task(id: NovelPrepareTaskTrigger(
+                primaryGeneration: primaryGeneration,
                 nodeID: chapter.node.id,
                 editionVersion: chapter.editionVersion,
                 revisionID: chapter.revisionID,
@@ -783,6 +786,7 @@ struct InkReaderView: View {
     }
 
     private struct NovelPrepareTaskTrigger: Equatable {
+        let primaryGeneration: Int
         let nodeID: String
         let editionVersion: Int
         let revisionID: Int
@@ -1760,6 +1764,7 @@ struct InkReaderView: View {
         let refreshedLocal = context.localStore.localReadHistory(userID: uid).first { $0.workID == workID }
 
         func acceptWork(_ detail: InkWorkDetailDTO) -> Bool {
+            clearNeighborPreviews()
             workWarning = detail.requiresWarning ? detail : nil
             if !detail.requiresWarning {
                 work = detail
@@ -1819,6 +1824,10 @@ struct InkReaderView: View {
                 await loadChapter(nodeID: targetEpisodeID, startFromEnd: false, forceNetwork: force, preserveAnchors: true)
             }
         } catch {
+            if InkErrorMapper.wrap(error).revokesEntireInkWork {
+                revokeReaderContent(error)
+                return
+            }
             do {
                 let loadedWork = try await context.workRepository.getWorkDetail(workID: workID, force: force)
                 guard acceptWork(loadedWork) else { return }
@@ -1846,6 +1855,10 @@ struct InkReaderView: View {
                     fatalError = "该作品暂无可读章节"
                 }
             } catch {
+                if InkErrorMapper.wrap(error).revokesInkAccess {
+                    revokeReaderContent(error)
+                    return
+                }
                 fatalError = InkErrorMapper.describe(error)
             }
         }
@@ -1927,6 +1940,12 @@ struct InkReaderView: View {
         } catch {
             guard chapterRequest == request else { return }
             loadingTransition = false
+            let denied = InkErrorMapper.wrap(error)
+            if denied.revokesEntireInkWork || (denied.revokesInkAccess && currentChapter?.node.id == cleanID) {
+                revokeReaderContent(error)
+                return
+            }
+            if denied.revokesInkAccess { clearNeighborPreviews() }
             retryChapter = (cleanID, startFromEnd, preserveAnchors, target)
             let msg = InkErrorMapper.describe(error)
             if currentChapter == nil {
@@ -1937,12 +1956,32 @@ struct InkReaderView: View {
         }
     }
 
+    private func clearNeighborPreviews() {
+        neighborRequest += 1
+        prevNeighborChapter = nil
+        nextNeighborChapter = nil
+        preparedPrev = nil
+        preparedNext = nil
+    }
+
+    private func revokeReaderContent(_ error: Error) {
+        clearNeighborPreviews()
+        chapterRequest += 1
+        currentChapter = nil
+        preparedCurrent = nil
+        scrollEpisodes = []
+        work = nil
+        workEssays = []
+        workWarning = nil
+        loadingInitial = false
+        fatalError = InkErrorMapper.describe(error)
+    }
+
     private func applyLoadedPrimaryChapter(_ chapter: InkNodeDetailDTO) {
-        if currentChapter?.node.id != chapter.node.id {
-            prevNeighborChapter = nil
-            nextNeighborChapter = nil
-            preparedPrev = nil
-            preparedNext = nil
+        clearNeighborPreviews()
+        if currentChapter != chapter {
+            preparedCurrent = nil
+            primaryGeneration += 1
         }
         currentChapter = chapter
         activeNodeID = chapter.node.id.nilIfBlank ?? activeNodeID
@@ -1980,42 +2019,20 @@ struct InkReaderView: View {
     }
 
     private func prefetchNeighbors(around chapter: InkNodeDetailDTO) async {
-        guard !chapter.requiresWarning else { return }
+        guard currentChapter == chapter else { return }
+        clearNeighborPreviews()
+        let request = neighborRequest
+        guard let directory = work, chapter.permitsOffline, directory.canDownload(chapter.node.id),
+              chapter.editionVersion == directory.editionVersion else { return }
         let prevID = resolveNeighborID(from: chapter, direction: -1)
         let nextID = resolveNeighborID(from: chapter, direction: 1)
 
-        var batchIDs: [String] = []
-        if let nextID { batchIDs.append(nextID) }
-        if let prevID { batchIDs.append(prevID) }
-        let readable = readableNodes.map(\.id)
-        if let curIdx = readable.firstIndex(of: chapter.node.id) {
-            for step in 2...3 where readable.indices.contains(curIdx + step) {
-                batchIDs.append(readable[curIdx + step])
-            }
-        }
-        if !batchIDs.isEmpty {
-            _ = await context.workRepository.prefetchNodes(workID: workID, nodeIDs: batchIDs)
-        }
-
-        if let prevID,
-           work?.reviews[prevID]?.level != "BANNED",
-           let loadedPrev = await context.workRepository.hydrateNode(workID: workID, nodeID: prevID),
-           !loadedPrev.requiresWarning && loadedPrev.review.level != "BANNED" && loadedPrev.accessState == "ALLOW" {
-            guard currentChapter?.node.id == chapter.node.id else { return }
-            prevNeighborChapter = loadedPrev
-        } else if currentChapter?.node.id == chapter.node.id {
-            prevNeighborChapter = nil
-        }
-
-        if let nextID,
-           work?.reviews[nextID]?.level != "BANNED",
-           let loadedNext = await context.workRepository.hydrateNode(workID: workID, nodeID: nextID),
-           !loadedNext.requiresWarning && loadedNext.review.level != "BANNED" && loadedNext.accessState == "ALLOW" {
-            guard currentChapter?.node.id == chapter.node.id else { return }
-            nextNeighborChapter = loadedNext
-        } else if currentChapter?.node.id == chapter.node.id {
-            nextNeighborChapter = nil
-        }
+        let batchIDs = [prevID, nextID].compactMap { $0 }
+        let nodes = await context.workRepository.prefetchNodes(work: directory, nodeIDs: batchIDs)
+        guard !Task.isCancelled, request == neighborRequest, currentChapter == chapter,
+              work?.editionVersion == directory.editionVersion else { return }
+        if let prevID, work?.canDownload(prevID) == true { prevNeighborChapter = nodes[prevID] }
+        if let nextID, work?.canDownload(nextID) == true { nextNeighborChapter = nodes[nextID] }
     }
 
     private func repaginateNovelChapters(chapter: InkNodeDetailDTO, spec: NovelPaginationSpec) async {
@@ -2033,7 +2050,7 @@ struct InkReaderView: View {
             trailingEssays: curEssays
         )
 
-        guard !Task.isCancelled, currentChapter?.node.id == chapter.node.id else { return }
+        guard !Task.isCancelled, currentChapter == chapter else { return }
         let targetIdx: Int
         if startFromChapterEnd && activeBlockID == nil {
             targetIdx = max(0, prepared.pageCount - 1)
@@ -2072,7 +2089,7 @@ struct InkReaderView: View {
                 endpoints: context.endpoints,
                 trailingEssays: pEssays
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, prevNeighborChapter == prev, work?.canDownload(prev.node.id) == true else { return }
             preparedPrev = prior
         } else {
             preparedPrev = nil
@@ -2091,7 +2108,7 @@ struct InkReaderView: View {
                 endpoints: context.endpoints,
                 trailingEssays: nEssays
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, nextNeighborChapter == next, work?.canDownload(next.node.id) == true else { return }
             preparedNext = following
         } else {
             preparedNext = nil
@@ -2107,10 +2124,10 @@ struct InkReaderView: View {
             if let ch = currentChapter {
                 recordNovelSliceProgress(chapter: ch, slice: slice, countedTurn: true)
             }
-        } else if let next = nextNeighborChapter, nodeID == next.node.id, let prepNext = preparedNext {
+        } else if let next = nextNeighborChapter, nodeID == next.node.id, let prepNext = preparedNext,
+                  work?.canDownload(nodeID) == true, work?.editionVersion == next.editionVersion {
             // Seamless cross-chapter turn forward!
-            prevNeighborChapter = currentChapter
-            preparedPrev = preparedCurrent
+            clearNeighborPreviews()
             currentChapter = next
             scrollEpisodes = [next]
             preparedCurrent = prepNext
@@ -2123,10 +2140,10 @@ struct InkReaderView: View {
             activeChapterProgress = slice.chapterProgress
             recordNovelSliceProgress(chapter: next, slice: slice, countedTurn: true)
             Task { await prefetchNeighbors(around: next) }
-        } else if let prev = prevNeighborChapter, nodeID == prev.node.id, let prepPrev = preparedPrev {
+        } else if let prev = prevNeighborChapter, nodeID == prev.node.id, let prepPrev = preparedPrev,
+                  work?.canDownload(nodeID) == true, work?.editionVersion == prev.editionVersion {
             // Seamless cross-chapter turn backward!
-            nextNeighborChapter = currentChapter
-            preparedNext = preparedCurrent
+            clearNeighborPreviews()
             currentChapter = prev
             scrollEpisodes = [prev]
             preparedCurrent = prepPrev
