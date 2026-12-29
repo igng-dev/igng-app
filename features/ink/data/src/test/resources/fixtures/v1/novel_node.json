@@ -1,6 +1,8 @@
 {
   "edition_version": 7,
   "revision_id": 7,
+  "access_state": "ALLOW",
+  "limited": false,
   "node": {
     "id": "ch_00000005",
     "space": "BODY",

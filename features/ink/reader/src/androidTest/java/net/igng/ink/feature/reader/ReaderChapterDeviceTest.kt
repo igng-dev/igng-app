@@ -349,13 +349,21 @@ class ReaderChapterDeviceTest {
                     }
                 }
             }
+            // Finish processing the fling and any live text reflow before dispatching Back.
+            compose.waitForIdle()
             when (round % 3) {
                 0 -> compose.onNodeWithContentDescription("关闭").performClick()
                 1 -> instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
                 else -> dialog.performTouchInput { click(Offset(width * 0.50f, height * 0.047f)) }
             }
-            compose.waitUntil(4_000) {
-                compose.onAllNodesWithText(title).fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()
+            try {
+                compose.waitUntil(4_000) {
+                    compose.onAllNodesWithText(title).fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()
+                }
+            } catch (failure: androidx.compose.ui.test.ComposeTimeoutException) {
+                val gesture = listOf("close", "back", "scrim")[round % 3]
+                val tree = runCatching { dialog.printToString(maxDepth = 4) }.getOrNull()
+                throw AssertionError("Settings stayed open after $gesture in round ${round + 1}\n$tree", failure)
             }
             compose.onNodeWithText("Fixture alpha", substring = true).assertExists()
             jitterTap(0.5f, 0f)
