@@ -94,6 +94,7 @@ class ReaderChapterDeviceTest {
     private lateinit var container: InkAppContainer
     private val secondChapter = AtomicReference(SecondChapter.READY)
     @Volatile private var multipageFirst = false
+    @Volatile private var secondDirectoryWarning = false
     private val secondRequests = AtomicInteger()
     private val chapterOpens = ConcurrentLinkedQueue<String>()
     private val releaseSecond = CountDownLatch(1)
@@ -110,7 +111,10 @@ class ReaderChapterDeviceTest {
                     InkWorkDetailDto(
                         id = workId,
                         accessState = "ALLOW",
-                        reviews = listOf(FIRST, SECOND, THIRD).associateWith { InkNodeReviewStatusDto("PASSED", null) },
+                        reviews = listOf(FIRST, SECOND, THIRD).associateWith {
+                            if (it == SECOND && secondDirectoryWarning) InkNodeReviewStatusDto("LIMITED", accessState = "WARNING")
+                            else InkNodeReviewStatusDto("PASSED", null)
+                        },
                         nodes = listOf(
                             InkDirectoryNodeDto(id = FIRST, name = "Alpha", order = 1),
                             InkDirectoryNodeDto(id = SECOND, name = "Beta", order = 2),
@@ -255,6 +259,24 @@ class ReaderChapterDeviceTest {
             swipe(center, center + Offset(0f, 1000f), 130L)
         }
         waitForText("Defaults closed")
+    }
+
+    @Test
+    fun scrollStopsBeforeAnIndependentWarningUntilTheReaderOpensIt() {
+        secondDirectoryWarning = true
+        secondChapter.set(SecondChapter.LIMITED)
+        setFlipMode(InkNovelFlipMode.SCROLL)
+        openReader()
+        val open = "查看下一章的阅读提示"
+        waitForText(open)
+        compose.onNodeWithText("Fixture beta", substring = true).assertDoesNotExist()
+        assertEquals(0, secondRequests.get())
+        compose.onNodeWithText(open).performClick()
+        val confirm = "我已知晓，继续阅读"
+        waitForText(confirm)
+        compose.onNodeWithText("Fixture beta", substring = true).assertDoesNotExist()
+        compose.onNodeWithText(confirm).performClick()
+        waitForText("Fixture beta")
     }
 
     @Test

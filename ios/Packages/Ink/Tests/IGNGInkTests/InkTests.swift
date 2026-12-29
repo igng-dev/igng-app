@@ -569,6 +569,26 @@ func freshDirectoryAndBundleDecisionsRevokeOfflineWorkAndNodeAccess() async thro
 }
 
 @Test
+func continuousScrollStopsForOutstandingAncestorOrChapterPrompts() throws {
+    var work = InkWorkDetailDTO(id: 101, nodes: [
+        InkDirectoryNodeDTO(id: "vol", kind: "FOLDER"), InkDirectoryNodeDTO(id: "next", parentID: "vol"),
+    ])
+    work.accessState = "ALLOW"
+    let allowed = try JSONDecoder().decode(InkNodeReviewStatusDTO.self,
+        from: Data(#"{"level":"LIMITED","access_state":"ALLOW"}"#.utf8))
+    let pending = InkNodeReviewStatusDTO(level: "LIMITED", accessState: "WARNING")
+    work.reviews = ["vol": allowed, "next": allowed]
+    #expect(!work.needsChapterPrompt("next"))
+    #expect(!work.canDownload("next"))
+    work.reviews = ["vol": pending, "next": allowed]
+    #expect(work.needsChapterPrompt("next"))
+    work.reviews = ["vol": allowed, "next": pending]
+    #expect(work.needsChapterPrompt("next"))
+    work.reviews = ["next": InkNodeReviewStatusDTO(level: "LIMITED")]
+    #expect(work.needsChapterPrompt("next"))
+}
+
+@Test
 func neighborPreviewRequiresANewBatchGrantWithCurrentEditionAndAllowedParents() async throws {
     let id = UUID().uuidString
     defer { InkTestURLProtocol.unregister(id: id) }

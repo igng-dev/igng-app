@@ -1383,6 +1383,22 @@ fun InkReaderScreen(
         )
     }
 
+    var unexpectedScrollWarning by remember(holder, visibleEpoch) { mutableStateOf<String?>(null) }
+    val scrollItems = if (isGallery) holder.scrollComicEpisodes else holder.scrollNovelChapters
+    val scrollTail = scrollItems.lastOrNull()
+    val scrollTarget = scrollTail?.let { resolveReaderNeighbor(it, readableIds, 1) }
+    val scrollPrompt = scrollTarget?.takeIf { id ->
+        scrollItems.none { it.node.id == id } &&
+            (unexpectedScrollWarning == id || work?.needsChapterPrompt(id) == true)
+    }
+    val openScrollWarning: (() -> Unit)? = scrollPrompt?.let { id ->
+        {
+            if (holder.visibleEpoch == visibleEpoch && holder.transition == null) {
+                holder.requestChapter(id, forceRefresh = true)
+            }
+        }
+    }
+
     fun appendNextScrollNode(retry: Boolean = false) {
         if (appendJob != null || holder.transition != null) return
         if (!retry && scrollAppendRetryAtMs > System.currentTimeMillis()) return
@@ -1392,6 +1408,7 @@ fun InkReaderScreen(
         val tailIndex = currentReadable.indexOfFirst { it.id == tail.node.id }
         val nextId = tail.next ?: currentReadable.getOrNull(tailIndex + 1)?.id?.takeIf { tailIndex >= 0 } ?: return
         if (currentList.any { it.node.id == nextId }) return
+        if (holder.work?.needsChapterPrompt(nextId) == true || unexpectedScrollWarning == nextId) return
         val trimCount = (currentList.size + 1 - READER_SCROLL_WINDOW_SIZE).coerceAtLeast(0)
         if (trimCount > currentList.indexOfFirst { it.node.id == holder.nodeDetail?.node?.id }) return
 
@@ -1413,7 +1430,7 @@ fun InkReaderScreen(
                         val payload = result.data
                         if (payload.requiresWarning || (knownLevel == "LIMITED" && payload.accessState != "ALLOW")) {
                             scrollAppendRetryAtMs = System.currentTimeMillis() + SCROLL_APPEND_RETRY_COOLDOWN_MS
-                            holder.requestChapter(nextId, forceRefresh = true)
+                            unexpectedScrollWarning = nextId
                         } else if (payload.review.level == "BANNED") {
                             scrollAppendRetryAtMs = System.currentTimeMillis() + SCROLL_APPEND_RETRY_COOLDOWN_MS
                             showReaderBanner("后续内容当前受限，请从目录打开", ReaderBannerTone.BOUNDARY)
@@ -1598,6 +1615,7 @@ fun InkReaderScreen(
                             }
                         },
                         onAppendNextScrollEpisode = { appendNextScrollNode() },
+                        onOpenScrollWarning = openScrollWarning,
                         onActiveScrollEpisodeChanged = { ep ->
                             if (holder.visibleEpoch == visibleEpoch && holder.nodeDetail?.node?.id != ep.node.id) {
                                 holder.markUserNavigation()
@@ -1730,6 +1748,7 @@ fun InkReaderScreen(
                         onToggleChrome = { chromeVisible = !chromeVisible },
                         onCloseChrome = { chromeVisible = false },
                         onAppendNextScrollChapter = { appendNextScrollNode() },
+                        onOpenScrollWarning = openScrollWarning,
                         onActiveScrollChapterChanged = { ch ->
                             if (holder.visibleEpoch == visibleEpoch && holder.nodeDetail?.node?.id != ch.node.id) {
                                 holder.markUserNavigation()

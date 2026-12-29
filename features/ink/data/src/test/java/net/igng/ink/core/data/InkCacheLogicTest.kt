@@ -100,6 +100,20 @@ class InkCacheLogicTest {
     }
 
     @Test
+    fun scrollPromptFollowsTheCurrentChapterAndEachAncestorWithoutGrantingDownloads() {
+        val work = InkWorkDetailDto(id = 5, accessState = "ALLOW", nodes = listOf(
+            InkDirectoryNodeDto(id = "vol"), InkDirectoryNodeDto(id = "ch", parentId = "vol")))
+        val allowed = InkNodeReviewStatusDto("LIMITED", accessState = "ALLOW")
+        val pending = InkNodeReviewStatusDto("LIMITED", accessState = "WARNING")
+        val approved = work.copy(reviews = mapOf("vol" to allowed, "ch" to allowed))
+        assertFalse(approved.needsChapterPrompt("ch"))
+        assertFalse(approved.canDownloadNode("ch"))
+        assertTrue(work.copy(reviews = mapOf("vol" to pending, "ch" to allowed)).needsChapterPrompt("ch"))
+        assertTrue(work.copy(reviews = mapOf("vol" to allowed, "ch" to pending)).needsChapterPrompt("ch"))
+        assertTrue(work.copy(reviews = mapOf("ch" to InkNodeReviewStatusDto("LIMITED"))).needsChapterPrompt("ch"))
+    }
+
+    @Test
     fun directoryRefreshRetainsOnlyTheSamePublicTextForOfflineFallback() = runTest {
         val swr = IgngSwrCache(cacheScope = backgroundScope)
         val plain = InkNodeDetailDto(accessState = "ALLOW", node = InkNodePayloadDto(id = "next"))

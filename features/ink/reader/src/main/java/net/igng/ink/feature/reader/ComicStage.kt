@@ -189,6 +189,7 @@ internal fun ComicStage(
     onPrevEpisode: (startFromEnd: Boolean) -> Unit,
     onNextEpisode: () -> Unit,
     onAppendNextScrollEpisode: () -> Unit,
+    onOpenScrollWarning: (() -> Unit)?,
     onActiveScrollEpisodeChanged: (InkNodeDetailDto) -> Unit,
     onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
     onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
@@ -227,6 +228,7 @@ internal fun ComicStage(
             onToggleChrome = onToggleChrome,
             onCloseChrome = onCloseChrome,
             onAppendNextScrollEpisode = onAppendNextScrollEpisode,
+            onOpenScrollWarning = onOpenScrollWarning,
             onActiveScrollEpisodeChanged = onActiveScrollEpisodeChanged,
             onConsumeRestore = onConsumeRestore,
             onConsumeJumpAnchor = onConsumeJumpAnchor,
@@ -301,6 +303,7 @@ private fun ComicStripScrollStage(
     onToggleChrome: () -> Unit,
     onCloseChrome: () -> Unit,
     onAppendNextScrollEpisode: () -> Unit,
+    onOpenScrollWarning: (() -> Unit)?,
     onActiveScrollEpisodeChanged: (InkNodeDetailDto) -> Unit,
     onConsumeRestore: (episodeNodeId: String, token: Long) -> Unit,
     onConsumeJumpAnchor: (nonce: Int) -> Unit = {},
@@ -771,6 +774,18 @@ private fun ComicStripScrollStage(
                     }
                 }
 
+                if (onOpenScrollWarning != null && !loadingNextEpisode) {
+                    item(key = "next_reading_warning") {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
+                            IgngButton(
+                                text = "查看下一话的阅读提示",
+                                style = IgngButtonStyle.Secondary,
+                                compact = true,
+                                onClick = onOpenScrollWarning,
+                            )
+                        }
+                    }
+                }
                 if (loadingNextEpisode) {
                     item(key = "comic_next_loading") {
                         Box(

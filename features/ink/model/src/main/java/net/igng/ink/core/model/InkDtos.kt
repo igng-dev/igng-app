@@ -383,6 +383,7 @@ data class InkDirectoryNodeDto(
 data class InkNodeReviewStatusDto(
     val level: String = "PASSED",
     val reason: String? = null,
+    @SerialName("access_state") val accessState: String? = null,
 )
 
 @Serializable
@@ -532,6 +533,20 @@ data class InkWorkDetailDto(
             accessState == "ALLOW" && !limited && warningChallenge == null &&
             mediaDelivery.values.none { it.warningChallenge != null } &&
             moderation.level !in setOf("LIMITED", "BANNED", "HIDDEN")
+
+    /** This only guides automatic navigation. The chapter response remains authoritative. */
+    fun needsChapterPrompt(id: String): Boolean {
+        var current = id
+        val seen = mutableSetOf<String>()
+        while (current.isNotBlank()) {
+            if (!seen.add(current)) return true
+            val review = reviews[current]
+            if (review?.accessState == "WARNING" ||
+                (review?.level == "LIMITED" && review.accessState != "ALLOW")) return true
+            current = nodes.firstOrNull { it.id == current }?.parentId.orEmpty()
+        }
+        return false
+    }
 
     fun canDownloadNode(id: String): Boolean {
         if (!permitsOffline || id.isBlank()) return false

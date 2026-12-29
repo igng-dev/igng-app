@@ -174,6 +174,7 @@ struct InkReaderView: View {
     @State private var nextNeighborChapter: InkNodeDetailDTO?
     @State private var scrollEpisodes: [InkNodeDetailDTO] = []
     @State private var appendingNextScroll = false
+    @State private var unexpectedScrollWarning: String?
 
     @State private var preparedCurrent: NovelPreparedChapter?
     @State private var preparedPrev: NovelPreparedChapter?
@@ -881,7 +882,13 @@ struct InkReaderView: View {
                             }
                         }
 
-                        if appendingNextScroll {
+                        if let target = scrollPromptNodeID {
+                            Button("查看下一章的阅读提示") { openScrollWarning(target) }
+                                .buttonStyle(.bordered)
+                                .tint(accentColor)
+                                .disabled(loadingTransition)
+                                .padding(.vertical, 16)
+                        } else if appendingNextScroll {
                             HStack {
                                 Spacer()
                                 ProgressView().tint(accentColor)
@@ -1200,7 +1207,13 @@ struct InkReaderView: View {
                             }
                         }
 
-                        if appendingNextScroll {
+                        if let target = scrollPromptNodeID {
+                            Button("查看下一话的阅读提示") { openScrollWarning(target) }
+                                .buttonStyle(.bordered)
+                                .tint(.white)
+                                .disabled(loadingTransition)
+                                .padding(.vertical, 16)
+                        } else if appendingNextScroll {
                             ProgressView()
                                 .tint(.white)
                                 .padding(.vertical, 20)
@@ -1997,6 +2010,7 @@ struct InkReaderView: View {
         currentChapter = chapter
         activeNodeID = chapter.node.id.nilIfBlank ?? activeNodeID
         scrollEpisodes = [chapter]
+        unexpectedScrollWarning = nil
         if chapter.requiresWarning {
             preparedCurrent = nil
             preparedPrev = nil
@@ -2195,8 +2209,22 @@ struct InkReaderView: View {
         await loadChapter(nodeID: neighborID, startFromEnd: startFromEnd)
     }
 
+    private var scrollPromptNodeID: String? {
+        guard let tail = scrollEpisodes.last ?? currentChapter,
+              let id = resolveNeighborID(from: tail, direction: 1),
+              !scrollEpisodes.contains(where: { $0.node.id == id }),
+              work?.needsChapterPrompt(id) == true || unexpectedScrollWarning == id else { return nil }
+        return id
+    }
+
+    private func openScrollWarning(_ nodeID: String) {
+        guard !loadingTransition, scrollPromptNodeID == nodeID else { return }
+        tracker.recordUserInteraction()
+        Task { await loadChapter(nodeID: nodeID, startFromEnd: false, forceNetwork: true) }
+    }
+
     private func appendNextScrollEpisodeIfPossible() async {
-        guard !appendingNextScroll else { return }
+        guard !appendingNextScroll, scrollPromptNodeID == nil else { return }
         let tail = scrollEpisodes.last ?? currentChapter
         guard let tail,
               let nextID = resolveNeighborID(from: tail, direction: 1),
@@ -2211,7 +2239,12 @@ struct InkReaderView: View {
             let nextNode = try await context.workRepository.getNode(workID: workID, nodeID: nextID)
             guard request == chapterRequest, !Task.isCancelled,
                   (scrollEpisodes.last ?? currentChapter)?.node.id == tail.node.id,
-                  !nextNode.requiresWarning, nextNode.review.level != "BANNED", nextNode.accessState == "ALLOW" else { return }
+                  nextNode.node.id == nextID, nextNode.redirectNodeID?.nilIfBlank == nil,
+                  !["BANNED", "HIDDEN"].contains(nextNode.review.level) else { return }
+            if nextNode.requiresWarning || nextNode.accessState != "ALLOW" {
+                unexpectedScrollWarning = nextID
+                return
+            }
             var updated = scrollEpisodes.isEmpty ? [tail] : scrollEpisodes
             updated.append(nextNode)
             // The oldest chapter can still be visible when several short chapters fit.

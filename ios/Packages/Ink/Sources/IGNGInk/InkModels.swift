@@ -1790,15 +1790,24 @@ public struct InkNodeReviewStatusDTO: Codable, Equatable, Sendable {
     public var level: String
     public var reason: String?
 
-    public init(level: String = "PASSED", reason: String? = nil) {
+    public var accessState: String?
+
+    enum CodingKeys: String, CodingKey {
+        case level, reason
+        case accessState = "access_state"
+    }
+
+    public init(level: String = "PASSED", reason: String? = nil, accessState: String? = nil) {
         self.level = level
         self.reason = reason
+        self.accessState = accessState
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         level = try c.decodeIfPresent(String.self, forKey: .level) ?? "PASSED"
         reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        accessState = try c.decodeIfPresent(String.self, forKey: .accessState)
     }
 }
 
@@ -2012,6 +2021,20 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
             accessState == "ALLOW" && !limited && warningChallenge == nil &&
             !mediaDelivery.values.contains(where: { $0.warningChallenge != nil }) &&
             !["LIMITED", "BANNED", "HIDDEN"].contains(moderation.level)
+    }
+
+    /// Only guides scroll navigation. An explicit open always obtains a current decision.
+    public func needsChapterPrompt(_ nodeID: String) -> Bool {
+        var current = nodeID
+        var seen = Set<String>()
+        while !current.isEmpty {
+            guard seen.insert(current).inserted else { return true }
+            let review = reviews[current]
+            if review?.accessState == "WARNING" ||
+                (review?.level == "LIMITED" && review?.accessState != "ALLOW") { return true }
+            current = nodes.first(where: { $0.id == current })?.parentID ?? ""
+        }
+        return false
     }
 
     public func canDownload(_ nodeID: String) -> Bool {
