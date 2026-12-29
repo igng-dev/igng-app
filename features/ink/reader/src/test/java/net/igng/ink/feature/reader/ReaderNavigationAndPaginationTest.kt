@@ -1,6 +1,7 @@
 package net.igng.ink.feature.reader
 
 import androidx.compose.ui.text.AnnotatedString
+import net.igng.core.network.ApiException
 import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNodePayloadDto
@@ -12,6 +13,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ReaderNavigationAndPaginationTest {
+
+    @Test
+    fun currentChapterAndSiblingRevocationsHaveDifferentScopes() {
+        fun denied(status: Int, code: String, requested: String = "next") =
+            readerRevocation(ApiException(status, code, "测试"), requested, "reading")
+
+        assertEquals(ReaderRevocation.WORK, denied(404, "ink.work_not_found"))
+        assertEquals(ReaderRevocation.WORK, denied(403, "ink.work_forbidden"))
+        assertEquals(ReaderRevocation.WORK, denied(410, "gone"))
+        assertEquals(ReaderRevocation.OTHER_NODE, denied(404, "ink.node_not_found"))
+        assertEquals(ReaderRevocation.VISIBLE_NODE, denied(404, "ink.node_not_found", "reading"))
+        assertEquals(ReaderRevocation.VISIBLE_NODE, denied(403, "ink.node_not_found", "reading"))
+        assertEquals(ReaderRevocation.NONE, denied(503, "ink.work_not_found", "reading"))
+        assertEquals(ReaderRevocation.NONE, denied(0, "offline", "reading"))
+    }
 
     @Test
     fun aNewTargetOrCancellationRejectsCompletionsFromTheOldRequest() {

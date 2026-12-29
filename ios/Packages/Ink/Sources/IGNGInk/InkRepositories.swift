@@ -981,13 +981,20 @@ public struct InkWorkRepository: Sendable {
     }
 
     /// Never promote earlier cache entries to page-turn previews after an error or a partial batch.
-    public func prefetchNodes(work: InkWorkDetailDTO, nodeIDs: [String]) async -> [String: InkNodeDetailDTO] {
+    public func prefetchNodes(work: InkWorkDetailDTO, nodeIDs: [String]) async throws -> [String: InkNodeDetailDTO] {
         let owner = await swrCache.owner()
         guard work.permitsOffline, await swrCache.isPrefetchAllowed() else { return [:] }
         var seen = Set<String>()
         let ids = Array(nodeIDs.filter { seen.insert($0).inserted && work.canDownload($0) }.prefix(12))
-        guard !ids.isEmpty, let batch = try? await fetchNodesBatch(workID: work.id, nodeIDs: ids),
-              !Task.isCancelled, owner == (await swrCache.owner()), batch.editionVersion == work.editionVersion else {
+        guard !ids.isEmpty else { return [:] }
+        let batch: InkNodesBatchDTO
+        do {
+            batch = try await fetchNodesBatch(workID: work.id, nodeIDs: ids)
+        } catch {
+            if InkErrorMapper.wrap(error).revokesEntireInkWork { throw error }
+            return [:]
+        }
+        guard !Task.isCancelled, owner == (await swrCache.owner()), batch.editionVersion == work.editionVersion else {
             return [:]
         }
         return batch.nodes.filter { id, node in

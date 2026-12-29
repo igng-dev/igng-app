@@ -589,6 +589,10 @@ class InkLibraryRepository(
     }
 }
 
+val ApiException.revokesInkWork: Boolean
+    get() = statusCode == 410 || (statusCode in setOf(403, 404) &&
+        errorCode in setOf("ink.work_not_found", "ink.work_forbidden"))
+
 class InkWorkRepository(
     private val http: IgngHttpClient,
     private val swrCache: IgngSwrCache,
@@ -596,8 +600,7 @@ class InkWorkRepository(
 ) {
     private suspend fun reconcileDenial(workId: Int, nodeIds: List<String>, error: ApiException) {
         if (error.statusCode !in setOf(403, 404, 410)) return
-        val wholeWork = error.statusCode == 410 || nodeIds.isEmpty() ||
-            error.errorCode in setOf("ink.work_not_found", "ink.work_forbidden")
+        val wholeWork = nodeIds.isEmpty() || error.revokesInkWork
         if (wholeWork) {
             swrCache.evictByTag(InkCacheTags.work(workId))
             offlineStorage?.deleteWork(workId)
@@ -723,7 +726,7 @@ class InkWorkRepository(
 
     fun peekFreshNode(workId: Int, nodeId: String): InkNodeDetailDto? =
         swrCache.peek<InkNodeDetailDto>(InkCacheKeys.nodeDetail(workId, nodeId), IgngCacheScope.SESSION_AWARE)
-            ?.takeIf { it.isFresh(System.currentTimeMillis(), InkCachePolicies.Node) }
+            ?.takeIf { it.isFresh(System.currentTimeMillis(), net.igng.core.data.IgngFreshnessPolicy.Realtime) }
             ?.data
 
     /** No legacy chapter cache here. Only current-session values or explicit downloads can be reused. */

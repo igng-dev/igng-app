@@ -84,6 +84,8 @@ import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTile
 import net.igng.core.designsystem.rememberIgngHaptics
 import net.igng.core.model.SessionAuthStatus
+import net.igng.core.data.IgngFreshnessPolicy
+import net.igng.core.network.ApiException
 import net.igng.core.network.ApiResult
 import net.igng.ink.common.InkDiscussionSheet
 import net.igng.ink.common.InkOfflineDownloadSheet
@@ -485,6 +487,8 @@ fun InkReaderScreen(
     ): Boolean {
         if (holder.previewSessionStamp != container.swrCache.sessionStamp.value) return false
         val current = holder.nodeDetail?.node?.id
+        if (!confirmedLimited && (holder.work?.canDownloadNode(chapter.node.id) != true ||
+                holder.work?.editionVersion != chapter.editionVersion)) return false
         val knownLevel = holder.work?.reviews?.get(chapter.node.id)?.level
         val cached = if (requireFresh) container.workRepository.peekFreshNode(workId, chapter.node.id)
             else container.workRepository.peekNode(workId, chapter.node.id)
@@ -499,9 +503,23 @@ fun InkReaderScreen(
     // only updates graphics layers and the screen would otherwise have no reason to recompose.
     @Composable
     fun observeNeighbor(nodeId: String?) = if (nodeId != null) {
-        remember(container, workId, nodeId) {
+        val entry = remember(container, workId, nodeId) {
             container.swrCache.observe<InkNodeDetailDto>(InkCacheKeys.nodeDetail(workId, nodeId))
         }.collectAsState().value
+        var expired by remember(entry) { mutableStateOf(false) }
+        LaunchedEffect(entry) {
+            if (entry != null) {
+                val deadline = entry.fetchedAtMs + IgngFreshnessPolicy.Realtime.freshTtlMs
+                delay((deadline - System.currentTimeMillis()).coerceAtLeast(0L))
+                expired = true
+            }
+        }
+        // The foreground loader may explicitly approve an offline fallback.
+        // Expiry only retires a speculative preview. Cache invalidation still wins.
+        val acceptedOffline = preparedTurn?.let {
+            !it.requireFresh && it.request.nodeId == nodeId && it.request.token == loading?.request?.token
+        } == true
+        entry?.takeUnless { expired && !acceptedOffline }
     } else null
 
     val nextEntry = observeNeighbor(peekNextId)
@@ -737,8 +755,11 @@ fun InkReaderScreen(
         when (detailRes) {
             is ApiResult.Success -> {
                 val loadedWork = detailRes.data
+                if (loadedWork.requiresWarning) {
+                    holder.blockVisibleWork(warning = loadedWork)
+                    return@LaunchedEffect
+                }
                 holder.work = loadedWork
-                if (loadedWork.requiresWarning) return@LaunchedEffect
                 tracker.seedFromWorkAndLocal(loadedWork, localRecord)
                 val curActive = holder.targetNodeId
                 if (curActive.isNullOrBlank()) {
@@ -779,8 +800,9 @@ fun InkReaderScreen(
                 }
             }
             is ApiResult.Failure -> {
-                holder.work = null
-                holder.workError = detailRes.error.message
+                if (detailRes.error.statusCode in setOf(403, 404, 410) || holder.nodeDetail == null) {
+                    holder.blockVisibleWork(message = detailRes.error.message)
+                }
                 return@LaunchedEffect
             }
         }
@@ -878,14 +900,17 @@ fun InkReaderScreen(
             while (visited.size < 8 && visited.add(targetId)) {
                 val warm = if (turn != null && !request.forceRefresh && targetId == request.nodeId) {
                     val peek = if (request.direction < 0) holder.pagedPeekPrev else holder.pagedPeekNext
-                    peek?.takeIf { it.chapter.node.id == targetId && canPreview(it.chapter) }
+                    peek?.takeIf {
+                        it.chapter.node.id == targetId && canPreview(it.chapter) &&
+                            container.workRepository.peekRecentPublicText(workId, targetId, holder.work) == it.chapter
+                    }
                 } else null
                 val payload = warm?.chapter ?: when (val result = withTimeoutOrNull(12_000L) {
                     chapterLoader.load(targetId, forceRefresh = request.forceRefresh)
                 }) {
                     is ApiResult.Success -> result.data
                     is ApiResult.Failure -> {
-                        holder.fail(request, result.error.message)
+                        holder.handleReadError(visibleEpoch, targetId, result.error, request)
                         return@LaunchedEffect
                     }
                     null -> {
@@ -922,7 +947,8 @@ fun InkReaderScreen(
                 val limitedConfirmed = payload.accessState == "ALLOW" && !payload.requiresWarning
                 fun accessAllowed(): Boolean = when (reviewLevel()) {
                     "BANNED" -> {
-                        holder.fail(request, "该章节当前禁止查看")
+                        holder.handleReadError(visibleEpoch, payload.node.id,
+                            ApiException(403, "ink.node_not_found", "该章节当前禁止查看"), request)
                         false
                     }
                     "LIMITED" -> {
@@ -1036,12 +1062,18 @@ fun InkReaderScreen(
             val id = neighborId(direction) ?: continue
             if (id == current.node.id) continue
             val knownLevel = holder.work?.reviews?.get(id)?.level
-            if (knownLevel == "LIMITED" || knownLevel == "BANNED") continue
+            if (knownLevel == "LIMITED" || knownLevel == "BANNED" || holder.work?.canDownloadNode(id) != true) continue
             val existing = if (direction > 0) holder.pagedPeekNext else holder.pagedPeekPrev
             val candidate = existing?.chapter?.takeIf { it.node.id == id && canPreview(it) }
-                ?: withTimeoutOrNull(5_000L) { chapterLoader.load(id, speculative = true) }
-                    ?.let { it as? ApiResult.Success }?.data
-                ?: continue
+                ?: when (val result = withTimeoutOrNull(5_000L) { chapterLoader.load(id, speculative = true) }) {
+                    is ApiResult.Success -> result.data
+                    is ApiResult.Failure -> {
+                        holder.handleReadError(visibleEpoch, id, result.error)
+                        if (holder.visibleEpoch != visibleEpoch) return@LaunchedEffect
+                        continue
+                    }
+                    null -> continue
+                }
             if (!canPreview(candidate) || candidate.node.id != id) continue
             val comic = isGallery || candidate.pages.isNotEmpty() || candidate.node.kind == "FOLDER"
             if (!comic && peekEnabled) {
@@ -1089,7 +1121,7 @@ fun InkReaderScreen(
             container.workRepository.peekRecentPublicText(workId, current.node.id, holder.work) == current
         ) return@LaunchedEffect
         if (!container.swrCache.isPrefetchAllowed()) return@LaunchedEffect
-        val refreshed = withTimeoutOrNull(5_000L) {
+        val recheck = withTimeoutOrNull(5_000L) {
             var result = container.workRepository.getNode(workId, current.node.id, speculative = true)
             while (result is ApiResult.Failure && result.error.errorCode == "reader.prefetch_busy") {
                 delay(500L)
@@ -1097,10 +1129,17 @@ fun InkReaderScreen(
                 result = container.workRepository.getNode(workId, current.node.id, speculative = true)
             }
             result
-        }?.let { it as? ApiResult.Success }?.data
-        if (refreshed != null &&
-            (refreshed.review.level == "BANNED" || refreshed.requiresWarning)
-        ) holder.updateVisibleRestriction(visibleEpoch, refreshed)
+        }
+        when (recheck) {
+            is ApiResult.Failure -> holder.handleReadError(visibleEpoch, current.node.id, recheck.error)
+            is ApiResult.Success -> {
+                val refreshed = recheck.data
+                if (refreshed.review.level == "BANNED" || refreshed.requiresWarning) {
+                    holder.updateVisibleRestriction(visibleEpoch, refreshed)
+                }
+            }
+            null -> Unit
+        }
     }
 
     // 3. Debounced position persistence (~2.0s after any page turn / chapter switch)
@@ -1398,6 +1437,7 @@ fun InkReaderScreen(
                     }
                     is ApiResult.Failure, null -> {
                         scrollAppendRetryAtMs = System.currentTimeMillis() + SCROLL_APPEND_RETRY_COOLDOWN_MS
+                        if (result is ApiResult.Failure) holder.handleReadError(epoch, nextId, result.error)
                         appendError = (result as? ApiResult.Failure)?.error?.message ?: "章节加载超时，请重试"
                     }
                 }

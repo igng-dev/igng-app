@@ -221,6 +221,35 @@ func resolvesMediaEndpointsAndDomainErrors() {
 // MARK: - 2. CoreText Pagination, Locator Preservation & Book Progress Tests
 
 @Test
+func paginationUsesCurrentImageAccessEvenWithoutChapterChanges() async {
+    let spec = NovelPaginationSpec(viewportSize: CGSize(width: 390, height: 680), preferences: InkReaderPreferences())
+    let cache = NovelPaginationCache()
+    let image = "https://www.igng.net/api/v1/ink/works/42/media/img?v=2&g=7"
+    let placeholder = image + "&display=LIMITED_PLACEHOLDER"
+    func page(_ display: String, _ url: String?) async -> String? {
+        let detail = InkNodeDetailDTO(
+            editionVersion: 2, revisionID: 5,
+            node: InkNodePayloadDTO(id: "chapter", kind: "CHAPTER", blocks: [
+                InkBodyBlockDTO(id: "cover", type: "image", mediaID: "img")
+            ]),
+            mediaDelivery: ["img": InkMediaDeliveryDTO(url: url, display: display)]
+        )
+        let result = await cache.prepare(workID: 42, nodeDetail: detail, chapterTitle: "附图", spec: spec)
+        for item in result.pages.flatMap(\.items) {
+            if case .image(_, _, _, let resolved, _, _, _, _) = item { return resolved }
+        }
+        Issue.record("未找到章节插图")
+        return nil
+    }
+    #expect(await page("WARN_IMAGE", image) == nil)
+    #expect(await page("IMAGE", image) == image)
+    #expect(await page("LIMITED_PLACEHOLDER", placeholder) == placeholder)
+    #expect(await page("UNAVAILABLE", nil) == nil)
+    #expect(await page("IMAGE", image) == image)
+    #expect(await page("WARN_IMAGE", image) == nil)
+}
+
+@Test
 func preservesExactReadingLocatorAcrossFontResizeThemeAndRotation() async {
     let blocks: [InkBodyBlockDTO] = (1...18).map { idx in
         let sentence = String(
@@ -565,15 +594,25 @@ func neighborPreviewRequiresANewBatchGrantWithCurrentEditionAndAllowedParents() 
             let reply = try #require(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil))
             return (reply, Data(body.utf8))
         }
-        let previews = await repo.prefetchNodes(work: work, nodeIDs: ["next"])
+        let previews = try await repo.prefetchNodes(work: work, nodeIDs: ["next"])
         #expect((previews["next"] != nil) == readable)
+    }
+    InkTestURLProtocol.register(id: id) { request in
+        let reply = try #require(HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil))
+        return (reply, Data(#"{"error":{"code":"ink.work_not_found","message":"denied"}}"#.utf8))
+    }
+    do {
+        _ = try await repo.prefetchNodes(work: work, nodeIDs: ["next"])
+        Issue.record("整部撤权必须通知当前阅读页")
+    } catch {
+        #expect(InkErrorMapper.wrap(error).revokesEntireInkWork)
     }
     work.reviews["vol"] = InkNodeReviewStatusDTO(level: "LIMITED")
     InkTestURLProtocol.register(id: id) { _ in
         Issue.record("Do not prefetch chapters inside a restricted volume")
         throw URLError(.cancelled)
     }
-    #expect(await repo.prefetchNodes(work: work, nodeIDs: ["next"]).isEmpty)
+    #expect(try await repo.prefetchNodes(work: work, nodeIDs: ["next"]).isEmpty)
 }
 
 // MARK: - 4. Reading Sync, Conflict Arbitration, Bookmarks & Heartbeat Normalization Tests

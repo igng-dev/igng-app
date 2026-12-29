@@ -12,6 +12,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import net.igng.core.network.ApiException
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.model.InkCanonicalLocatorDto
 import net.igng.ink.core.model.InkDirectoryNodeDto
@@ -373,7 +374,45 @@ internal class InkReaderSessionHolder(
     }
 
     fun awaitConfirmation(request: ReaderChapterRequest, chapter: InkNodeDetailDto) {
-        if (isLoading(request)) transition = ReaderChapterTransition.NeedsConfirmation(request, chapter)
+        if (!isLoading(request)) return
+        Snapshot.withMutableSnapshot {
+            if (nodeDetail?.node?.id == chapter.node.id) clearDisplayedContent()
+            transition = ReaderChapterTransition.NeedsConfirmation(request, chapter)
+        }
+    }
+
+    fun blockVisibleWork(warning: InkWorkDetailDto? = null, message: String? = null) {
+        Snapshot.withMutableSnapshot {
+            clearDisplayedContent()
+            transition = null
+            work = warning
+            workError = message
+        }
+    }
+
+    /** Do not let a stale request clear a new page or a network failure erase the reader. */
+    fun handleReadError(
+        epoch: Long, nodeId: String, error: ApiException, request: ReaderChapterRequest? = null,
+    ) {
+        if (visibleEpoch != epoch || (request != null && !isLoading(request))) return
+        val scope = readerRevocation(error, nodeId, nodeDetail?.node?.id)
+        if (scope == ReaderRevocation.WORK) return blockVisibleWork(message = error.message)
+        Snapshot.withMutableSnapshot {
+            when (scope) {
+                ReaderRevocation.VISIBLE_NODE -> {
+                    clearDisplayedContent()
+                    transition = ReaderChapterTransition.Failed(request ?: navigation.start(nodeId).request, error.message)
+                }
+                ReaderRevocation.OTHER_NODE -> {
+                    if (pagedPeekPrev?.chapter?.node?.id == nodeId) pagedPeekPrev = null
+                    if (pagedPeekNext?.chapter?.node?.id == nodeId) pagedPeekNext = null
+                    scrollNovelChapters = scrollNovelChapters.filterNot { it.node.id == nodeId }
+                    scrollComicEpisodes = scrollComicEpisodes.filterNot { it.node.id == nodeId }
+                    if (request != null) fail(request, error.message)
+                }
+                ReaderRevocation.NONE, ReaderRevocation.WORK -> if (request != null) fail(request, error.message)
+            }
+        }
     }
 
     fun commitChapter(
@@ -428,19 +467,23 @@ internal class InkReaderSessionHolder(
         return true
     }
 
+    private fun clearDisplayedContent() {
+        nodeDetail = null
+        preparedNovelPages = null
+        pagedPeekPrev = null
+        pagedPeekNext = null
+        visibleEpoch++
+        scrollNovelChapters = emptyList()
+        scrollComicEpisodes = emptyList()
+        scrollAnchor = null
+        tracker.clearViewportPosition()
+    }
+
     fun updateVisibleRestriction(expectedEpoch: Long, chapter: InkNodeDetailDto) {
         if (visibleEpoch != expectedEpoch || nodeDetail?.node?.id != chapter.node.id) return
         val request = navigation.start(chapter.node.id).request
         Snapshot.withMutableSnapshot {
-            nodeDetail = null
-            preparedNovelPages = null
-            pagedPeekPrev = null
-            pagedPeekNext = null
-            visibleEpoch++
-            scrollNovelChapters = emptyList()
-            scrollComicEpisodes = emptyList()
-            scrollAnchor = null
-            tracker.clearViewportPosition()
+            clearDisplayedContent()
             transition = if (chapter.review.level == "BANNED") {
                 ReaderChapterTransition.Failed(request, "该章节当前禁止查看")
             } else {
