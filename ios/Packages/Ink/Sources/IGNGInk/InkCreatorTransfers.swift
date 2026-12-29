@@ -342,7 +342,7 @@ private struct InkImportPreview: View {
             if origin == "REPRINT" { TextField("原作者", text: $author) }
             InkWorkRestriction(limited: $limited)
             Toggle("同时将本次导入的私图标为限制查看", isOn: $mediaLimited)
-            Text("作品和图片将私密保存。公开作品不会自动公开私图，转载需在资料页补全来源与依据。").bentoType(.caption)
+            Text("导入后作品和图片均为私密。分享作品时，获准阅读的人仍能看到封面和插图。转载需在资料页补全来源与依据。").bentoType(.caption)
             if preview.sub("cover").flag("available") { Toggle("自动裁剪书中封面", isOn: $cover) }
             Text("选择导入内容 · \(units.count - excluded.count) 项")
             ScrollView {

@@ -73,9 +73,9 @@ import SwiftUI
 struct InkImageOptionsForm: View {
     @Binding var options: InkImageOptions
     var body: some View {
-        Toggle("图片仅自己可见", isOn: $options.privateOnly)
+        Toggle("图片设为私密", isOn: $options.privateOnly)
         Toggle("图片限制查看", isOn: $options.limited)
-        if options.privateOnly { Text("即使作品已公开或读者确认了警告，私图仍仅自己可见。").bentoType(.caption) }
+        if options.privateOnly { Text("仅你可单独查看。分享作品后，获准阅读的人仍能看到封面和文内插图。").bentoType(.caption) }
         if options.limited { Text("新图将跳过内容审核，单独打开时你也会看到警告。").bentoType(.caption) }
     }
 }

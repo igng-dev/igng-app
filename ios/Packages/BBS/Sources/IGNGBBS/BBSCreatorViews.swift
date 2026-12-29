@@ -765,8 +765,8 @@ struct BBSMediaAccessOptions: View {
     @Binding var limited: Bool
 
     var body: some View {
-        Toggle("图片仅自己可见", isOn: $privateFile)
-        Text("引用到公开内容时，其他人也无法看到私密图片。").bentoType(.caption)
+        Toggle("图片设为私密", isOn: $privateFile)
+        Text("仅你可单独查看。文章公开或部分可见时，获准阅读的人仍能看到封面和文内配图。").bentoType(.caption)
         Toggle("图片限制查看", isOn: $limited)
         Text("跳过图片审核，单独打开前会有提醒，自己也需要确认。").bentoType(.caption)
     }

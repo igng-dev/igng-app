@@ -157,7 +157,7 @@ private suspend fun Studio.transfer(initial: Obj): Obj {
     if (origin == "REPRINT") IgngTextField(author, { author = it }, "原作者")
     WorkRestriction(limited) { limited = it }
     Toggle("同时将本次导入的私图标为限制查看", mediaLimited) { mediaLimited = it }
-    Hint("作品和图片将私密保存。公开作品不会自动公开私图，转载需在资料页补全来源与依据。")
+    Hint("导入后作品和图片均为私密。分享作品时，获准阅读的人仍能看到封面和插图。转载需在资料页补全来源与依据。")
     if (preview.sub("cover").str("available") == "true") Toggle("自动裁剪书中封面", cover) { cover = it }
     Heading("选择导入内容 · " + (units.size - excluded.size) + " 项")
     val indices = units.mapIndexed { i, item -> item.str("index").toIntOrNull() ?: i }
