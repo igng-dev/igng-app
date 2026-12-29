@@ -73,7 +73,7 @@ struct BBSArticleManager: View {
             Toggle("限制查看本次发布的草稿", isOn: $authorLimited)
             Text("跳过本文审核，打开前会有提醒。仅自己可见时也会提醒。").bentoType(.caption)
             Toggle("允许最多延后 15 分钟发布", isOn: $allowLateRelease)
-            Text("需要先审核时，等到结论再发。关闭后若错过指定时间，需要重新排期。").bentoType(.caption)
+            Text("普通稿到点先发布，审核可继续。需先审的稿件等结论，未通过时限制查看。关闭延后发布后，若错过指定时间需重新排期。").bentoType(.caption)
             DatePicker("北京时间", selection: $plan, displayedComponents: [.date, .hourAndMinute])
                 .environment(\.timeZone, Self.beijing)
             if detail.scheduleVersion != nil {
@@ -253,7 +253,7 @@ struct BBSArticleManager: View {
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = Self.beijing
             let tomorrow = calendar.date(byAdding: .day, value: 1, to: .now) ?? .now
-            plan = value.scheduledAt.flatMap { try? Date($0, strategy: .iso8601) }
+            plan = BBSFormatters.planDate(value.scheduledAt)
                 ?? calendar.date(bySettingHour: 20, minute: 0, second: 0, of: tomorrow) ?? tomorrow
         } catch { self.error = BBSErrorMapper.friendlyMessage(for: error) }
     }

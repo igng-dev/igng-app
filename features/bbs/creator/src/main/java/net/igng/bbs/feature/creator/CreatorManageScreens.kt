@@ -479,7 +479,7 @@ fun CreatorPostsScreen(
                                         modifier = Modifier.weight(1f),
                                     )
                                     IgngBadge(
-                                        text = BbsFormatters.postStatusLabel(post.status, post.banStatus, post.moderationStatus),
+                                        text = BbsFormatters.creatorStatus(post),
                                         tone = when (post.moderationStatus) {
                                             "pending" -> IgngBadgeTone.Warning
                                             "rejected" -> IgngBadgeTone.Danger
@@ -497,16 +497,11 @@ fun CreatorPostsScreen(
                                     Spacer(Modifier.height(4.dp))
                                     Text("审核意见：$reason", style = IgngTheme.type.caption, color = colors.danger)
                                 }
-                                post.scheduleState?.let { state ->
-                                    val label = mapOf(
-                                        "review" to "定时待审",
-                                        "ready" to "等待发布",
-                                        "missed" to "已错过",
-                                        "failed" to "发布失败",
-                                        "rejected" to "审核退回",
-                                    )[state].orEmpty()
+                                val time = if (post.scheduleState != null) planText(post.scheduledAt) else ""
+                                val progress = listOfNotNull(time.takeIf { it.isNotBlank() }, BbsFormatters.creatorProgress(post))
+                                if (progress.isNotEmpty()) {
                                     Spacer(Modifier.height(4.dp))
-                                    Text("$label · ${planText(post.scheduledAt)}", style = IgngTheme.type.caption, color = colors.accent)
+                                    Text(progress.joinToString(" · "), style = IgngTheme.type.caption, color = colors.accent)
                                 }
                                 post.deletedAt?.let { deleted ->
                                     Spacer(Modifier.height(4.dp))
@@ -621,7 +616,7 @@ fun CreatorPostsScreen(
         IgngDetailSheet(
             onDismiss = { menu = null },
             title = p.title,
-            subtitle = BbsFormatters.postStatusLabel(p.status, p.banStatus, p.moderationStatus),
+            subtitle = BbsFormatters.creatorStatus(p),
             scrollable = true,
             footer = {
                 IgngSecondaryButton(

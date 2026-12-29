@@ -6,6 +6,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BbsFormattersTest {
+    @Test
+    fun creatorStatusSeparatesReaderVersionFromCandidateReviewAndSchedule() {
+        val live = PostSummaryDto(publicationState = "LIVE", reviewState = "PENDING", readerVersion = 2)
+        assertEquals("已发布", BbsFormatters.creatorStatus(live))
+        assertEquals("读者版 v2 · 后台审核中", BbsFormatters.creatorProgress(live))
+        val limited = live.copy(publicationState = "PRIVATE", reviewState = "SKIPPED_SELF", banStatus = 4)
+        assertEquals("仅自己可见", BbsFormatters.creatorStatus(limited))
+        assertTrue(BbsFormatters.creatorProgress(limited).orEmpty().contains("限制查看"))
+        val waiting = live.copy(publicationState = "WAIT_REVIEW", scheduleState = "waiting")
+        assertEquals("到点待结论", BbsFormatters.creatorStatus(waiting))
+        assertTrue(BbsFormatters.creatorProgress(waiting).orEmpty().contains("15 分钟"))
+        val planned = live.copy(publicationState = "SCHEDULED", scheduleState = "ready", reviewState = "LIMITED")
+        assertEquals("定时发布", BbsFormatters.creatorStatus(planned))
+        assertTrue(BbsFormatters.creatorProgress(planned).orEmpty().contains("限制查看"))
+        val missed = planned.copy(scheduleState = "missed")
+        assertEquals("已错过", BbsFormatters.creatorStatus(missed))
+        assertTrue(BbsFormatters.creatorProgress(missed).orEmpty().contains("重新安排"))
+        assertEquals("草稿", BbsFormatters.creatorStatus(PostSummaryDto(status = 1)))
+    }
+
 
     @Test
     fun essayCategoryAndTagFormattingRemovesHashAndSpaces() {

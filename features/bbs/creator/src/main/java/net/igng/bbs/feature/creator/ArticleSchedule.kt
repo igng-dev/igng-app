@@ -138,7 +138,7 @@ internal fun PlanPicker(value: LocalDateTime, onChange: (LocalDateTime) -> Unit)
             }
         }
         Text(
-            text = "北京时间（UTC+8）· 到点已通过审核才会自动发布，错过时间需重新安排。",
+            text = "北京时间（UTC+8）· 普通稿到点先发布，审核可继续。需先审的稿件等结论，未通过时限制查看。",
             style = IgngTheme.type.meta,
             color = colors.textSecondary,
         )

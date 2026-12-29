@@ -663,6 +663,9 @@ public struct BBSPostSummaryDTO: Codable, Equatable, Identifiable, Hashable, Sen
     public let createdAt: String?
     public let updatedAt: String?
     public let webUrl: String?
+    public let publicationState: String?
+    public let reviewState: String?
+    public let readerVersion: Int?
     public let moderationStatus: String?
     public let moderationVersion: Int?
     public let publishedVersion: Int?
@@ -696,6 +699,9 @@ public struct BBSPostSummaryDTO: Codable, Equatable, Identifiable, Hashable, Sen
         case createdAt = "created_at"
         case updatedAt = "updated_at"
         case webUrl = "web_url"
+        case publicationState = "publication_state"
+        case reviewState = "review_state"
+        case readerVersion = "reader_version"
         case moderationStatus = "moderation_status"
         case moderationVersion = "moderation_version"
         case publishedVersion = "published_version"
@@ -741,6 +747,9 @@ public struct BBSPostSummaryDTO: Codable, Equatable, Identifiable, Hashable, Sen
         createdAt: String? = nil,
         updatedAt: String? = nil,
         webUrl: String? = nil,
+        publicationState: String? = nil,
+        reviewState: String? = nil,
+        readerVersion: Int? = nil,
         moderationStatus: String? = nil,
         moderationVersion: Int? = nil,
         publishedVersion: Int? = nil,
@@ -784,6 +793,9 @@ public struct BBSPostSummaryDTO: Codable, Equatable, Identifiable, Hashable, Sen
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.webUrl = webUrl
+        self.publicationState = publicationState
+        self.reviewState = reviewState
+        self.readerVersion = readerVersion
         self.moderationStatus = moderationStatus
         self.moderationVersion = moderationVersion
         self.publishedVersion = publishedVersion
@@ -830,6 +842,9 @@ public struct BBSPostSummaryDTO: Codable, Equatable, Identifiable, Hashable, Sen
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
         updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
         webUrl = try c.decodeIfPresent(String.self, forKey: .webUrl)
+        publicationState = try c.decodeIfPresent(String.self, forKey: .publicationState)
+        reviewState = try c.decodeIfPresent(String.self, forKey: .reviewState)
+        readerVersion = try c.decodeIfPresent(Int.self, forKey: .readerVersion)
         moderationStatus = try c.decodeIfPresent(String.self, forKey: .moderationStatus)
         moderationVersion = try c.decodeIfPresent(Int.self, forKey: .moderationVersion)
         publishedVersion = try c.decodeIfPresent(Int.self, forKey: .publishedVersion)
