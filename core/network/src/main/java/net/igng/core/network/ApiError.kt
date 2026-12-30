@@ -45,12 +45,9 @@ class ApiException(
     val isUnauthorized: Boolean get() = statusCode == 401
 
     val isSessionAuthFailure: Boolean
-        get() = statusCode == 401 && (
-            errorCode.isNullOrBlank() || (
-                errorCode.startsWith("auth.", ignoreCase = true) &&
-                    !errorCode.equals("auth.credential_invalid", ignoreCase = true)
-                )
-            )
+        get() = statusCode == 401 && (errorCode.isNullOrBlank() ||
+            errorCode.lowercase() in setOf("auth.token_missing", "auth.token_invalid", "auth.token_expired",
+                "auth.session_expired", "auth.session_revoked", "auth.unauthorized"))
 
     val isForbidden: Boolean get() = statusCode == 403
     val isNotFound: Boolean get() = statusCode == 404

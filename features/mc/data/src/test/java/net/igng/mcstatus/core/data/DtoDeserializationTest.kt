@@ -45,6 +45,7 @@ class DtoDeserializationTest {
 
         val token = json.decodeFromString<OAuthTokenResponse>(fixture("oauth_token.json"))
         assertEquals("Bearer", token.tokenType)
+        assertEquals("2027-09-23T12:00:00Z", token.androidSessionLimit)
         assertEquals(3600L, token.expiresIn)
         assertFalse(token.accessToken.isNullOrBlank())
         assertFalse(token.refreshToken.isNullOrBlank())

@@ -18,10 +18,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -97,6 +95,7 @@ fun IgngMcApp(
     val familyAccounts by container.familyAccounts.collectAsState()
     val authUiState by container.authUiState.collectAsState()
     val initialFamilySyncDone by container.initialFamilySyncDone.collectAsState()
+    val recoveringSession by container.sessionManager.recoveringSession.collectAsState()
     val updateSnapshot by container.appUpdateManager.snapshot.collectAsState()
 
     IgngTheme(
@@ -111,9 +110,6 @@ fun IgngMcApp(
         val colors = IgngTheme.colors
         val snackbarHostState = remember { SnackbarHostState() }
 
-        LaunchedEffect(Unit) {
-            container.syncFamilyAccountsAndAutoSignIn(forceRetry = false)
-        }
         // Silent cold-start update check (24h cooldown, skips family-sync-only pushes)
         LaunchedEffect(Unit) {
             delay(2500L)
@@ -122,15 +118,12 @@ fun IgngMcApp(
         DisposableEffect(lifecycleOwner) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
-                    container.syncFamilyAccountsAndAutoSignIn(forceRetry = true)
+                    container.syncFamilyAccountsAndAutoSignIn()
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
             onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
         }
-
-        var sessionExpiredPrompt by remember { mutableStateOf(false) }
-        var promptedLegacyUserId by remember { mutableStateOf<Int?>(null) }
 
         fun startOAuth(forceLogin: Boolean) {
             container.signInSmart(
@@ -217,33 +210,6 @@ fun IgngMcApp(
             refreshBootstrap()
         }
 
-        // Prompt once for pre-v2.1.0 legacy sessions after initial family sync check completes
-        LaunchedEffect(activeAccount?.userId, sessionAuthStatus, initialFamilySyncDone) {
-            if (sessionAuthStatus == SessionAuthStatus.ACTIVE) {
-                sessionExpiredPrompt = false
-                return@LaunchedEffect
-            }
-            val uid = activeAccount?.userIdInt
-            if (
-                initialFamilySyncDone &&
-                uid != null &&
-                sessionAuthStatus == SessionAuthStatus.LEGACY_UPGRADE_REQUIRED &&
-                promptedLegacyUserId != uid
-            ) {
-                promptedLegacyUserId = uid
-                sessionExpiredPrompt = true
-            }
-        }
-
-        // Global 401 listener: offer seamless re-auth without destroying user's current screen/draft
-        LaunchedEffect(Unit) {
-            container.sessionExpiredNotifier.events.collect {
-                if (container.activeAccount.value != null) {
-                    sessionExpiredPrompt = true
-                }
-            }
-        }
-
         fun NavDestination?.resolveTabId(): String? = when {
             this?.hasRoute<AppRoute.Explore>() == true -> "explore"
             this?.hasRoute<AppRoute.Chat>() == true -> "chat"
@@ -296,11 +262,11 @@ fun IgngMcApp(
                         isExchanging = authUiState is AuthUiState.Busy,
                         authError = (authUiState as? AuthUiState.Error)?.message,
                         onDismissAuthError = { container.sessionManager.clearAuthError() },
-                        showSessionReauthSheet = sessionExpiredPrompt,
+                        recoveryComplete = initialFamilySyncDone && !recoveringSession,
                         sessionAuthStatus = sessionAuthStatus,
                         activeAccount = activeAccount,
                         familyAccounts = familyAccounts,
-                        onDismissSessionReauth = { sessionExpiredPrompt = false },
+                        onSignIn = { startOAuth(forceLogin = false) },
                         onSignInWithBrowser = { startBrowserOAuth(forceLogin = false) },
                         onSyncWithFamilyAccount = ::syncWithFamilyAccount,
                     )
@@ -451,6 +417,7 @@ fun IgngMcApp(
                             ticketRepository = container.ticketRepository,
                             bottomPadding = LocalIgngDockBottomPadding.current,
                             onSignIn = { startOAuth(forceLogin = false) },
+                            onBrowserLogin = { startBrowserOAuth() },
                             onSyncFamilyAccount = ::syncWithFamilyAccount,
                             onRefreshFamilySync = { container.syncFamilyAccountsAndAutoSignIn(forceRetry = true) },
                             onOpenPassport = { id -> navController.navigate(AppRoute.PlayerPassport(id)) },

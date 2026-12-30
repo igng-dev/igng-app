@@ -7,8 +7,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
+import net.igng.core.auth.AuthTabHost
+import net.igng.core.auth.AuthTabLauncher
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), AuthTabHost {
+    override val authTab = AuthTabLauncher(this) { (application as IgngApplication).container.sessionManager }
+
     private val shortcutEvents = Channel<String>(Channel.BUFFERED)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -31,8 +35,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        val app = application as IgngApplication
-        if (app.container.handleIncomingOAuthCallback(intent?.data)) {
+        if (authTab.handleIntent(intent?.data)) {
+            // Avoid replaying an already consumed callback on recreation.
+            intent?.data = null
             return
         }
         intent?.getStringExtra(EXTRA_SHORTCUT_ACTION)?.takeIf { it.isNotBlank() }?.let { action ->

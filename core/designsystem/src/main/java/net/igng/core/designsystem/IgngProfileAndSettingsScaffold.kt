@@ -1,5 +1,6 @@
 package net.igng.core.designsystem
 
+import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -204,6 +205,11 @@ fun IgngAppSettingsScaffold(
     updateSnapshot: AppUpdateUiSnapshot,
     onBack: () -> Unit,
     onInitialSync: () -> Unit = {},
+    syncDiagnostic: String?,
+    recoveringSession: Boolean,
+    onRetrySync: () -> Unit,
+    readLoginStatus: (Context) -> String,
+    onBrowserLogin: (context: Context, isDark: Boolean, extendedSession: Boolean) -> Unit,
     onResumeUpdateHost: () -> Unit = {},
     onSignIn: () -> Unit,
     onAddAccount: () -> Unit,
@@ -297,6 +303,7 @@ fun IgngAppSettingsScaffold(
                         sessionAuthStatus = sessionAuthStatus,
                         familyAccounts = familyAccounts,
                         onSignIn = onSignIn,
+                        onSignInWithBrowser = { onBrowserLogin(context, colors.isDark, false) },
                         onAddAccount = onAddAccount,
                         onSyncFamilyAccount = onSyncFamilyAccount,
                         onSwitchAccount = { uid ->
@@ -323,6 +330,19 @@ fun IgngAppSettingsScaffold(
                                 }
                             }
                         },
+                    )
+                }
+
+                item(key = "login_options") {
+                    LoginOptionsCard(
+                        account = activeAccount,
+                        status = sessionAuthStatus,
+                        diagnostic = syncDiagnostic,
+                        recovering = recoveringSession,
+                        onRetrySync = onRetrySync,
+                        readLoginStatus = readLoginStatus,
+                        onRequestExtended = { onBrowserLogin(context, colors.isDark, true) },
+                        onShowMessage = onShowMessage,
                     )
                 }
 
@@ -487,13 +507,14 @@ private fun SettingsIndex(
     // The app slot can add any number of cards between appearance and the three common final cards.
     val count by remember(state) { derivedStateOf { state.layoutInfo.totalItemsCount } }
     val groups = remember(authed, count) {
-        val appearance = if (authed) 3 else 1
+        val appearance = if (authed) 4 else 2
         val cache = count - 3
         buildList {
             add(0 to "账户与切换")
+            add(1 to "登录与同步")
             if (authed) {
-                add(1 to "头像与用户名")
-                add(2 to "登录设备")
+                add(2 to "头像与用户名")
+                add(3 to "登录设备")
             }
             add(appearance to "外观与动效")
             if (cache > appearance + 1) add(appearance + 1 to "应用偏好")

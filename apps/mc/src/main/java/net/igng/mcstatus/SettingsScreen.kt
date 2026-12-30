@@ -13,6 +13,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import net.igng.core.auth.AuthTabLinks
 import net.igng.core.data.rememberIgngDevicesResource
 import net.igng.core.designsystem.IgngAppSettingsScaffold
 import net.igng.core.designsystem.IgngDevicesSecurityScreen
@@ -66,6 +67,8 @@ fun SettingsScreen(
         onShowMessage = onShowMessage,
     )
 
+    val syncDiagnostic by container.sessionManager.lastFamilySyncDiagnostic.collectAsState()
+    val recoveringSession by container.sessionManager.recoveringSession.collectAsState()
     IgngAppSettingsScaffold(
         appName = "IGNG MC",
         packageName = BuildConfig.APPLICATION_ID,
@@ -87,6 +90,13 @@ fun SettingsScreen(
         updateSnapshot = updateSnapshot,
         onBack = onBack,
         onInitialSync = { container.syncFamilyAccountsAndAutoSignIn() },
+        syncDiagnostic = syncDiagnostic,
+        recoveringSession = recoveringSession,
+        onRetrySync = { container.syncFamilyAccountsAndAutoSignIn(forceRetry = true) },
+        readLoginStatus = { AuthTabLinks.describe(it, container.sessionManager) },
+        onBrowserLogin = { context, dark, extended ->
+            container.sessionManager.launchLogin(context, dark, extendedSession = extended)
+        },
         onResumeUpdateHost = { container.appUpdateManager.onResumeHost() },
         onSignIn = { onStartOAuthLogin(false) },
         onAddAccount = { onStartOAuthLogin(true) },

@@ -17,10 +17,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -76,7 +74,6 @@ import net.igng.core.designsystem.LocalIgngPullRefreshStyle
 import net.igng.core.designsystem.igngComposable
 import net.igng.core.designsystem.rememberIgngPredictiveBackState
 import net.igng.core.model.FamilySharedAccountHint
-import net.igng.core.model.SessionAuthStatus
 
 @Composable
 fun BbsAppRoot(
@@ -90,6 +87,7 @@ fun BbsAppRoot(
     val familyAccounts by container.familyAccounts.collectAsState()
     val authUiState by container.authUiState.collectAsState()
     val initialFamilySyncDone by container.initialFamilySyncDone.collectAsState()
+    val recoveringSession by container.sessionManager.recoveringSession.collectAsState()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
@@ -102,9 +100,6 @@ fun BbsAppRoot(
         val colors = IgngTheme.colors
         val navController = rememberNavController()
         val snackbarHostState = remember { SnackbarHostState() }
-
-        var sessionExpiredReason by remember { mutableStateOf<String?>(null) }
-        var promptedLegacyUserId by remember { mutableStateOf<Long?>(null) }
 
         fun launchSso(forceSwitchAccount: Boolean = false) {
             container.signInSmart(
@@ -130,10 +125,6 @@ fun BbsAppRoot(
             )
         }
 
-        // Cross-app family SSO discovery & strong-sync reconciliation on launch & resume
-        LaunchedEffect(Unit) {
-            container.syncFamilyAccountsAndAutoSignIn(forceRetry = false)
-        }
         // Silent cold-start update check (24h cooldown, skips family-sync-only pushes)
         LaunchedEffect(Unit) {
             delay(2500L)
@@ -142,7 +133,7 @@ fun BbsAppRoot(
         DisposableEffect(lifecycleOwner) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
-                    container.syncFamilyAccountsAndAutoSignIn(forceRetry = true)
+                    container.syncFamilyAccountsAndAutoSignIn()
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
@@ -179,39 +170,12 @@ fun BbsAppRoot(
             container.prefetchIdleTabs()
         }
 
-        // Prompt once for legacy sessions requiring OAuth 2.1 re-auth (after initial family sync attempt)
-        LaunchedEffect(activeAccount?.userId, sessionAuthStatus, initialFamilySyncDone) {
-            if (sessionAuthStatus == SessionAuthStatus.ACTIVE) {
-                sessionExpiredReason = null
-                return@LaunchedEffect
-            }
-            val uid = activeAccount?.userId
-            if (
-                initialFamilySyncDone &&
-                uid != null &&
-                sessionAuthStatus == SessionAuthStatus.LEGACY_UPGRADE_REQUIRED &&
-                promptedLegacyUserId != uid
-            ) {
-                promptedLegacyUserId = uid
-                sessionExpiredReason = "本版本已升级至统一 OAuth 2.1 安全认证架构，旧版凭证已停用。重新授权前可继续浏览公开内容与本地记录。"
-            }
-        }
-
         // Toggle background worker based on preferences
         LaunchedEffect(prefs.backgroundNotificationsEnabled) {
             if (prefs.backgroundNotificationsEnabled) {
                 NotificationSyncWorker.schedule(context)
             } else {
                 NotificationSyncWorker.cancel(context)
-            }
-        }
-
-        // Global 401 session expired observer (non-destructive)
-        LaunchedEffect(Unit) {
-            container.sessionExpiredNotifier.events.collect { event ->
-                if (container.activeAccount.value != null) {
-                    sessionExpiredReason = event.message
-                }
             }
         }
 
@@ -294,14 +258,13 @@ fun BbsAppRoot(
                         isExchanging = authUiState is AuthUiState.Busy,
                         authError = (authUiState as? AuthUiState.Error)?.message,
                         onDismissAuthError = { container.sessionManager.clearAuthError() },
-                        showSessionReauthSheet = sessionExpiredReason != null,
+                        recoveryComplete = initialFamilySyncDone && !recoveringSession,
                         sessionAuthStatus = sessionAuthStatus,
                         activeAccount = activeAccount,
                         familyAccounts = familyAccounts,
-                        onDismissSessionReauth = { sessionExpiredReason = null },
+                        onSignIn = { launchSso() },
                         onSignInWithBrowser = { launchBrowserSso(forceSwitchAccount = false) },
                         onSyncWithFamilyAccount = ::syncWithFamilyAccount,
-                        sessionReauthReasonOverride = sessionExpiredReason,
                     )
                 },
             ) {
@@ -354,6 +317,7 @@ fun BbsAppRoot(
                         ProfileCenterScreen(
                             container = container,
                             onLogin = { launchSso() },
+                            onBrowserLogin = { launchBrowserSso() },
                             onSyncFamilyAccount = ::syncWithFamilyAccount,
                             onOpenMyProfile = { navController.navigate(BbsRoute.UserProfile(it)) },
                             onOpenFavorites = { navController.navigate(BbsRoute.Favorites) },

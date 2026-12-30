@@ -48,6 +48,22 @@ import net.igng.core.model.IgngCoreFormatters
 import net.igng.core.model.SavedAccount
 import net.igng.core.model.SessionAuthStatus
 
+internal fun shouldOfferReauth(
+    status: SessionAuthStatus,
+    hasAccount: Boolean,
+    recoveryComplete: Boolean,
+    dismissed: Boolean,
+    otherOverlay: Boolean,
+): Boolean = hasAccount && status.requiresReauth && recoveryComplete && !dismissed && !otherOverlay
+
+internal fun recoveryCandidate(
+    account: SavedAccount?,
+    hints: List<FamilySharedAccountHint>,
+): FamilySharedAccountHint? {
+    if (account == null || account.sessionRevoked) return null
+    return hints.firstOrNull { it.userId == account.userId && it.sourceCertVerified }
+}
+
 /**
  * Unified root overlay host for OAuth 2.1 callback exchange, native family handoff progress,
  * auth error feedback, and non-destructive session re-auth / legacy protocol upgrade sheets.
@@ -58,31 +74,43 @@ fun IgngAuthOverlayHost(
     isExchanging: Boolean,
     authError: String?,
     onDismissAuthError: () -> Unit,
-    showSessionReauthSheet: Boolean,
+    recoveryComplete: Boolean,
     sessionAuthStatus: SessionAuthStatus,
     activeAccount: SavedAccount?,
     familyAccounts: List<FamilySharedAccountHint>,
-    onDismissSessionReauth: () -> Unit,
+    onSignIn: () -> Unit,
     onSignInWithBrowser: () -> Unit,
     onSyncWithFamilyAccount: (FamilySharedAccountHint) -> Unit,
-    sessionReauthReasonOverride: String? = null,
 ) {
     val colors = IgngTheme.colors
+    var dismissed by rememberSaveable(activeAccount?.userId, sessionAuthStatus) { mutableStateOf(false) }
+    val onDismissSessionReauth = { dismissed = true }
 
     // Full-screen Folded Core veil during OAuth PKCE token exchange or native family handoff
     IgngLoadingVeil(visible = isExchanging)
 
-    if (!authError.isNullOrBlank()) {
+    if (!authError.isNullOrBlank() && !isExchanging) {
         IgngDetailSheet(
             onDismiss = onDismissAuthError,
             title = "登录未完成",
+            scrollable = true,
             subtitle = "授权未能完成，你可以立即重试登录。",
         ) {
             IgngBadge(authError, tone = IgngBadgeTone.Danger)
             Spacer(Modifier.height(14.dp))
             IgngButton(
-                text = "重新通过 IGNG SSO 登录",
+                text = "重新登录",
                 icon = Icons.AutoMirrored.Rounded.Login,
+                onClick = {
+                    onDismissAuthError()
+                    onSignIn()
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            IgngButton(
+                text = "使用浏览器登录",
+                style = IgngButtonStyle.Secondary,
                 onClick = {
                     onDismissAuthError()
                     onSignInWithBrowser()
@@ -92,30 +120,27 @@ fun IgngAuthOverlayHost(
             Spacer(Modifier.height(8.dp))
             IgngButton(
                 text = "关闭",
-                style = IgngButtonStyle.Secondary,
+                style = IgngButtonStyle.Ghost,
                 onClick = onDismissAuthError,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
     }
 
-    if (showSessionReauthSheet) {
+    if (shouldOfferReauth(
+            sessionAuthStatus, activeAccount != null, recoveryComplete, dismissed,
+            isExchanging || !authError.isNullOrBlank(),
+        )
+    ) {
         val isLegacyUpgrade = sessionAuthStatus == SessionAuthStatus.LEGACY_UPGRADE_REQUIRED
-        val matchingSibling = remember(familyAccounts, activeAccount?.userId) {
-            val uid = activeAccount?.userId
-            if (uid != null) {
-                familyAccounts.firstOrNull { it.userId == uid } ?: familyAccounts.firstOrNull()
-            } else {
-                familyAccounts.firstOrNull()
-            }
-        }
+        val matchingSibling = recoveryCandidate(activeAccount, familyAccounts)
         IgngDetailSheet(
             onDismiss = onDismissSessionReauth,
             title = if (isLegacyUpgrade) "需要升级登录授权" else "登录会话已失效",
             subtitle = "重新授权后即可继续，你正在编辑的内容不会被清除。",
         ) {
             Text(
-                text = sessionReauthReasonOverride?.takeIf { it.isNotBlank() } ?: if (isLegacyUpgrade) {
+                text = if (isLegacyUpgrade) {
                     "本版本已升级至统一 OAuth 2.1 安全认证架构，旧版登录凭证已停用。重新授权前可继续浏览公开内容与本地记录。"
                 } else {
                     "当前设备的 IGNG 登录会话可能已过期或在账户中心被撤销。重新授权前仅可浏览公开内容与本地缓存的账户标识。"
@@ -147,11 +172,11 @@ fun IgngAuthOverlayHost(
                 )
             } else {
                 IgngButton(
-                    text = "通过 IGNG SSO 重新授权",
+                    text = "重新授权当前账户",
                     icon = Icons.AutoMirrored.Rounded.Login,
                     onClick = {
                         onDismissSessionReauth()
-                        onSignInWithBrowser()
+                        onSignIn()
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -211,16 +236,14 @@ fun IgngSessionExpiredBanner(
     familyAccounts: List<FamilySharedAccountHint>,
     legacyDescription: String,
     expiredDescription: String,
+    onSignIn: () -> Unit,
     onSignInWithBrowser: () -> Unit,
     onSyncWithFamilyAccount: (FamilySharedAccountHint) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = IgngTheme.colors
     val isLegacy = sessionAuthStatus == SessionAuthStatus.LEGACY_UPGRADE_REQUIRED
-    val matchingSibling = remember(familyAccounts, activeAccount?.userId) {
-        val uid = activeAccount?.userId
-        if (uid != null) familyAccounts.firstOrNull { it.userId == uid } else familyAccounts.firstOrNull()
-    }
+    val matchingSibling = recoveryCandidate(activeAccount, familyAccounts)
     IgngTile(
         borderColor = colors.warning.copy(alpha = 0.55f),
         modifier = modifier.fillMaxWidth(),
@@ -257,7 +280,7 @@ fun IgngSessionExpiredBanner(
         } else {
             IgngButton(
                 text = "立即重新授权",
-                onClick = onSignInWithBrowser,
+                onClick = onSignIn,
                 style = IgngButtonStyle.Primary,
                 icon = Icons.AutoMirrored.Rounded.Login,
                 compact = true,
@@ -365,6 +388,7 @@ fun IgngAccountVaultCard(
     sessionAuthStatus: SessionAuthStatus,
     familyAccounts: List<FamilySharedAccountHint>,
     onSignIn: () -> Unit,
+    onSignInWithBrowser: () -> Unit,
     onAddAccount: () -> Unit,
     onSwitchAccount: (Long) -> Unit,
     onLogoutActive: () -> Unit,
@@ -385,7 +409,7 @@ fun IgngAccountVaultCard(
     val syncedUserIds = remember(accounts, activeUserId, sessionAuthStatus) {
         accounts
             .filter { acc ->
-                !acc.refreshToken.isNullOrBlank() &&
+                !acc.refreshToken.isNullOrBlank() && !acc.refreshRejected && !acc.sessionRevoked &&
                     !(acc.userId == activeUserId && sessionAuthStatus.requiresReauth)
             }
             .map { it.userId }
@@ -398,7 +422,7 @@ fun IgngAccountVaultCard(
     IgngTile(modifier = modifier.fillMaxWidth()) {
         IgngSectionHeader(
             title = "IGNG 账户与多端切换",
-            subtitle = "全系强同步 · 本机登录/切号/退出自动联动",
+            subtitle = "本机其他 IGNG 应用打开后会同步登录、切换或退出",
             prominent = true,
         )
         Spacer(Modifier.height(12.dp))
@@ -463,9 +487,7 @@ fun IgngAccountVaultCard(
         } else {
             val sessionExpired = sessionAuthStatus.requiresReauth
             val isLegacyUpgrade = sessionAuthStatus == SessionAuthStatus.LEGACY_UPGRADE_REQUIRED
-            val matchingFamilyHint = remember(familyAccounts, activeAccount.userId) {
-                familyAccounts.firstOrNull { it.userId == activeAccount.userId }
-            }
+            val matchingFamilyHint = recoveryCandidate(activeAccount, familyAccounts)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -532,7 +554,7 @@ fun IgngAccountVaultCard(
                     Spacer(Modifier.height(8.dp))
                     IgngButton(
                         text = "通过浏览器重新授权",
-                        onClick = onSignIn,
+                        onClick = onSignInWithBrowser,
                         style = IgngButtonStyle.Secondary,
                         icon = Icons.AutoMirrored.Rounded.Login,
                         compact = true,
@@ -615,9 +637,9 @@ fun IgngAccountVaultCard(
                 }
             }
 
-            val extraFamilyHints = remember(syncableFamilyAccounts, matchingFamilyHint, sessionExpired) {
-                if (sessionExpired && matchingFamilyHint != null) {
-                    syncableFamilyAccounts.filterNot { it.userId == matchingFamilyHint.userId }
+            val extraFamilyHints = remember(syncableFamilyAccounts, activeAccount.userId, sessionExpired) {
+                if (sessionExpired) {
+                    syncableFamilyAccounts.filterNot { it.userId == activeAccount.userId }
                 } else {
                     syncableFamilyAccounts
                 }

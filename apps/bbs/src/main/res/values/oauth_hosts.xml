@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="oauth_dedicated_host" translatable="false">igng.net</string>
+</resources>

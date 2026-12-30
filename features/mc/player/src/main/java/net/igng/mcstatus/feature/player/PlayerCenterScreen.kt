@@ -77,6 +77,7 @@ fun PlayerCenterScreen(
     ticketRepository: TicketRepository,
     bottomPadding: PaddingValues,
     onSignIn: () -> Unit,
+    onBrowserLogin: () -> Unit,
     onSyncFamilyAccount: (FamilySharedAccountHint) -> Unit,
     onRefreshFamilySync: () -> Unit = {},
     onOpenPassport: (Int) -> Unit,
@@ -170,7 +171,8 @@ fun PlayerCenterScreen(
                                 familyAccounts = familyAccounts,
                                 legacyDescription = "当前账户仍保留旧版登录凭证，可通过 IGNG SSO 重新授权或从本机其他 IGNG 应用一键同步，恢复角色管理、工单与跨服仓库等个人数据。",
                                 expiredDescription = "当前仅展示本地缓存的账户标识与公开主页入口；角色管理、工单、仓库等个人数据需重新授权后同步。",
-                                onSignInWithBrowser = onSignIn,
+                                onSignIn = onSignIn,
+                                onSignInWithBrowser = onBrowserLogin,
                                 onSyncWithFamilyAccount = onSyncFamilyAccount,
                             )
                         }

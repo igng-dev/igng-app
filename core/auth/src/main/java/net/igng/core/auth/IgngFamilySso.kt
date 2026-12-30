@@ -299,7 +299,7 @@ object IgngFamilyApps {
         }
     }
 
-    private fun readCachedRemoteSpecs(context: Context): List<CoreFamilyAppSpecDto> {
+    internal fun readCachedRemoteSpecs(context: Context): List<CoreFamilyAppSpecDto> {
         val raw = context.applicationContext
             .getSharedPreferences(REGISTRY_PREFS, Context.MODE_PRIVATE)
             .getString(KEY_REMOTE_APPS_JSON, null)
@@ -439,6 +439,7 @@ internal object IgngFamilyDirectoryStore {
     ): List<SavedAccount> = accounts.filter { acc ->
         !acc.refreshToken.isNullOrBlank() &&
             acc.accessToken.isNotBlank() &&
+            !acc.refreshRejected && !acc.sessionRevoked && !acc.isRefreshExpired() &&
             acc.accessToken !in invalidatedTokens
     }
 

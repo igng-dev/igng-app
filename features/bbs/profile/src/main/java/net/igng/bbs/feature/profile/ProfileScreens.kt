@@ -91,6 +91,7 @@ import net.igng.core.network.ApiResult
 fun ProfileCenterScreen(
     container: BbsAppContainer,
     onLogin: () -> Unit,
+    onBrowserLogin: () -> Unit,
     onSyncFamilyAccount: (FamilySharedAccountHint) -> Unit,
     onOpenMyProfile: (String) -> Unit,
     onOpenFavorites: () -> Unit,
@@ -170,7 +171,8 @@ fun ProfileCenterScreen(
                                 familyAccounts = familyAccounts,
                                 legacyDescription = "旧版凭证已停用，重新通过 IGNG SSO 授权或从本机其他 IGNG 应用一键同步即可恢复收藏、消息与草稿同步。",
                                 expiredDescription = "当前仅展示本地缓存标识，重新授权后恢复互动、创作同步与通知。",
-                                onSignInWithBrowser = onLogin,
+                                onSignIn = onLogin,
+                                onSignInWithBrowser = onBrowserLogin,
                                 onSyncWithFamilyAccount = onSyncFamilyAccount,
                             )
                         }

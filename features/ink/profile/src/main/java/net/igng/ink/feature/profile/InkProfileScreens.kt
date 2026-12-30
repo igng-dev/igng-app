@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.rememberConditionalSwrResource
+import net.igng.core.auth.AuthTabLinks
 import net.igng.core.data.rememberIgngDevicesResource
 import net.igng.core.data.toConditionalFetchResult
 import net.igng.core.designsystem.IgngAmbientCanvas
@@ -108,6 +109,7 @@ fun InkProfileCenterScreen(
     container: InkAppContainer,
     bottomPadding: Dp,
     onLogin: () -> Unit,
+    onBrowserLogin: () -> Unit,
     onSyncFamilyAccount: (FamilySharedAccountHint) -> Unit,
     onOpenStats: () -> Unit,
     onOpenHistory: () -> Unit,
@@ -205,7 +207,8 @@ fun InkProfileCenterScreen(
                                 familyAccounts = familyAccounts,
                                 legacyDescription = "需要升级至 OAuth 2.1 授权以恢复书架云端同步与评分评论功能。",
                                 expiredDescription = "登录会话已过期，重新授权后即可继续同步阅读进度与书架。",
-                                onSignInWithBrowser = onLogin,
+                                onSignIn = onLogin,
+                                onSignInWithBrowser = onBrowserLogin,
                                 onSyncWithFamilyAccount = onSyncFamilyAccount,
                             )
                         }
@@ -861,6 +864,8 @@ fun InkSettingsScreen(
         bootstrap?.viewer?.user?.avatarUrl ?: activeAccount?.avatarUrl,
     )
 
+    val syncDiagnostic by container.sessionManager.lastFamilySyncDiagnostic.collectAsState()
+    val recoveringSession by container.sessionManager.recoveringSession.collectAsState()
     IgngAppSettingsScaffold(
         appName = "IGNG Ink",
         packageName = container.appPackageName,
@@ -882,6 +887,13 @@ fun InkSettingsScreen(
         updateSnapshot = updateSnapshot,
         onBack = onBack,
         onInitialSync = { container.syncFamilyAccountsAndAutoSignIn() },
+        syncDiagnostic = syncDiagnostic,
+        recoveringSession = recoveringSession,
+        onRetrySync = { container.syncFamilyAccountsAndAutoSignIn(forceRetry = true) },
+        readLoginStatus = { AuthTabLinks.describe(it, container.sessionManager) },
+        onBrowserLogin = { context, dark, extended ->
+            container.sessionManager.launchLogin(context, dark, extendedSession = extended)
+        },
         onResumeUpdateHost = { container.appUpdateManager.onResumeHost() },
         onSignIn = onSignIn,
         onAddAccount = onAddAccount,
