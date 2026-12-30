@@ -725,6 +725,9 @@ class InkWorkRepository(
     suspend fun readOfflineWorkDetailRaw(workId: Int): String? =
         offlineStorage?.readWorkDetailRaw(workId)
 
+    fun shouldRecheckCover(workId: Int): Boolean =
+        http.reviewSession.hasConfirmation(http.buildUrl("ink/works/$workId"), setOf("", "cover"))
+
     suspend fun getCover(workId: Int): ApiResult<InkCoverResponseDto> =
         http.get(path = "ink/works/$workId", query = mapOf("cover_only" to "true"), requireAuth = false)
 

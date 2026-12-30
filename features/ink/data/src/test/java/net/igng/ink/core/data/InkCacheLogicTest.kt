@@ -106,8 +106,11 @@ class InkCacheLogicTest {
         val repo = InkWorkRepository(http, swr)
         val warning = (repo.getCover(11) as ApiResult.Success).data.coverDelivery
         assertFalse(repo.confirmReading(11, null, "cover"))
+        assertFalse(repo.shouldRecheckCover(11))
         assertTrue(repo.confirmReading(11, warning?.warningChallenge, "cover"))
         assertEquals("IMAGE", (repo.getCover(11) as ApiResult.Success).data.coverDelivery?.display)
+        assertTrue(repo.shouldRecheckCover(11))
+        assertFalse(repo.shouldRecheckCover(12))
         assertEquals(4, calls)
     }
 

@@ -242,14 +242,18 @@ private struct InkRestrictedCover: View {
         } message: { delivery in
             Text(delivery.warningMessage?.nilIfBlank ?? "此封面已标记为限制查看，是否继续？")
         }
-        .task(id: request) {
-            guard request > 0, loading, context.isCurrentAccount else { return }
-            defer { loading = false }
+        .task(id: "\(request):\(phase == .active)") {
+            guard phase == .active, context.isCurrentAccount else { return }
+            let silent = !loading
+            guard !silent || (image == nil && context.workRepository.shouldRecheckCover(workID: workID)) else { return }
+            defer { if !silent { loading = false } }
             do {
                 let result = try await context.workRepository.getCover(workID: workID)
                 guard !Task.isCancelled, context.isCurrentAccount, phase == .active else { return }
                 if let url = context.endpoints.resolveMediaURL(result.imageURL, workID: workID) {
                     image = url
+                } else if silent {
+                    return
                 } else if let delivery = result.coverDelivery, delivery.display == "WARN_IMAGE",
                           delivery.warningChallenge?.nilIfBlank != nil {
                     warning = delivery
@@ -257,7 +261,7 @@ private struct InkRestrictedCover: View {
                     notice = result.coverDelivery?.display == "PENDING_PLACEHOLDER" ? "审核中" : "暂无封面"
                 }
             } catch {
-                notice = "重试"
+                if !silent && !Task.isCancelled { notice = "重试" }
             }
         }
         .onChange(of: phase) { _, phase in

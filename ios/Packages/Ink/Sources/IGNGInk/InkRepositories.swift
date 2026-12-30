@@ -725,6 +725,11 @@ public struct InkWorkRepository: Sendable {
         self.clockCalibrator = clockCalibrator
     }
 
+    public func shouldRecheckCover(workID: Int) -> Bool {
+        guard let url = try? http.buildURL(path: "ink/works/\(workID)") else { return false }
+        return http.reviewSession.hasConfirmation(url, subjects: ["", "cover"])
+    }
+
     public func getCover(workID: Int) async throws -> InkCoverResponseDTO {
         let owner = await swrCache.owner()
         do {

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,7 +80,7 @@ private fun InkCoverWarning(container: InkAppContainer, workId: Int, onReveal: (
     var prompt by remember { mutableStateOf<InkMediaDeliveryDto?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    fun load() {
+    fun load(silent: Boolean = false) {
         if (loading || stamp != container.swrCache.sessionStamp.value) return
         loading = true
         error = null
@@ -87,6 +88,7 @@ private fun InkCoverWarning(container: InkAppContainer, workId: Int, onReveal: (
             val result = container.workRepository.getCover(workId)
             if (stamp != container.swrCache.sessionStamp.value) return@launch
             loading = false
+            if (silent && (result !is ApiResult.Success || result.data.coverDelivery?.display != "IMAGE")) return@launch
             when (result) {
                 is ApiResult.Failure -> error = result.error.message
                 is ApiResult.Success -> {
@@ -100,6 +102,10 @@ private fun InkCoverWarning(container: InkAppContainer, workId: Int, onReveal: (
                 }
             }
         }
+    }
+
+    LaunchedEffect(stamp, workId) {
+        if (container.workRepository.shouldRecheckCover(workId)) load(silent = true)
     }
 
     Text(
