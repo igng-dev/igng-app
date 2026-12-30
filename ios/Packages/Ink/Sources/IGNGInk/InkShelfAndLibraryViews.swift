@@ -1145,9 +1145,7 @@ struct InkReadingHistoryView: View {
 
 struct InkDownloadsView: View {
     private enum DownloadsFilter: String, CaseIterable, Identifiable {
-        case all = "我的收藏"
-        case owned = "我的作品"
-        case invited = "受邀作品"
+        case all = "全部"
         case novel = "小说"
         case comic = "漫画"
         case updatable = "可更新"
