@@ -85,6 +85,9 @@ prepare_emulator() {
   timeout 150 bash -c 'until "$1" shell getprop sys.boot_completed | tr -d "\r" | grep -qx 1; do sleep 2; done' _ "$adb_bin"
   "$adb_bin" shell settings put global device_provisioned 1
   "$adb_bin" shell settings put secure user_setup_complete 1
+  # Keep the virtual display awake while a cold build/test-APK assembly runs.
+  # svc power stayon only applies while the emulator reports an external charger.
+  "$adb_bin" shell settings put system screen_off_timeout 2147483647
   "$adb_bin" shell cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural
   "$adb_bin" shell settings put secure navigation_mode 2
   "$adb_bin" shell svc power stayon true
@@ -103,16 +106,24 @@ run_suite() {
   start=$(now)
   "$adb_bin" install -t "features/ink/$feature/build/outputs/apk/androidTest/debug/$feature-debug-androidTest.apk"
   record_timing "install_$feature" "$start"
+  "$adb_bin" shell input keyevent KEYCODE_WAKEUP
+  "$adb_bin" shell wm dismiss-keyguard
+  "$adb_bin" logcat -c 2>/dev/null || true
   start=$(now)
   status=0
   timeout 480 "$adb_bin" shell am instrument -w -r -e class "$suite" \
     "$package/androidx.test.runner.AndroidJUnitRunner" | tee "$result" || status=$?
   record_timing "suite_$feature" "$start"
   if [[ $status -ne 0 ]]; then
+    "$adb_bin" logcat -d -b all -v threadtime > "$test_output/logcat-$feature.txt" 2>&1 || true
     echo "$feature instrumentation exited with status $status" >&2
     return 1
   fi
-  grep -Eq "^OK \($expected tests?\)" "$result"
+  if ! grep -Eq "^OK \($expected tests?\)" "$result"; then
+    "$adb_bin" logcat -d -b all -v threadtime > "$test_output/logcat-$feature.txt" 2>&1 || true
+    echo "$feature instrumentation did not report the expected passing tests" >&2
+    return 1
+  fi
 }
 
 # Emulator setup/warm-up overlaps with test APK assembly in the same runner.
