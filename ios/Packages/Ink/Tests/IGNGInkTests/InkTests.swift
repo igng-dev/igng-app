@@ -1387,6 +1387,31 @@ func readingRequiresExplicitConfirmationAndCarriesScopeOnlyToSameWork() async th
     #expect(shelf.progress.first?.nodeTitle == nil)
 }
 
+@Test func readerBundleUsesBooleanSwitchForOrdinaryAndRestrictedBooks() async throws {
+    let identity = UUID().uuidString
+    let repo = InkWorkRepository(http: makeTestHTTPClient(testID: identity, authenticated: true),
+                                 swrCache: IgngSwrCache(diskCache: nil))
+    InkTestURLProtocol.register(id: identity) { request in
+        let url = try #require(request.url)
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        let node = try #require(items?.first { $0.name == "node_id" }?.value)
+        let flag = items?.first { $0.name == "include_bookmarks" }?.value
+        #expect(flag == (node == "guest" ? "false" : "true"))
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        let body = node == "limited"
+            ? #"{"work":{"id":101,"access_state":"WARNING","warning_challenge":"confirm"},"bookmarks":[]}"#
+            : #"{"work":{"id":101,"access_state":"ALLOW"},"node":{"node":{"id":"\#(node)"},"access_state":"ALLOW"},"bookmarks":[]}"#
+        return (response, Data(body.utf8))
+    }
+    defer { InkTestURLProtocol.unregister(id: identity) }
+    let normal = try await repo.getReaderBundle(workID: 101, nodeID: "normal", includeBookmarks: true)
+    #expect(normal.node?.node.id == "normal")
+    #expect(!normal.work.requiresWarning)
+    let limited = try await repo.getReaderBundle(workID: 101, nodeID: "limited", includeBookmarks: true)
+    #expect(limited.work.requiresWarning)
+    _ = try await repo.getReaderBundle(workID: 101, nodeID: "guest")
+}
+
 @Test func restrictedCoverRequiresItsOwnConfirmationAndDoesNotUnlockTheWork() async throws {
     let identity = UUID().uuidString
     let repo = InkWorkRepository(http: makeTestHTTPClient(testID: identity, authenticated: true),

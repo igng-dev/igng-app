@@ -162,6 +162,29 @@ class InkCacheLogicTest {
     }
 
     @Test
+    fun readerBundleUsesBooleanSwitchForBothOrdinaryAndRestrictedBooks() = runTest {
+        val swr = IgngSwrCache(cacheScope = backgroundScope)
+        val repo = InkWorkRepository(testHttpClient { chain ->
+            val request = chain.request()
+            val node = request.url.queryParameter("node_id")
+            assertEquals(if (node == "guest") "false" else "true", request.url.queryParameter("include_bookmarks"))
+            val body = if (node == "limited") {
+                """{"work":{"id":101,"access_state":"WARNING","warning_challenge":"confirm"},"bookmarks":[]}"""
+            } else {
+                """{"work":{"id":101,"access_state":"ALLOW"},"node":{"node":{"id":"$node"},"access_state":"ALLOW"},"bookmarks":[]}"""
+            }
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(200).message("Fixture").body(body.toResponseBody("application/json".toMediaType())).build()
+        }, swr)
+        val normal = (repo.getReaderBundle(101, "normal", includeBookmarks = true) as ApiResult.Success).data
+        assertEquals("normal", normal.node?.node?.id)
+        assertFalse(normal.work.requiresWarning)
+        val limited = (repo.getReaderBundle(101, "limited", includeBookmarks = true) as ApiResult.Success).data
+        assertTrue(limited.work.requiresWarning)
+        assertTrue(repo.getReaderBundle(101, "guest") is ApiResult.Success)
+    }
+
+    @Test
     fun bundleRevocationSurvivesOfflineReopenAndKeepsUnrelatedWorks() = runTest {
         val root = Files.createTempDirectory("ink_bundle_access").toFile()
         try {

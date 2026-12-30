@@ -814,7 +814,7 @@ public struct InkWorkRepository: Sendable {
         let cacheOwner = await swrCache.owner()
         var query: [String: String?] = [:]
         if let nid = nodeID?.nilIfBlank { query["node_id"] = nid }
-        if includeBookmarks { query["include_bookmarks"] = "1" }
+        query["include_bookmarks"] = includeBookmarks ? "true" : "false"
 
         do {
             let bundle: InkReaderBundleDTO = try await http.get(

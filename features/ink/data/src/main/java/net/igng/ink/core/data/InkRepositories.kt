@@ -765,7 +765,7 @@ class InkWorkRepository(
     ): ApiResult<InkReaderBundleDto> = withContext(Dispatchers.Default) {
         val query = buildMap {
             if (!nodeId.isNullOrBlank()) put("node_id", nodeId)
-            if (includeBookmarks) put("include_bookmarks", "1")
+            put("include_bookmarks", includeBookmarks.toString())
         }
         val stamp = swrCache.sessionStamp.value
         val res: ApiResult<InkReaderBundleDto> = http.get(
