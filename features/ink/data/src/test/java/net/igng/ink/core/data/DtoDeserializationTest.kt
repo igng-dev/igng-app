@@ -315,6 +315,7 @@ class DtoDeserializationTest {
         assertEquals(3, familyApps.apps.size)
         val ink = familyApps.apps.first { it.clientId == "igng_ink_android" }
         assertEquals("net.igng.ink", ink.packageName)
+        assertEquals("https://ink-auth.igng.net/oauth/android/ink", ink.browserRedirectUri)
         assertEquals("igngink://auth/callback", ink.redirectUri)
         assertEquals(64, ink.releaseCertSha256.length)
     }

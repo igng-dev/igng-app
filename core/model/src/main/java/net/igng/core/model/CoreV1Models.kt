@@ -121,6 +121,7 @@ data class CoreFamilyAppSpecDto(
     @SerialName("redirect_uri") val redirectUri: String = "",
     @SerialName("release_cert_sha256") val releaseCertSha256: String = "",
     @SerialName("release_cert_sha256s") val releaseCertSha256s: List<String> = emptyList(),
+    @SerialName("browser_redirect_uri") val browserRedirectUri: String? = null,
 )
 
 @Serializable

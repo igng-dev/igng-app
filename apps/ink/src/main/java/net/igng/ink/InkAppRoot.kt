@@ -48,7 +48,6 @@ import net.igng.core.designsystem.LocalIgngPullRefreshStyle
 import net.igng.core.designsystem.igngComposable
 import net.igng.core.designsystem.rememberIgngPredictiveBackState
 import net.igng.core.model.FamilySharedAccountHint
-import net.igng.core.model.SessionAuthStatus
 import net.igng.ink.common.LocalInkCoverImageLoader
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.model.InkAppPreferences
@@ -84,6 +83,7 @@ fun InkAppRoot(
     val familyAccounts by container.familyAccounts.collectAsState()
     val authUiState by container.authUiState.collectAsState()
     val initialFamilySyncDone by container.initialFamilySyncDone.collectAsState()
+    val recoveringSession by container.sessionManager.recoveringSession.collectAsState()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
@@ -97,8 +97,6 @@ fun InkAppRoot(
         val navController = rememberNavController()
         val snackbarHostState = remember { SnackbarHostState() }
 
-        var sessionExpiredReason by remember { mutableStateOf<String?>(null) }
-        var promptedLegacyUserId by remember { mutableStateOf<Long?>(null) }
         var showDefaultReaderPrefs by remember { mutableStateOf(false) }
 
         fun showToast(msg: String) {
@@ -140,10 +138,6 @@ fun InkAppRoot(
             }
         }
 
-        // Cross-app family SSO discovery & strong-sync reconciliation on launch & resume
-        LaunchedEffect(Unit) {
-            container.syncFamilyAccountsAndAutoSignIn(forceRetry = false)
-        }
         // Silent cold-start update check (24h cooldown)
         LaunchedEffect(Unit) {
             delay(2500L)
@@ -152,7 +146,7 @@ fun InkAppRoot(
         DisposableEffect(lifecycleOwner) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
-                    container.syncFamilyAccountsAndAutoSignIn(forceRetry = true)
+                    container.syncFamilyAccountsAndAutoSignIn()
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
@@ -185,33 +179,6 @@ fun InkAppRoot(
         LaunchedEffect(activeAccount?.userId, sessionEpoch) {
             delay(1_800L)
             container.prefetchIdleTabs()
-        }
-
-        // Legacy upgrade notice
-        LaunchedEffect(activeAccount?.userId, sessionAuthStatus, initialFamilySyncDone) {
-            if (sessionAuthStatus == SessionAuthStatus.ACTIVE) {
-                sessionExpiredReason = null
-                return@LaunchedEffect
-            }
-            val uid = activeAccount?.userId
-            if (
-                initialFamilySyncDone &&
-                uid != null &&
-                sessionAuthStatus == SessionAuthStatus.LEGACY_UPGRADE_REQUIRED &&
-                promptedLegacyUserId != uid
-            ) {
-                promptedLegacyUserId = uid
-                sessionExpiredReason = "本版本已升级至统一 OAuth 2.1 安全认证架构，请重新授权以同步云端书架与阅读进度。"
-            }
-        }
-
-        // Global 401 session expired observer (non-destructive)
-        LaunchedEffect(Unit) {
-            container.sessionExpiredNotifier.events.collect { event ->
-                if (container.activeAccount.value != null) {
-                    sessionExpiredReason = event.message
-                }
-            }
         }
 
         // Auth event messages
@@ -304,14 +271,13 @@ fun InkAppRoot(
                         isExchanging = authUiState is AuthUiState.Busy,
                         authError = (authUiState as? AuthUiState.Error)?.message,
                         onDismissAuthError = { container.clearAuthError() },
-                        showSessionReauthSheet = sessionExpiredReason != null,
+                        recoveryComplete = initialFamilySyncDone && !recoveringSession,
                         sessionAuthStatus = sessionAuthStatus,
                         activeAccount = activeAccount,
                         familyAccounts = familyAccounts,
-                        onDismissSessionReauth = { sessionExpiredReason = null },
+                        onSignIn = { launchSso() },
                         onSignInWithBrowser = { launchBrowserSso(forceSwitchAccount = false) },
                         onSyncWithFamilyAccount = ::syncWithFamilyAccount,
-                        sessionReauthReasonOverride = sessionExpiredReason,
                     )
                 },
             ) {
@@ -374,6 +340,7 @@ fun InkAppRoot(
                             container = container,
                             bottomPadding = LocalIgngDockBottomPadding.current.calculateBottomPadding(),
                             onLogin = { launchSso() },
+                            onBrowserLogin = { launchBrowserSso() },
                             onSyncFamilyAccount = ::syncWithFamilyAccount,
                             onOpenStats = { navController.navigate(InkRoute.Stats) },
                             onOpenHistory = { navController.navigate(InkRoute.History) },

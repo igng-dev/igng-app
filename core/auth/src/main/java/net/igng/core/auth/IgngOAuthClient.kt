@@ -44,6 +44,7 @@ data class OAuthTokenResponse(
     @SerialName("refresh_expires_at") val refreshExpiresAt: String? = null,
     @SerialName("session_id") val sessionId: String = "",
     val scope: String = "",
+    @SerialName("android_session_limit") val androidSessionLimit: String? = null,
     val user: OAuthTokenUser? = null,
 )
 
@@ -52,6 +53,8 @@ private data class OAuthExchangeBody(
     @SerialName("grant_type") val grantType: String,
     @SerialName("client_id") val clientId: String,
     val code: String? = null,
+    @SerialName("rotation_id") val rotationId: String? = null,
+    @SerialName("android_session") val androidSession: String? = null,
     @SerialName("redirect_uri") val redirectUri: String? = null,
     @SerialName("code_verifier") val codeVerifier: String? = null,
     @SerialName("refresh_token") val refreshToken: String? = null,
@@ -63,6 +66,7 @@ private data class RefreshLogoutBody(@SerialName("refresh_token") val refreshTok
 @Serializable
 internal data class OAuthTokenError(
     val error: String,
+    val reason: String? = null,
     @SerialName("error_description") val description: String? = null,
 )
 
@@ -162,24 +166,53 @@ class IgngOAuthClient(
         .retryOnConnectionFailure(false)
         .build()
 
-    fun buildAuthorizeUri(pkce: PkcePair, forceSwitchAccount: Boolean = false): Uri {
+    private fun dedicatedRedirect(): Uri? {
+        val host = AuthTabLinks.dedicatedHost(config.redirectUri) ?: return null
+        return Uri.parse(config.redirectUri).buildUpon().authority(host).build()
+    }
+
+    fun browserRedirect(context: Context): String {
+        val dedicated = dedicatedRedirect() ?: return config.redirectUri
+        val announced = IgngFamilyApps.readCachedRemoteSpecs(context).any {
+            it.packageName == context.packageName && it.clientId == config.clientId &&
+                it.browserRedirectUri == dedicated.toString()
+        }
+        return if (announced && !IgngFamilyApps.isRemoteRegistryStale(context) &&
+            AuthTabLinks.isVerified(context, checkNotNull(dedicated.host))
+        ) dedicated.toString() else config.redirectUri
+    }
+
+    fun buildAuthorizeUri(
+        pkce: PkcePair,
+        forceSwitchAccount: Boolean = false,
+        redirectUri: String = config.redirectUri,
+        extendedSession: Boolean = false,
+    ): Uri {
         val builder = Uri.parse(config.endpoints.oauthAuthorizeUrl).buildUpon()
             .appendQueryParameter("response_type", "code")
             .appendQueryParameter("client_id", config.clientId)
-            .appendQueryParameter("redirect_uri", config.redirectUri)
+            .appendQueryParameter("redirect_uri", redirectUri)
             .appendQueryParameter("state", pkce.state)
             .appendQueryParameter("code_challenge", pkce.challenge)
             .appendQueryParameter("code_challenge_method", "S256")
         if (!config.scopes.isNullOrBlank()) {
             builder.appendQueryParameter("scope", config.scopes)
         }
+        if (extendedSession) builder.appendQueryParameter("android_session", "extended")
         if (forceSwitchAccount) {
             builder.appendQueryParameter("prompt", "login")
         }
         return builder.build()
     }
 
-    fun launchLogin(context: Context, isDark: Boolean = false, forceSwitchAccount: Boolean = false) {
+    fun launchLogin(
+        context: Context,
+        isDark: Boolean = false,
+        forceSwitchAccount: Boolean = false,
+        extendedSession: Boolean = false,
+        expectedUserId: Long? = null,
+    ) {
+        val redirect = browserRedirect(context)
         val pkce = PkceGenerator.generate()
         sessionStore.savePendingOAuth(
             OAuthPendingRequest(
@@ -187,40 +220,44 @@ class IgngOAuthClient(
                 codeVerifier = pkce.verifier,
                 createdAtEpochSec = Instant.now().epochSecond,
                 forceSwitchAccount = forceSwitchAccount,
+                expectedUserId = expectedUserId,
+                redirectUri = redirect,
             ),
         )
-        CustomTabsLauncher.launchOAuth(context, buildAuthorizeUri(pkce, forceSwitchAccount), isDark)
+        val uri = buildAuthorizeUri(pkce, forceSwitchAccount, redirect, extendedSession)
+        if (!AuthTabLauncher.launch(context, uri)) CustomTabsLauncher.launchOAuth(context, uri, isDark)
     }
 
     fun isMatchingCallback(uri: Uri?): Boolean {
         if (uri == null) return false
         val callback = Uri.parse(config.redirectUri)
         return uri.scheme == callback.scheme &&
-            uri.encodedAuthority == callback.encodedAuthority &&
+            (uri.encodedAuthority == callback.encodedAuthority || uri.encodedAuthority == dedicatedRedirect()?.encodedAuthority) &&
+            uri.encodedAuthority != null && uri.fragment == null &&
             uri.encodedPath == callback.encodedPath
     }
 
     suspend fun handleCallbackUri(uri: Uri?): OAuthCallbackResult {
         if (!isMatchingCallback(uri)) return OAuthCallbackResult.Ignored
         val nonNullUri = uri!!
-        val error = nonNullUri.getQueryParameter("error")
-        if (!error.isNullOrBlank()) {
-            return OAuthCallbackResult.Error(
-                if (error == "access_denied") "你取消了登录授权" else "授权未完成（$error）",
-            )
-        }
-        val code = nonNullUri.getQueryParameter("code")
-        val state = nonNullUri.getQueryParameter("state")
-        if (code.isNullOrBlank() || state.isNullOrBlank()) {
-            return OAuthCallbackResult.Error("授权回调参数不完整")
-        }
-        val pending = sessionStore.consumePendingOAuth(state)
+        val state = nonNullUri.getQueryParameters("state").singleOrNull()
+        if (state.isNullOrBlank()) return OAuthCallbackResult.Error("授权回调参数不完整")
+        val redirect = nonNullUri.buildUpon().clearQuery().build().toString()
+        val pending = sessionStore.consumePendingOAuth(state, redirect)
             ?: return OAuthCallbackResult.Error("授权状态已过期或不匹配，请重新发起登录")
+        if (redirect != (pending.redirectUri ?: config.redirectUri)) return OAuthCallbackResult.Error("授权地址不匹配")
+        if (nonNullUri.getQueryParameter("error") != null) return OAuthCallbackResult.Error("授权未完成")
+        val code = nonNullUri.getQueryParameters("code").singleOrNull()
+        if (code.isNullOrBlank()) return OAuthCallbackResult.Error("授权回调参数不完整")
 
         return try {
-            OAuthCallbackResult.Success(
-                exchangeAuthorizationCode(code = code, codeVerifier = pending.codeVerifier),
-            )
+            val account = exchangeAuthorizationCode(code, pending.codeVerifier, redirect)
+            if (pending.expectedUserId != null && account.userId != pending.expectedUserId) {
+                logout(account.accessToken, account.refreshToken)
+                OAuthCallbackResult.Error("授权账号与当前账号不同，请选择原账号或主动切换账号")
+            } else {
+                OAuthCallbackResult.Success(account)
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -236,6 +273,7 @@ class IgngOAuthClient(
         withContext(Dispatchers.IO) {
             val payload = OAuthExchangeBody(
                 grantType = "authorization_code",
+                androidSession = "extended",
                 clientId = config.clientId,
                 code = code,
                 redirectUri = redirectUri,
@@ -247,7 +285,7 @@ class IgngOAuthClient(
             val user = resp.user
                 ?: throw ApiException(500, "oauth.invalid_response", "授权交换未返回用户信息")
             val nowSec = Instant.now().epochSecond
-            val accessExpSec = nowSec + resp.expiresIn.coerceAtLeast(60L)
+            val accessExpSec = nowSec + resp.expiresIn.coerceAtLeast(0L)
             val accessExpIso = Instant.ofEpochSecond(accessExpSec).toString()
             val refreshExpSec = resp.refreshExpiresAt?.let {
                 runCatching { Instant.parse(it).epochSecond }.getOrNull()
@@ -266,6 +304,7 @@ class IgngOAuthClient(
                 expiresAt = accessExpIso,
                 refreshExpiresAt = resp.refreshExpiresAt,
                 sessionId = resp.sessionId,
+                androidSessionLimit = resp.androidSessionLimit,
                 grantedScope = resp.scope.ifBlank { config.scopes.orEmpty() },
                 deviceName = config.deviceName,
             )
@@ -274,7 +313,7 @@ class IgngOAuthClient(
     /**
      * Rotates the single-use OAuth 2.1 `refresh_token`.
      * Returns null when no refresh token is stored or server rejects the token.
-     * Throws [ApiException] on HTTP errors so callers can distinguish permanent 400/401/403
+     * Throws [ApiException] on HTTP errors so callers can distinguish terminal OAuth grant
      * invalidation from transient network/5xx errors.
      */
     suspend fun refreshSession(account: SavedAccount): SavedAccount? = withContext(Dispatchers.IO) {
@@ -283,15 +322,16 @@ class IgngOAuthClient(
             grantType = "refresh_token",
             clientId = config.clientId,
             refreshToken = currentRefresh,
+            rotationId = sessionStore.prepareRotation(account),
         )
         val resp = postTokenEndpoint(payload)
         if (resp.user != null && resp.user.id != account.userId) {
             throw ApiException(403, "oauth.account_mismatch", "授权账户与当前会话不一致")
         }
-        val newAccess = resp.accessToken.takeIf { it.isNotBlank() } ?: return@withContext null
-        val newRefresh = resp.refreshToken?.takeIf { it.isNotBlank() } ?: return@withContext null
+        val newAccess = resp.accessToken.takeIf { it.isNotBlank() } ?: throw IOException("刷新响应不完整")
+        val newRefresh = resp.refreshToken?.takeIf { it.isNotBlank() } ?: throw IOException("刷新响应不完整")
         val nowSec = Instant.now().epochSecond
-        val accessExpSec = nowSec + resp.expiresIn.coerceAtLeast(60L)
+        val accessExpSec = nowSec + resp.expiresIn.coerceAtLeast(0L)
         val accessExpIso = Instant.ofEpochSecond(accessExpSec).toString()
         val refreshExpSec = resp.refreshExpiresAt?.let {
             runCatching { Instant.parse(it).epochSecond }.getOrNull()
@@ -300,6 +340,8 @@ class IgngOAuthClient(
         account.copy(
             accessToken = newAccess,
             refreshToken = newRefresh,
+            rotationId = null,
+            androidSessionLimit = resp.androidSessionLimit ?: account.androidSessionLimit,
             accessExpiresAtEpochSec = accessExpSec,
             refreshExpiresAtEpochSec = refreshExpSec,
             expiresAt = accessExpIso,
@@ -373,7 +415,14 @@ class IgngOAuthClient(
                     resp.code == 503 -> "授权服务暂时不可用，请稍后重试"
                     else -> "授权服务返回错误（HTTP ${resp.code}）"
                 }
-                throw ApiException(resp.code, errorCode, message, resp.header("X-Request-Id"), resp.header("Retry-After")?.toLongOrNull())
+                val classified = if (payload.grantType == "refresh_token" && errorCode == "invalid_grant") {
+                    when (parsed?.reason) {
+                        "session_revoked" -> "oauth.session_revoked"
+                        "session_expired", "chain_replaced", "rotation_expired" -> "oauth.reauthorize"
+                        else -> errorCode
+                    }
+                } else errorCode
+                throw ApiException(resp.code, classified, message, resp.header("X-Request-Id"), resp.header("Retry-After")?.toLongOrNull())
             }
             return IgngJson.instance.decodeFromString(OAuthTokenResponse.serializer(), raw)
         }

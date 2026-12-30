@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -94,8 +95,22 @@ internal object IgngFamilyReconciler {
         autoSyncSuppressedLegacy: Boolean,
     ): FamilyReconcileDecision {
         val highestRemote = FamilyStateOrdering.selectHighest(remoteSnapshots)
+        val newer = highestRemote != null && FamilyStateOrdering.isAuthoritativelyNewer(highestRemote, localState)
+        if (!newer && (localActiveAccount?.sessionRevoked == true ||
+                localState.parsedAction == FamilyAuthAction.SIGN_OUT_ALL)
+        ) return FamilyReconcileDecision.NoOp
+        // Older versions copied the event id even when they retained a different local
+        // session. Only the original publisher can disambiguate a tied event.
+        val tiedOrigin = highestRemote?.takeIf {
+            it.stateId.isNotBlank() && it.stateId == localState.stateId && it.activeUserId == localActiveAccount?.userId
+        }?.let { event ->
+            event.activeUserId?.let(hintsByUserId::get).orEmpty().firstOrNull {
+                it.sourcePackage == event.originPackage && it.isActiveInSource && it.sessionId.isNotBlank() &&
+                    it.sessionId != localActiveAccount?.sessionId && it.stateEpoch == event.stateEpoch
+            }
+        }
 
-        if (highestRemote != null && FamilyStateOrdering.isAuthoritativelyNewer(highestRemote, localState)) {
+        if (highestRemote != null && (newer || tiedOrigin != null)) {
             when (highestRemote.parsedAction) {
                 FamilyAuthAction.SIGN_OUT_ALL -> {
                     return FamilyReconcileDecision.ApplyRemoteSignOut(highestRemote)
@@ -106,10 +121,13 @@ internal object IgngFamilyReconciler {
                     val targetUserId = highestRemote.activeUserId
                     val removeUserId = highestRemote.signedOutUserId?.takeIf { it > 0L && it != targetUserId }
                     if (targetUserId != null && targetUserId > 0L) {
+                        val targetSession = tiedOrigin?.sessionId ?: highestRemote.activeSessionId
                         val localTarget = localAccounts.firstOrNull { acc ->
                             acc.userId == targetUserId &&
                                 !acc.refreshToken.isNullOrBlank() &&
                                 acc.accessToken.isNotBlank() &&
+                                !acc.isRefreshExpired() && !acc.refreshRejected && !acc.sessionRevoked &&
+                                (targetSession.isBlank() || acc.sessionId == targetSession) &&
                                 acc.accessToken !in localInvalidatedTokens
                         }
                         if (localTarget != null) {
@@ -120,10 +138,16 @@ internal object IgngFamilyReconciler {
                             )
                         }
                         val orderedCandidates = prioritizeCandidates(
-                            candidates = hintsByUserId[targetUserId].orEmpty(),
+                            candidates = hintsByUserId[targetUserId].orEmpty().filter {
+                                targetSession.isBlank() || it.sessionId == targetSession
+                            },
                             preferredOriginPackage = highestRemote.originPackage,
                         )
                         if (orderedCandidates.isNotEmpty()) {
+                            val revoked = localAccounts.firstOrNull { it.userId == targetUserId && it.sessionRevoked }
+                            if (revoked != null && (highestRemote.parsedAction != FamilyAuthAction.SIGN_IN ||
+                                    targetSession.isBlank() || targetSession == revoked.sessionId)
+                            ) return FamilyReconcileDecision.NoOp
                             val reason = when {
                                 localStatus == SessionAuthStatus.SIGNED_OUT -> FamilyHandoffReason.AUTO_SIGN_IN
                                 localActiveAccount?.userId == targetUserId && localStatus.requiresReauth -> FamilyHandoffReason.AUTO_REAUTH_UPGRADE
@@ -132,7 +156,7 @@ internal object IgngFamilyReconciler {
                             return FamilyReconcileDecision.HandoffAndActivate(
                                 targetUserId = targetUserId,
                                 candidates = orderedCandidates,
-                                adoptedSnapshot = highestRemote,
+                                adoptedSnapshot = highestRemote.copy(activeSessionId = targetSession),
                                 removeSignedOutUserId = removeUserId,
                                 reason = reason,
                             )
@@ -145,6 +169,7 @@ internal object IgngFamilyReconciler {
         }
 
         // Same-user self-healing when this app's local token is expired or legacy v1, even if clocks match
+        if (newer || tiedOrigin != null) return FamilyReconcileDecision.NoOp
         if (localStatus.requiresReauth) {
             val uid = localActiveAccount?.userId
             if (uid != null && uid > 0L) {
@@ -240,11 +265,12 @@ class IgngSessionManager(
     private val autoSyncCooldownUntilMs = ConcurrentHashMap<String, Long>()
     private val observedMaxEpoch = AtomicLong(0L)
     private val familySyncMutex = Mutex()
-    private val secondaryRefreshMutex = Mutex()
+    // Never hold the token writer while calling a sibling: its provider can itself need a refresh.
+    private val tokenWriter = Mutex()
+    private val syncRequests = Channel<Unit>(Channel.CONFLATED)
+    private val _recoveringSession = MutableStateFlow(false)
+    val recoveringSession: StateFlow<Boolean> = _recoveringSession.asStateFlow()
     private val sessionStateLock = Any()
-
-    @Volatile
-    private var latestHintsByUserId: Map<Long, List<FamilySharedAccountHint>> = emptyMap()
 
     @Volatile
     private var familyAppsFetcher: (suspend () -> ApiResult<CoreFamilyAppsResponseDto>)? = null
@@ -276,13 +302,30 @@ class IgngSessionManager(
     init {
         val currentEpoch = IgngFamilyDirectoryStore.readState(appContext).stateEpoch
         observedMaxEpoch.set(currentEpoch)
-        syncFamilyDirectory()
+        if (!sessionStore.vaultUnavailable) syncFamilyDirectory()
+        appScope.launch {
+            for (request in syncRequests) {
+                try {
+                    reconcileFamily()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    _lastFamilySyncDiagnostic.value = "账号同步暂时不可用，请稍后重试"
+                } finally {
+                    _initialFamilySyncDone.value = true
+                }
+            }
+        }
+        // Activity roots no longer schedule this themselves; recover before the UI decides
+        // whether to show a re-auth prompt, including after process recreation while resumed.
+        syncRequests.trySend(Unit)
     }
 
     fun computeStatus(account: SavedAccount?): SessionAuthStatus = when {
         account == null -> SessionAuthStatus.SIGNED_OUT
         account.refreshToken.isNullOrBlank() -> SessionAuthStatus.LEGACY_UPGRADE_REQUIRED
-        invalidatedTokens.contains(account.accessToken) -> SessionAuthStatus.EXPIRED
+        account.refreshRejected || account.sessionRevoked || account.isRefreshExpired() ||
+            account.accessToken in invalidatedTokens -> SessionAuthStatus.EXPIRED
         else -> SessionAuthStatus.ACTIVE
     }
 
@@ -292,6 +335,7 @@ class IgngSessionManager(
     }
 
     private fun syncFamilyDirectory() {
+        if (sessionStore.vaultUnavailable) return
         val snapshotInvalidated = synchronized(invalidatedTokens) { invalidatedTokens.toSet() }
         runCatching {
             IgngFamilyDirectoryStore.write(
@@ -455,7 +499,7 @@ class IgngSessionManager(
     private suspend fun refreshSecondaryAccountLocked(
         account: SavedAccount,
         onlyIfExpiringSoon: Boolean,
-    ): SecondaryRefreshOutcome = secondaryRefreshMutex.withLock {
+    ): SecondaryRefreshOutcome = tokenWriter.withLock {
         val current = sessionStore.accountsSnapshot().firstOrNull { it.userId == account.userId }
             ?: return@withLock SecondaryRefreshOutcome.Invalidated
         if (computeStatus(current) != SessionAuthStatus.ACTIVE) {
@@ -475,14 +519,14 @@ class IgngSessionManager(
                 return@withLock SecondaryRefreshOutcome.Invalidated
             }
             if (sessionStore.replaceAccountTokens(current, rotated)) {
-                syncFamilyDirectory()
+                synchronized(sessionStateLock) { syncStatus() }
                 SecondaryRefreshOutcome.Ready(rotated)
             } else {
                 SecondaryRefreshOutcome.TransientFailure
             }
         } catch (error: ApiException) {
-            if (isTerminalRefreshHttpStatus(error.statusCode)) {
-                invalidateRefresh(current)
+            if (isTerminalRefresh(error)) {
+                invalidateRefresh(current, revoked = isRevocation(error))
                 SecondaryRefreshOutcome.Invalidated
             } else {
                 SecondaryRefreshOutcome.TransientFailure
@@ -565,112 +609,150 @@ class IgngSessionManager(
         sessionProvider = ::requestSession,
         isTokenInvalidated = { invalidatedTokens.contains(it) },
         refreshBlock = { failedAccessToken ->
-            val current = sessionStore.activeAccountSnapshot()?.takeIf { it.accessToken == failedAccessToken }
-                ?: return@SingleFlightTokenRefresher TokenRefreshResult.TransientFailure
-            try {
-                val rotated = oauthClient.refreshSession(current)
-                    ?: return@SingleFlightTokenRefresher invalidateRefresh(current)
-                synchronized(sessionStateLock) {
-                    if (!sessionStore.replaceAccountTokens(current, rotated)) {
-                        return@synchronized TokenRefreshResult.TransientFailure
+            tokenWriter.withLock {
+                val current = sessionStore.activeAccountSnapshot()?.takeIf { it.accessToken == failedAccessToken }
+                    ?: return@withLock TokenRefreshResult.TransientFailure
+                try {
+                    val rotated = oauthClient.refreshSession(current)
+                        ?: return@withLock invalidateRefresh(current)
+                    synchronized(sessionStateLock) {
+                        if (!sessionStore.replaceAccountTokens(current, rotated)) {
+                            return@synchronized TokenRefreshResult.TransientFailure
+                        }
+                        invalidatedTokens.remove(current.accessToken)
+                        syncStatus()
+                        TokenRefreshResult.Refreshed(rotated.accessToken)
                     }
-                    invalidatedTokens.remove(current.accessToken)
-                    syncStatus()
-                    TokenRefreshResult.Refreshed(rotated.accessToken)
+                } catch (error: ApiException) {
+                    if (isTerminalRefresh(error)) invalidateRefresh(current, revoked = isRevocation(error))
+                    else TokenRefreshResult.TransientFailure
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    TokenRefreshResult.TransientFailure
                 }
-            } catch (error: ApiException) {
-                if (isTerminalRefreshHttpStatus(error.statusCode)) invalidateRefresh(current)
-                else TokenRefreshResult.TransientFailure
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                TokenRefreshResult.TransientFailure
             }
         },
     )
 
-    private fun invalidateRefresh(account: SavedAccount): TokenRefreshResult = synchronized(sessionStateLock) {
+    private fun invalidateRefresh(account: SavedAccount, revoked: Boolean = false): TokenRefreshResult = synchronized(sessionStateLock) {
         if (sessionStore.accountsSnapshot().none { it.userId == account.userId && it.accessToken == account.accessToken }) {
             return@synchronized TokenRefreshResult.TransientFailure
         }
+        val isActive = sessionStore.activeAccountSnapshot()?.accessToken == account.accessToken
+        if (isActive) _recoveringSession.value = !revoked
         invalidatedTokens.add(account.accessToken)
+        val latest = sessionStore.accountsSnapshot().first { it.userId == account.userId }
+        try {
+            sessionStore.upsertAccount(latest.copy(refreshRejected = true, sessionRevoked = revoked), makeActive = false)
+        } catch (_: Exception) {
+            _lastFamilySyncDiagnostic.value = "设备凭据保存失败，请检查存储"
+            if (isActive) _recoveringSession.value = false
+            syncStatus()
+            return@synchronized TokenRefreshResult.Invalidated
+        }
         syncStatus()
-        if (sessionStore.activeAccountSnapshot()?.accessToken == account.accessToken) onSessionInvalidated()
+        if (isActive) {
+            onSessionInvalidated()
+            if (revoked) {
+                _lastFamilySyncDiagnostic.value = "设备授权已撤销，请重新验证身份"
+                sessionStore.clearPendingOAuth()
+            } else {
+                syncFamilyAccountsAndAutoSignIn()
+            }
+        }
         TokenRefreshResult.Invalidated
     }
 
-    fun launchLogin(context: Context, isDark: Boolean = false, forceSwitchAccount: Boolean = false) {
-        clearAuthError()
-        oauthClient.launchLogin(context = context, isDark = isDark, forceSwitchAccount = forceSwitchAccount)
+    fun reportBrowserFailure(message: String) {
+        _authUiState.value = AuthUiState.Error(message)
+        _lastFamilySyncDiagnostic.value = "浏览器未完成授权，请检查支持的链接设置"
     }
 
-    /**
-     * Unified smart login entry point for all primary & secondary login triggers across IGNG apps:
-     * tries native browser-free family handoff across all verified sibling apps first; if no sibling
-     * account is available or all handoff attempts fail, smoothly launches Chrome Custom Tabs
-     * (which now auto-redirects silently for signed-in first-party SSO browser sessions).
-     */
+    fun launchLogin(
+        context: Context,
+        isDark: Boolean = false,
+        forceSwitchAccount: Boolean = false,
+        extendedSession: Boolean = false,
+    ) {
+        clearAuthError()
+        val account = sessionStore.activeAccountSnapshot()
+        try {
+            oauthClient.launchLogin(
+                context, isDark, forceSwitchAccount || account?.sessionRevoked == true,
+                extendedSession, account?.userId?.takeUnless { forceSwitchAccount },
+            )
+        } catch (_: Exception) {
+            reportBrowserFailure("暂时无法发起登录，请检查浏览器与设备解锁状态")
+        }
+    }
+
     fun signInSmart(
         context: Context,
         isDark: Boolean = false,
         forceSwitchAccount: Boolean = false,
     ) {
-        if (forceSwitchAccount) {
-            launchLogin(context = context, isDark = isDark, forceSwitchAccount = true)
-            return
-        }
+        if (forceSwitchAccount) return launchLogin(context, isDark, true)
+        interactiveLogin(context, isDark, null)
+    }
+
+    private fun interactiveLogin(context: Context, isDark: Boolean, selected: FamilySharedAccountHint?) {
+        val generation = _sessionEpoch.value
         clearAuthError()
         appScope.launch {
-            val discovery = IgngFamilyAccountDiscovery.discoverFamilyState(appContext)
-            recordObservedEpoch(discovery.maxObservedEpoch)
-            latestHintsByUserId = discovery.hintsByUserId
-            _familyAccounts.value = discovery.orderedHints
-
-            val highestRemote = FamilyStateOrdering.selectHighest(discovery.remoteSnapshots)
-            val preferredUid = when {
-                highestRemote?.parsedAction in setOf(FamilyAuthAction.SIGN_IN, FamilyAuthAction.SWITCH_ACCOUNT) ->
-                    highestRemote?.activeUserId
-                else -> discovery.orderedHints.firstOrNull()?.userId
-            }
-            val candidates = if (preferredUid != null && preferredUid > 0L) {
-                IgngFamilyReconciler.prioritizeCandidates(
-                    candidates = discovery.hintsByUserId[preferredUid].orEmpty(),
-                    preferredOriginPackage = highestRemote?.originPackage.orEmpty(),
-                )
-            } else {
-                emptyList()
-            }
-
-            if (candidates.isNotEmpty() && preferredUid != null) {
-                val lead = candidates.first()
-                _authUiState.value = AuthUiState.Busy("正在从 ${lead.sourceAppName} 同步登录…")
-                when (
-                    val outcome = executeNativeFamilyHandoffAcrossCandidates(
-                        targetUserId = preferredUid,
-                        candidates = candidates,
-                        adoptedSnapshot = highestRemote?.takeIf { it.activeUserId == preferredUid },
-                    )
-                ) {
-                    is NativeHandoffOutcome.SignedIn -> {
-                        _authUiState.value = AuthUiState.Idle
-                        _authEvents.tryEmit("已从 ${outcome.sourceAppName} 同步登录：${outcome.account.displayName}")
-                        return@launch
-                    }
-                    is NativeHandoffOutcome.Unavailable -> {
-                        _authUiState.value = AuthUiState.Idle
-                    }
-                    is NativeHandoffOutcome.ExchangeFailed -> {
-                        _authUiState.value = AuthUiState.Idle
-                    }
+            familySyncMutex.withLock {
+                if (_sessionEpoch.value != generation || _authUiState.value is AuthUiState.Busy) return@withLock
+                if (!sessionStore.retryLoad()) {
+                    _authUiState.value = AuthUiState.Error("设备凭据暂时不可用，请解锁设备后重试")
+                    return@withLock
                 }
-            }
-
-            withContext(Dispatchers.Main) {
-                oauthClient.launchLogin(
-                    context = context,
-                    isDark = isDark,
-                    forceSwitchAccount = false,
-                )
+                _authUiState.value = AuthUiState.Busy("正在检查设备上的账号…")
+                try {
+                    val discovery = IgngFamilyAccountDiscovery.discoverFamilyState(appContext)
+                    recordObservedEpoch(discovery.maxObservedEpoch)
+                    _familyAccounts.value = discovery.orderedHints
+                    val local = IgngFamilyDirectoryStore.readState(appContext)
+                    val event = FamilyStateOrdering.selectHighest(discovery.remoteSnapshots + local)
+                    val active = sessionStore.activeAccountSnapshot()
+                    val uid = selected?.userId ?: active?.userId ?: event?.activeUserId
+                        ?: discovery.orderedHints.firstOrNull { it.isActiveInSource }?.userId
+                    val target = sessionStore.accountsSnapshot().firstOrNull { it.userId == uid }
+                    val blocked = target?.sessionRevoked == true || event?.parsedAction == FamilyAuthAction.SIGN_OUT_ALL
+                    if (!blocked && uid != null && uid > 0) {
+                        val candidates = IgngFamilyReconciler.prioritizeCandidates(
+                            discovery.hintsByUserId[uid].orEmpty(),
+                            selected?.sourcePackage ?: event?.originPackage.orEmpty(),
+                        )
+                        val adopt = event?.takeIf {
+                            it.activeUserId == uid && FamilyStateOrdering.isAuthoritativelyNewer(it, local)
+                        }
+                        if (_sessionEpoch.value != generation) return@withLock
+                        when (val result = executeNativeFamilyHandoffAcrossCandidates(uid, candidates, adopt)) {
+                            is NativeHandoffOutcome.SignedIn -> {
+                                _lastFamilySyncDiagnostic.value = "已通过本机官方应用完成授权"
+                                _authEvents.tryEmit("已从 ${result.sourceAppName} 同步登录")
+                                return@withLock
+                            }
+                            is NativeHandoffOutcome.ExchangeFailed -> {
+                                _authUiState.value = AuthUiState.Error("同步授权未完成，请重试或选择浏览器登录")
+                                return@withLock
+                            }
+                            is NativeHandoffOutcome.Unavailable -> Unit
+                        }
+                    }
+                    if (_sessionEpoch.value != generation) return@withLock
+                    withContext(Dispatchers.Main) {
+                        if (_sessionEpoch.value == generation) {
+                            oauthClient.launchLogin(context, isDark, blocked, expectedUserId = uid)
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    reportBrowserFailure("暂时无法发起登录，请检查网络及浏览器")
+                } finally {
+                    if (_authUiState.value is AuthUiState.Busy) _authUiState.value = AuthUiState.Idle
+                }
             }
         }
     }
@@ -702,7 +784,14 @@ class IgngSessionManager(
 
         appScope.launch {
             _authUiState.value = AuthUiState.Busy("正在完成安全授权…")
-            when (val result = handleCallbackUri(nonNullUri, enrichAccount)) {
+            val result = try {
+                handleCallbackUri(nonNullUri, enrichAccount)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                OAuthCallbackResult.Error("无法保存授权，请检查设备存储与解锁状态")
+            }
+            when (result) {
                 is OAuthCallbackResult.Success -> {
                     _authUiState.value = AuthUiState.Idle
                     _authEvents.tryEmit("欢迎回来，${result.account.displayName}")
@@ -722,13 +811,23 @@ class IgngSessionManager(
         uri: Uri?,
         enrichAccount: (suspend (SavedAccount) -> SavedAccount)? = this.enrichAccount,
     ): OAuthCallbackResult {
-        val result = oauthClient.handleCallbackUri(uri)
-        if (result is OAuthCallbackResult.Success) {
-            val enriched = enrichSafely(result.account, enrichAccount)
-            saveAndActivateAccount(enriched, bumpEpoch = true, publishFamilyMutation = true)
-            return OAuthCallbackResult.Success(enriched)
+        val generation = _sessionEpoch.value
+        return familySyncMutex.withLock {
+            tokenWriter.withLock exchange@{
+                val result = oauthClient.handleCallbackUri(uri)
+                if (result is OAuthCallbackResult.Success) {
+                    synchronized(sessionStateLock) {
+                        if (_sessionEpoch.value != generation) return@synchronized
+                        saveAndActivateAccount(result.account)
+                        enrichAfterCommit(result.account, enrichAccount)
+                    }
+                    if (sessionStore.currentAccessToken() != result.account.accessToken) {
+                        return@exchange OAuthCallbackResult.Error("当前会话已切换，请重新登录")
+                    }
+                }
+                result
+            }
         }
-        return result
     }
 
     /**
@@ -741,39 +840,7 @@ class IgngSessionManager(
         hint: FamilySharedAccountHint,
         isDark: Boolean = false,
     ) {
-        clearAuthError()
-        appScope.launch {
-            _authUiState.value = AuthUiState.Busy("正在从 ${hint.sourceAppName} 同步安全授权…")
-            val candidates = IgngFamilyReconciler.prioritizeCandidates(
-                candidates = latestHintsByUserId[hint.userId].orEmpty().ifEmpty { listOf(hint) },
-                preferredOriginPackage = hint.sourcePackage,
-            )
-            when (
-                val outcome = executeNativeFamilyHandoffAcrossCandidates(
-                    targetUserId = hint.userId,
-                    candidates = candidates,
-                    adoptedSnapshot = null,
-                )
-            ) {
-                is NativeHandoffOutcome.SignedIn -> {
-                    _authUiState.value = AuthUiState.Idle
-                    _authEvents.tryEmit("已从 ${outcome.sourceAppName} 同步登录：${outcome.account.displayName}")
-                }
-                is NativeHandoffOutcome.Unavailable -> {
-                    _authUiState.value = AuthUiState.Idle
-                    withContext(Dispatchers.Main) {
-                        oauthClient.launchLogin(
-                            context = context,
-                            isDark = isDark,
-                            forceSwitchAccount = false,
-                        )
-                    }
-                }
-                is NativeHandoffOutcome.ExchangeFailed -> {
-                    _authUiState.value = AuthUiState.Error(outcome.message)
-                }
-            }
-        }
+        interactiveLogin(context, isDark, hint)
     }
 
     /**
@@ -784,113 +851,122 @@ class IgngSessionManager(
      * - Auto global sign-out (SLO) when a sibling logged out
      * - Auto self-heal when local session is expired or legacy v1
      *
-     * @param forceRetry clears any transient failure cooldown (e.g. on foreground `ON_RESUME` or
-     *   manual pull-to-refresh) so recovery happens immediately.
+     * @param forceRetry clears the cooldown for a deliberate user retry.
      */
     fun syncFamilyAccountsAndAutoSignIn(forceRetry: Boolean = false) {
         if (forceRetry) {
             autoSyncCooldownUntilMs.clear()
         }
-        appScope.launch {
-            refreshRemoteFamilyAppsIfStale()
-            familySyncMutex.withLock {
-                try {
-                    val discovery = IgngFamilyAccountDiscovery.discoverFamilyState(appContext)
-                    recordObservedEpoch(discovery.maxObservedEpoch)
-                    latestHintsByUserId = discovery.hintsByUserId
-                    _familyAccounts.value = discovery.orderedHints
+        syncRequests.trySend(Unit)
+    }
 
-                    if (_authUiState.value is AuthUiState.Busy) return@withLock
+    private suspend fun reconcileFamily() {
+        familySyncMutex.withLock {
+            try {
+                if (!sessionStore.retryLoad()) {
+                    _lastFamilySyncDiagnostic.value = "设备凭据暂时不可用，请解锁设备后重试"
+                    return@withLock
+                }
+                synchronized(sessionStateLock) { syncStatus() }
+                val discovery = IgngFamilyAccountDiscovery.discoverFamilyState(appContext)
+                recordObservedEpoch(discovery.maxObservedEpoch)
+                _familyAccounts.value = discovery.orderedHints
 
-                    val localState = IgngFamilyDirectoryStore.readState(appContext)
-                    val active = sessionStore.activeAccountSnapshot()
-                    val allLocal = sessionStore.accountsSnapshot()
-                    val status = computeStatus(active)
-                    val snapshotInvalidated = synchronized(invalidatedTokens) { invalidatedTokens.toSet() }
+                if (_authUiState.value is AuthUiState.Busy) return@withLock
 
-                    val decision = IgngFamilyReconciler.decide(
-                        localState = localState,
-                        localActiveAccount = active,
-                        localAccounts = allLocal,
-                        localStatus = status,
-                        localInvalidatedTokens = snapshotInvalidated,
-                        remoteSnapshots = discovery.remoteSnapshots,
-                        hintsByUserId = discovery.hintsByUserId,
-                        legacyOnlyHints = discovery.legacyOnlyHints,
-                        autoSyncSuppressedLegacy = sessionStore.isAutoFamilySsoSuppressed(),
-                    )
+                val localState = IgngFamilyDirectoryStore.readState(appContext)
+                val active = sessionStore.activeAccountSnapshot()
+                val allLocal = sessionStore.accountsSnapshot()
+                val status = computeStatus(active)
+                val snapshotInvalidated = synchronized(invalidatedTokens) { invalidatedTokens.toSet() }
 
-                    when (decision) {
-                        FamilyReconcileDecision.NoOp -> {
-                            _lastFamilySyncDiagnostic.value = null
+                val decision = IgngFamilyReconciler.decide(
+                    localState = localState,
+                    localActiveAccount = active,
+                    localAccounts = allLocal,
+                    localStatus = status,
+                    localInvalidatedTokens = snapshotInvalidated,
+                    remoteSnapshots = discovery.remoteSnapshots,
+                    hintsByUserId = discovery.hintsByUserId,
+                    legacyOnlyHints = discovery.legacyOnlyHints,
+                    autoSyncSuppressedLegacy = sessionStore.isAutoFamilySsoSuppressed(),
+                )
+
+                when (decision) {
+                    FamilyReconcileDecision.NoOp -> {
+                        _lastFamilySyncDiagnostic.value = when {
+                            active?.sessionRevoked == true -> "设备授权已撤销，请重新验证身份"
+                            status.requiresReauth -> "未找到同账号的有效授权"
+                            active == null -> "本机未登录"
+                            else -> "本机已登录，已检查其他官方应用"
+                        }
+                    }
+
+                    is FamilyReconcileDecision.ApplyRemoteSignOut -> {
+                        val changed = applyRemoteSignOutLocally(decision.snapshot)
+                        _lastFamilySyncDiagnostic.value = null
+                        if (changed) {
+                            val srcName = decision.snapshot.originAppName.ifBlank { "IGNG 家族应用" }
+                            _authEvents.tryEmit("已随 $srcName 同步退出登录")
+                        }
+                    }
+
+                    is FamilyReconcileDecision.SwitchToLocalAccount -> {
+                        val switched = applyRemoteSwitchLocally(
+                            targetUserId = decision.targetUserId,
+                            snapshot = decision.snapshot,
+                            removeSignedOutUserId = decision.removeSignedOutUserId,
+                        )
+                        _lastFamilySyncDiagnostic.value = null
+                        if (switched != null) {
+                            val srcName = decision.snapshot.originAppName.ifBlank { "IGNG 家族应用" }
+                            _authEvents.tryEmit("已随 $srcName 自动切换账号：${switched.displayName}")
+                        }
+                    }
+
+                    is FamilyReconcileDecision.HandoffAndActivate -> {
+                        // If remote sibling explicitly signed out our current user before switching,
+                        // drop the revoked account immediately so we don't keep sending dead tokens.
+                        decision.removeSignedOutUserId?.let { signedOutUid ->
+                            removeAccountSilentlyIfPresent(signedOutUid)
                         }
 
-                        is FamilyReconcileDecision.ApplyRemoteSignOut -> {
-                            val changed = applyRemoteSignOutLocally(decision.snapshot)
-                            _lastFamilySyncDiagnostic.value = null
-                            if (changed) {
-                                val srcName = decision.snapshot.originAppName.ifBlank { "IGNG 家族应用" }
-                                _authEvents.tryEmit("已随 $srcName 同步退出登录")
-                            }
+                        val cooldownKey = buildAutoSyncCooldownKey(decision)
+                        val nowMs = System.currentTimeMillis()
+                        if (isInCooldown(cooldownKey, nowMs)) {
+                            return@withLock
                         }
 
-                        is FamilyReconcileDecision.SwitchToLocalAccount -> {
-                            val switched = applyRemoteSwitchLocally(
+                        when (
+                            val outcome = executeNativeFamilyHandoffAcrossCandidates(
                                 targetUserId = decision.targetUserId,
-                                snapshot = decision.snapshot,
-                                removeSignedOutUserId = decision.removeSignedOutUserId,
+                                candidates = decision.candidates,
+                                adoptedSnapshot = decision.adoptedSnapshot,
                             )
-                            _lastFamilySyncDiagnostic.value = null
-                            if (switched != null) {
-                                val srcName = decision.snapshot.originAppName.ifBlank { "IGNG 家族应用" }
-                                _authEvents.tryEmit("已随 $srcName 自动切换账号：${switched.displayName}")
-                            }
-                        }
-
-                        is FamilyReconcileDecision.HandoffAndActivate -> {
-                            // If remote sibling explicitly signed out our current user before switching,
-                            // drop the revoked account immediately so we don't keep sending dead tokens.
-                            decision.removeSignedOutUserId?.let { signedOutUid ->
-                                removeAccountSilentlyIfPresent(signedOutUid)
-                            }
-
-                            val cooldownKey = buildAutoSyncCooldownKey(decision)
-                            val nowMs = System.currentTimeMillis()
-                            if (!forceRetry && isInCooldown(cooldownKey, nowMs)) {
-                                return@withLock
-                            }
-
-                            when (
-                                val outcome = executeNativeFamilyHandoffAcrossCandidates(
-                                    targetUserId = decision.targetUserId,
-                                    candidates = decision.candidates,
-                                    adoptedSnapshot = decision.adoptedSnapshot,
-                                )
-                            ) {
-                                is NativeHandoffOutcome.SignedIn -> {
-                                    autoSyncCooldownUntilMs.remove(cooldownKey)
-                                    _lastFamilySyncDiagnostic.value = null
-                                    val actionLabel = when (decision.reason) {
-                                        FamilyHandoffReason.AUTO_REAUTH_UPGRADE -> "同步更新授权"
-                                        FamilyHandoffReason.AUTO_SWITCH_ACCOUNT -> "自动切换账号"
-                                        FamilyHandoffReason.AUTO_SIGN_IN -> "自动同步登录"
-                                    }
-                                    _authEvents.tryEmit("已随 ${outcome.sourceAppName} $actionLabel：${outcome.account.displayName}")
+                        ) {
+                            is NativeHandoffOutcome.SignedIn -> {
+                                autoSyncCooldownUntilMs.remove(cooldownKey)
+                                _lastFamilySyncDiagnostic.value = null
+                                val actionLabel = when (decision.reason) {
+                                    FamilyHandoffReason.AUTO_REAUTH_UPGRADE -> "同步更新授权"
+                                    FamilyHandoffReason.AUTO_SWITCH_ACCOUNT -> "自动切换账号"
+                                    FamilyHandoffReason.AUTO_SIGN_IN -> "自动同步登录"
                                 }
-                                is NativeHandoffOutcome.Unavailable -> {
-                                    autoSyncCooldownUntilMs[cooldownKey] = nowMs + AUTO_SYNC_RETRY_COOLDOWN_MS
-                                    _lastFamilySyncDiagnostic.value = outcome.reason
-                                }
-                                is NativeHandoffOutcome.ExchangeFailed -> {
-                                    autoSyncCooldownUntilMs[cooldownKey] = nowMs + AUTO_SYNC_RETRY_COOLDOWN_MS
-                                    _lastFamilySyncDiagnostic.value = outcome.message
-                                }
+                                _authEvents.tryEmit("已随 ${outcome.sourceAppName} $actionLabel：${outcome.account.displayName}")
+                            }
+                            is NativeHandoffOutcome.Unavailable -> {
+                                autoSyncCooldownUntilMs[cooldownKey] = nowMs + AUTO_SYNC_RETRY_COOLDOWN_MS
+                                _lastFamilySyncDiagnostic.value = "其他应用暂时无法提供授权"
+                            }
+                            is NativeHandoffOutcome.ExchangeFailed -> {
+                                autoSyncCooldownUntilMs[cooldownKey] = nowMs + AUTO_SYNC_RETRY_COOLDOWN_MS
+                                _lastFamilySyncDiagnostic.value = "授权交换未完成，请稍后重试"
                             }
                         }
                     }
-                } finally {
-                    _initialFamilySyncDone.value = true
                 }
+            } finally {
+                _recoveringSession.value = false
             }
         }
     }
@@ -904,6 +980,7 @@ class IgngSessionManager(
     }
 
     private fun applyRemoteSignOutLocally(snapshot: FamilyAuthStateSnapshot): Boolean = synchronized(sessionStateLock) {
+        sessionStore.clearPendingOAuth()
         val hadActive = sessionStore.activeAccountSnapshot() != null
         val signedOutUid = snapshot.signedOutUserId
         if (signedOutUid != null && signedOutUid > 0L) {
@@ -984,10 +1061,12 @@ class IgngSessionManager(
         adoptedSnapshot: FamilyAuthStateSnapshot?,
     ): NativeHandoffOutcome {
         if (candidates.isEmpty()) return NativeHandoffOutcome.Unavailable("no_sibling_candidates")
+        val generation = _sessionEpoch.value
         val reasons = mutableListOf<String>()
         var lastExchangeError: String? = null
 
         for (hint in candidates) {
+            if (_sessionEpoch.value != generation) return NativeHandoffOutcome.ExchangeFailed("账号已切换")
             when (val res = executeSingleSiblingHandoff(targetUserId, hint, adoptedSnapshot)) {
                 is NativeHandoffOutcome.SignedIn -> return res
                 is NativeHandoffOutcome.Unavailable -> reasons += "${hint.sourcePackage}:${res.reason}"
@@ -1029,26 +1108,29 @@ class IgngSessionManager(
             ?: return NativeHandoffOutcome.Unavailable(detailed.errorReason ?: "handoff_unavailable")
 
         return try {
-            val baseAccount = oauthClient.exchangeAuthorizationCode(
-                code = grant.code,
-                codeVerifier = pkce.verifier,
-                redirectUri = familyRedirectUri,
-            )
-            if (baseAccount.userId != targetUserId) {
-                return NativeHandoffOutcome.ExchangeFailed("跨应用授权账户不一致")
-            }
-            val enriched = enrichSafely(baseAccount, enrichAccount)
-            synchronized(sessionStateLock) {
-                if (!tokenRefresher.isCurrent(session) || enriched.userId != targetUserId) {
-                    return@synchronized NativeHandoffOutcome.ExchangeFailed("当前账号已切换，请重新操作")
+            tokenWriter.withLock {
+                if (!tokenRefresher.isCurrent(session)) {
+                    return@withLock NativeHandoffOutcome.ExchangeFailed("账号已切换")
                 }
-                if (adoptedSnapshot != null) {
-                    saveAndActivateAccount(enriched, bumpEpoch = true, publishFamilyMutation = false)
-                    adoptRemoteFamilySnapshot(adoptedSnapshot)
-                } else {
-                    saveAndActivateAccount(enriched, bumpEpoch = true, publishFamilyMutation = true)
+                val account = oauthClient.exchangeAuthorizationCode(
+                    code = grant.code,
+                    codeVerifier = pkce.verifier,
+                    redirectUri = familyRedirectUri,
+                )
+                if (account.userId != targetUserId ||
+                    (hint.sessionId.isNotBlank() && account.sessionId != hint.sessionId)
+                ) {
+                    return@withLock NativeHandoffOutcome.ExchangeFailed("跨应用授权会话不一致")
                 }
-                NativeHandoffOutcome.SignedIn(enriched, hint.sourceAppName)
+                synchronized(sessionStateLock) {
+                    if (!tokenRefresher.isCurrent(session)) {
+                        return@synchronized NativeHandoffOutcome.ExchangeFailed("当前账号已切换，请重新操作")
+                    }
+                    saveAndActivateAccount(account, publishFamilyMutation = adoptedSnapshot == null)
+                    if (adoptedSnapshot != null) adoptRemoteFamilySnapshot(adoptedSnapshot)
+                    enrichAfterCommit(account, enrichAccount)
+                    NativeHandoffOutcome.SignedIn(account, hint.sourceAppName)
+                }
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -1057,17 +1139,26 @@ class IgngSessionManager(
         }
     }
 
-    private suspend fun enrichSafely(
+    // Fetching a profile must never delay persistence of a newly issued token chain or
+    // recursively enter the writer lock through an authenticated HTTP request.
+    private fun enrichAfterCommit(
         base: SavedAccount,
         enrich: (suspend (SavedAccount) -> SavedAccount)?,
-    ): SavedAccount {
-        if (enrich == null) return base
-        return try {
-            enrich(base)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            base
+    ) {
+        if (enrich == null) return
+        val epoch = _sessionEpoch.value
+        appScope.launch {
+            try {
+                val profile = enrich(base)
+                if (profile.userId == base.userId) {
+                    updateActiveProfile(profile.username, profile.nickname, profile.avatarUrl,
+                        profile.adminRoleWire, base.userId, epoch)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Optional profile hydration. The issued account is already usable.
+            }
         }
     }
 
@@ -1084,8 +1175,9 @@ class IgngSessionManager(
         }
         invalidatedTokens.remove(account.accessToken)
         autoSyncCooldownUntilMs.clear()
-        sessionStore.setAutoFamilySsoSuppressed(false)
         sessionStore.upsertAccount(account, makeActive = true)
+        sessionStore.clearPendingOAuth()
+        sessionStore.setAutoFamilySsoSuppressed(false)
         syncStatus()
         if (publishFamilyMutation) {
             publishLocalFamilyAction(FamilyAuthAction.SIGN_IN)
@@ -1118,6 +1210,7 @@ class IgngSessionManager(
 
     fun switchAccount(userId: Long): SavedAccount? = synchronized(sessionStateLock) {
         val target = sessionStore.switchAccount(userId) ?: return null
+        sessionStore.clearPendingOAuth()
         autoSyncCooldownUntilMs.clear()
         sessionStore.setAutoFamilySsoSuppressed(false)
         syncStatus()
@@ -1149,24 +1242,19 @@ class IgngSessionManager(
      * Strong-sync global sign-out (SLO):
      * 1. Revokes the FOCI shared server device session (`POST /api/v1/auth/logout`), which
      *    atomically revokes all first-party sibling tokens attached to the same `token_family`.
-     * 2. Publishes a strictly newer `SIGN_OUT_ALL` (or `SWITCH_ACCOUNT` with `signedOutUserId`
-     *    if another local account remains) snapshot so sibling IGNG apps immediately converge
-     *    on foreground resume.
+     * 2. Publishes SIGN_OUT_ALL without selecting a secondary account on this device.
      */
     suspend fun logoutActive(expectedUserId: Long? = null): Boolean {
         val account = synchronized(sessionStateLock) {
             val signedOut = sessionStore.activeAccountSnapshot() ?: return true
             if (expectedUserId != null && signedOut.userId != expectedUserId) return true
             invalidatedTokens.remove(signedOut.accessToken)
-            sessionStore.clearActiveAccount()
+            sessionStore.clearPendingOAuth()
+            sessionStore.clearAllAccounts()
             autoSyncCooldownUntilMs.clear()
-            val nextActive = sessionStore.activeAccountSnapshot()
-            sessionStore.setAutoFamilySsoSuppressed(nextActive == null)
+            sessionStore.setAutoFamilySsoSuppressed(true)
             syncStatus()
-            publishLocalFamilyAction(
-                action = if (nextActive == null) FamilyAuthAction.SIGN_OUT_ALL else FamilyAuthAction.SWITCH_ACCOUNT,
-                signedOutUserId = signedOut.userId,
-            )
+            publishLocalFamilyAction(FamilyAuthAction.SIGN_OUT_ALL, signedOut.userId)
             _sessionEpoch.value += 1
             signedOut
         }
@@ -1179,15 +1267,18 @@ class IgngSessionManager(
     suspend fun refreshFamilyAccounts() {
         val discovery = IgngFamilyAccountDiscovery.discoverFamilyState(appContext)
         recordObservedEpoch(discovery.maxObservedEpoch)
-        latestHintsByUserId = discovery.hintsByUserId
         _familyAccounts.value = discovery.orderedHints
     }
 
     companion object {
         internal const val AUTO_SYNC_RETRY_COOLDOWN_MS = 15_000L
 
-        internal fun isTerminalRefreshHttpStatus(statusCode: Int): Boolean =
-            statusCode in listOf(400, 401, 403)
+        internal fun isTerminalRefresh(error: ApiException): Boolean =
+            error.statusCode in setOf(400, 401, 403) &&
+                error.errorCode in setOf("invalid_grant", "oauth.reauthorize", "oauth.session_revoked", "oauth.account_mismatch")
+
+        internal fun isRevocation(error: ApiException): Boolean =
+            error.errorCode == "oauth.session_revoked" || error.errorCode == "oauth.account_mismatch"
 
         internal fun buildCallbackDedupeKey(uri: Uri): String? {
             val state = uri.getQueryParameter("state").orEmpty()

@@ -62,6 +62,15 @@ class SecureSessionStore(
     private val _activeAccount = MutableStateFlow<SavedAccount?>(null)
     val activeAccount: StateFlow<SavedAccount?> = _activeAccount.asStateFlow()
 
+    @Volatile
+    internal var vaultUnavailable = false
+        private set
+
+    internal fun retryLoad(): Boolean = synchronized(lock) {
+        if (vaultUnavailable) reloadFromDisk()
+        !vaultUnavailable
+    }
+
     init {
         reloadFromDisk()
     }
@@ -87,6 +96,17 @@ class SecureSessionStore(
         persistVault(VaultPayload(activeUserId = activeId, accounts = list))
     }
 
+    // Commit the request identity before sending a single-use token. A retry after
+    // process death must use exactly the same identity, including on legacy vaults.
+    internal fun prepareRotation(expected: SavedAccount): String = synchronized(lock) {
+        val current = _accounts.value.firstOrNull { it.userId == expected.userId }
+        check(current != null && current.accessToken == expected.accessToken &&
+            current.refreshToken == expected.refreshToken && !current.refreshRejected)
+        current.rotationId ?: PkceGenerator.generateCodeVerifier(32).also { id ->
+            upsertAccount(current.copy(rotationId = id), makeActive = false)
+        }
+    }
+
     fun replaceAccountTokens(expected: SavedAccount, update: SavedAccount): Boolean = synchronized(lock) {
         val current = _accounts.value.firstOrNull { it.userId == expected.userId } ?: return false
         if (current.accessToken != expected.accessToken || current.refreshToken != expected.refreshToken || update.userId != expected.userId) return false
@@ -99,6 +119,8 @@ class SecureSessionStore(
             refreshExpiresAt = update.refreshExpiresAt,
             sessionId = update.sessionId,
             grantedScope = update.grantedScope,
+            rotationId = null,
+            androidSessionLimit = update.androidSessionLimit,
         )
         val accounts = _accounts.value.map { if (it.userId == current.userId) replacement else it }
         persistVault(VaultPayload(activeUserId = _activeAccount.value?.userId, accounts = accounts))
@@ -147,18 +169,20 @@ class SecureSessionStore(
     fun savePendingOAuth(request: OAuthPendingRequest): Unit = synchronized(lock) {
         val raw = IgngJson.instance.encodeToString(OAuthPendingRequest.serializer(), request)
         val encrypted = encryptString(raw)
-        pendingPrefs.edit().putString(KEY_PENDING_OAUTH, encrypted).apply()
+        check(pendingPrefs.edit().putString(KEY_PENDING_OAUTH, encrypted).commit())
     }
 
-    fun consumePendingOAuth(expectedState: String): OAuthPendingRequest? = synchronized(lock) {
+    fun consumePendingOAuth(expectedState: String, redirectUri: String? = null): OAuthPendingRequest? = synchronized(lock) {
         val encrypted = pendingPrefs.getString(KEY_PENDING_OAUTH, null)
         if (encrypted != null) {
-            pendingPrefs.edit().remove(KEY_PENDING_OAUTH).apply()
+
             val decoded = runCatching {
                 val raw = decryptString(encrypted) ?: return null
                 IgngJson.instance.decodeFromString(OAuthPendingRequest.serializer(), raw)
             }.getOrNull() ?: return null
             if (decoded.state != expectedState || decoded.isExpired()) return null
+            if (decoded.redirectUri != null && decoded.redirectUri != redirectUri) return null
+            if (!pendingPrefs.edit().remove(KEY_PENDING_OAUTH).commit()) return null
             return decoded
         }
         // Fallback: legacy MC plain pending prefs (`verifier` / `state` / `created_at`)
@@ -166,14 +190,13 @@ class SecureSessionStore(
             val savedState = pendingPrefs.getString("state", null)
             val verifier = pendingPrefs.getString("verifier", null)
             val createdAtMs = pendingPrefs.getLong("created_at", 0L)
-            pendingPrefs.edit().clear().apply()
             if (!savedState.isNullOrBlank() && !verifier.isNullOrBlank() && savedState == expectedState) {
                 val req = OAuthPendingRequest(
                     state = savedState,
                     codeVerifier = verifier,
                     createdAtEpochSec = createdAtMs / 1000L,
                 )
-                if (!req.isExpired()) return req
+                if (!req.isExpired() && pendingPrefs.edit().clear().commit()) return req
             }
         }
         return null
@@ -203,6 +226,7 @@ class SecureSessionStore(
                 IgngJson.instance.decodeFromString(VaultPayload.serializer(), plain)
             }.getOrNull()
             if (payload != null) {
+                vaultUnavailable = false
                 _accounts.value = payload.accounts
                 val resolvedActive = payload.accounts.firstOrNull { it.userId == payload.activeUserId }
                     ?: payload.accounts.firstOrNull()
@@ -210,7 +234,9 @@ class SecureSessionStore(
                 runCatching { IgngFamilyDirectoryStore.write(appContext, payload.accounts, resolvedActive?.userId) }
                 return
             }
-            vaultPrefs.edit().remove(KEY_VAULT_BLOB).apply()
+            // A temporarily locked keystore must not erase the vault or import stale legacy tokens.
+            vaultUnavailable = true
+            return
         }
 
         // Seamless one-time migration from legacy MC per-account keys (igng_mc_auth)
@@ -262,7 +288,8 @@ class SecureSessionStore(
     private fun persistVault(payload: VaultPayload) {
         val encoded = IgngJson.instance.encodeToString(VaultPayload.serializer(), payload)
         val encrypted = encryptString(encoded)
-        vaultPrefs.edit().putString(KEY_VAULT_BLOB, encrypted).apply()
+        check(!vaultUnavailable) { "设备凭据暂时不可用，请解锁设备后重试" }
+        check(vaultPrefs.edit().putString(KEY_VAULT_BLOB, encrypted).commit()) { "登录凭据保存失败" }
         _accounts.value = payload.accounts
         val resolvedActive = payload.accounts.firstOrNull { it.userId == payload.activeUserId }
             ?: payload.accounts.firstOrNull()

@@ -7,8 +7,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
+import net.igng.core.auth.AuthTabHost
+import net.igng.core.auth.AuthTabLauncher
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), AuthTabHost {
+    override val authTab = AuthTabLauncher(this) { (application as BbsApplication).container.sessionManager }
+
 
     private val deepLinkEvents = Channel<BbsRoute>(Channel.BUFFERED)
 
@@ -35,9 +39,9 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         val uri = intent?.data ?: return
-        val app = application as BbsApplication
-
-        if (app.container.handleIncomingOAuthCallback(uri)) {
+        if (authTab.handleIntent(uri)) {
+            // Avoid replaying an already consumed callback on recreation.
+            intent?.data = null
             return
         }
 

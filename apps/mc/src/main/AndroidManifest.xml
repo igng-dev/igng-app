@@ -32,6 +32,19 @@
                     android:scheme="https"
                     android:host="igng.net"
                     android:path="/oauth/android/mc" />
+                <data android:path="/oauth/android/mc/retry" />
+            </intent-filter>
+
+            <!-- Before Android 12, a single unavailable domain can disable every App Link. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="@string/oauth_dedicated_host"
+                    android:path="/oauth/android/mc" />
+                <data android:path="/oauth/android/mc/retry" />
             </intent-filter>
 
             <meta-data

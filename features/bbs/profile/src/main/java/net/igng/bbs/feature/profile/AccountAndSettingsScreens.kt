@@ -44,6 +44,7 @@ import net.igng.bbs.core.model.BbsFormatters
 import net.igng.bbs.core.model.BbsUserSettingsDto
 import net.igng.bbs.core.model.BlockRuleDto
 import net.igng.core.data.IgngCacheScope
+import net.igng.core.auth.AuthTabLinks
 import net.igng.core.data.rememberIgngDevicesResource
 import net.igng.core.data.rememberScreenHolder
 import net.igng.core.data.rememberSwrResource
@@ -329,6 +330,8 @@ fun AppSettingsScreen(
         onShowMessage = onShowMessage,
     )
 
+    val syncDiagnostic by container.sessionManager.lastFamilySyncDiagnostic.collectAsState()
+    val recoveringSession by container.sessionManager.recoveringSession.collectAsState()
     IgngAppSettingsScaffold(
         appName = "IGNG BBS",
         packageName = container.appPackageName,
@@ -350,6 +353,13 @@ fun AppSettingsScreen(
         updateSnapshot = updateSnapshot,
         onBack = onBack,
         onInitialSync = { container.syncFamilyAccountsAndAutoSignIn() },
+        syncDiagnostic = syncDiagnostic,
+        recoveringSession = recoveringSession,
+        onRetrySync = { container.syncFamilyAccountsAndAutoSignIn(forceRetry = true) },
+        readLoginStatus = { AuthTabLinks.describe(it, container.sessionManager) },
+        onBrowserLogin = { context, dark, extended ->
+            container.sessionManager.launchLogin(context, dark, extendedSession = extended)
+        },
         onResumeUpdateHost = { container.appUpdateManager.onResumeHost() },
         onSignIn = onSignIn,
         onAddAccount = onAddAccount,

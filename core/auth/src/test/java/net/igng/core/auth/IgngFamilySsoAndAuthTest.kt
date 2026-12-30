@@ -9,6 +9,7 @@ import net.igng.core.model.CoreFamilyAppSpecDto
 import net.igng.core.model.FamilySharedAccountHint
 import net.igng.core.model.SavedAccount
 import net.igng.core.model.SessionAuthStatus
+import net.igng.core.network.ApiException
 import net.igng.core.network.IgngJson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -483,15 +484,84 @@ class IgngFamilySsoAndAuthTest {
     }
 
     @Test
-    fun `terminal refresh HTTP status only invalidates on 400 401 403 and preserves session on 503 500 429 or network errors`() {
-        assertTrue(IgngSessionManager.isTerminalRefreshHttpStatus(400))
-        assertTrue(IgngSessionManager.isTerminalRefreshHttpStatus(401))
-        assertTrue(IgngSessionManager.isTerminalRefreshHttpStatus(403))
-        assertFalse(IgngSessionManager.isTerminalRefreshHttpStatus(0))
-        assertFalse(IgngSessionManager.isTerminalRefreshHttpStatus(429))
-        assertFalse(IgngSessionManager.isTerminalRefreshHttpStatus(500))
-        assertFalse(IgngSessionManager.isTerminalRefreshHttpStatus(502))
-        assertFalse(IgngSessionManager.isTerminalRefreshHttpStatus(503))
-        assertFalse(IgngSessionManager.isTerminalRefreshHttpStatus(504))
+    fun `only explicit OAuth grant errors terminate a refresh`() {
+        for (status in listOf(400, 401, 403, 429, 500, 503)) {
+            for (code in listOf(null, "invalid_client", "temporarily_unavailable", "invalid_request")) {
+                assertFalse(IgngSessionManager.isTerminalRefresh(ApiException(status, code, "")))
+            }
+        }
+        assertFalse(IgngSessionManager.isTerminalRefresh(ApiException(503, "invalid_grant", "")))
+        assertTrue(IgngSessionManager.isTerminalRefresh(ApiException(400, "invalid_grant", "")))
+        assertTrue(IgngSessionManager.isTerminalRefresh(ApiException(400, "oauth.reauthorize", "")))
+        assertTrue(IgngSessionManager.isRevocation(ApiException(400, "oauth.session_revoked", "")))
+        assertFalse(IgngSessionManager.isRevocation(ApiException(400, "oauth.reauthorize", "")))
+    }
+
+    private val saved = fixtureAccount(7, "sample", "access", "refresh").copy(sessionId = "older")
+    private val original = FamilyAuthStateSnapshot(stateEpoch = 5, activeUserId = 7,
+        activeSessionId = "older", stateId = "original", action = FamilyAuthAction.SIGN_IN.name)
+    private val login = original.copy(stateEpoch = 6, stateId = "login", activeSessionId = "current",
+        originPackage = "org.example.origin")
+    private val source = FamilySharedAccountHint(userId = 7, username = "sample", sessionId = "current",
+        stateEpoch = 6, isActiveInSource = true, sourcePackage = login.originPackage)
+
+    private fun decide(
+        local: FamilyAuthStateSnapshot = original,
+        remote: FamilyAuthStateSnapshot = login,
+        account: SavedAccount = saved,
+        status: SessionAuthStatus = SessionAuthStatus.ACTIVE,
+        hints: List<FamilySharedAccountHint> = listOf(source),
+    ) = IgngFamilyReconciler.decide(local, account, listOf(account), status, emptySet(),
+        listOf(remote), hints.groupBy { it.userId }, emptyList(), false)
+
+    @Test
+    fun `same user relogin repairs divergent device sessions and skips stale candidates`() {
+        val stale = source.copy(sourcePackage = "org.example.stale", sessionId = "older")
+        val action = decide(hints = listOf(stale, source)) as FamilyReconcileDecision.HandoffAndActivate
+        assertEquals(listOf(source), action.candidates)
+        assertEquals("current", action.adoptedSnapshot?.activeSessionId)
+        assertEquals(FamilyReconcileDecision.NoOp, decide(hints = listOf(stale)))
+        assertTrue(decide(account = saved.copy(sessionId = "current")) is FamilyReconcileDecision.SwitchToLocalAccount)
+        assertTrue(decide(account = saved.copy(sessionId = "current", refreshExpiresAtEpochSec = 1))
+            is FamilyReconcileDecision.HandoffAndActivate)
+    }
+
+    @Test
+    fun `legacy adoption of a matching event with a stale session heals only from the publisher`() {
+        val local = login.copy(activeSessionId = "older")
+        assertTrue(decide(local = local) is FamilyReconcileDecision.HandoffAndActivate)
+        assertEquals(FamilyReconcileDecision.NoOp,
+            decide(local = local, hints = listOf(source.copy(sourcePackage = "org.example.other"))))
+        assertEquals(FamilyReconcileDecision.NoOp, decide(local = login, account = saved.copy(sessionId = "current")))
+    }
+
+    @Test
+    fun `revoked accounts cannot rejoin from stale hints and expiry never selects another user`() {
+        val revoked = saved.copy(sessionRevoked = true, refreshRejected = true)
+        val expired = SessionAuthStatus.EXPIRED
+        assertEquals(FamilyReconcileDecision.NoOp, decide(remote = original, account = revoked, status = expired))
+        assertEquals(FamilyReconcileDecision.NoOp, decide(account = revoked, status = expired,
+            remote = login.copy(activeSessionId = "older"), hints = listOf(source.copy(sessionId = "older"))))
+        assertEquals(FamilyReconcileDecision.NoOp, decide(remote = original, status = expired,
+            hints = listOf(source.copy(userId = 8))))
+        assertTrue(decide(remote = original, status = expired) is FamilyReconcileDecision.HandoffAndActivate)
+        assertTrue(IgngFamilyDirectoryStore.filterExportableAccounts(listOf(revoked,
+            saved.copy(refreshExpiresAtEpochSec = 1), saved.copy(refreshRejected = true)), emptySet()).isEmpty())
+    }
+
+    @Test
+    fun `old vaults decode and rotation receipt survives a restart without entering IPC`() {
+        val json = IgngJson.instance
+        val old = json.decodeFromString(SavedAccount.serializer(),
+            """{"userId":7,"username":"sample","accessToken":"access","refreshToken":"refresh"}""")
+        assertNull(old.rotationId)
+        val receipt = PkceGenerator.generateCodeVerifier(32)
+        assertTrue(receipt.matches(Regex("[a-zA-Z0-9_-]{43}")))
+        val pending = old.copy(rotationId = receipt)
+        val restored = json.decodeFromString(SavedAccount.serializer(),
+            json.encodeToString(SavedAccount.serializer(), pending))
+        assertEquals(receipt, restored.rotationId)
+        val entry = IgngFamilyDirectoryStore.toPublicEntries(listOf(restored), 7L).single()
+        assertFalse(json.encodeToString(PublicAccountDirectoryEntry.serializer(), entry).contains(receipt))
     }
 }

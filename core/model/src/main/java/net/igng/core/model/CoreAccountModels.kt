@@ -25,6 +25,11 @@ data class SavedAccount(
     val refreshExpiresAt: String? = null,
     val deviceName: String? = null,
     val adminRoleWire: String? = null,
+    // These fields belong only to the encrypted vault, never the sibling directory.
+    val rotationId: String? = null,
+    val refreshRejected: Boolean = false,
+    val sessionRevoked: Boolean = false,
+    val androidSessionLimit: String? = null,
 ) {
     val displayName: String get() = nickname.ifBlank { username }
     val publicUserId: String get() = "usr_$userId"
@@ -80,6 +85,8 @@ data class OAuthPendingRequest(
     val codeVerifier: String,
     val createdAtEpochSec: Long,
     val forceSwitchAccount: Boolean = false,
+    val redirectUri: String? = null,
+    val expectedUserId: Long? = null,
 ) {
     fun isExpired(nowEpochSec: Long = Instant.now().epochSecond, ttlSec: Long = 900L): Boolean =
         nowEpochSec - createdAtEpochSec > ttlSec

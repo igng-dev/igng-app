@@ -823,9 +823,8 @@ class IgngHttpClient(
                 is TokenRefreshResult.Refreshed -> {
                     val (retryBytes, retryErr) = runBytes(buildReq(outcome.accessToken, false))
                     if (retryBytes != null) return@withContext retryBytes
-                    if (retryErr!!.exception.isSessionAuthFailure && refresher.isCurrent(session)) {
-                        sessionExpiredNotifier?.notify(retryErr.url, retryErr.exception.message)
-                    }
+                    // A second endpoint rejection does not revoke a newly rotated credential.
+                    checkNotNull(retryErr)
                     if (allowAnonymousFallback && isAuthDependencyUnavailable(retryErr.exception)) {
                         val (anonBytes, anonErr) = runBytes(buildReq(null, true))
                         if (anonBytes != null) return@withContext anonBytes
@@ -937,9 +936,6 @@ class IgngHttpClient(
                     val retry = executeCall(request(outcome.accessToken, false))
                     if (retry !is CallOutcome.Failure) return retry
                     val retryErr = retry
-                    if (retryErr.exception.isSessionAuthFailure && !suppressAuthNotify && refresher.isCurrent(session)) {
-                        sessionExpiredNotifier?.notify(retryErr.url, retryErr.exception.message)
-                    }
                     if (allowAnonymousFallback && isAuthDependencyUnavailable(retryErr.exception)) {
                         return executeCall(request(null, true))
                     }

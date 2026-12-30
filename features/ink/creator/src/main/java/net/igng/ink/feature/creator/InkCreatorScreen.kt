@@ -52,7 +52,7 @@ fun InkCreatorScreen(container: InkAppContainer, onBack: () -> Unit) {
     if (uid == null) {
         Column(Modifier.statusBarsPadding()) {
             IgngTopBar("创作中心", onBack = onBack)
-            Action("登录后创作") { container.oauthManager.launchLogin(context) }
+            Action("登录后创作") { container.signInSmart(context) }
         }
         return
     }
@@ -62,7 +62,7 @@ fun InkCreatorScreen(container: InkAppContainer, onBack: () -> Unit) {
             Studio(InkCreatorRepository(container.httpClient, uid),
                 Shelf(File(context.noBackupFilesDir, "creator/$uid")), uid, scope)
         }
-        CreatorWorkspace(studio, onBack) { container.oauthManager.launchLogin(context) }
+        CreatorWorkspace(studio, onBack) { container.signInSmart(context) }
     }
 }
 
