@@ -1355,7 +1355,7 @@ func readingRequiresExplicitConfirmationAndCarriesScopeOnlyToSameWork() async th
         #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(identity)")
         let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
         let body = url.query?.contains("cursor=next") == true
-            ? #"{"favorites":[{"id":1},{"id":2,"available":true,"visibility":"PARTIAL"}],"progress":[{"work":{"id":1}},{"work":{"id":3,"available":false}}],"personal_works":[{"id":5,"available":true,"is_owner":false},{"id":6,"available":true,"is_owner":false}],"following_updates":[{"id":9}]}"#
+            ? #"{"favorites":[{"id":1,"available":true},{"id":2,"available":true,"visibility":"PARTIAL"}],"progress":[{"work":{"id":1,"available":true}},{"work":{"id":3,"available":false}}],"personal_works":[{"id":5,"available":true,"is_owner":false},{"id":6,"available":true,"is_owner":false}],"following_updates":[{"id":9}]}"#
             : #"{"favorites":[{"id":1,"available":true,"limited":true}],"progress":[{"work":{"id":1,"title":"可确认","available":true,"limited":true,"cover_delivery":{"display":"WARN_IMAGE"}}}],"personal_works":[{"id":1,"available":true,"is_owner":true},{"id":5,"available":true,"is_owner":true}],"following_updates":[{"id":7}],"next_cursor":"next"}"#
         return (response, Data(body.utf8))
     }
@@ -1373,6 +1373,18 @@ func readingRequiresExplicitConfirmationAndCarriesScopeOnlyToSameWork() async th
     #expect(result.offlineExclusions == Set([1, 2, 3]))
     let pending = [InkLocalReadRecord(workID: 3, title: "旧记录", nodeID: "n", pendingSync: true)]
     #expect(result.continueReading(localHistory: pending)?.work.title == "可确认")
+}
+
+@Test func laterPageDenialReplacesEarlierShelfMetadata() {
+    let old = InkLibraryFavoriteDTO(id: 8, title: "旧标题", coverURL: "/private")
+    let row = InkLibraryProgressDTO(work: InkShelfWorkRefDTO(id: 8, title: "旧标题"), nodeTitle: "旧章节")
+    var shelf = InkLibraryDTO(progress: [row], favorites: [old], personalWorks: [old])
+    shelf.appendPage(InkLibraryDTO(favorites: [InkLibraryFavoriteDTO(id: 8, available: false)]))
+    #expect(shelf.personalWorks.isEmpty)
+    #expect(shelf.favorites.first?.available == false)
+    #expect(shelf.favorites.first?.coverURL == nil)
+    #expect(shelf.progress.first?.work.available == false)
+    #expect(shelf.progress.first?.nodeTitle == nil)
 }
 
 @Test func restrictedCoverRequiresItsOwnConfirmationAndDoesNotUnlockTheWork() async throws {

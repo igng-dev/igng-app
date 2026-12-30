@@ -121,8 +121,8 @@ class InkCacheLogicTest {
             val req = chain.request()
             val body = when (req.url.queryParameter("cursor")) {
                 null -> """{"favorites":[{"id":1},{"id":2,"visibility":"PRIVATE","limited":true,"available":true}],
-                    "personal_works":[{"id":2,"is_owner":true,"limited":true},{"id":5,"is_owner":true}],
-                    "progress":[{"work":{"id":1}}],"following_updates":[{"id":8}],"next_cursor":"more"}"""
+                    "personal_works":[{"id":1,"title":"旧记录","is_owner":true},{"id":2,"is_owner":true,"limited":true},{"id":5,"is_owner":true}],
+                    "progress":[{"work":{"id":1}}],"following_updates":[{"id":8},{"id":1}],"next_cursor":"more"}"""
                 "more" -> """{"favorites":[{"id":1,"available":false},{"id":3}],
                     "personal_works":[{"id":5,"is_owner":true},{"id":6,"visibility":"PARTIAL"},{"id":7,"available":false}],
                     "progress":[{"work":{"id":1,"available":false}},{"work":{"id":3}}]}"""
@@ -138,6 +138,7 @@ class InkCacheLogicTest {
         assertEquals(8, result.data.followingUpdates.single().id)
         assertEquals(listOf(2, 5), result.data.personalBooks(owned = true).map { it.id })
         assertEquals(listOf(6), result.data.personalBooks(owned = false).map { it.id })
+        assertEquals("该作品已不可访问", result.data.personalWorks.first { it.id == 1 }.title)
         assertFalse(result.data.allowsResume(7))
         assertFalse(result.data.allowsResume(1))
         assertTrue(result.data.allowsResume(2))

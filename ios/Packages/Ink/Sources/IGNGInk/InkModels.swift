@@ -1672,6 +1672,24 @@ public struct InkLibraryDTO: Codable, Equatable, Sendable {
         favorites.append(contentsOf: page.favorites.filter { books.insert($0.id).inserted })
         progress.append(contentsOf: page.progress.filter { history.insert($0.id).inserted })
         nextCursor = page.nextCursor
+        // Even a duplicate in a later page may signal an access change. Replace
+        // stale rows across all feeds before publishing or caching this result.
+        var revoked = Set((page.favorites + page.personalWorks).filter { !$0.available }.map(\.id))
+        revoked.formUnion(page.progress.filter { !$0.work.available }.map(\.id))
+        revoked.formUnion(favorites.filter { !$0.available }.map(\.id))
+        revoked.formUnion(progress.filter { !$0.work.available }.map(\.id))
+        guard !revoked.isEmpty else { return }
+        let hidden = "该作品已不可访问"
+        personalWorks.removeAll { revoked.contains($0.id) }
+        followingUpdates.removeAll { revoked.contains($0.id) }
+        for index in favorites.indices where favorites[index].available && revoked.contains(favorites[index].id) {
+            favorites[index] = InkLibraryFavoriteDTO(id: favorites[index].id, title: hidden,
+                                                      available: false, accessState: "UNAVAILABLE")
+        }
+        for index in progress.indices where progress[index].work.available && revoked.contains(progress[index].id) {
+            let work = InkShelfWorkRefDTO(id: progress[index].id, title: hidden, available: false, accessState: "UNAVAILABLE")
+            progress[index] = InkLibraryProgressDTO(work: work)
+        }
     }
 
     enum CodingKeys: String, CodingKey {

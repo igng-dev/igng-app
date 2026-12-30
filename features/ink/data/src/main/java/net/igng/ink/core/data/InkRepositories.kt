@@ -39,6 +39,7 @@ import net.igng.ink.core.model.InkFollowAuthorRequest
 import net.igng.ink.core.model.InkFollowToggleResponseDto
 import net.igng.ink.core.model.InkFollowingAuthorsDto
 import net.igng.ink.core.model.InkLibraryDto
+import net.igng.ink.core.model.InkLibraryFavoriteDto
 import net.igng.ink.core.model.InkLibraryProgressDto
 import net.igng.ink.core.model.InkLibraryStatsDto
 import net.igng.ink.core.model.InkLocalProgressMergeEntry
@@ -270,6 +271,13 @@ class InkLibraryRepository(
         if (stamp == swrCache.sessionStamp.value) onLibraryPage(first, stamp)
         var cursor = first.nextCursor?.takeIf { it.isNotBlank() } ?: return result
         val seen = mutableSetOf<String>()
+        val revoked = mutableSetOf<Int>()
+        fun recordDenials(page: InkLibraryDto) {
+            page.favorites.forEach { if (!it.available) revoked.add(it.id) }
+            page.personalWorks.forEach { if (!it.available) revoked.add(it.id) }
+            page.progress.forEach { if (!it.work.available) revoked.add(it.work.id) }
+        }
+        recordDenials(first)
         val favorites = first.favorites.associateByTo(linkedMapOf()) { it.id }
         val progress = first.progress.associateByTo(linkedMapOf()) { it.work.id }
         val personal = first.personalWorks.associateByTo(linkedMapOf()) { it.id }
@@ -286,17 +294,32 @@ class InkLibraryRepository(
             if (stamp != swrCache.sessionStamp.value) {
                 return ApiResult.Failure(ApiException(-1, "ink.library_changed", "书架已更新，请刷新"))
             }
+            recordDenials(page)
             onLibraryPage(page, stamp)
             page.favorites.associateByTo(favorites) { it.id }
             page.personalWorks.associateByTo(personal) { it.id }
             page.progress.associateByTo(progress) { it.work.id }
             cursor = page.nextCursor?.takeIf { it.isNotBlank() } ?: break
         }
+        // Favorites, personal works and history advance independently. An access
+        // loss in any one of them must replace stale metadata in the others.
+        for (id in revoked) {
+            val hidden = "该作品已不可访问"
+            fun unavailable() = InkLibraryFavoriteDto(id = id, title = hidden, available = false, accessState = "UNAVAILABLE")
+            if (favorites[id]?.available == true) favorites[id] = unavailable()
+            if (personal[id]?.available == true) personal[id] = unavailable()
+            if (progress[id]?.work?.available == true) {
+                progress[id] = InkLibraryProgressDto(work = InkShelfWorkRefDto(
+                    id = id, title = hidden, available = false, accessState = "UNAVAILABLE",
+                ))
+            }
+        }
         // A first-page ETag cannot validate the rest of the shelf.
         val library = first.copy(
             favorites = favorites.values.toList(),
             progress = progress.values.toList(),
             personalWorks = personal.values.toList(),
+            followingUpdates = first.followingUpdates.filterNot { it.id in revoked },
             nextCursor = null,
         )
         return ApiResult.Success(ConditionalJsonResponse.Modified(library))
