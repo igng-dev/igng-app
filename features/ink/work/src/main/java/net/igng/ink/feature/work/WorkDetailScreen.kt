@@ -252,7 +252,7 @@ fun WorkDetailScreen(
     var showReviewsSheet by remember { mutableStateOf(false) }
     var volumeDiscussionTarget by remember { mutableStateOf<InkDirectoryNodeDto?>(null) }
     var showReportSheet by remember { mutableStateOf(false) }
-    var coverLightboxUrl by remember { mutableStateOf<String?>(null) }
+    var coverLightboxUrl by remember(workState, work?.coverUrl, work?.coverDelivery) { mutableStateOf<String?>(null) }
 
     val isFavorited = favoriteOverride ?: work?.favorite ?: false
     val localRecord = remember(localHistory, workId) { localHistory.firstOrNull { it.workId == workId } }
@@ -306,43 +306,45 @@ fun WorkDetailScreen(
                     onBack = onBack,
                     actions = {
                         if (work != null) {
-                            IconButton(
-                                onClick = { showDownloadSheet = true },
-                                modifier = Modifier.size(40.dp),
-                            ) {
-                                when {
-                                    activeDownloadTask != null && activeDownloadTask.isActive -> {
-                                        CircularProgressIndicator(
-                                            progress = { activeDownloadTask.progressFraction.coerceAtLeast(0.08f) },
-                                            strokeWidth = 2.dp,
-                                            color = colors.accent,
-                                            trackColor = colors.line,
-                                            modifier = Modifier.size(19.dp),
-                                        )
-                                    }
-                                    offlineSummary?.hasUpdate == true -> {
-                                        Icon(
-                                            imageVector = Icons.Rounded.SystemUpdateAlt,
-                                            contentDescription = "更新离线章节",
-                                            tint = colors.accent,
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                    }
-                                    downloadedNodeIds.isNotEmpty() -> {
-                                        Icon(
-                                            imageVector = Icons.Rounded.DownloadDone,
-                                            contentDescription = "管理离线下载",
-                                            tint = colors.success,
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                    }
-                                    else -> {
-                                        Icon(
-                                            imageVector = Icons.Outlined.DownloadForOffline,
-                                            contentDescription = "离线下载",
-                                            tint = colors.textPrimary,
-                                            modifier = Modifier.size(20.dp),
-                                        )
+                            if (work.permitsOffline) {
+                                IconButton(
+                                    onClick = { showDownloadSheet = true },
+                                    modifier = Modifier.size(40.dp),
+                                ) {
+                                    when {
+                                        activeDownloadTask != null && activeDownloadTask.isActive -> {
+                                            CircularProgressIndicator(
+                                                progress = { activeDownloadTask.progressFraction.coerceAtLeast(0.08f) },
+                                                strokeWidth = 2.dp,
+                                                color = colors.accent,
+                                                trackColor = colors.line,
+                                                modifier = Modifier.size(19.dp),
+                                            )
+                                        }
+                                        offlineSummary?.hasUpdate == true -> {
+                                            Icon(
+                                                imageVector = Icons.Rounded.SystemUpdateAlt,
+                                                contentDescription = "更新离线章节",
+                                                tint = colors.accent,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                        downloadedNodeIds.isNotEmpty() -> {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DownloadDone,
+                                                contentDescription = "管理离线下载",
+                                                tint = colors.success,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                        else -> {
+                                            Icon(
+                                                imageVector = Icons.Outlined.DownloadForOffline,
+                                                contentDescription = "离线下载",
+                                                tint = colors.textPrimary,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -421,15 +423,15 @@ fun WorkDetailScreen(
                         ) {
                             // 1. De-forumized Reading Stage Header
                             item(key = "hero") {
-                                InkAdditionalWarnings(container, workId, work.mediaDelivery, work.supplementalWarnings, workState::refresh)
+                                InkAdditionalWarnings(
+                                    container, workId,
+                                    work.mediaDelivery.filterKeys { it != work.metadata.coverId },
+                                    work.supplementalWarnings, workState::refresh,
+                                )
                                 WorkHeroStage(
                                     work = work,
                                     endpoints = container.endpoints,
-                                    onCoverClick = {
-                                        container.endpoints.resolveMediaUrl(work.coverUrl)?.let {
-                                            coverLightboxUrl = it
-                                        }
-                                    },
+                                    onCoverClick = { coverLightboxUrl = it },
                                     onAuthorClick = {
                                         if (work.author.id > 0) onOpenAuthor(work.author.id)
                                     },
@@ -663,7 +665,7 @@ fun WorkDetailScreen(
         )
     }
 
-    if (showDownloadSheet && work != null) {
+    if (showDownloadSheet && work?.permitsOffline == true) {
         InkOfflineDownloadSheet(
             container = container,
             work = work,
@@ -754,7 +756,7 @@ fun WorkDetailScreen(
 private fun WorkHeroStage(
     work: InkWorkDetailDto,
     endpoints: net.igng.ink.core.model.InkSiteEndpoints,
-    onCoverClick: () -> Unit,
+    onCoverClick: (String) -> Unit,
     onAuthorClick: () -> Unit,
 ) {
     val colors = IgngTheme.colors
@@ -787,9 +789,10 @@ private fun WorkHeroStage(
                 isGallery = work.isGallery,
                 endpoints = endpoints,
                 cornerRadius = 10.dp,
-                modifier = Modifier
-                    .width(if (work.isGallery) 108.dp else 102.dp)
-                    .clickable(onClick = onCoverClick),
+                modifier = Modifier.width(if (work.isGallery) 108.dp else 102.dp),
+                workId = work.id,
+                coverDelivery = work.coverDelivery ?: work.metadata.coverId?.let { work.mediaDelivery[it] },
+                onViewCover = onCoverClick,
             )
 
             Column(
@@ -842,6 +845,7 @@ private fun WorkHeroStage(
                         text = InkFormatters.completionLabel(work.metadata.completion, work.type),
                         tone = if (work.metadata.completion == "COMPLETED") IgngBadgeTone.Success else IgngBadgeTone.Accent,
                     )
+                    if (work.limited) IgngBadge(text = "限制查看", tone = IgngBadgeTone.Warning)
                     if (visibilityBadge != null) {
                         IgngBadge(text = visibilityBadge, tone = IgngBadgeTone.Warning)
                     }
@@ -998,59 +1002,60 @@ private fun DirectoryEntryCard(
         }
 
         // Compact inline offline status / quick download bar
-        Spacer(Modifier.height(8.dp))
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(colors.tileSoft)
-                .clickable(onClick = onOpenDownload)
-                .padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                imageVector = when {
-                    offlineSummary?.hasUpdate == true -> Icons.Rounded.SystemUpdateAlt
-                    (offlineSummary?.downloadedNodeCount ?: 0) > 0 -> Icons.Rounded.DownloadDone
-                    else -> Icons.Outlined.DownloadForOffline
-                },
-                contentDescription = null,
-                tint = when {
-                    activeDownloadTask?.isActive == true || offlineSummary?.hasUpdate == true -> colors.accent
-                    (offlineSummary?.downloadedNodeCount ?: 0) > 0 -> colors.success
-                    else -> colors.textSecondary
-                },
-                modifier = Modifier.size(15.dp),
-            )
-            Text(
-                text = when {
-                    activeDownloadTask != null && activeDownloadTask.isActive ->
-                        "离线下载中 · ${activeDownloadTask.doneCount}/${activeDownloadTask.totalTargetCount} $unitLabel"
-                    offlineSummary?.hasUpdate == true ->
-                        "已离线 ${offlineSummary.downloadedNodeCount} $unitLabel · 有新章可更新"
-                    offlineSummary != null && offlineSummary.downloadedNodeCount > 0 ->
-                        "已离线 ${offlineSummary.downloadedNodeCount}/${readableNodes.size} $unitLabel · ${InkFormatters.formatStorageSize(offlineSummary.totalBytes)}"
-                    else -> "离线下载到本地，无网络也能打开阅读"
-                },
-                style = IgngTheme.type.meta,
-                color = colors.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = when {
-                    activeDownloadTask?.isActive == true -> "查看"
-                    offlineSummary?.hasUpdate == true -> "更新"
-                    (offlineSummary?.downloadedNodeCount ?: 0) > 0 -> "管理"
-                    else -> "下载"
-                },
-                style = IgngTheme.type.meta.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.accent,
-            )
+        if (work.permitsOffline) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.tileSoft)
+                    .clickable(onClick = onOpenDownload)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = when {
+                        offlineSummary?.hasUpdate == true -> Icons.Rounded.SystemUpdateAlt
+                        (offlineSummary?.downloadedNodeCount ?: 0) > 0 -> Icons.Rounded.DownloadDone
+                        else -> Icons.Outlined.DownloadForOffline
+                    },
+                    contentDescription = null,
+                    tint = when {
+                        activeDownloadTask?.isActive == true || offlineSummary?.hasUpdate == true -> colors.accent
+                        (offlineSummary?.downloadedNodeCount ?: 0) > 0 -> colors.success
+                        else -> colors.textSecondary
+                    },
+                    modifier = Modifier.size(15.dp),
+                )
+                Text(
+                    text = when {
+                        activeDownloadTask != null && activeDownloadTask.isActive ->
+                            "离线下载中 · ${activeDownloadTask.doneCount}/${activeDownloadTask.totalTargetCount} $unitLabel"
+                        offlineSummary?.hasUpdate == true ->
+                            "已离线 ${offlineSummary.downloadedNodeCount} $unitLabel · 有新章可更新"
+                        offlineSummary != null && offlineSummary.downloadedNodeCount > 0 ->
+                            "已离线 ${offlineSummary.downloadedNodeCount}/${readableNodes.size} $unitLabel · ${InkFormatters.formatStorageSize(offlineSummary.totalBytes)}"
+                        else -> "离线下载到本地，无网络也能打开阅读"
+                    },
+                    style = IgngTheme.type.meta,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = when {
+                        activeDownloadTask?.isActive == true -> "查看"
+                        offlineSummary?.hasUpdate == true -> "更新"
+                        (offlineSummary?.downloadedNodeCount ?: 0) > 0 -> "管理"
+                        else -> "下载"
+                    },
+                    style = IgngTheme.type.meta.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.accent,
+                )
+            }
         }
-
         // For comics (GALLERY), provide Fanqie/Bilibili-style quick pills for the latest 4 episodes
         if (work.isGallery && readableNodes.isNotEmpty()) {
             Spacer(Modifier.height(10.dp))

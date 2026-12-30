@@ -790,14 +790,17 @@ public final class InkLocalStore {
         didSet { persist(preferences, forKey: key("preferences_v1")) }
     }
 
+    private let searchHistoryKey: String
     public private(set) var searchHistory: [String]
     public private(set) var revision: Int = 0
 
-    public init(defaults: UserDefaults = .standard, keyPrefix: String = "igng_ink_") {
+    public init(defaults: UserDefaults = .standard, keyPrefix: String = "igng_ink_", searchOwnerID: Int64? = nil) {
         self.defaults = defaults
         self.prefix = keyPrefix
         self.preferences = Self.decode(InkReaderPreferences.self, from: defaults, key: "\(keyPrefix)preferences_v1") ?? InkReaderPreferences()
-        self.searchHistory = Self.decode([String].self, from: defaults, key: "\(keyPrefix)search_history_v1") ?? []
+        let historyKey = keyPrefix + "search_history_v2_" + (searchOwnerID.map { String($0) } ?? "guest")
+        self.searchHistoryKey = historyKey
+        self.searchHistory = Self.decode([String].self, from: defaults, key: historyKey) ?? []
     }
 
     private func key(_ suffix: String) -> String { "\(prefix)\(suffix)" }
@@ -821,12 +824,12 @@ public final class InkLocalStore {
         guard !clean.isEmpty else { return }
         let filtered = searchHistory.filter { $0.caseInsensitiveCompare(clean) != .orderedSame }
         searchHistory = Array(([clean] + filtered).prefix(12))
-        persist(searchHistory, forKey: key("search_history_v1"))
+        persist(searchHistory, forKey: searchHistoryKey)
     }
 
     public func clearSearchHistory() {
         searchHistory = []
-        defaults.removeObject(forKey: key("search_history_v1"))
+        defaults.removeObject(forKey: searchHistoryKey)
     }
 
     // MARK: Spoilers

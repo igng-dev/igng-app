@@ -232,75 +232,19 @@ public struct InkDiscoverRepository: Sendable {
                     cursor: cursor,
                     limit: limit
                 ),
-                requireAuth: false,
-                anonymous: (authorID == nil || (authorID ?? 0) <= 0)
+                requireAuth: false
             )
         } catch {
             throw InkErrorMapper.wrap(error)
         }
     }
 
-    public func listWorksCached(
-        type: String? = nil,
-        q: String? = nil,
-        tag: String? = nil,
-        sortBy: String = "updated",
-        includeAiFull: Bool = false,
-        limit: Int = 24,
-        force: Bool = false
-    ) async throws -> InkWorksListDTO {
-        let cacheKey = InkCacheKeys.works(type: type, sortBy: sortBy, tag: tag, query: q, includeAiFull: includeAiFull)
-        let isDefault = (tag?.nilIfBlank == nil) && (q?.nilIfBlank == nil) && !includeAiFull
-        let diskKey = isDefault ? InkCacheKeys.diskKey(cacheKey) : nil
-        let queryMap = Self.buildWorksQuery(
-            type: type,
-            q: q,
-            tag: tag,
-            authorID: nil,
-            sortBy: sortBy,
-            includeAiFull: includeAiFull,
-            cursor: nil,
-            limit: limit
-        )
-        return try await inkSwrFetchConditional(
-            cache: swrCache,
-            key: cacheKey,
-            scope: .sessionAware,
-            policy: (q?.nilIfBlank != nil) ? InkCachePolicies.search : InkCachePolicies.explore,
-            tags: (q?.nilIfBlank != nil) ? [InkCacheTags.search] : [InkCacheTags.explore],
-            diskKey: diskKey,
-            force: force
-        ) { etag in
-            try await http.getConditional(
-                "ink/works",
-                query: queryMap,
-                ifNoneMatch: etag,
-                requireAuth: false,
-                anonymous: true
-            )
-        }
-    }
-
-    public func listRecommended(type: String? = nil, force: Bool = false) async throws -> InkRecommendResponseDTO {
-        let key = InkCacheKeys.recommend(type: type)
+    // Discovery and author pages depend on current grants. Never hydrate a
+    // previous audience from disk or fall back to stale rows after a denial.
+    public func listRecommended(type: String? = nil) async throws -> InkRecommendResponseDTO {
         let query: [String: String?] = (type?.nilIfBlank != nil) ? ["type": type] : [:]
-        return try await inkSwrFetchConditional(
-            cache: swrCache,
-            key: key,
-            scope: .sessionAware,
-            policy: InkCachePolicies.recommend,
-            tags: [InkCacheTags.recommend],
-            diskKey: InkCacheKeys.diskKey(key),
-            force: force
-        ) { etag in
-            try await http.getConditional(
-                "ink/recommend",
-                query: query,
-                ifNoneMatch: etag,
-                requireAuth: false,
-                anonymous: true
-            )
-        }
+        let result: InkRecommendResponseDTO = try await http.get("ink/recommend", query: query, anonymous: true)
+        return InkRecommendResponseDTO(entries: result.entries.filter(\.mayRecommend))
     }
 
     public func listTags(q: String? = nil, force: Bool = false) async throws -> InkTagsResponseDTO {
@@ -333,33 +277,12 @@ public struct InkDiscoverRepository: Sendable {
         authorID: Int,
         type: String? = nil,
         sortBy: String = "updated",
-        cursor: String? = nil,
-        force: Bool = false
+        cursor: String? = nil
     ) async throws -> InkAuthorPageDTO {
         var queryVar: [String: String?] = ["sort_by": sortBy]
         if let t = type?.nilIfBlank { queryVar["type"] = t }
-        if let c = cursor?.nilIfBlank {
-            queryVar["cursor"] = c
-            let query = queryVar
-            do {
-                return try await http.get("ink/authors/\(authorID)", query: query, requireAuth: false)
-            } catch {
-                throw InkErrorMapper.wrap(error)
-            }
-        }
-        let key = InkCacheKeys.authorPage(authorID)
-        let query = queryVar
-        return try await inkSwrFetchConditional(
-            cache: swrCache,
-            key: key,
-            scope: .sessionAware,
-            policy: InkCachePolicies.author,
-            tags: [InkCacheTags.authors],
-            diskKey: InkCacheKeys.diskKey(key),
-            force: force
-        ) { etag in
-            try await http.getConditional("ink/authors/\(authorID)", query: query, ifNoneMatch: etag, requireAuth: false)
-        }
+        if let c = cursor?.nilIfBlank { queryVar["cursor"] = c }
+        return try await http.get("ink/authors/\(authorID)", query: queryVar)
     }
 
     public func toggleFollowAuthor(authorID: Int, follow: Bool) async throws -> InkFollowToggleResponseDTO {
@@ -443,19 +366,28 @@ public struct InkLibraryRepository: Sendable {
         self.clockCalibrator = clockCalibrator
     }
 
-    public func getLibrary(force: Bool = false) async throws -> InkLibraryDTO {
-        try await inkSwrFetchConditional(
-            cache: swrCache,
-            key: InkCacheKeys.library,
-            scope: .userOnly,
-            policy: InkCachePolicies.shelf,
-            tags: [InkCacheTags.library],
-            diskKey: "ink_library_v1",
-            allowUserOnlyDisk: true,
-            force: force
-        ) { etag in
-            try await http.getConditional("ink/library", ifNoneMatch: etag, requireAuth: true)
-        }
+    public func getLibrary() async throws -> InkLibraryDTO {
+        let owner = await swrCache.owner()
+        var result = InkLibraryDTO()
+        var cursors = Set<String>()
+        repeat {
+            try Task.checkCancellation()
+            guard await swrCache.owner() == owner else { throw CancellationError() }
+            var query: [String: String?] = [:]
+            if let cursor = result.nextCursor?.nilIfBlank {
+                guard cursors.insert(cursor).inserted else {
+                    throw ApiError(statusCode: 0, errorCode: "ink.invalid_cursor", serverMessage: "书架分页异常，请刷新")
+                }
+                query["cursor"] = cursor
+            }
+            let page: InkLibraryDTO = try await http.get("ink/library", query: query, requireAuth: true)
+            guard await swrCache.owner() == owner else { throw CancellationError() }
+            if cursors.isEmpty { result.followingUpdates = page.followingUpdates }
+            result.appendPage(page)
+        } while result.nextCursor?.nilIfBlank != nil
+        await swrCache.put(owner: owner, key: InkCacheKeys.library, data: result, scope: .userOnly,
+                           tags: [InkCacheTags.library])
+        return result
     }
 
     public func getReadingStats(days: Int = 30, force: Bool = false) async throws -> InkLibraryStatsDTO {
@@ -684,7 +616,7 @@ public struct InkLibraryRepository: Sendable {
             var copy = lib
             let existingProgress = copy.progress.first { $0.work.id == workID }
             let existingFav = copy.favorites.first { $0.id == workID }
-            let workRef: InkShelfWorkRefDTO
+            var workRef: InkShelfWorkRefDTO
             if let existingWork = existingProgress?.work {
                 workRef = existingWork
             } else if let fav = existingFav {
@@ -703,6 +635,9 @@ public struct InkLibraryRepository: Sendable {
                     nodeCount: fav.nodeCount,
                     firstNodeID: fav.firstNodeID
                 )
+                workRef.limited = fav.limited
+                workRef.recommendable = fav.recommendable
+                workRef.coverDelivery = fav.coverDelivery
             } else {
                 workRef = InkShelfWorkRefDTO(
                     id: workID,
@@ -790,6 +725,25 @@ public struct InkWorkRepository: Sendable {
         self.clockCalibrator = clockCalibrator
     }
 
+    public func shouldRecheckCover(workID: Int) -> Bool {
+        guard let url = try? http.buildURL(path: "ink/works/\(workID)") else { return false }
+        return http.reviewSession.hasConfirmation(url, subjects: ["", "cover"])
+    }
+
+    public func getCover(workID: Int) async throws -> InkCoverResponseDTO {
+        let owner = await swrCache.owner()
+        do {
+            let cover: InkCoverResponseDTO = try await http.get("ink/works/\(workID)", query: ["cover_only": "true"])
+            guard await swrCache.owner() == owner else { throw CancellationError() }
+            return cover
+        } catch {
+            guard await swrCache.owner() == owner else { throw CancellationError() }
+            let mapped = InkErrorMapper.wrap(error)
+            if mapped.revokesEntireInkWork { await reconcileDenial(mapped, workID: workID) }
+            throw mapped
+        }
+    }
+
     @discardableResult
     public func confirmReading(workID: Int, challenge: String?, subject: String = "") -> Bool {
         guard let url = try? http.buildURL(path: "ink/works/\(workID)") else { return false }
@@ -860,7 +814,7 @@ public struct InkWorkRepository: Sendable {
         let cacheOwner = await swrCache.owner()
         var query: [String: String?] = [:]
         if let nid = nodeID?.nilIfBlank { query["node_id"] = nid }
-        if includeBookmarks { query["include_bookmarks"] = "1" }
+        query["include_bookmarks"] = includeBookmarks ? "true" : "false"
 
         do {
             let bundle: InkReaderBundleDTO = try await http.get(
@@ -1563,7 +1517,7 @@ public final class InkAppContext {
         networkInspector: any InkNetworkInspecting = SystemInkNetworkInspector()
     ) {
         self.session = session
-        let store = localStore ?? InkLocalStore()
+        let store = localStore ?? InkLocalStore(searchOwnerID: session.signedInUserID)
         self.localStore = store
         ownerGeneration = session.sessionGeneration
         ownerID = session.isSignedIn ? session.activeAccount?.userID : nil
@@ -1606,6 +1560,28 @@ public final class InkAppContext {
             wifiOnlyProvider: { [weak store] in store?.preferences.downloadWifiOnly ?? true },
             activeUserIDProvider: { [weak session] in session?.isSignedIn == true ? session?.activeAccount?.userID : nil }
         )
+    }
+
+    // A grant may change between visits. An explicit denial or a switch to
+    // private/limited must also invalidate a previously public offline copy.
+    func reconcileOfflineAccess(_ ids: Set<Int>) async {
+        guard isCurrentAccount, !ids.isEmpty else { return }
+        let local = Set(downloadManager.catalog.keys).union(downloadManager.tasks.keys)
+        for id in ids.intersection(local) {
+            guard isCurrentAccount else { return }
+            await downloadManager.deleteOfflineWork(workID: id)
+        }
+    }
+
+    func reconcileAudience(_ works: [InkWorkSummaryDTO]) async {
+        await reconcileOfflineAccess(Set(works.filter { $0.limited || $0.visibility != "PUBLIC" }.map(\.id)))
+    }
+
+    func loadLibrary() async throws -> InkLibraryDTO {
+        let library = try await libraryRepository.getLibrary()
+        guard isCurrentAccount else { throw CancellationError() }
+        await reconcileOfflineAccess(library.offlineExclusions)
+        return library
     }
 
     public func start() async {

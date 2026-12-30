@@ -77,9 +77,10 @@ fun ReadingHistoryScreen(
     val sessionAuthStatus by container.sessionAuthStatus.collectAsState()
     val isAuthenticated = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
     val scopedUserId = if (isAuthenticated) activeAccount?.userId else null
-    val localHistory by remember(scopedUserId) {
-        container.settingsRepository.localReadHistoryFlow(scopedUserId)
-    }.collectAsState(initial = emptyList())
+    val localHistory by androidx.compose.runtime.key(scopedUserId) {
+        remember(scopedUserId) { container.settingsRepository.localReadHistoryFlow(scopedUserId) }
+            .collectAsState(initial = emptyList())
+    }
     val localByWorkId = remember(localHistory) { localHistory.associateBy { it.workId } }
 
     val (libState, libHandle) = rememberConditionalSwrResource<InkLibraryDto>(
@@ -163,6 +164,9 @@ fun ReadingHistoryScreen(
                         ) {
                             InkCoverArt(
                                 coverUrl = row.work.coverUrl,
+                                workId = row.work.id,
+                                coverDelivery = row.work.coverDelivery,
+                                limited = row.work.limited,
                                 title = row.work.title,
                                 isGallery = row.work.isGallery,
                                 endpoints = container.endpoints,
@@ -174,7 +178,10 @@ fun ReadingHistoryScreen(
                                 Text(row.work.title, style = IgngTheme.type.bodyMedium, color = colors.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
                                     text = buildString {
-                                        append(row.nodeTitle ?: "开始阅读")
+                                        if (row.work.available) {
+                                            InkFormatters.visibilityBadge(row.work.visibility)?.let { append("$it · ") }
+                                            append(row.nodeTitle ?: "开始阅读")
+                                        } else append(row.work.statusReason ?: "作品暂不可访问")
                                         if (row.seconds > 0) append(" · ").append(InkFormatters.formatDuration(row.seconds))
                                     },
                                     style = IgngTheme.type.caption,

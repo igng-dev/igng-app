@@ -38,10 +38,15 @@ import Testing
     #expect(!session.confirm(root, challenge: "1,2,3,4,5,6,7,8,9", subject: "item4"))
     let other = try #require(URL(string: "\(base)/resource/10"))
     #expect(session.headers(for: other)[ReviewSession.ackHeader] == nil)
+    #expect(session.hasConfirmation(root, subjects: ["", "cover"]))
+    #expect(!session.hasConfirmation(root, subjects: ["cover"]))
     clock.time += 1800
+    #expect(!session.hasConfirmation(root, subjects: ["", "cover"]))
     #expect(session.headers(for: root)[ReviewSession.ackHeader] == nil)
     #expect(session.confirm(root, challenge: "new"))
+    #expect(session.confirm(root, challenge: "cover", subject: "cover"))
     clock.user += 1
+    #expect(!session.hasConfirmation(root, subjects: ["", "cover"]))
     #expect(session.headers(for: root)[ReviewSession.sessionHeader] != identifier)
     #expect(session.headers(for: root)[ReviewSession.ackHeader] == nil)
 }

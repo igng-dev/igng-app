@@ -71,6 +71,18 @@ public final class ReviewSession: @unchecked Sendable {
         return true
     }
 
+    /// A hint for revalidation only. A server response is still required before display.
+    public func hasConfirmation(_ url: URL, subjects: Set<String>) -> Bool {
+        guard let target = key(url) else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        syncOwner()
+        return grants.contains { grant in
+            guard grant.target == target, let subject = grant.subject else { return false }
+            return subjects.contains(subject)
+        }
+    }
+
     /// Only the precise, versioned URLs returned by an authorized GET inherit the confirmation.
     public func bindAttachments(_ url: URL, urls: [URL]) {
         guard let target = key(url) else { return }

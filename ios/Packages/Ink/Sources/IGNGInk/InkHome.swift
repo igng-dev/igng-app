@@ -124,6 +124,7 @@ private struct InkSessionHost: View {
                     onDismiss: { navCoordinator.activeReader = nil }
                 )
             }
+            .environment(appContext)
             .task { await appContext.start() }
             .task(id: scenePhase) {
                 switch scenePhase {

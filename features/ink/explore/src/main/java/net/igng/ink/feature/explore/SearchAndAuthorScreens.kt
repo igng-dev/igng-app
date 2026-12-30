@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,9 +71,27 @@ fun InkSearchScreen(
     onBack: () -> Unit,
     onOpenWorkDetail: (workId: Int) -> Unit,
 ) {
+    val stamp by container.swrCache.sessionStamp.collectAsState()
+    val account by container.activeAccount.collectAsState()
+    key(stamp, account?.userId) {
+        SearchSession(container, initialType, onBack, onOpenWorkDetail, account?.userId, stamp)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SearchSession(
+    container: InkAppContainer,
+    initialType: String?,
+    onBack: () -> Unit,
+    onOpenWorkDetail: (workId: Int) -> Unit,
+    userId: Long?,
+    stamp: String,
+) {
     val colors = IgngTheme.colors
     val scope = rememberCoroutineScope()
-    val history by container.settingsRepository.searchHistory.collectAsState(initial = emptyList())
+    val history by remember(userId) { container.settingsRepository.searchHistory(userId) }.collectAsState(initial = emptyList())
+    var searchEpoch by remember { mutableStateOf(0) }
 
     var queryText by rememberSaveable { mutableStateOf("") }
     var submittedQuery by rememberSaveable { mutableStateOf("") }
@@ -98,10 +117,16 @@ fun InkSearchScreen(
     fun executeSearch(term: String, scopeType: String, cursor: String? = null, forceRefresh: Boolean = false) {
         val clean = term.trim()
         if (clean.isEmpty()) return
+        searchEpoch++
+        val request = searchEpoch
+        fun isCurrent() = request == searchEpoch && stamp == container.swrCache.sessionStamp.value
         val effectiveType = if (scopeType == "ALL") null else scopeType
         val cacheKey = InkCacheKeys.search(effectiveType, clean)
         if (cursor == null) {
             submittedQuery = clean
+            loadingMore = false
+            results = emptyList()
+            nextCursor = null
             val peeked = if (!forceRefresh) container.swrCache.peek<InkWorksListDto>(cacheKey) else null
             if (peeked != null) {
                 results = peeked.data.works
@@ -117,7 +142,8 @@ fun InkSearchScreen(
         }
         scope.launch {
             if (cursor == null) {
-                container.settingsRepository.recordSearchQuery(clean)
+                container.settingsRepository.recordSearchQuery(clean, userId)
+                if (!isCurrent()) return@launch
                 val fetched = container.swrCache.fetch(
                     key = cacheKey,
                     scope = IgngCacheScope.SESSION_AWARE,
@@ -131,6 +157,7 @@ fun InkSearchScreen(
                         sortBy = "updated",
                     ).toKotlinResult()
                 }
+                if (!isCurrent()) return@launch
                 fetched.onSuccess { data ->
                     results = data.works
                     nextCursor = data.nextCursor
@@ -149,20 +176,24 @@ fun InkSearchScreen(
                     )
                 ) {
                     is ApiResult.Success -> {
-                        results = results + res.data.works
+                        if (!isCurrent()) return@launch
+                        results = (results + res.data.works).associateBy { it.id }.values.toList()
                         nextCursor = res.data.nextCursor
                         error = null
                     }
-                    is ApiResult.Failure -> error = res.error.message
+                    is ApiResult.Failure -> {
+                        if (isCurrent()) error = res.error.message
+                    }
                 }
             }
+            if (!isCurrent()) return@launch
             loading = false
             loadingMore = false
         }
     }
 
     LaunchedEffect(submittedQuery, typeScope) {
-        if (submittedQuery.isNotBlank() && results.isEmpty()) {
+        if (submittedQuery.isNotBlank() && results.isEmpty() && !loading) {
             executeSearch(submittedQuery, typeScope)
         }
     }
@@ -187,6 +218,8 @@ fun InkSearchScreen(
                         onValueChange = {
                             queryText = it
                             if (it.isBlank()) {
+                                searchEpoch++
+                                loading = false
                                 submittedQuery = ""
                                 results = emptyList()
                             }
@@ -239,7 +272,7 @@ fun InkSearchScreen(
                                         style = IgngTheme.type.caption,
                                         color = colors.textMuted,
                                         modifier = Modifier.clickable {
-                                            scope.launch { container.settingsRepository.clearSearchHistory() }
+                                            scope.launch { container.settingsRepository.clearSearchHistory(userId) }
                                         },
                                     )
                                 }
@@ -365,9 +398,13 @@ fun InkAuthorScreen(
         container.discoverRepository.getAuthorPageConditional(authorId, ifNoneMatch = etag).toConditionalFetchResult()
     }
 
-    var followBusy by remember { mutableStateOf(false) }
-    var followOverride by remember(authorId) { mutableStateOf<Boolean?>(null) }
-    var followersDelta by remember(authorId) { mutableStateOf(0) }
+    val stamp by container.swrCache.sessionStamp.collectAsState()
+    val pages = remember(stamp, authorId, authorState.data?.works, authorState.data?.nextCursor) {
+        WorkPages(authorState.data?.works.orEmpty(), authorState.data?.nextCursor)
+    }
+    var followBusy by remember(stamp) { mutableStateOf(false) }
+    var followOverride by remember(stamp, authorId) { mutableStateOf<Boolean?>(null) }
+    var followersDelta by remember(stamp, authorId) { mutableStateOf(0) }
 
     LaunchedEffect(authorState.data) {
         authorState.data?.works?.let { container.reconcileWorksSnapshot(it) }
@@ -420,7 +457,7 @@ fun InkAuthorScreen(
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                     Text(data.author.displayName, style = IgngTheme.type.sectionTitle, color = colors.textPrimary)
                                     Text(
-                                        text = "${data.works.size} 部公开作品 · $followerCount 人关注",
+                                        text = "${pages.works.size} 部可见作品 · $followerCount 人关注",
                                         style = IgngTheme.type.caption,
                                         color = colors.textSecondary,
                                     )
@@ -450,18 +487,39 @@ fun InkAuthorScreen(
                             }
                         }
 
-                        if (data.works.isEmpty()) {
+                        if (pages.works.isEmpty()) {
                             item(key = "no_works") {
                                 Box(modifier = Modifier.padding(horizontal = 16.dp)) {
-                                    IgngEmptyTile(title = "暂无公开作品", subtitle = "该作者尚未公开发布作品。")
+                                    IgngEmptyTile(title = "暂无可见作品", subtitle = "当前没有可浏览的作品。")
                                 }
                             }
                         } else {
-                            items(data.works, key = { it.id }) { work ->
+                            items(pages.works, key = { it.id }) { work ->
                                 InkWorkRow(
                                     work = work,
                                     endpoints = container.endpoints,
                                     onClick = { onOpenWorkDetail(work.id) },
+                                )
+                            }
+                        }
+                        val cursor = pages.cursor
+                        if (!cursor.isNullOrBlank()) {
+                            item(key = "more_by_author") {
+                                IgngButton(
+                                    text = pages.buttonText,
+                                    style = IgngButtonStyle.Secondary,
+                                    enabled = !pages.loading,
+                                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                    onClick = {
+                                        pages.loading = true
+                                        scope.launch {
+                                            when (val response = container.discoverRepository.getAuthorPage(authorId, cursor = cursor)) {
+                                                is ApiResult.Success -> pages.append(response.data.works, response.data.nextCursor)
+                                                is ApiResult.Failure -> pages.failed = true
+                                            }
+                                            pages.loading = false
+                                        }
+                                    },
                                 )
                             }
                         }

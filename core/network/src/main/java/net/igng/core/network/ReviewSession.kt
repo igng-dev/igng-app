@@ -59,6 +59,14 @@ class ReviewSession internal constructor(
         return true
     }
 
+    /** A hint for revalidation only. A server response is still required before display. */
+    @Synchronized
+    fun hasConfirmation(target: String, subjects: Set<String>): Boolean {
+        syncOwner()
+        val url = key(target.toHttpUrlOrNull()) ?: return false
+        return grants.any { it.target == url && it.subject != null && it.subject in subjects }
+    }
+
     /** Only the exact, versioned URLs returned after successful reauthorization inherit the grant. */
     @Synchronized
     fun bindAttachments(target: String, urls: Collection<String>) {

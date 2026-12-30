@@ -369,12 +369,14 @@ struct InkWorkDetailView: View {
 
     private func workHeroCard(_ work: InkWorkDetailDTO) -> some View {
         let aiBadge = InkFormatters.aiLevelBadge(work.aiLevel ?? work.metadata.aiLevel, type: work.type)
-        let visBadge = InkFormatters.visibilityBadge(work.visibility)
+        let visBadge = InkFormatters.audienceLabel(visibility: work.visibility, limited: work.limited)
+        let cover = work.coverDelivery ?? work.metadata.coverID.flatMap { work.mediaDelivery[$0] }
 
         return BentoCard {
             HStack(alignment: .top, spacing: BentoSpacing.inset) {
                 Button {
-                    if let url = context.endpoints.resolveMediaURLString(work.coverURL, workID: work.id) {
+                    if cover == nil || cover?.display == "IMAGE",
+                       let url = context.endpoints.resolveMediaURLString(cover?.url ?? work.coverURL, workID: work.id) {
                         coverLightboxURL = url
                     }
                 } label: {
@@ -385,8 +387,9 @@ struct InkWorkDetailView: View {
                         title: work.title,
                         isGallery: work.isGallery,
                         endpoints: context.endpoints,
-                        mediaIndex: context.offlineStorage.mediaIndex,
-                        cornerRadius: BentoRadius.sm
+                        mediaIndex: work.permitsOffline ? context.offlineStorage.mediaIndex : nil,
+                        cornerRadius: BentoRadius.sm,
+                        delivery: cover
                     )
                     .frame(width: work.isGallery ? 104 : 98)
                 }

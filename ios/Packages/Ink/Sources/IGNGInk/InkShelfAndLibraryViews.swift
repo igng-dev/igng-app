@@ -6,13 +6,16 @@ import SwiftUI
 
 struct InkShelfTabView: View {
     private enum ShelfFilter: String, CaseIterable, Identifiable {
-        case all = "全部"
+        case all = "我的收藏"
+        case owned = "我的作品"
+        case invited = "受邀作品"
         case downloaded = "已下载"
         case updated = "有更新"
         case novel = "小说"
         case comic = "漫画"
 
         var id: String { rawValue }
+        var isPersonal: Bool { self == .owned || self == .invited }
     }
 
     @Environment(\.bentoPalette) private var palette
@@ -22,6 +25,7 @@ struct InkShelfTabView: View {
     let nav: InkNavigationCoordinator
 
     @State private var library: InkLibraryDTO?
+    @State private var libraryRequest = 0
     @State private var loading = false
     @State private var errorMessage: String?
     @State private var filter: ShelfFilter = .all
@@ -46,6 +50,8 @@ struct InkShelfTabView: View {
 
     var body: some View {
         let favorites = isAuthenticated ? (library?.favorites ?? []) : []
+        let owned = isAuthenticated ? (library?.ownedWorks ?? []) : []
+        let invited = isAuthenticated ? (library?.invitedWorks ?? []) : []
         let cloudProgress = isAuthenticated ? (library?.progress ?? []) : []
         let followingUpdates = isAuthenticated ? (library?.followingUpdates ?? []) : []
         let progressByWork = Dictionary(cloudProgress.map { ($0.work.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -54,10 +60,14 @@ struct InkShelfTabView: View {
         let viewMode = context.localStore.preferences.shelfViewMode
         let isOffline = !context.downloadManager.isNetworkConnected()
 
-        let filteredFavorites: [InkLibraryFavoriteDTO] = {
+        let visibleBooks: [InkLibraryFavoriteDTO] = {
             switch filter {
             case .all:
                 return favorites
+            case .owned:
+                return owned
+            case .invited:
+                return invited
             case .downloaded:
                 return favorites.filter { context.downloadManager.catalog[$0.id] != nil }
             case .updated:
@@ -70,7 +80,7 @@ struct InkShelfTabView: View {
         }()
 
         VStack(spacing: 0) {
-            shelfTopBar(favorites: favorites, viewMode: viewMode)
+            shelfTopBar(favorites: visibleBooks, viewMode: viewMode)
 
             BentoListPage(
                 "",
@@ -108,7 +118,7 @@ struct InkShelfTabView: View {
                 }
 
                 if !manageMode,
-                   let hero = resolveContinueHero(cloudProgress: cloudProgress, localByWork: localByWork) {
+                   let hero = resolveContinueHero(localByWork: localByWork) {
                     continueReadingCard(hero)
                 }
 
@@ -134,42 +144,9 @@ struct InkShelfTabView: View {
                     .buttonStyle(.plain)
                 }
 
-                if !favorites.isEmpty || !offlineWorks.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(ShelfFilter.allCases) { chip in
-                                let label: String = {
-                                    switch chip {
-                                    case .updated where updatedCount > 0:
-                                        return "\(chip.rawValue) (\(updatedCount))"
-                                    case .downloaded where !offlineWorks.isEmpty:
-                                        return "\(chip.rawValue) (\(offlineWorks.count))"
-                                    default:
-                                        return chip.rawValue
-                                    }
-                                }()
-                                let selected = filter == chip
-                                Button {
-                                    filter = chip
-                                } label: {
-                                    Text(label)
-                                        .bentoType(.caption)
-                                        .foregroundStyle((selected ? palette.onAccent : palette.textSecondary).color)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .background(
-                                            (selected ? palette.accent : palette.tile).color,
-                                            in: RoundedRectangle(cornerRadius: BentoRadius.xs, style: .continuous)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: BentoRadius.xs, style: .continuous)
-                                                .strokeBorder((selected ? palette.accent : palette.line).color, lineWidth: BentoStroke.hairline)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
+                if isAuthenticated {
+                    shelfFilters(ownedCount: owned.count, invitedCount: invited.count,
+                                 updatedCount: updatedCount, downloadedCount: offlineWorks.count)
                 }
             } content: {
                 if isAuthenticated {
@@ -180,9 +157,9 @@ struct InkShelfTabView: View {
                         BentoErrorState(title: "书架加载失败", message: errorMessage) {
                             Task { await refreshShelf(force: true) }
                         }
-                    } else if filter == .downloaded && filteredFavorites.isEmpty && !offlineWorks.isEmpty {
+                    } else if filter == .downloaded && visibleBooks.isEmpty && !offlineWorks.isEmpty {
                         offlineBooksSection(offlineWorks, localByWork: localByWork)
-                    } else if filteredFavorites.isEmpty {
+                    } else if visibleBooks.isEmpty {
                         emptyShelfCard(isFiltered: filter != .all)
                         if filter == .all && !offlineWorks.isEmpty {
                             offlineBooksSection(offlineWorks, localByWork: localByWork)
@@ -190,7 +167,7 @@ struct InkShelfTabView: View {
                     } else if viewMode == .grid {
                         let cols = Array(repeating: GridItem(.flexible(), spacing: BentoSpacing.gap, alignment: .top), count: 3)
                         LazyVGrid(columns: cols, spacing: BentoSpacing.inset) {
-                            ForEach(filteredFavorites) { fav in
+                            ForEach(visibleBooks) { fav in
                                 shelfGridCell(
                                     fav,
                                     cloudProgress: progressByWork[fav.id],
@@ -199,7 +176,7 @@ struct InkShelfTabView: View {
                             }
                         }
                     } else {
-                        ForEach(filteredFavorites) { fav in
+                        ForEach(visibleBooks) { fav in
                             shelfListRow(
                                 fav,
                                 cloudProgress: progressByWork[fav.id],
@@ -216,8 +193,8 @@ struct InkShelfTabView: View {
                 }
             }
 
-            if manageMode {
-                batchManageBottomBar(favorites: filteredFavorites)
+            if manageMode && !filter.isPersonal {
+                batchManageBottomBar(favorites: visibleBooks)
             }
         }
         .task(id: context.activeUserID) {
@@ -266,20 +243,24 @@ struct InkShelfTabView: View {
                     Button("继续阅读") {
                         openFavoriteToRead(book, progressByWork: progressByWork, localByWork: localByWork)
                     }
+                    NavigationLink("查看作品详情", value: InkRoute.workDetail(book.id))
                 }
-                NavigationLink("查看作品详情", value: InkRoute.workDetail(book.id))
-                if book.available {
+                if book.available && book.visibility == "PUBLIC" && !book.limited {
                     Button("离线缓存章节") {
                         Task {
                             if let detail = try? await context.workRepository.getWorkDetail(workID: book.id) {
-                                downloadPickerWork = detail
+                                if detail.permitsOffline {
+                                    downloadPickerWork = detail
+                                } else {
+                                    nav.showToast("该作品仅支持在线阅读", kind: .warning)
+                                }
                             } else {
                                 nav.showToast("无法读取章节目录，请检查网络", kind: .warning)
                             }
                         }
                     }
                 }
-                if book.hasUpdate {
+                if !filter.isPersonal && book.available && book.hasUpdate {
                     Button("消除更新红点") {
                         Task {
                             _ = try? await context.libraryRepository.markSeen(workID: book.id)
@@ -287,14 +268,16 @@ struct InkShelfTabView: View {
                         }
                     }
                 }
-                Button("移出书架", role: .destructive) {
-                    Task {
-                        do {
-                            _ = try await context.libraryRepository.setFavorite(workID: book.id, favorite: false)
-                            library?.favorites.removeAll { $0.id == book.id }
-                            nav.showToast("已移出书架", kind: .success)
-                        } catch {
-                            nav.showToast(InkErrorMapper.describe(error), kind: .error)
+                if !filter.isPersonal && favorites.contains(where: { $0.id == book.id }) {
+                    Button("移出书架", role: .destructive) {
+                        Task {
+                            do {
+                                _ = try await context.libraryRepository.setFavorite(workID: book.id, favorite: false)
+                                library?.favorites.removeAll { $0.id == book.id }
+                                nav.showToast("已移出书架", kind: .success)
+                            } catch {
+                                nav.showToast(InkErrorMapper.describe(error), kind: .error)
+                            }
                         }
                     }
                 }
@@ -314,6 +297,52 @@ struct InkShelfTabView: View {
                 onShowToast: { nav.showToast($0, kind: .success) },
                 onDismiss: { downloadPickerWork = nil }
             )
+        }
+    }
+
+    private func shelfFilters(ownedCount: Int, invitedCount: Int, updatedCount: Int, downloadedCount: Int) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(ShelfFilter.allCases) { chip in
+                    let label: String = {
+                        switch chip {
+                        case .owned:
+                            return "\(chip.rawValue) (\(ownedCount))"
+                        case .invited:
+                            return "\(chip.rawValue) (\(invitedCount))"
+                        case .updated where updatedCount > 0:
+                            return "\(chip.rawValue) (\(updatedCount))"
+                        case .downloaded where downloadedCount > 0:
+                            return "\(chip.rawValue) (\(downloadedCount))"
+                        default:
+                            return chip.rawValue
+                        }
+                    }()
+                    let selected = filter == chip
+                    Button {
+                        guard !batchBusy else { return }
+                        manageMode = false
+                        selectedIDs.removeAll()
+                        actionBook = nil
+                        filter = chip
+                    } label: {
+                        Text(label)
+                            .bentoType(.caption)
+                            .foregroundStyle((selected ? palette.onAccent : palette.textSecondary).color)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                (selected ? palette.accent : palette.tile).color,
+                                in: RoundedRectangle(cornerRadius: BentoRadius.xs, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: BentoRadius.xs, style: .continuous)
+                                    .strokeBorder((selected ? palette.accent : palette.line).color, lineWidth: BentoStroke.hairline)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
     }
 
@@ -376,7 +405,7 @@ struct InkShelfTabView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("切换书架视图")
 
-                if !favorites.isEmpty {
+                if !filter.isPersonal && !favorites.isEmpty {
                     Button {
                         manageMode = true
                         selectedIDs.removeAll()
@@ -414,54 +443,34 @@ struct InkShelfTabView: View {
         let targetNodeID: String?
         let progressRatio: Double?
         let seconds: Int
+        var delivery: InkMediaDeliveryDTO? = nil
+        var audience: String? = nil
     }
 
     private func resolveContinueHero(
-        cloudProgress: [InkLibraryProgressDTO],
         localByWork: [Int: InkLocalReadRecord]
     ) -> ContinueHeroModel? {
         if isAuthenticated {
-            let latestCloud = cloudProgress.first(where: \.work.available)
-            let latestPending = localHistory.first { $0.pendingSync && ($0.nodeID?.nilIfBlank != nil) }
-            if let pending = latestPending {
-                let cloudMs = latestCloud?.lastReadAt
-                    .flatMap(IgngFormatters.parseDate)
-                    .map { Int64($0.timeIntervalSince1970 * 1000) } ?? 0
-                if latestCloud == nil || pending.updatedAtMs > cloudMs {
-                    let ratio: Double? = {
-                        if pending.bookProgress > 0 { return pending.bookProgress }
-                        if let idx = pending.nodeIndex, let tot = pending.nodeTotal, tot > 0 {
-                            return min(1.0, max(0.0, Double(idx) / Double(tot)))
-                        }
-                        return nil
-                    }()
-                    return ContinueHeroModel(
-                        workID: pending.workID,
-                        title: pending.title,
-                        coverURL: pending.coverURL,
-                        isGallery: pending.type == "GALLERY",
-                        chapterLabel: pending.nodeTitle?.nilIfBlank ?? "继续阅读",
-                        targetNodeID: pending.nodeID,
-                        progressRatio: ratio,
-                        seconds: pending.seconds
-                    )
-                }
-            }
-            if let cloud = latestCloud {
+            guard let library else { return nil }
+            // Local sync may advance a position, never restore permission or metadata.
+            if let cloud = library.continueReading(localHistory: localHistory) {
                 let localPending = localByWork[cloud.work.id].flatMap { $0.pendingSync ? $0 : nil }
                 return ContinueHeroModel(
                     workID: cloud.work.id,
                     title: cloud.work.title,
                     coverURL: cloud.work.coverURL,
                     isGallery: cloud.work.isGallery,
-                    chapterLabel: localPending?.nodeTitle?.nilIfBlank ?? cloud.nodeTitle?.nilIfBlank ?? "继续阅读",
+                    chapterLabel: cloud.nodeTitle?.nilIfBlank ?? "继续阅读",
                     targetNodeID: localPending?.nodeID?.nilIfBlank ?? cloud.targetNodeID,
                     progressRatio: cloud.progressRatio,
-                    seconds: max(cloud.seconds, localPending?.seconds ?? 0)
+                    seconds: max(cloud.seconds, localPending?.seconds ?? 0),
+                    delivery: cloud.work.coverDelivery,
+                    audience: cloud.work.audienceLabel
                 )
             }
+            return nil
         }
-        if let guest = localHistory.first {
+        if context.activeUserID == nil, let guest = localHistory.first {
             let ratio: Double? = {
                 if guest.bookProgress > 0 { return guest.bookProgress }
                 if let idx = guest.nodeIndex, let tot = guest.nodeTotal, tot > 0 {
@@ -494,7 +503,8 @@ struct InkShelfTabView: View {
                         title: hero.title,
                         isGallery: hero.isGallery,
                         endpoints: context.endpoints,
-                        mediaIndex: context.offlineStorage.mediaIndex
+                        mediaIndex: hero.audience == nil ? context.offlineStorage.mediaIndex : nil,
+                        delivery: hero.delivery
                     )
                     .frame(width: 58)
                 }
@@ -509,6 +519,7 @@ struct InkShelfTabView: View {
                                 .foregroundStyle(palette.textMuted.color)
                         }
                     }
+                    if let label = hero.audience { InkBadge(text: label, tone: .warning) }
                     Text(hero.title)
                         .bentoType(.cardTitle)
                         .lineLimit(1)
@@ -535,7 +546,7 @@ struct InkShelfTabView: View {
         cloudProgress: InkLibraryProgressDTO?,
         localRecord: InkLocalReadRecord?
     ) -> some View {
-        let isDownloaded = context.downloadManager.catalog[fav.id] != nil
+        let isDownloaded = fav.available && fav.audienceLabel == nil && context.downloadManager.catalog[fav.id] != nil
         let selected = selectedIDs.contains(fav.id)
         let progressText = shelfSubtitle(fav: fav, cloudProgress: cloudProgress, localRecord: localRecord)
 
@@ -554,15 +565,16 @@ struct InkShelfTabView: View {
                 ZStack(alignment: .bottomTrailing) {
                     InkCoverView(
                         workID: fav.id,
-                        coverURL: fav.coverURL,
+                        coverURL: fav.available && (!manageMode || fav.coverDelivery?.display != "WARN_IMAGE") ? fav.coverURL : nil,
                         mediaID: nil,
                         title: fav.title,
                         isGallery: fav.isGallery,
                         endpoints: context.endpoints,
-                        mediaIndex: context.offlineStorage.mediaIndex,
+                        mediaIndex: isDownloaded ? context.offlineStorage.mediaIndex : nil,
                         cornerRadius: BentoRadius.sm,
-                        topBadge: !fav.available ? "受限" : (isDownloaded ? "已离线" : nil),
-                        hasUpdateDot: fav.hasUpdate && fav.available
+                        topBadge: !fav.available ? "不可用" : (isDownloaded ? "已离线" : nil),
+                        hasUpdateDot: fav.hasUpdate && fav.available,
+                        delivery: fav.available && !manageMode ? fav.coverDelivery : nil
                     )
                     if manageMode {
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
@@ -571,6 +583,7 @@ struct InkShelfTabView: View {
                             .padding(6)
                     }
                 }
+                if fav.available, let label = fav.audienceLabel { InkBadge(text: label, tone: .warning) }
                 Text(fav.title)
                     .bentoType(.bodyMedium)
                     .foregroundStyle(palette.textPrimary.color)
@@ -603,7 +616,7 @@ struct InkShelfTabView: View {
         cloudProgress: InkLibraryProgressDTO?,
         localRecord: InkLocalReadRecord?
     ) -> some View {
-        let isDownloaded = context.downloadManager.catalog[fav.id] != nil
+        let isDownloaded = fav.available && fav.audienceLabel == nil && context.downloadManager.catalog[fav.id] != nil
         let selected = selectedIDs.contains(fav.id)
         let progressText = shelfSubtitle(fav: fav, cloudProgress: cloudProgress, localRecord: localRecord)
 
@@ -626,13 +639,14 @@ struct InkShelfTabView: View {
                     }
                     InkCoverView(
                         workID: fav.id,
-                        coverURL: fav.coverURL,
+                        coverURL: fav.available && (!manageMode || fav.coverDelivery?.display != "WARN_IMAGE") ? fav.coverURL : nil,
                         mediaID: nil,
                         title: fav.title,
                         isGallery: fav.isGallery,
                         endpoints: context.endpoints,
-                        mediaIndex: context.offlineStorage.mediaIndex,
-                        hasUpdateDot: fav.hasUpdate && fav.available
+                        mediaIndex: isDownloaded ? context.offlineStorage.mediaIndex : nil,
+                        hasUpdateDot: fav.hasUpdate && fav.available,
+                        delivery: fav.available && !manageMode ? fav.coverDelivery : nil
                     )
                     .frame(width: 56)
 
@@ -647,6 +661,7 @@ struct InkShelfTabView: View {
                                 InkBadge(text: "已离线", tone: .success)
                             }
                         }
+                        if fav.available, let label = fav.audienceLabel { InkBadge(text: label, tone: .warning) }
                         Text(fav.author?.displayName ?? InkFormatters.workTypeLabel(fav.type))
                             .bentoType(.caption)
                             .foregroundStyle(palette.textSecondary.color)
@@ -732,9 +747,9 @@ struct InkShelfTabView: View {
                 Image(systemName: "books.vertical")
                     .font(.system(size: 28))
                     .foregroundStyle(palette.textMuted.color)
-                Text(isFiltered ? "当前筛选下暂无作品" : "书架还是空的")
+                Text(isFiltered ? "当前筛选下暂无作品" : "还没有收藏作品")
                     .bentoType(.cardTitle)
-                Text(isFiltered ? "切换「全部」查看书架中的所有作品。" : "去小说或漫画频道发现感兴趣的作品并加入书架吧。")
+                Text(isFiltered ? "切换其他分类查看作品。" : "你可以收藏喜欢的作品，或切换到「我的作品」「受邀作品」。")
                     .bentoType(.caption)
                     .foregroundStyle(palette.textSecondary.color)
                     .multilineTextAlignment(.center)
@@ -761,7 +776,8 @@ struct InkShelfTabView: View {
                     Task {
                         batchBusy = true
                         var queuedWorks = 0
-                        for wid in selectedIDs {
+                        let eligible = favorites.filter { $0.available && !$0.limited && $0.visibility == "PUBLIC" }
+                        for wid in selectedIDs.intersection(eligible.map(\.id)) {
                             if let count = try? await context.downloadManager.enqueueUpdateForWork(workID: wid), count > 0 {
                                 queuedWorks += 1
                             }
@@ -769,7 +785,7 @@ struct InkShelfTabView: View {
                         batchBusy = false
                         manageMode = false
                         selectedIDs.removeAll()
-                        nav.showToast(queuedWorks > 0 ? "已为 \(queuedWorks) 部作品加入离线队列" : "所选作品均已离线最新章节", kind: .success)
+                        nav.showToast(queuedWorks > 0 ? "已为 \(queuedWorks) 部作品加入离线队列" : "暂无可新增的离线章节", kind: .success)
                     }
                 }
                 .buttonStyle(BentoSecondaryButtonStyle())
@@ -778,7 +794,8 @@ struct InkShelfTabView: View {
                 Button("移出书架 (\(selectedIDs.count))") {
                     Task {
                         batchBusy = true
-                        let targets = selectedIDs
+                        guard !filter.isPersonal else { batchBusy = false; return }
+                        let targets = selectedIDs.intersection(favorites.map(\.id))
                         for wid in targets {
                             _ = try? await context.libraryRepository.setFavorite(workID: wid, favorite: false)
                         }
@@ -805,7 +822,7 @@ struct InkShelfTabView: View {
         if !fav.available {
             return fav.statusReason?.nilIfBlank ?? "暂不可阅读"
         }
-        if let local = localRecord, local.pendingSync, let title = local.nodeTitle?.nilIfBlank {
+        if fav.audienceLabel == nil, let local = localRecord, local.pendingSync, let title = local.nodeTitle?.nilIfBlank {
             return "读至 \(title)"
         }
         if let cloud = cloudProgress {
@@ -825,9 +842,7 @@ struct InkShelfTabView: View {
             actionBook = item
             return
         }
-        if item.hasUpdate && isAuthenticated {
-            Task { _ = try? await context.libraryRepository.markSeen(workID: item.id) }
-        }
+        // The reader marks updates seen only after the warning has been accepted.
         let pendingLocalNode = localByWork[item.id].flatMap { $0.pendingSync ? $0.nodeID?.nilIfBlank : nil }
         let cloudNode = progressByWork[item.id]?.targetNodeID?.nilIfBlank
         let targetNode = pendingLocalNode ?? cloudNode ?? item.progressNodeID ?? item.firstNodeID
@@ -853,6 +868,8 @@ struct InkShelfTabView: View {
             loading = false
             return
         }
+        libraryRequest += 1
+        let request = libraryRequest
         loading = library == nil
         errorMessage = nil
         if force {
@@ -860,8 +877,20 @@ struct InkShelfTabView: View {
             await context.syncPendingLocalBookmarks()
         }
         do {
-            library = try await context.libraryRepository.getLibrary(force: force)
+            let snapshot = try await context.loadLibrary()
+            guard libraryRequest == request, context.isCurrentAccount else { return }
+            library = snapshot
+            if let selected = actionBook {
+                let rows = filter.isPersonal ? snapshot.personalWorks : snapshot.favorites
+                actionBook = rows.first { $0.id == selected.id }
+            }
+            selectedIDs.formIntersection(snapshot.favorites.map(\.id))
+            if let current = downloadPickerWork, snapshot.offlineExclusions.contains(current.id) { downloadPickerWork = nil }
         } catch {
+            guard libraryRequest == request, context.isCurrentAccount else { return }
+            library = nil
+            actionBook = nil
+            downloadPickerWork = nil
             errorMessage = InkErrorMapper.describe(error)
         }
         loading = false
@@ -876,6 +905,7 @@ struct InkReadingHistoryView: View {
     let nav: InkNavigationCoordinator
 
     @State private var library: InkLibraryDTO?
+    @State private var libraryRequest = 0
     @State private var loading = false
     @State private var errorMessage: String?
     @State private var query = ""
@@ -892,7 +922,7 @@ struct InkReadingHistoryView: View {
     var body: some View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let cloudRows = (library?.progress ?? []).filter { q.isEmpty || $0.work.title.lowercased().contains(q) }
-        let guestRows = localHistory.filter { q.isEmpty || $0.title.lowercased().contains(q) }
+        let guestRows = context.activeUserID != nil ? [] : localHistory.filter { q.isEmpty || $0.title.lowercased().contains(q) }
         let localByWork = Dictionary(localHistory.map { ($0.workID, $0) }, uniquingKeysWith: { a, _ in a })
         let hasAny = isAuthenticated ? !cloudRows.isEmpty : !guestRows.isEmpty
 
@@ -963,13 +993,14 @@ struct InkReadingHistoryView: View {
                                     HStack(spacing: BentoSpacing.gap) {
                                         InkCoverView(
                                             workID: row.work.id,
-                                            coverURL: row.work.coverURL,
+                                            coverURL: row.work.available ? row.work.coverURL : nil,
                                             mediaID: nil,
                                             title: row.work.title,
                                             isGallery: row.work.isGallery,
                                             endpoints: context.endpoints,
-                                            mediaIndex: context.offlineStorage.mediaIndex,
-                                            topBadge: row.work.available ? nil : "受限"
+                                            mediaIndex: row.work.available && row.work.audienceLabel == nil ? context.offlineStorage.mediaIndex : nil,
+                                            topBadge: row.work.available ? nil : "不可用",
+                                            delivery: row.work.available ? row.work.coverDelivery : nil
                                         )
                                         .frame(width: 50)
 
@@ -977,12 +1008,13 @@ struct InkReadingHistoryView: View {
                                             Text(row.work.title)
                                                 .bentoType(.bodyMedium)
                                                 .lineLimit(1)
+                                            if row.work.available, let label = row.work.audienceLabel { InkBadge(text: label, tone: .warning) }
                                             let dur = row.seconds > 0 ? " · \(InkFormatters.formatDuration(row.seconds))" : ""
-                                            Text("\(row.nodeTitle?.nilIfBlank ?? "开始阅读")\(dur)")
+                                            Text(row.work.available ? "\(row.nodeTitle?.nilIfBlank ?? "开始阅读")\(dur)" : (row.work.statusReason ?? "已不可用"))
                                                 .bentoType(.caption)
                                                 .foregroundStyle(palette.textSecondary.color)
                                                 .lineLimit(1)
-                                            if let ratio = row.progressRatio {
+                                            if row.work.available, let ratio = row.progressRatio {
                                                 ProgressView(value: min(1.0, max(0.02, ratio)))
                                                     .tint(palette.accent.color)
                                             }
@@ -1092,11 +1124,17 @@ struct InkReadingHistoryView: View {
 
     private func reload(force: Bool) async {
         guard isAuthenticated else { return }
+        libraryRequest += 1
+        let request = libraryRequest
         loading = library == nil
         errorMessage = nil
         do {
-            library = try await context.libraryRepository.getLibrary(force: force)
+            let snapshot = try await context.loadLibrary()
+            guard libraryRequest == request, context.isCurrentAccount else { return }
+            library = snapshot
         } catch {
+            guard libraryRequest == request, context.isCurrentAccount else { return }
+            library = nil
             errorMessage = InkErrorMapper.describe(error)
         }
         loading = false

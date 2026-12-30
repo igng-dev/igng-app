@@ -1314,3 +1314,141 @@ func readingRequiresExplicitConfirmationAndCarriesScopeOnlyToSameWork() async th
     work.visibility = "PRIVATE"
     #expect(work.visibleBookmarks(entries) == [position])
 }
+
+@Test func authenticatedDiscoveryKeepsLimitedRowsWithoutPromotingThem() async throws {
+    let identity = UUID().uuidString
+    let repo = InkDiscoverRepository(http: makeTestHTTPClient(testID: identity, authenticated: true),
+                                     swrCache: IgngSwrCache(diskCache: nil))
+    InkTestURLProtocol.register(id: identity) { request in
+        let url = try #require(request.url)
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        if url.path.hasSuffix("/recommend") {
+            #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+            return (response, Data(#"{"entries":[{"id":1,"limited":true},{"id":2,"visibility":"PRIVATE"},{"id":3,"recommendable":true},{"id":4,"recommendable":false}]}"#.utf8))
+        }
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(identity)")
+        let paged = url.query?.contains("cursor=next") == true
+        let data = paged
+            ? #"{"works":[{"id":2,"visibility":"PARTIAL","limited":false,"recommendable":true}]}"#
+            : #"{"works":[{"id":1,"visibility":"PRIVATE","limited":true,"recommendable":false,"cover_delivery":{"display":"WARN_IMAGE"}}],"next_cursor":"next"}"#
+        return (response, Data(data.utf8))
+    }
+    defer { InkTestURLProtocol.unregister(id: identity) }
+    let first = try await repo.listWorks()
+    let book = try #require(first.works.first)
+    #expect(book.audienceLabel == "私密 · 限制查看")
+    #expect(!book.mayRecommend)
+    #expect(book.coverDelivery?.display == "WARN_IMAGE")
+    let search = try await repo.listWorks(q: "小说", cursor: first.nextCursor)
+    #expect(search.works.first?.audienceLabel == "部分可见")
+    #expect(search.works.first?.mayRecommend == false)
+    let recommended = try await repo.listRecommended()
+    #expect(recommended.entries.map(\.id) == [3])
+}
+
+@Test func shelfCollectsIndependentPagesAndDoesNotResumeRevokedWork() async throws {
+    let identity = UUID().uuidString
+    let repo = InkLibraryRepository(http: makeTestHTTPClient(testID: identity, authenticated: true),
+                                    swrCache: IgngSwrCache(diskCache: nil))
+    InkTestURLProtocol.register(id: identity) { request in
+        let url = try #require(request.url)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(identity)")
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        let body = url.query?.contains("cursor=next") == true
+            ? #"{"favorites":[{"id":1,"available":true},{"id":2,"available":true,"visibility":"PARTIAL"}],"progress":[{"work":{"id":1,"available":true}},{"work":{"id":3,"available":false}}],"personal_works":[{"id":5,"available":true,"is_owner":false},{"id":6,"available":true,"is_owner":false}],"following_updates":[{"id":9}]}"#
+            : #"{"favorites":[{"id":1,"available":true,"limited":true}],"progress":[{"work":{"id":1,"title":"可确认","available":true,"limited":true,"cover_delivery":{"display":"WARN_IMAGE"}}}],"personal_works":[{"id":1,"available":true,"is_owner":true},{"id":5,"available":true,"is_owner":true}],"following_updates":[{"id":7}],"next_cursor":"next"}"#
+        return (response, Data(body.utf8))
+    }
+    defer { InkTestURLProtocol.unregister(id: identity) }
+    let result = try await repo.getLibrary()
+    #expect(result.favorites.map(\.id) == [1, 2])
+    #expect(result.favorites.first?.available == true)
+    #expect(result.favorites.first?.audienceLabel == "限制查看")
+    #expect(result.progress.map(\.id) == [1, 3])
+    #expect(result.progress.first?.work.coverDelivery?.display == "WARN_IMAGE")
+    #expect(result.followingUpdates.map(\.id) == [7])
+    #expect(result.ownedWorks.map(\.id) == [1, 5])
+    #expect(result.invitedWorks.map(\.id) == [6])
+    #expect(result.invitedWorks.first?.available == true)
+    #expect(result.offlineExclusions == Set([1, 2, 3]))
+    let pending = [InkLocalReadRecord(workID: 3, title: "旧记录", nodeID: "n", pendingSync: true)]
+    #expect(result.continueReading(localHistory: pending)?.work.title == "可确认")
+}
+
+@Test func laterPageDenialReplacesEarlierShelfMetadata() {
+    let old = InkLibraryFavoriteDTO(id: 8, title: "旧标题", coverURL: "/private")
+    let row = InkLibraryProgressDTO(work: InkShelfWorkRefDTO(id: 8, title: "旧标题"), nodeTitle: "旧章节")
+    var shelf = InkLibraryDTO(progress: [row], favorites: [old], personalWorks: [old])
+    shelf.appendPage(InkLibraryDTO(favorites: [InkLibraryFavoriteDTO(id: 8, available: false)]))
+    #expect(shelf.personalWorks.isEmpty)
+    #expect(shelf.favorites.first?.available == false)
+    #expect(shelf.favorites.first?.coverURL == nil)
+    #expect(shelf.progress.first?.work.available == false)
+    #expect(shelf.progress.first?.nodeTitle == nil)
+}
+
+@Test func readerBundleUsesBooleanSwitchForOrdinaryAndRestrictedBooks() async throws {
+    let identity = UUID().uuidString
+    let repo = InkWorkRepository(http: makeTestHTTPClient(testID: identity, authenticated: true),
+                                 swrCache: IgngSwrCache(diskCache: nil))
+    InkTestURLProtocol.register(id: identity) { request in
+        let url = try #require(request.url)
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        let node = try #require(items?.first { $0.name == "node_id" }?.value)
+        let flag = items?.first { $0.name == "include_bookmarks" }?.value
+        #expect(flag == (node == "guest" ? "false" : "true"))
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        let body = node == "limited"
+            ? #"{"work":{"id":101,"access_state":"WARNING","warning_challenge":"confirm"},"bookmarks":[]}"#
+            : #"{"work":{"id":101,"access_state":"ALLOW"},"node":{"node":{"id":"\#(node)"},"access_state":"ALLOW"},"bookmarks":[]}"#
+        return (response, Data(body.utf8))
+    }
+    defer { InkTestURLProtocol.unregister(id: identity) }
+    let normal = try await repo.getReaderBundle(workID: 101, nodeID: "normal", includeBookmarks: true)
+    #expect(normal.node?.node.id == "normal")
+    #expect(!normal.work.requiresWarning)
+    let limited = try await repo.getReaderBundle(workID: 101, nodeID: "limited", includeBookmarks: true)
+    #expect(limited.work.requiresWarning)
+    _ = try await repo.getReaderBundle(workID: 101, nodeID: "guest")
+}
+
+@Test func restrictedCoverRequiresItsOwnConfirmationAndDoesNotUnlockTheWork() async throws {
+    let identity = UUID().uuidString
+    let repo = InkWorkRepository(http: makeTestHTTPClient(testID: identity, authenticated: true),
+                                 swrCache: IgngSwrCache(diskCache: nil))
+    InkTestURLProtocol.register(id: identity) { request in
+        let url = try #require(request.url)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(identity)")
+        let ack = request.value(forHTTPHeaderField: "X-IGNG-Review-Ack")
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        if url.query != "cover_only=true" {
+            return (response, Data(#"{"id":42,"access_state":"WARNING","warning_challenge":"work"}"#.utf8))
+        }
+        let body = ack == "picture"
+            ? #"{"cover_delivery":{"display":"IMAGE","url":"/api/v1/ink/works/42/media/image"}}"#
+            : #"{"cover_delivery":{"display":"WARN_IMAGE","warning_challenge":"picture"},"cover_url":"placeholder"}"#
+        return (response, Data(body.utf8))
+    }
+    defer { InkTestURLProtocol.unregister(id: identity) }
+    let warning = try await repo.getCover(workID: 42)
+    #expect(warning.imageURL == nil)
+    #expect(!repo.confirmReading(workID: 42, challenge: nil, subject: "cover"))
+    #expect(!repo.shouldRecheckCover(workID: 42))
+    #expect(repo.confirmReading(workID: 42, challenge: warning.coverDelivery?.warningChallenge, subject: "cover"))
+    #expect(repo.shouldRecheckCover(workID: 42))
+    #expect(!repo.shouldRecheckCover(workID: 43))
+    let confirmed = try await repo.getCover(workID: 42)
+    #expect(confirmed.imageURL == "/api/v1/ink/works/42/media/image")
+    let work = try await repo.getWorkDetail(workID: 42)
+    #expect(work.requiresWarning)
+}
+
+@MainActor @Test func privateSearchTermsAreScopedToTheAccount() throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    InkLocalStore(defaults: defaults, searchOwnerID: 1).recordSearchQuery("私密书")
+    #expect(InkLocalStore(defaults: defaults, searchOwnerID: 1).searchHistory == ["私密书"])
+    #expect(InkLocalStore(defaults: defaults, searchOwnerID: 2).searchHistory.isEmpty)
+    #expect(InkLocalStore(defaults: defaults).searchHistory.isEmpty)
+}

@@ -189,7 +189,7 @@ class InkAppContainer(
     )
 
     val discoverRepository = InkDiscoverRepository(httpClient, swrCache)
-    val libraryRepository = InkLibraryRepository(httpClient, swrCache)
+    val libraryRepository = InkLibraryRepository(httpClient, swrCache, ::reconcileFreshLibraryPage)
     private class OfflineLibrary(
         val owner: Long?,
         val storage: InkOfflineStorage,
@@ -647,7 +647,7 @@ class InkAppContainer(
         )
         appScope.launch {
             offlineStorage.warmIndexesAndSweepTempFiles()
-            shelfEntry?.data?.let { lib ->
+            shelfEntry?.takeIf { stamp == currentSessionStamp() }?.data?.let { lib ->
                 reconcileLibrarySnapshot(lib)
                 prefetchShelfCovers(lib)
             }
@@ -699,6 +699,28 @@ class InkAppContainer(
         }
     }
 
+    /** Only current network observations may revoke a download, never an old disk snapshot. */
+    private suspend fun reconcileFreshLibraryPage(page: InkLibraryDto, stamp: String) {
+        val downloads = offlineDownloadManager
+        val blocked = buildSet {
+            (page.favorites + page.personalWorks).forEach {
+                if (!it.available || it.limited || it.visibility != "PUBLIC" || it.coverDelivery?.display == "WARN_IMAGE") add(it.id)
+            }
+            page.progress.forEach {
+                val work = it.work
+                if (!work.available || work.limited || work.visibility != "PUBLIC" || work.coverDelivery?.display == "WARN_IMAGE") add(work.id)
+            }
+        }
+        for (id in blocked) {
+            if (stamp != currentSessionStamp() || stamp != swrCache.sessionStamp.value) return
+            swrCache.evictByTag(InkCacheTags.work(id), InkCacheTags.WORKS, InkCacheTags.NODES)
+            swrCache.removeSessionContent(InkDiskCodecs.chapterPrefix(id), stamp, byPrefix = true)
+            if (downloads.storage.hasWork(id) || downloads.tasks.value[id]?.isActive == true) {
+                downloads.deleteOfflineWork(id)
+            }
+        }
+    }
+
     /**
      * Reconciles per-work `edition_version` & `node_count` from bookshelf refreshes:
      * - When a book has a newer `edition_version` (or chapter count), softly invalidates that book's
@@ -706,12 +728,13 @@ class InkAppContainer(
      * - Tracks non-public covers for logout cleanup and evicts cached covers if a work becomes unavailable.
      */
     fun reconcileLibrarySnapshot(library: InkLibraryDto) {
-        library.favorites.forEach { fav ->
+        (library.favorites + library.personalWorks).forEach { fav ->
             reconcileWorkMetadata(
                 workId = fav.id,
                 editionVersion = fav.editionVersion,
                 nodeCount = fav.nodeCount,
                 visibility = fav.visibility,
+                limited = fav.limited || fav.coverDelivery?.display == "WARN_IMAGE",
                 available = fav.available,
                 coverUrl = fav.coverUrl,
             )
@@ -722,6 +745,7 @@ class InkAppContainer(
                 editionVersion = prog.work.editionVersion,
                 nodeCount = prog.work.nodeCount,
                 visibility = prog.work.visibility,
+                limited = prog.work.limited || prog.work.coverDelivery?.display == "WARN_IMAGE",
                 available = prog.work.available,
                 coverUrl = prog.work.coverUrl,
             )
@@ -735,7 +759,8 @@ class InkAppContainer(
                 editionVersion = w.editionVersion,
                 nodeCount = w.nodeCount,
                 visibility = w.visibility,
-                available = true,
+                limited = w.limited || w.coverDelivery?.display == "WARN_IMAGE",
+                available = w.available,
                 coverUrl = w.coverUrl,
             )
         }
@@ -746,6 +771,7 @@ class InkAppContainer(
         editionVersion: Int,
         nodeCount: Int,
         visibility: String,
+        limited: Boolean,
         available: Boolean,
         coverUrl: String?,
     ) {
@@ -764,7 +790,7 @@ class InkAppContainer(
         }
         if (!resolvedCover.isNullOrBlank()) {
             knownWorkCoverUrls[workId] = resolvedCover
-            if (visibility != "PUBLIC") {
+            if (visibility != "PUBLIC" || limited) {
                 restrictedCoverUrls.add(resolvedCover)
             }
         }
@@ -799,9 +825,11 @@ class InkAppContainer(
     fun prefetchShelfCovers(library: InkLibraryDto) {
         val now = System.currentTimeMillis()
         val urls = buildList {
-            library.progress.firstOrNull { it.work.available }?.work?.coverUrl?.let { add(it) }
+            library.progress.firstOrNull {
+                it.work.available && !it.work.limited && it.work.coverDelivery?.display != "WARN_IMAGE"
+            }?.work?.coverUrl?.let { add(it) }
             library.favorites.asSequence()
-                .filter { it.available && !it.coverUrl.isNullOrBlank() }
+                .filter { it.available && !it.limited && it.coverDelivery?.display != "WARN_IMAGE" && !it.coverUrl.isNullOrBlank() }
                 .mapNotNull { it.coverUrl }
                 .forEach { add(it) }
         }

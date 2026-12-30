@@ -48,7 +48,7 @@ import net.igng.core.designsystem.LocalIgngPullRefreshStyle
 import net.igng.core.designsystem.igngComposable
 import net.igng.core.designsystem.rememberIgngPredictiveBackState
 import net.igng.core.model.FamilySharedAccountHint
-import net.igng.ink.common.LocalInkCoverImageLoader
+import net.igng.ink.common.LocalInkCoverContainer
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.feature.explore.ExploreCollectionScreen
@@ -236,7 +236,7 @@ fun InkAppRoot(
         CompositionLocalProvider(
             LocalIgngPredictiveBackState provides predictiveBackState,
             LocalIgngPullRefreshStyle provides IgngPullRefreshStyle.TopBar,
-            LocalInkCoverImageLoader provides container.coverImageLoader,
+            LocalInkCoverContainer provides container,
         ) {
             IgngAdaptiveScaffold(
                 items = tabs,

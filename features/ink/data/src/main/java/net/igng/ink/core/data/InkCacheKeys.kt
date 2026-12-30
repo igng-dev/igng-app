@@ -127,14 +127,14 @@ object InkCachePolicies {
 object InkDiskCodecs {
     // Persistent core snapshots (`filesDir/igngink_persistent_cache`)
     val BOOTSTRAP = jsonDiskCodec("ink_bootstrap_v1", InkBootstrapDto.serializer())
-    val LIBRARY = jsonDiskCodec("ink_library_v1", InkLibraryDto.serializer(), allowUserOnlyDisk = true)
+    val LIBRARY = jsonDiskCodec("ink_library_v2", InkLibraryDto.serializer(), allowUserOnlyDisk = true)
     val LIBRARY_STATS_30 = jsonDiskCodec("ink_stats_30_v1", InkLibraryStatsDto.serializer(), allowUserOnlyDisk = true)
     val FOLLOWING_AUTHORS = jsonDiskCodec("ink_following_authors_v1", InkFollowingAuthorsDto.serializer(), allowUserOnlyDisk = true)
     val MODERATION = jsonDiskCodec("ink_moderation_v1", InkMyModerationDto.serializer(), allowUserOnlyDisk = true)
-    val DEFAULT_NOVELS = jsonDiskCodec("ink_works_novels_updated", InkWorksListDto.serializer())
-    val DEFAULT_NOVELS_NEW = jsonDiskCodec("ink_works_novels_new", InkWorksListDto.serializer())
-    val DEFAULT_COMICS = jsonDiskCodec("ink_works_comics_updated", InkWorksListDto.serializer())
-    val DEFAULT_COMICS_NEW = jsonDiskCodec("ink_works_comics_new", InkWorksListDto.serializer())
+    val DEFAULT_NOVELS = jsonDiskCodec("ink_works_v2_novels_updated", InkWorksListDto.serializer())
+    val DEFAULT_NOVELS_NEW = jsonDiskCodec("ink_works_v2_novels_new", InkWorksListDto.serializer())
+    val DEFAULT_COMICS = jsonDiskCodec("ink_works_v2_comics_updated", InkWorksListDto.serializer())
+    val DEFAULT_COMICS_NEW = jsonDiskCodec("ink_works_v2_comics_new", InkWorksListDto.serializer())
     val RECOMMEND_NOVELS = jsonDiskCodec("ink_rec_novels", InkRecommendResponseDto.serializer())
     val RECOMMEND_COMICS = jsonDiskCodec("ink_rec_comics", InkRecommendResponseDto.serializer())
     val TAGS = jsonDiskCodec("ink_tags_v1", InkTagsResponseDto.serializer())
@@ -160,7 +160,7 @@ object InkDiskCodecs {
     )
 
     fun authorPage(authorId: Int) = jsonDiskCodec(
-        diskKey = "ink_author_$authorId",
+        diskKey = "ink_author_v2_$authorId",
         serializer = InkAuthorPageDto.serializer(),
         useContentDisk = true,
     )

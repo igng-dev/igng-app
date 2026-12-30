@@ -10,6 +10,7 @@ import net.igng.core.data.IgngCacheScope
 import net.igng.core.data.IgngLocalJsonCache
 import net.igng.core.data.IgngSwrCache
 import net.igng.core.network.ApiResult
+import net.igng.core.network.ConditionalJsonResponse
 import net.igng.core.network.IgngClientConfig
 import net.igng.core.network.IgngHttpClient
 import net.igng.ink.core.model.InkDirectoryNodeDto
@@ -67,6 +68,121 @@ class InkCacheLogicTest {
         tokenProvider = { "test_token" },
         extraInterceptor = handler,
     )
+
+    @Test
+    fun signedInDiscoveryAndCoverRequestsCarryViewerAndOnlyExplicitAcknowledgement() = runTest {
+        val swr = IgngSwrCache(cacheScope = backgroundScope)
+        var calls = 0
+        val http = testHttpClient { chain ->
+            val req = chain.request()
+            assertTrue(req.header("Authorization")?.startsWith("Bearer ") == true)
+            val ack = req.header("X-IGNG-Review-Ack")
+            val body = when (calls++) {
+                0 -> {
+                    assertEquals("next", req.url.queryParameter("cursor"))
+                    """{"works":[]}"""
+                }
+                1 -> {
+                    assertEquals("query", req.url.queryParameter("q"))
+                    """{"works":[]}"""
+                }
+                2 -> {
+                    assertEquals("true", req.url.queryParameter("cover_only"))
+                    assertEquals(null, ack)
+                    """{"cover_delivery":{"display":"WARN_IMAGE","warning_challenge":"challenge"}}"""
+                }
+                else -> {
+                    assertEquals("true", req.url.queryParameter("cover_only"))
+                    assertEquals("challenge", ack)
+                    """{"cover_delivery":{"display":"IMAGE","url":"/api/v1/ink/works/11/media/avatar"}}"""
+                }
+            }
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                .code(200).message("Fixture").body(body.toResponseBody("application/json".toMediaType())).build()
+        }
+        val discover = InkDiscoverRepository(http, swr)
+        assertTrue(discover.listWorks(cursor = "next") is ApiResult.Success)
+        assertTrue(discover.listWorksConditional(q = "query") is ApiResult.Success)
+        val repo = InkWorkRepository(http, swr)
+        val warning = (repo.getCover(11) as ApiResult.Success).data.coverDelivery
+        assertFalse(repo.confirmReading(11, null, "cover"))
+        assertFalse(repo.shouldRecheckCover(11))
+        assertTrue(repo.confirmReading(11, warning?.warningChallenge, "cover"))
+        assertEquals("IMAGE", (repo.getCover(11) as ApiResult.Success).data.coverDelivery?.display)
+        assertTrue(repo.shouldRecheckCover(11))
+        assertFalse(repo.shouldRecheckCover(12))
+        assertEquals(4, calls)
+    }
+
+    @Test
+    fun shelfMergesCursorsWithoutLosingRevocationsOrReusingFirstPageEtag() = runTest {
+        val swr = IgngSwrCache(cacheScope = backgroundScope)
+        val repo = InkLibraryRepository(testHttpClient { chain ->
+            val req = chain.request()
+            val body = when (req.url.queryParameter("cursor")) {
+                null -> """{"favorites":[{"id":1},{"id":2,"visibility":"PRIVATE","limited":true,"available":true}],
+                    "personal_works":[{"id":1,"title":"旧记录","is_owner":true},{"id":2,"is_owner":true,"limited":true},{"id":5,"is_owner":true}],
+                    "progress":[{"work":{"id":1}}],"following_updates":[{"id":8},{"id":1}],"next_cursor":"more"}"""
+                "more" -> """{"favorites":[{"id":1,"available":false},{"id":3}],
+                    "personal_works":[{"id":5,"is_owner":true},{"id":6,"visibility":"PARTIAL"},{"id":7,"available":false}],
+                    "progress":[{"work":{"id":1,"available":false}},{"work":{"id":3}}]}"""
+                else -> error("Unexpected cursor")
+            }
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                .code(200).header("ETag", "page").message("Fixture").body(body.toResponseBody("application/json".toMediaType())).build()
+        }, swr)
+        val result = (repo.getLibraryConditional(null) as ApiResult.Success).data as ConditionalJsonResponse.Modified
+        assertEquals(null, result.etag)
+        assertEquals(listOf(1, 2, 3), result.data.favorites.map { it.id })
+        assertEquals(listOf(1, 3), result.data.progress.map { it.work.id })
+        assertEquals(8, result.data.followingUpdates.single().id)
+        assertEquals(listOf(2, 5), result.data.personalBooks(owned = true).map { it.id })
+        assertEquals(listOf(6), result.data.personalBooks(owned = false).map { it.id })
+        assertEquals("该作品已不可访问", result.data.personalWorks.first { it.id == 1 }.title)
+        assertFalse(result.data.allowsResume(7))
+        assertFalse(result.data.allowsResume(1))
+        assertTrue(result.data.allowsResume(2))
+    }
+
+    @Test
+    fun shelfRejectsPaginationCyclesAndSessionChanges() = runTest {
+        for (changeUser in listOf(false, true)) {
+            val swr = IgngSwrCache(cacheScope = backgroundScope)
+            var calls = 0
+            val repo = InkLibraryRepository(testHttpClient { chain ->
+                check(++calls <= 2)
+                if (changeUser && calls == 2) swr.updateSessionStamp("different-user")
+                val payload = if (changeUser && calls == 2) "{}" else """{"next_cursor":"same"}"""
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("Fixture").body(payload.toResponseBody("application/json".toMediaType())).build()
+            }, swr)
+            assertTrue(repo.getLibraryConditional(null) is ApiResult.Failure)
+            assertEquals(2, calls)
+        }
+    }
+
+    @Test
+    fun readerBundleUsesBooleanSwitchForBothOrdinaryAndRestrictedBooks() = runTest {
+        val swr = IgngSwrCache(cacheScope = backgroundScope)
+        val repo = InkWorkRepository(testHttpClient { chain ->
+            val request = chain.request()
+            val node = request.url.queryParameter("node_id")
+            assertEquals(if (node == "guest") "false" else "true", request.url.queryParameter("include_bookmarks"))
+            val body = if (node == "limited") {
+                """{"work":{"id":101,"access_state":"WARNING","warning_challenge":"confirm"},"bookmarks":[]}"""
+            } else {
+                """{"work":{"id":101,"access_state":"ALLOW"},"node":{"node":{"id":"$node"},"access_state":"ALLOW"},"bookmarks":[]}"""
+            }
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(200).message("Fixture").body(body.toResponseBody("application/json".toMediaType())).build()
+        }, swr)
+        val normal = (repo.getReaderBundle(101, "normal", includeBookmarks = true) as ApiResult.Success).data
+        assertEquals("normal", normal.node?.node?.id)
+        assertFalse(normal.work.requiresWarning)
+        val limited = (repo.getReaderBundle(101, "limited", includeBookmarks = true) as ApiResult.Success).data
+        assertTrue(limited.work.requiresWarning)
+        assertTrue(repo.getReaderBundle(101, "guest") is ApiResult.Success)
+    }
 
     @Test
     fun bundleRevocationSurvivesOfflineReopenAndKeepsUnrelatedWorks() = runTest {

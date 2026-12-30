@@ -255,7 +255,8 @@ class InkSettingsRepository(
     }
 
     private val keyPrefs = stringPreferencesKey("app_preferences_v1")
-    private val keySearchHistory = stringPreferencesKey("search_history_v1")
+    // Legacy history has no known owner. Never expose it in another account's search.
+    private fun searchKey(userId: Long?) = stringPreferencesKey("search_history_v2_" + (userId ?: "guest"))
     private val keyLocalHistory = stringPreferencesKey("local_read_history_v1")
     private val keySpoilerWorks = stringPreferencesKey("spoiler_works_v1")
     private val keyLocalBookmarks = stringPreferencesKey("local_bookmarks_v1")
@@ -274,8 +275,8 @@ class InkSettingsRepository(
         } ?: InkAppPreferences()
     }
 
-    val searchHistory: Flow<List<String>> = context.inkPrefsDataStore.data.map { store ->
-        store[keySearchHistory]?.let { raw ->
+    fun searchHistory(userId: Long?): Flow<List<String>> = context.inkPrefsDataStore.data.map { store ->
+        store[searchKey(userId)]?.let { raw ->
             runCatching { json.decodeFromString(ListSerializer(String.serializer()), raw) }.getOrNull()
         }.orEmpty()
     }
@@ -314,21 +315,21 @@ class InkSettingsRepository(
         }
     }
 
-    suspend fun recordSearchQuery(query: String) {
+    suspend fun recordSearchQuery(query: String, userId: Long?) {
         val clean = query.trim()
         if (clean.isEmpty()) return
         context.inkPrefsDataStore.edit { store ->
-            val existing = store[keySearchHistory]?.let { raw ->
+            val existing = store[searchKey(userId)]?.let { raw ->
                 runCatching { json.decodeFromString(ListSerializer(String.serializer()), raw) }.getOrNull()
             }.orEmpty()
             val updated = (listOf(clean) + existing.filterNot { it.equals(clean, ignoreCase = true) }).take(12)
-            store[keySearchHistory] = json.encodeToString(ListSerializer(String.serializer()), updated)
+            store[searchKey(userId)] = json.encodeToString(ListSerializer(String.serializer()), updated)
         }
     }
 
-    suspend fun clearSearchHistory() {
+    suspend fun clearSearchHistory(userId: Long?) {
         context.inkPrefsDataStore.edit { store ->
-            store.remove(keySearchHistory)
+            store.remove(searchKey(userId))
         }
     }
 

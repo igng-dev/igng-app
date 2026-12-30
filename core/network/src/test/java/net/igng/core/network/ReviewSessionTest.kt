@@ -46,10 +46,15 @@ class ReviewSessionTest {
         assertEquals("root,volume,chapter,child", ack("$root/media/7?item=3"))
         assertFalse(session.confirm(root, "a,,b", "item3"))
         assertFalse(session.confirm(root, "1,2,3,4,5,6,7,8,9", "item4"))
+        assertTrue(session.hasConfirmation(root, setOf("", "cover")))
+        assertFalse(session.hasConfirmation(root, setOf("cover")))
         time += 30 * 60_000
+        assertFalse(session.hasConfirmation(root, setOf("", "cover")))
         assertNull(ack(root))
         assertTrue(session.confirm(root, "new"))
+        assertTrue(session.confirm(root, "cover", "cover"))
         generation++
+        assertFalse(session.hasConfirmation(root, setOf("", "cover")))
         assertNotEquals(identifier, headers(root)[ReviewSession.SESSION_HEADER])
         assertNull(ack(root))
     }
