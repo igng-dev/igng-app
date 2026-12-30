@@ -198,6 +198,82 @@ struct InkBadge: View {
 
 // MARK: - Offline-Aware Fixed-Ratio Cover & Media Views (Fixes I5)
 
+/// A cover can require confirmation independently of the manuscript. Never
+/// render its placeholder as an image or reuse an offline cover while gated.
+private struct InkRestrictedCover: View {
+    @Environment(InkAppContext.self) private var context
+    @Environment(\.scenePhase) private var phase
+    let workID: Int
+    @State private var image: URL?
+    @State private var warning: InkMediaDeliveryDTO?
+    @State private var notice: String?
+    @State private var request = 0
+    @State private var loading = false
+
+    var body: some View {
+        Group {
+            if let image {
+                BentoAsyncImage(url: image, contentMode: .fill)
+            } else {
+                VStack(spacing: 4) {
+                    if loading { ProgressView() }
+                    else { Image(systemName: "eye.slash") }
+                    Text(notice ?? "查看封面").bentoType(.badge).multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .highPriorityGesture(TapGesture().onEnded { open() })
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("封面限制查看，点按确认")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { open() }
+            }
+        }
+        .alert("封面限制查看", isPresented: Binding(
+            get: { warning != nil }, set: { if !$0 { warning = nil } }
+        ), presenting: warning) { delivery in
+            Button("取消", role: .cancel) {}
+            Button("确认查看") {
+                guard context.isCurrentAccount,
+                      context.workRepository.confirmReading(workID: workID, challenge: delivery.warningChallenge, subject: "cover")
+                else { notice = "请重试"; return }
+                open()
+            }
+        } message: { delivery in
+            Text(delivery.warningMessage?.nilIfBlank ?? "此封面已标记为限制查看，是否继续？")
+        }
+        .task(id: request) {
+            guard request > 0, loading, context.isCurrentAccount else { return }
+            defer { loading = false }
+            do {
+                let result = try await context.workRepository.getCover(workID: workID)
+                guard !Task.isCancelled, context.isCurrentAccount, phase == .active else { return }
+                if let url = context.endpoints.resolveMediaURL(result.imageURL, workID: workID) {
+                    image = url
+                } else if let delivery = result.coverDelivery, delivery.display == "WARN_IMAGE",
+                          delivery.warningChallenge?.nilIfBlank != nil {
+                    warning = delivery
+                } else {
+                    notice = result.coverDelivery?.display == "PENDING_PLACEHOLDER" ? "审核中" : "暂无封面"
+                }
+            } catch {
+                notice = "重试"
+            }
+        }
+        .onChange(of: phase) { _, phase in
+            if phase == .background { image = nil; warning = nil }
+        }
+        .onDisappear { image = nil; warning = nil }
+    }
+
+    private func open() {
+        guard !loading else { return }
+        notice = nil
+        loading = true
+        request += 1
+    }
+}
+
 struct InkCoverView: View {
     @Environment(\.bentoPalette) private var palette
     let workID: Int?
@@ -210,11 +286,13 @@ struct InkCoverView: View {
     var cornerRadius: CGFloat = BentoRadius.xs
     var topBadge: String? = nil
     var hasUpdateDot: Bool = false
+    var delivery: InkMediaDeliveryDTO? = nil
 
     var body: some View {
         let ratio: CGFloat = isGallery ? (3.0 / 4.0) : (2.0 / 3.0)
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let resolvedString = endpoints.resolveMediaURLString(coverURL, workID: workID)
+        let raw = delivery?.url?.nilIfBlank ?? coverURL
+        let resolvedString = endpoints.resolveMediaURLString(raw, workID: workID)
         let localFile = mediaIndex?.localFileURL(workID: workID, mediaID: mediaID, remoteURL: resolvedString ?? coverURL)
 
         Color.clear
@@ -222,12 +300,19 @@ struct InkCoverView: View {
             .overlay {
                 ZStack {
                     palette.tileSoft.color
-                    if let remoteURL = resolvedString.flatMap(URL.init(string:)) {
+                    if let workID, delivery?.display == "WARN_IMAGE" {
+                        InkRestrictedCover(workID: workID)
+                            .id("\(workID):\(raw ?? ""):\(delivery?.accessGeneration ?? 0):\(delivery?.generation ?? 0)")
+                    } else if delivery?.display == "PENDING_PLACEHOLDER" {
+                        Text("审核中").bentoType(.badge)
+                    } else if delivery?.display == "UNAVAILABLE" || delivery?.display == "LIMITED_PLACEHOLDER" {
+                        Image(systemName: "eye.slash")
+                    } else if let remoteURL = resolvedString.flatMap(URL.init(string:)) {
                         BentoAsyncImage(
                             url: remoteURL,
                             contentMode: .fill,
                             fallbackSymbol: isGallery ? "photo.on.rectangle.angled" : "book.closed",
-                            offlineFile: localFile
+                            offlineFile: delivery?.cacheable == false ? nil : localFile
                         )
                     } else {
                         VStack(spacing: 4) {
@@ -320,10 +405,12 @@ struct InkWorkGridCard: View {
                 title: work.title,
                 isGallery: work.isGallery,
                 endpoints: endpoints,
-                mediaIndex: mediaIndex,
+                mediaIndex: work.visibility == "PUBLIC" && !work.limited ? mediaIndex : nil,
                 cornerRadius: BentoRadius.sm,
-                topBadge: work.metadata.completion == "COMPLETED" ? "完结" : nil
+                topBadge: work.metadata.completion == "COMPLETED" ? "完结" : nil,
+                delivery: work.coverDelivery
             )
+            if let label = work.audienceLabel { InkBadge(text: label, tone: .warning) }
             Text(work.title)
                 .bentoType(.bodyMedium)
                 .foregroundStyle(palette.textPrimary.color)
@@ -363,8 +450,9 @@ struct InkWorkListRow: View {
                     title: work.title,
                     isGallery: work.isGallery,
                     endpoints: endpoints,
-                    mediaIndex: mediaIndex,
-                    cornerRadius: BentoRadius.xs
+                    mediaIndex: work.visibility == "PUBLIC" && !work.limited ? mediaIndex : nil,
+                    cornerRadius: BentoRadius.xs,
+                    delivery: work.coverDelivery
                 )
                 .frame(width: 68)
 
@@ -386,6 +474,7 @@ struct InkWorkListRow: View {
                         }
                     }
 
+                    if let label = work.audienceLabel { InkBadge(text: label, tone: .warning) }
                     let unit = InkFormatters.episodeUnitLabel(work.type, galleryFormat: work.metadata.galleryFormat)
                     Text("\(work.author.displayName) · \(InkFormatters.completionLabel(work.metadata.completion, type: work.type)) · \(work.nodeCount) \(unit)")
                         .bentoType(.caption)

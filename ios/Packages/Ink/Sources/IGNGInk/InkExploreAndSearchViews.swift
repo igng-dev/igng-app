@@ -6,6 +6,7 @@ import SwiftUI
 
 struct InkExploreTabView: View {
     @Environment(\.bentoPalette) private var palette
+    @Environment(\.scenePhase) private var phase
     let context: InkAppContext
     let workType: String // MANUSCRIPT | GALLERY
     var initialTag: String? = nil
@@ -156,7 +157,7 @@ struct InkExploreTabView: View {
                 } else if works.isEmpty {
                     BentoEmptyState(
                         symbol: isGallery ? "photo.on.rectangle" : "book",
-                        title: filtered ? "没有符合条件的\(titleText)" : "暂无公开\(titleText)",
+                        title: filtered ? "没有符合条件的\(titleText)" : "暂无可见\(titleText)",
                         message: filtered ? "可以尝试清除标签筛选或切换排序方式。" : "作者发布作品后会第一时间出现在这里。"
                     )
                 } else if viewMode == .grid {
@@ -208,14 +209,17 @@ struct InkExploreTabView: View {
             }
             await reloadAll(force: false)
         }
+        .onChange(of: phase) { _, phase in
+            if phase == .active && !loading { Task { await reloadAll(force: true) } }
+        }
         .onChange(of: sortBy) { _, _ in
-            Task { await reloadWorksOnly(force: false) }
+            Task { await reloadWorksOnly() }
         }
         .onChange(of: selectedTag) { _, _ in
-            Task { await reloadWorksOnly(force: false) }
+            Task { await reloadWorksOnly() }
         }
         .onChange(of: includeAiFull) { _, _ in
-            Task { await reloadWorksOnly(force: false) }
+            Task { await reloadWorksOnly() }
         }
         .sheet(isPresented: $showFilterSheet) {
             NavigationStack {
@@ -272,7 +276,7 @@ struct InkExploreTabView: View {
     private var featuredHeroWork: InkWorkSummaryDTO? {
         guard recommendations.count < 3 else { return nil }
         return works
-            .filter { $0.visibility == "PUBLIC" }
+            .filter(\.mayRecommend)
             .max { ($0.rating.average ?? 0) < ($1.rating.average ?? 0) }
     }
 
@@ -344,7 +348,8 @@ struct InkExploreTabView: View {
                     title: entry.title,
                     isGallery: entry.isGallery,
                     endpoints: context.endpoints,
-                    mediaIndex: context.offlineStorage.mediaIndex
+                    mediaIndex: context.offlineStorage.mediaIndex,
+                    delivery: entry.coverDelivery
                 )
                 .frame(width: 60)
 
@@ -381,7 +386,8 @@ struct InkExploreTabView: View {
                     title: work.title,
                     isGallery: work.isGallery,
                     endpoints: context.endpoints,
-                    mediaIndex: context.offlineStorage.mediaIndex
+                    mediaIndex: context.offlineStorage.mediaIndex,
+                    delivery: work.coverDelivery
                 )
                 .frame(width: 80)
 
@@ -417,18 +423,16 @@ struct InkExploreTabView: View {
     private func reloadAll(force: Bool) async {
         let disc = context.discoverRepository
         let wType = workType
-        async let recTask = try? disc.listRecommended(type: wType, force: force)
+        async let recTask = try? disc.listRecommended(type: wType)
         async let tagsTask = try? disc.listTags(force: force)
-        await reloadWorksOnly(force: force)
-        if let rec = await recTask {
-            recommendations = rec.entries
-        }
+        await reloadWorksOnly()
+        recommendations = await recTask?.entries ?? []
         if let loadedTags = await tagsTask {
             tags = loadedTags.tags
         }
     }
 
-    private func reloadWorksOnly(force: Bool) async {
+    private func reloadWorksOnly() async {
         generation += 1
         let request = generation
         let filters = query
@@ -439,19 +443,20 @@ struct InkExploreTabView: View {
         errorMessage = nil
         isOfflineBanner = !context.downloadManager.isNetworkConnected()
         do {
-            let res = try await context.discoverRepository.listWorksCached(
+            let res = try await context.discoverRepository.listWorks(
                 type: workType,
                 tag: selectedTag.nilIfBlank,
                 sortBy: sortBy,
-                includeAiFull: includeAiFull,
-                force: force
+                includeAiFull: includeAiFull
             )
             guard request == generation, filters == query else { return }
             loadedQuery = filters
             works = res.works
             nextCursor = res.nextCursor
+            await context.reconcileAudience(res.works)
         } catch {
             guard request == generation, filters == query else { return }
+            works = []
             errorMessage = InkErrorMapper.describe(error)
         }
         loading = false
@@ -470,10 +475,11 @@ struct InkExploreTabView: View {
             cursor: cursor
         ) {
             guard request == generation, loadedQuery == query, cursor == nextCursor else { return }
-            let existingIDs = Set(works.map(\.id))
-            let appended = res.works.filter { !existingIDs.contains($0.id) }
+            var existingIDs = Set(works.map(\.id))
+            let appended = res.works.filter { existingIDs.insert($0.id).inserted }
             works.append(contentsOf: appended)
             nextCursor = res.nextCursor
+            await context.reconcileAudience(res.works)
         }
     }
 }
@@ -482,6 +488,7 @@ struct InkExploreTabView: View {
 
 struct InkSearchView: View {
     @Environment(\.bentoPalette) private var palette
+    @Environment(\.scenePhase) private var phase
     let context: InkAppContext
     let initialType: String?
 
@@ -610,13 +617,13 @@ struct InkSearchView: View {
                 }
             } else {
                 BentoListPage("", onRefresh: {
-                    await executeSearch(submittedQuery, scope: typeScope, force: true)
+                    await executeSearch(submittedQuery, scope: typeScope)
                 }) {
                     if loading {
                         BentoLoadingView("正在搜索…")
                     } else if let errorMessage, results.isEmpty {
                         BentoErrorState(title: "搜索失败", message: errorMessage) {
-                            Task { await executeSearch(submittedQuery, scope: typeScope, force: true) }
+                            Task { await executeSearch(submittedQuery, scope: typeScope) }
                         }
                     } else if results.isEmpty {
                         BentoEmptyState(
@@ -661,6 +668,11 @@ struct InkSearchView: View {
                 hotTags = loaded.tags
             }
         }
+        .onChange(of: phase) { _, phase in
+            if phase == .active && !submittedQuery.isEmpty {
+                Task { await executeSearch(submittedQuery, scope: typeScope) }
+            }
+        }
         .onChange(of: typeScope) { _, next in
             if !submittedQuery.isEmpty {
                 Task { await executeSearch(submittedQuery, scope: next) }
@@ -668,7 +680,7 @@ struct InkSearchView: View {
         }
     }
 
-    private func executeSearch(_ rawTerm: String, scope: String, force: Bool = false) async {
+    private func executeSearch(_ rawTerm: String, scope: String) async {
         guard let clean = rawTerm.nilIfBlank else { return }
         searchGeneration += 1
         let generation = searchGeneration
@@ -681,15 +693,15 @@ struct InkSearchView: View {
         errorMessage = nil
         let effectiveType = (scope == "ALL") ? nil : scope
         do {
-            let res = try await context.discoverRepository.listWorksCached(
+            let res = try await context.discoverRepository.listWorks(
                 type: effectiveType,
                 q: clean,
-                sortBy: "updated",
-                force: force
+                sortBy: "updated"
             )
             guard generation == searchGeneration else { return }
             results = res.works
             nextCursor = res.nextCursor
+            await context.reconcileAudience(res.works)
         } catch {
             guard generation == searchGeneration else { return }
             errorMessage = InkErrorMapper.describe(error)
@@ -708,9 +720,10 @@ struct InkSearchView: View {
                 type: effectiveType, q: submittedQuery, sortBy: "updated", cursor: cursor
             )
             guard generation == searchGeneration else { return }
-            let existing = Set(results.map(\.id))
-            results.append(contentsOf: res.works.filter { !existing.contains($0.id) })
+            var existing = Set(results.map(\.id))
+            results.append(contentsOf: res.works.filter { existing.insert($0.id).inserted })
             nextCursor = res.nextCursor
+            await context.reconcileAudience(res.works)
         } catch {
             guard generation == searchGeneration else { return }
             errorMessage = InkErrorMapper.describe(error)
@@ -723,6 +736,7 @@ struct InkSearchView: View {
 
 struct InkAuthorView: View {
     @Environment(\.bentoPalette) private var palette
+    @Environment(\.scenePhase) private var phase
     let context: InkAppContext
     let authorID: Int
 
@@ -736,12 +750,12 @@ struct InkAuthorView: View {
         VStack(spacing: 0) {
             InkSubpageHeader(page?.author.displayName ?? "作者主页")
 
-            BentoListPage("", onRefresh: { await loadAuthor(force: true) }) {
+            BentoListPage("", onRefresh: { await loadAuthor() }) {
                 if loading && page == nil {
                     BentoLoadingView("正在加载作者信息…")
                 } else if let errorMessage, page == nil {
                     BentoErrorState(title: "作者信息加载失败", message: errorMessage) {
-                        Task { await loadAuthor(force: true) }
+                        Task { await loadAuthor() }
                     }
                 } else if let page {
                     BentoCard {
@@ -782,7 +796,7 @@ struct InkAuthorView: View {
                     if page.works.isEmpty {
                         BentoEmptyState(
                             symbol: "book.closed",
-                            title: "暂无公开作品",
+                            title: "暂无可见作品",
                             message: "该作者尚未公开发布作品。"
                         )
                     } else {
@@ -811,31 +825,35 @@ struct InkAuthorView: View {
             }
         }
         .background(palette.canvas.color)
-        .task {
-            await loadAuthor(force: false)
+        .task { await loadAuthor() }
+        .onChange(of: phase) { _, phase in
+            if phase == .active && !loading { Task { await loadAuthor() } }
         }
     }
 
-    private func loadAuthor(force: Bool) async {
+    private func loadAuthor() async {
         loading = page == nil
         errorMessage = nil
         do {
-            page = try await context.discoverRepository.getAuthorPage(authorID: authorID, force: force)
+            page = try await context.discoverRepository.getAuthorPage(authorID: authorID)
+            await context.reconcileAudience(page?.works ?? [])
         } catch {
+            page = nil
             errorMessage = InkErrorMapper.describe(error)
         }
         loading = false
     }
 
     private func loadMore(cursor: String) async {
-        guard !loadingMore else { return }
+        guard !loadingMore, !loading, page?.nextCursor == cursor else { return }
         loadingMore = true
         if let more = try? await context.discoverRepository.getAuthorPage(authorID: authorID, cursor: cursor),
-           var cur = page {
-            let existing = Set(cur.works.map(\.id))
-            cur.works.append(contentsOf: more.works.filter { !existing.contains($0.id) })
+           var cur = page, cur.nextCursor == cursor {
+            var existing = Set(cur.works.map(\.id))
+            cur.works.append(contentsOf: more.works.filter { existing.insert($0.id).inserted })
             cur.nextCursor = more.nextCursor
             page = cur
+            await context.reconcileAudience(more.works)
         }
         loadingMore = false
     }

@@ -1930,14 +1930,10 @@ fun InkReaderScreen(
                 chromeVisible = false
                 onOpenEssays(workId)
             },
-            onOpenDownload = {
+            onOpenDownload = if (work?.permitsOffline == true) ({
                 chromeVisible = false
-                if (work != null) {
-                    showDownloadSheet = true
-                } else {
-                    showReaderBanner("作品目录尚未加载完成", ReaderBannerTone.NEUTRAL)
-                }
-            },
+                showDownloadSheet = true
+            }) else null,
             onRefreshChapter = {
                 chromeVisible = false
                 holder.requestChapter(activeNodeId, forceRefresh = true)
@@ -2210,7 +2206,7 @@ fun InkReaderScreen(
         )
     }
 
-    if (showDownloadSheet && work != null) {
+    if (showDownloadSheet && work?.permitsOffline == true) {
         InkOfflineDownloadSheet(
             container = container,
             work = work,

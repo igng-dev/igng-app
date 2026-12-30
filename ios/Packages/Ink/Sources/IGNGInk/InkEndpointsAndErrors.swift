@@ -354,9 +354,15 @@ public enum InkFormatters {
         }
     }
 
+    public static func audienceLabel(visibility: String, limited: Bool) -> String? {
+        let scope = visibilityBadge(visibility)
+        guard limited else { return scope }
+        return scope.map { $0 + " · 限制查看" } ?? "限制查看"
+    }
+
     public static func visibilityBadge(_ visibility: String?) -> String? {
         switch visibility {
-        case "PRIVATE": return "仅自己可见"
+        case "PRIVATE": return "私密"
         case "PARTIAL": return "部分可见"
         default: return nil
         }

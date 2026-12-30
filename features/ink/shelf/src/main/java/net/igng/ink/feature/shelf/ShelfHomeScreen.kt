@@ -101,12 +101,15 @@ import net.igng.ink.core.model.InkFormatters
 import net.igng.ink.core.model.InkLibraryDto
 import net.igng.ink.core.model.InkLibraryFavoriteDto
 import net.igng.ink.core.model.InkLibraryProgressDto
+import net.igng.ink.core.model.InkMediaDeliveryDto
 import net.igng.ink.core.model.InkOfflineWorkSummary
 import net.igng.ink.core.model.InkViewMode
 import net.igng.ink.core.model.InkWorkDetailDto
 
 private enum class ShelfFilter(val label: String) {
-    ALL("全部"),
+    ALL("全部收藏"),
+    OWNED("我的作品"),
+    INVITED("受邀作品"),
     DOWNLOADED("已下载"),
     UPDATED("有更新"),
     NOVEL("小说"),
@@ -139,9 +142,11 @@ fun ShelfHomeScreen(
 
     val isAuthenticated = activeAccount != null && sessionAuthStatus == SessionAuthStatus.ACTIVE
     val scopedUserId = if (isAuthenticated) activeAccount?.userId else null
-    val localHistory by remember(scopedUserId) {
-        container.settingsRepository.localReadHistoryFlow(scopedUserId)
-    }.collectAsState(initial = emptyList())
+    val stamp by container.swrCache.sessionStamp.collectAsState()
+    val localHistory by androidx.compose.runtime.key(scopedUserId) {
+        remember(scopedUserId) { container.settingsRepository.localReadHistoryFlow(scopedUserId) }
+            .collectAsState(initial = emptyList())
+    }
 
     val (libraryState, libraryHandle) = rememberConditionalSwrResource<InkLibraryDto>(
         cache = container.swrCache,
@@ -163,13 +168,15 @@ fun ShelfHomeScreen(
         }
     }
 
-    var filter by remember { mutableStateOf(ShelfFilter.ALL) }
-    var manageMode by remember { mutableStateOf(false) }
-    var selectedIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
-    var actionSheetBook by remember { mutableStateOf<InkLibraryFavoriteDto?>(null) }
-    var showUpdatesSheet by remember { mutableStateOf(false) }
-    var batchBusy by remember { mutableStateOf(false) }
-    var downloadSheetWork by remember { mutableStateOf<InkWorkDetailDto?>(null) }
+    var filter by remember(stamp) { mutableStateOf(ShelfFilter.ALL) }
+    val personalTab = filter == ShelfFilter.OWNED || filter == ShelfFilter.INVITED
+    val canManage = !personalTab && filter != ShelfFilter.DOWNLOADED
+    var manageMode by remember(stamp) { mutableStateOf(false) }
+    var selectedIds by remember(stamp) { mutableStateOf<Set<Int>>(emptySet()) }
+    var actionSheetBook by remember(stamp) { mutableStateOf<InkLibraryFavoriteDto?>(null) }
+    var showUpdatesSheet by remember(stamp) { mutableStateOf(false) }
+    var batchBusy by remember(stamp) { mutableStateOf(false) }
+    var downloadSheetWork by remember(stamp) { mutableStateOf<InkWorkDetailDto?>(null) }
 
     val offlineCatalog by container.offlineStorage.catalog.collectAsState()
     val completedByWork by container.offlineStorage.completedNodesByWork.collectAsState()
@@ -190,9 +197,13 @@ fun ShelfHomeScreen(
     val localByWorkId = remember(localHistory) { localHistory.associateBy { it.workId } }
     val updatedCount = remember(favorites) { favorites.count { it.hasUpdate && it.available } }
 
-    val filteredFavorites = remember(favorites, filter, offlineCatalog) {
+    val owned = remember(library?.personalWorks) { library?.personalBooks(owned = true).orEmpty() }
+    val invited = remember(library?.personalWorks) { library?.personalBooks(owned = false).orEmpty() }
+    val visibleBooks = remember(favorites, owned, invited, filter, offlineCatalog) {
         when (filter) {
             ShelfFilter.ALL -> favorites
+            ShelfFilter.OWNED -> owned
+            ShelfFilter.INVITED -> invited
             ShelfFilter.DOWNLOADED -> favorites.filter { it.id in offlineCatalog }
             ShelfFilter.UPDATED -> favorites.filter { it.hasUpdate && it.available }
             ShelfFilter.NOVEL -> favorites.filter { !it.isGallery }
@@ -201,16 +212,18 @@ fun ShelfHomeScreen(
     }
 
     // Most recent reading item (cloud + unsynced local offline fallback when logged in; local record when guest)
-    val latestProgress = remember(isAuthenticated, cloudProgress) {
+    val latestProgress = remember(isAuthenticated, library) {
         if (isAuthenticated && cloudProgress.isNotEmpty()) {
-            cloudProgress.firstOrNull { it.work.available }
+            cloudProgress.firstOrNull { it.work.available && library?.allowsResume(it.work.id) == true }
         } else {
             null
         }
     }
-    val latestPendingLocal = remember(isAuthenticated, localHistory) {
+    val latestPendingLocal = remember(isAuthenticated, localHistory, library) {
         if (isAuthenticated) {
-            localHistory.firstOrNull { it.pendingSync && !it.nodeId.isNullOrBlank() }
+            localHistory.firstOrNull {
+                it.pendingSync && !it.nodeId.isNullOrBlank() && library?.allowsResume(it.workId) == true
+            }
         } else {
             null
         }
@@ -236,7 +249,7 @@ fun ShelfHomeScreen(
             actionSheetBook = item
             return
         }
-        if (item.hasUpdate && isAuthenticated) {
+        if (!personalTab && item.hasUpdate && isAuthenticated && !item.limited) {
             scope.launch { container.libraryRepository.markSeen(item.id) }
         }
         val pendingLocalNode = localByWorkId[item.id]?.takeIf { it.pendingSync }?.nodeId?.takeIf { it.isNotBlank() }
@@ -272,9 +285,9 @@ fun ShelfHomeScreen(
                         style = IgngTheme.type.pageTitle,
                         color = colors.textPrimary,
                     )
-                    if (!manageMode && favorites.isNotEmpty()) {
+                    if (!manageMode && visibleBooks.isNotEmpty()) {
                         Text(
-                            text = "${favorites.size}",
+                            text = "${visibleBooks.size}",
                             style = IgngTheme.type.caption,
                             color = colors.textMuted,
                         )
@@ -318,7 +331,7 @@ fun ShelfHomeScreen(
                                 tint = colors.textPrimary,
                             )
                         }
-                        if (favorites.isNotEmpty()) {
+                        if (canManage && favorites.isNotEmpty()) {
                             IconButton(onClick = { manageMode = true }) {
                                 Icon(Icons.Outlined.Edit, contentDescription = "书架管理", tint = colors.textPrimary)
                             }
@@ -393,11 +406,22 @@ fun ShelfHomeScreen(
                                 val ratio = if (latestPendingLocal.nodeIndex != null && latestPendingLocal.nodeTotal != null && latestPendingLocal.nodeTotal!! > 0) {
                                     (latestPendingLocal.nodeIndex!!.toFloat() / latestPendingLocal.nodeTotal!!.toFloat()).coerceIn(0f, 1f)
                                 } else null
+                                val remote = progressByWorkId[latestPendingLocal.workId]?.work
+                                val favorite = favorites.firstOrNull { it.id == latestPendingLocal.workId }
+                                    ?: library?.personalWorks?.firstOrNull { it.id == latestPendingLocal.workId }
+                                val limited = remote?.limited == true || favorite?.limited == true
                                 ContinueReadingCard(
-                                    title = latestPendingLocal.title,
-                                    coverUrl = latestPendingLocal.coverUrl,
+                                    title = remote?.title ?: favorite?.title ?: latestPendingLocal.title,
+                                    coverUrl = when {
+                                        remote != null -> remote.coverUrl
+                                        favorite != null -> favorite.coverUrl
+                                        else -> latestPendingLocal.coverUrl
+                                    },
+                                    workId = latestPendingLocal.workId,
+                                    coverDelivery = if (remote != null) remote.coverDelivery else favorite?.coverDelivery,
+                                    limited = limited,
                                     isGallery = latestPendingLocal.type == "GALLERY",
-                                    chapterLabel = latestPendingLocal.nodeTitle ?: "继续阅读",
+                                    chapterLabel = if (limited) "继续阅读" else latestPendingLocal.nodeTitle ?: "继续阅读",
                                     progressRatio = ratio,
                                     durationSec = latestPendingLocal.seconds,
                                     endpoints = container.endpoints,
@@ -411,8 +435,12 @@ fun ShelfHomeScreen(
                                 ContinueReadingCard(
                                     title = latestProgress.work.title,
                                     coverUrl = latestProgress.work.coverUrl,
+                                    workId = latestProgress.work.id,
+                                    coverDelivery = latestProgress.work.coverDelivery,
+                                    limited = latestProgress.work.limited,
                                     isGallery = latestProgress.work.isGallery,
-                                    chapterLabel = localPending?.nodeTitle ?: latestProgress.nodeTitle ?: "继续阅读",
+                                    chapterLabel = if (latestProgress.work.limited) "继续阅读"
+                                        else localPending?.nodeTitle ?: latestProgress.nodeTitle ?: "继续阅读",
                                     progressRatio = latestProgress.progressRatio,
                                     durationSec = maxOf(latestProgress.seconds, localPending?.seconds ?: 0),
                                     endpoints = container.endpoints,
@@ -470,7 +498,7 @@ fun ShelfHomeScreen(
                         }
 
                         // Filter chip strip
-                        if (favorites.isNotEmpty() || offlineWorks.isNotEmpty()) {
+                        if (isAuthenticated || offlineWorks.isNotEmpty()) {
                             item(key = "shelf_filters") {
                                 Row(
                                     modifier = Modifier
@@ -479,8 +507,12 @@ fun ShelfHomeScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     ShelfFilter.entries.forEach { tab ->
+                                        if ((!isAuthenticated || manageMode) && (tab == ShelfFilter.OWNED || tab == ShelfFilter.INVITED)) return@forEach
+                                        if (manageMode && tab == ShelfFilter.DOWNLOADED) return@forEach
                                         val selected = filter == tab
                                         val label = when {
+                                            tab == ShelfFilter.OWNED -> "我的作品 (${owned.size})"
+                                            tab == ShelfFilter.INVITED -> "受邀作品 (${invited.size})"
                                             tab == ShelfFilter.UPDATED && updatedCount > 0 -> "${tab.label} ($updatedCount)"
                                             tab == ShelfFilter.DOWNLOADED && offlineWorks.isNotEmpty() -> "${tab.label} (${offlineWorks.size})"
                                             else -> tab.label
@@ -552,7 +584,7 @@ fun ShelfHomeScreen(
                             isAuthenticated && libraryState.isInitialLoading && offlineWorks.isEmpty() -> {
                                 item(key = "loading") { IgngLoadingBlock() }
                             }
-                            isAuthenticated && libraryState.error != null && favorites.isEmpty() -> {
+                            isAuthenticated && libraryState.error != null && visibleBooks.isEmpty() -> {
                                 item(key = "error") {
                                     IgngErrorTile(
                                         title = "书架加载失败",
@@ -664,14 +696,23 @@ fun ShelfHomeScreen(
                                     }
                                 }
                             }
-                            filteredFavorites.isEmpty() -> {
+                            personalTab && visibleBooks.isEmpty() -> {
+                                item(key = "empty_personal") {
+                                    IgngEmptyTile(
+                                        title = if (filter == ShelfFilter.OWNED) "暂无我的作品" else "暂无受邀作品",
+                                        subtitle = if (filter == ShelfFilter.OWNED) "发布后的作品会在这里显示，无需加入收藏。"
+                                            else "作者邀请你查看的作品会在这里显示，无需加入收藏。",
+                                    )
+                                }
+                            }
+                            visibleBooks.isEmpty() -> {
                                 item(key = "empty_shelf") {
                                     ShelfEmptyGuide(
                                         title = if (favorites.isEmpty()) "书架还有空位" else "当前筛选下暂无作品",
                                         subtitle = if (favorites.isEmpty()) {
                                             "去小说或漫画书城挑一本好故事加入书架吧。"
                                         } else {
-                                            "试试切换「全部」筛选查看完整书架。"
+                                            "试试切换「全部收藏」查看已收藏的作品。"
                                         },
                                         onExploreNovels = onOpenExploreNovels,
                                         onExploreComics = onOpenExploreComics,
@@ -679,7 +720,7 @@ fun ShelfHomeScreen(
                                 }
                             }
                             prefs.shelfViewMode == InkViewMode.GRID -> {
-                                val rows = filteredFavorites.chunked(3)
+                                val rows = visibleBooks.chunked(3)
                                 items(rows, key = { chunk -> "row_${chunk.joinToString("_") { it.id.toString() }}" }) { rowItems ->
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -719,7 +760,7 @@ fun ShelfHomeScreen(
                                 }
                             }
                             else -> {
-                                items(filteredFavorites, key = { "list_${it.id}" }) { book ->
+                                items(visibleBooks, key = { "list_${it.id}" }) { book ->
                                     val prog = progressByWorkId[book.id]
                                     val localRec = localByWorkId[book.id]
                                     val selected = selectedIds.contains(book.id)
@@ -751,7 +792,7 @@ fun ShelfHomeScreen(
                 }
 
                 // Batch manage floating bottom action bar
-                if (manageMode) {
+                if (manageMode && canManage) {
                     Row(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
@@ -765,14 +806,14 @@ fun ShelfHomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = if (selectedIds.size == filteredFavorites.size) "取消全选" else "全选",
+                            text = if (selectedIds.size == visibleBooks.size) "取消全选" else "全选",
                             style = IgngTheme.type.bodyMedium,
                             color = colors.accent,
                             modifier = Modifier.clickable {
-                                selectedIds = if (selectedIds.size == filteredFavorites.size) {
+                                selectedIds = if (selectedIds.size == visibleBooks.size) {
                                     emptySet()
                                 } else {
-                                    filteredFavorites.map { it.id }.toSet()
+                                    visibleBooks.map { it.id }.toSet()
                                 }
                             },
                         )
@@ -783,8 +824,9 @@ fun ShelfHomeScreen(
                             onClick = {
                                 scope.launch {
                                     batchBusy = true
-                                    val idsToRemove = selectedIds
+                                    val idsToRemove = selectedIds.intersect(favorites.map { it.id }.toSet())
                                     idsToRemove.forEach { wid ->
+                                        if (stamp != container.swrCache.sessionStamp.value) return@launch
                                         container.libraryRepository.setFavorite(wid, false)
                                     }
                                     selectedIds = emptySet()
@@ -801,7 +843,7 @@ fun ShelfHomeScreen(
     }
 
     // Long-press quick action sheet (Qidian / Fanqie style)
-    actionSheetBook?.let { book ->
+    visibleBooks.firstOrNull { it.id == actionSheetBook?.id }?.let { book ->
         val prog = progressByWorkId[book.id]
         val localPending = localByWorkId[book.id]?.takeIf { it.pendingSync }
         IgngDetailSheet(
@@ -817,7 +859,7 @@ fun ShelfHomeScreen(
                 if (book.available) {
                     IgngListRow(
                         title = if (book.hasProgress || prog != null || localPending != null) "继续阅读" else "开始阅读",
-                        subtitle = localPending?.nodeTitle ?: prog?.nodeTitle,
+                        subtitle = if (book.limited) "限制查看" else localPending?.nodeTitle ?: prog?.nodeTitle,
                         icon = Icons.Outlined.AutoStories,
                         onClick = {
                             actionSheetBook = null
@@ -835,26 +877,31 @@ fun ShelfHomeScreen(
                     )
                     IgngHairlineDivider()
                     val existingOffline = offlineCatalog[book.id]
-                    IgngListRow(
-                        title = when {
-                            existingOffline?.hasUpdate == true -> "更新离线章节"
-                            existingOffline != null -> "管理 / 补下离线章节"
-                            else -> "离线下载到本地"
-                        },
-                        subtitle = existingOffline?.let {
-                            "已离线 ${it.downloadedNodeCount} ${InkFormatters.episodeUnitLabel(book.type)} · ${InkFormatters.formatStorageSize(it.totalBytes)}"
-                        },
-                        icon = Icons.Outlined.DownloadForOffline,
-                        onClick = {
-                            actionSheetBook = null
-                            scope.launch {
-                                when (val res = container.workRepository.getWorkDetailCached(book.id)) {
-                                    is ApiResult.Success -> downloadSheetWork = res.data
-                                    is ApiResult.Failure -> onShowMessage(res.error.message)
+                    if (book.visibility == "PUBLIC" && !book.limited && book.coverDelivery?.display != "WARN_IMAGE") {
+                        IgngListRow(
+                            title = when {
+                                existingOffline?.hasUpdate == true -> "更新离线章节"
+                                existingOffline != null -> "管理 / 补下离线章节"
+                                else -> "离线下载到本地"
+                            },
+                            subtitle = existingOffline?.let {
+                                "已离线 ${it.downloadedNodeCount} ${InkFormatters.episodeUnitLabel(book.type)} · ${InkFormatters.formatStorageSize(it.totalBytes)}"
+                            },
+                            icon = Icons.Outlined.DownloadForOffline,
+                            onClick = {
+                                actionSheetBook = null
+                                scope.launch {
+                                    when (val res = container.workRepository.getWorkDetailCached(book.id)) {
+                                        is ApiResult.Success -> {
+                                            if (res.data.permitsOffline) downloadSheetWork = res.data
+                                            else onShowMessage("该作品暂不支持离线下载")
+                                        }
+                                        is ApiResult.Failure -> onShowMessage(res.error.message)
+                                    }
                                 }
-                            }
-                        },
-                    )
+                            },
+                        )
+                    }
                     if (existingOffline != null) {
                         IgngHairlineDivider()
                         IgngListRow(
@@ -870,7 +917,7 @@ fun ShelfHomeScreen(
                             },
                         )
                     }
-                    if (book.hasUpdate) {
+                    if (canManage && book.hasUpdate) {
                         IgngHairlineDivider()
                         IgngListRow(
                             title = "标记已读（消除更新红点）",
@@ -885,27 +932,29 @@ fun ShelfHomeScreen(
                     }
                     IgngHairlineDivider()
                 }
-                IgngListRow(
-                    title = "进入批量管理",
-                    icon = Icons.Outlined.Edit,
-                    onClick = {
-                        actionSheetBook = null
-                        manageMode = true
-                        selectedIds = setOf(book.id)
-                    },
-                )
-                IgngHairlineDivider()
-                IgngListRow(
-                    title = "移出书架",
-                    icon = Icons.Outlined.DeleteOutline,
-                    onClick = {
-                        actionSheetBook = null
-                        scope.launch {
-                            container.libraryRepository.setFavorite(book.id, false)
-                            libraryHandle.silentRefresh()
-                        }
-                    },
-                )
+                if (canManage) {
+                    IgngListRow(
+                        title = "进入批量管理",
+                        icon = Icons.Outlined.Edit,
+                        onClick = {
+                            actionSheetBook = null
+                            manageMode = true
+                            selectedIds = setOf(book.id)
+                        },
+                    )
+                    IgngHairlineDivider()
+                    IgngListRow(
+                        title = "移出书架",
+                        icon = Icons.Outlined.DeleteOutline,
+                        onClick = {
+                            actionSheetBook = null
+                            scope.launch {
+                                container.libraryRepository.setFavorite(book.id, false)
+                                libraryHandle.silentRefresh()
+                            }
+                        },
+                    )
+                }
             }
         }
     }
@@ -933,7 +982,7 @@ fun ShelfHomeScreen(
         }
     }
 
-    downloadSheetWork?.let { detail ->
+    downloadSheetWork?.takeIf { it.permitsOffline && library?.allowsResume(it.id) == true }?.let { detail ->
         val curNodeId = localByWorkId[detail.id]?.effectiveEpisodeNodeId
             ?: progressByWorkId[detail.id]?.targetNodeId
         InkOfflineDownloadSheet(
@@ -1034,6 +1083,9 @@ private fun ContinueReadingCard(
     endpoints: net.igng.ink.core.model.InkSiteEndpoints,
     onContinue: () -> Unit,
     onOpenDetail: () -> Unit,
+    workId: Int = 0,
+    coverDelivery: InkMediaDeliveryDto? = null,
+    limited: Boolean = false,
 ) {
     val colors = IgngTheme.colors
     Row(
@@ -1049,6 +1101,9 @@ private fun ContinueReadingCard(
     ) {
         InkCoverArt(
             coverUrl = coverUrl,
+            workId = workId,
+            coverDelivery = coverDelivery,
+            limited = limited,
             title = title,
             isGallery = isGallery,
             endpoints = endpoints,
@@ -1123,6 +1178,9 @@ private fun ShelfGridBookCell(
         ) {
             InkCoverArt(
                 coverUrl = book.coverUrl,
+                workId = book.id,
+                coverDelivery = book.coverDelivery,
+                limited = book.limited,
                 title = book.title,
                 isGallery = book.isGallery,
                 endpoints = endpoints,
@@ -1246,6 +1304,9 @@ private fun ShelfListBookRow(
         }
         InkCoverArt(
             coverUrl = book.coverUrl,
+            workId = book.id,
+            coverDelivery = book.coverDelivery,
+            limited = book.limited,
             title = book.title,
             isGallery = book.isGallery,
             endpoints = endpoints,
@@ -1264,6 +1325,7 @@ private fun ShelfListBookRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
+                if (book.available) InkFormatters.visibilityBadge(book.visibility)?.let { IgngBadge(it, tone = IgngBadgeTone.Warning) }
                 if (book.isGallery) IgngBadge("漫画", tone = IgngBadgeTone.Neutral)
                 if (hasSyncConflict) IgngBadge("进度待合并", tone = IgngBadgeTone.Accent)
                 if (activeTask != null && activeTask.isActive) {

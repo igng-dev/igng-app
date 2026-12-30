@@ -132,6 +132,12 @@ data class InkWorkMetadataDto(
 )
 
 @Serializable
+data class InkCoverResponseDto(
+    @SerialName("cover_delivery") val coverDelivery: InkMediaDeliveryDto? = null,
+    @SerialName("cover_url") val coverUrl: String? = null,
+)
+
+@Serializable
 data class InkWorkSummaryDto(
     val id: Int = 0,
     val type: String = "MANUSCRIPT",
@@ -146,7 +152,13 @@ data class InkWorkSummaryDto(
     @SerialName("updated_at") val updatedAt: String? = null,
     @SerialName("node_count") val nodeCount: Int = 0,
     @SerialName("cover_url") val coverUrl: String? = null,
+    @SerialName("cover_delivery") val coverDelivery: InkMediaDeliveryDto? = null,
+    val available: Boolean = true,
+    val limited: Boolean = false,
+    val recommendable: Boolean = false,
 ) {
+    val canRecommend: Boolean
+        get() = available && recommendable && visibility == "PUBLIC" && !limited && coverDelivery?.display != "WARN_IMAGE"
     val isGallery: Boolean get() = type == "GALLERY"
     val title: String get() = metadata.title.ifBlank { "未命名作品" }
 }
@@ -250,6 +262,9 @@ data class InkShelfWorkRefDto(
     val author: InkAuthorBriefDto? = null,
     @SerialName("node_count") val nodeCount: Int = 0,
     @SerialName("first_node_id") val firstNodeId: String? = null,
+    @SerialName("cover_delivery") val coverDelivery: InkMediaDeliveryDto? = null,
+    val limited: Boolean = false,
+    val recommendable: Boolean = false,
 ) {
     val isGallery: Boolean get() = type == "GALLERY"
 }
@@ -301,6 +316,10 @@ data class InkLibraryFavoriteDto(
     @SerialName("seen_at") val seenAt: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
     @SerialName("has_update") val hasUpdate: Boolean = false,
+    @SerialName("cover_delivery") val coverDelivery: InkMediaDeliveryDto? = null,
+    @SerialName("is_owner") val isOwner: Boolean = false,
+    val limited: Boolean = false,
+    val recommendable: Boolean = false,
 ) {
     val isGallery: Boolean get() = type == "GALLERY"
     val targetNodeId: String? get() = readNodeId ?: firstNodeId
@@ -321,7 +340,23 @@ data class InkLibraryDto(
     val progress: List<InkLibraryProgressDto> = emptyList(),
     val favorites: List<InkLibraryFavoriteDto> = emptyList(),
     @SerialName("following_updates") val followingUpdates: List<InkFollowingUpdateDto> = emptyList(),
-)
+    @SerialName("personal_works") val personalWorks: List<InkLibraryFavoriteDto> = emptyList(),
+    @SerialName("next_cursor") val nextCursor: String? = null,
+) {
+    fun personalBooks(owned: Boolean): List<InkLibraryFavoriteDto> =
+        personalWorks.filter { it.available && it.isOwner == owned }
+
+    /** A local pending position must not resurrect a book the server has revoked. */
+    private val unavailableIds: Set<Int> by lazy {
+        buildSet {
+            favorites.forEach { if (!it.available) add(it.id) }
+            personalWorks.forEach { if (!it.available) add(it.id) }
+            progress.forEach { if (!it.work.available) add(it.work.id) }
+        }
+    }
+
+    fun allowsResume(workId: Int): Boolean = workId !in unavailableIds
+}
 
 @Serializable
 data class InkReadingStatsSummaryDto(
@@ -526,10 +561,12 @@ data class InkWorkDetailDto(
     @SerialName("supplemental_warnings") val supplementalWarnings: List<InkSupplementalWarningDto> = emptyList(),
     @SerialName("supplemental_limited") val supplementalLimited: Boolean = false,
     @SerialName("offline_allowed") val offlineAllowed: Boolean = false,
+    @SerialName("cover_delivery") val coverDelivery: InkMediaDeliveryDto? = null,
 ) {
     val requiresWarning: Boolean
         get() = accessState?.let { it != "ALLOW" } ?: (limited || moderation.level == "LIMITED")
-    val permitsOffline: Boolean get() = offlineAllowed && permitsOnlinePreview
+    val permitsOffline: Boolean
+        get() = offlineAllowed && permitsOnlinePreview && (coverDelivery == null || coverDelivery.display == "IMAGE")
     val permitsOnlinePreview: Boolean
         get() = visibility == "PUBLIC" && !supplementalLimited && supplementalWarnings.isEmpty() &&
             accessState == "ALLOW" && !limited && warningChallenge == null &&
@@ -576,7 +613,7 @@ data class InkWorkDetailDto(
         }
     }
 
-    fun canDownloadNode(id: String): Boolean = offlineAllowed && canPreviewNode(id)
+    fun canDownloadNode(id: String): Boolean = permitsOffline && canPreviewNode(id)
 
     fun canPreviewNode(id: String): Boolean {
         if (!permitsOnlinePreview || id.isBlank()) return false

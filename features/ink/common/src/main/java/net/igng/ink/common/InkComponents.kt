@@ -33,7 +33,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
-import coil3.ImageLoader
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import kotlinx.coroutines.launch
+import net.igng.core.network.ApiResult
+import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.model.InkMediaDeliveryDto
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,11 +68,69 @@ import net.igng.ink.core.model.InkReportReasonDto
 import net.igng.ink.core.model.InkSiteEndpoints
 import net.igng.ink.core.model.InkWorkSummaryDto
 
-/**
- * Dedicated persistent Coil [ImageLoader] for Ink book/comic covers (48 MB `filesDir` bucket),
- * provided by `InkAppRoot` so manga page LRU churn never evicts bookshelf cover thumbnails.
- */
-val LocalInkCoverImageLoader = staticCompositionLocalOf<ImageLoader?> { null }
+val LocalInkCoverContainer = staticCompositionLocalOf<InkAppContainer?> { null }
+
+/** No challenge or confirmed URL is saved, shared with another account, or copied into list DTOs. */
+@Composable
+private fun InkCoverWarning(container: InkAppContainer, workId: Int, onReveal: (String) -> Unit) {
+    val stamp by container.swrCache.sessionStamp.collectAsState()
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(false) }
+    var prompt by remember { mutableStateOf<InkMediaDeliveryDto?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun load() {
+        if (loading || stamp != container.swrCache.sessionStamp.value) return
+        loading = true
+        error = null
+        scope.launch {
+            val result = container.workRepository.getCover(workId)
+            if (stamp != container.swrCache.sessionStamp.value) return@launch
+            loading = false
+            when (result) {
+                is ApiResult.Failure -> error = result.error.message
+                is ApiResult.Success -> {
+                    val delivery = result.data.coverDelivery
+                    val url = delivery?.url ?: result.data.coverUrl
+                    when {
+                        delivery?.display == "IMAGE" && !url.isNullOrBlank() -> onReveal(url)
+                        delivery?.display == "WARN_IMAGE" && !delivery.warningChallenge.isNullOrBlank() -> prompt = delivery
+                        else -> error = "封面暂不可查看，请稍后重试"
+                    }
+                }
+            }
+        }
+    }
+
+    Text(
+        text = if (loading) "加载中…" else "查看受限封面",
+        color = Color.White,
+        style = IgngTheme.type.meta,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(Color(0xD011161E))
+            .clickable(enabled = !loading) { load() }.padding(6.dp),
+    )
+    val current = prompt
+    if (current != null || error != null) {
+        AlertDialog(
+            onDismissRequest = { prompt = null; error = null },
+            title = { Text("封面限制查看") },
+            text = { Text(error ?: current?.warningMessage ?: "封面可能包含敏感内容。确认后仅查看这张封面。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    prompt = null
+                    if (stamp != container.swrCache.sessionStamp.value) return@TextButton
+                    if (current == null || container.workRepository.confirmReading(workId, current.warningChallenge, "cover")) {
+                        load()
+                    } else error = "确认已失效，请重试"
+                }) { Text(if (current == null) "重试" else "继续查看") }
+            },
+            dismissButton = {
+                TextButton(onClick = { prompt = null; error = null }) { Text("取消") }
+            },
+        )
+    }
+}
 
 /**
  * Strict Ink cover frame enforcing 2:3 ratio for novels (MANUSCRIPT) and 3:4 for comics (GALLERY).
@@ -80,12 +146,55 @@ fun InkCoverArt(
     topStartBadge: String? = null,
     showUpdateDot: Boolean = false,
     lockedBadge: String? = null,
+    workId: Int = 0,
+    coverDelivery: InkMediaDeliveryDto? = null,
+    limited: Boolean = false,
+    onViewCover: ((String) -> Unit)? = null,
+) {
+    val container = LocalInkCoverContainer.current
+    val stamp = container?.swrCache?.sessionStamp?.collectAsState()?.value
+    key(stamp, workId, coverUrl, coverDelivery, lockedBadge, limited) {
+        var revealed by remember { mutableStateOf<String?>(null) }
+        val warning = lockedBadge == null && coverDelivery?.display == "WARN_IMAGE" && revealed == null
+        val resolvedUrl = endpoints.resolveMediaUrl(when {
+            lockedBadge != null -> null
+            revealed != null -> revealed
+            coverDelivery == null -> coverUrl
+            coverDelivery.display == "IMAGE" -> coverDelivery.url ?: coverUrl
+            else -> null
+        })
+        InkCoverFrame(
+            resolvedUrl, title, isGallery, modifier, cornerRadius, topStartBadge, showUpdateDot,
+            lockedBadge, limited, onViewCover,
+        ) {
+            if (warning && container != null && workId > 0) {
+                InkCoverWarning(container, workId) { revealed = it }
+            } else if (coverDelivery?.display == "PENDING_PLACEHOLDER" && lockedBadge == null) {
+                Text("封面审核中", style = IgngTheme.type.meta, color = Color.White,
+                    modifier = Modifier.background(Color(0xD011161E)).padding(4.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun InkCoverFrame(
+    resolvedUrl: String?,
+    title: String,
+    isGallery: Boolean,
+    modifier: Modifier,
+    cornerRadius: Dp,
+    topStartBadge: String?,
+    showUpdateDot: Boolean,
+    lockedBadge: String?,
+    limited: Boolean,
+    onViewCover: ((String) -> Unit)?,
+    overlay: @Composable () -> Unit,
 ) {
     val colors = IgngTheme.colors
-    val coverLoader = LocalInkCoverImageLoader.current
+    val coverLoader = LocalInkCoverContainer.current?.coverImageLoader
     val ratio = if (isGallery) 3f / 4f else 2f / 3f
     val shape = RoundedCornerShape(cornerRadius)
-    val resolvedUrl = remember(coverUrl, endpoints) { endpoints.resolveMediaUrl(coverUrl) }
 
     Box(
         modifier = modifier
@@ -104,7 +213,8 @@ fun InkCoverArt(
                 decodeWidthPx = 360,
                 instantOnDiskCache = true,
                 delayPlaceholderMs = 150L,
-                modifier = Modifier.fillMaxSize(),
+                modifier = if (onViewCover == null) Modifier.fillMaxSize()
+                    else Modifier.fillMaxSize().clickable { onViewCover(resolvedUrl) },
             )
         } else {
             val gradientColors = if (isGallery) {
@@ -151,6 +261,15 @@ fun InkCoverArt(
             }
         }
 
+        Box(Modifier.align(Alignment.Center)) { overlay() }
+        if (limited && lockedBadge == null) {
+            Text(
+                text = "限制查看",
+                style = IgngTheme.type.meta,
+                color = Color.White,
+                modifier = Modifier.align(Alignment.BottomStart).background(Color(0xCF783A11)).padding(3.dp),
+            )
+        }
         if (!topStartBadge.isNullOrBlank()) {
             Box(
                 modifier = Modifier
@@ -211,12 +330,15 @@ fun InkWorkGridCard(
     ) {
         InkCoverArt(
             coverUrl = work.coverUrl,
+            workId = work.id,
+            coverDelivery = work.coverDelivery,
+            limited = work.limited,
             title = work.title,
             isGallery = work.isGallery,
             endpoints = endpoints,
             topStartBadge = when {
-                showTypeBadge -> InkFormatters.workTypeLabel(work.type)
                 work.visibility != "PUBLIC" -> InkFormatters.visibilityBadge(work.visibility)
+                showTypeBadge -> InkFormatters.workTypeLabel(work.type)
                 else -> statusText
             },
             modifier = Modifier.fillMaxWidth(),
@@ -293,6 +415,9 @@ fun InkWorkRow(
         ) {
             InkCoverArt(
                 coverUrl = work.coverUrl,
+                workId = work.id,
+                coverDelivery = work.coverDelivery,
+                limited = work.limited,
                 title = work.title,
                 isGallery = work.isGallery,
                 endpoints = endpoints,

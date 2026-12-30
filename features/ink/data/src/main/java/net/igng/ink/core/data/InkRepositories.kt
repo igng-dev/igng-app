@@ -25,6 +25,7 @@ import net.igng.ink.core.model.InkCommentItemDto
 import net.igng.ink.core.model.InkCommentLikeRequest
 import net.igng.ink.core.model.InkCommentLikeResponseDto
 import net.igng.ink.core.model.InkCommentsResponseDto
+import net.igng.ink.core.model.InkCoverResponseDto
 import net.igng.ink.core.model.InkCreateAppealRequest
 import net.igng.ink.core.model.InkCreateBookmarkRequest
 import net.igng.ink.core.model.InkCreateBookmarkResponseDto
@@ -92,7 +93,6 @@ class InkDiscoverRepository(
         path = "ink/works",
         query = buildWorksQuery(type, q, tag, authorId, sortBy, includeAiFull, cursor, limit),
         requireAuth = false,
-        anonymous = authorId == null || authorId <= 0,
     )
 
     suspend fun listWorksConditional(
@@ -110,7 +110,6 @@ class InkDiscoverRepository(
         query = buildWorksQuery(type, q, tag, authorId, sortBy, includeAiFull, cursor, limit),
         ifNoneMatch = ifNoneMatch,
         requireAuth = false,
-        anonymous = authorId == null || authorId <= 0,
     )
 
     suspend fun listRecommended(type: String? = null): ApiResult<InkRecommendResponseDto> =
@@ -251,12 +250,57 @@ class InkDiscoverRepository(
 class InkLibraryRepository(
     private val http: IgngHttpClient,
     private val swrCache: IgngSwrCache,
+    private val onLibraryPage: suspend (InkLibraryDto, String) -> Unit = { _, _ -> },
 ) {
-    suspend fun getLibrary(): ApiResult<InkLibraryDto> =
-        http.get("ink/library", requireAuth = true)
+    suspend fun getLibrary(): ApiResult<InkLibraryDto> = when (val result = getLibraryConditional(null)) {
+        is ApiResult.Failure -> result
+        is ApiResult.Success -> when (val response = result.data) {
+            is ConditionalJsonResponse.Modified -> ApiResult.Success(response.data)
+            is ConditionalJsonResponse.NotModified -> ApiResult.Failure(ApiException(304, "client.unexpected_not_modified", "请刷新书架"))
+        }
+    }
 
-    suspend fun getLibraryConditional(ifNoneMatch: String?): ApiResult<ConditionalJsonResponse<InkLibraryDto>> =
-        http.getConditional("ink/library", ifNoneMatch = ifNoneMatch, requireAuth = true)
+    suspend fun getLibraryConditional(ifNoneMatch: String?): ApiResult<ConditionalJsonResponse<InkLibraryDto>> {
+        val stamp = swrCache.sessionStamp.value
+        val result = http.getConditional<InkLibraryDto>("ink/library", ifNoneMatch = ifNoneMatch, requireAuth = true)
+        if (result !is ApiResult.Success) return result
+        val response = result.data
+        if (response !is ConditionalJsonResponse.Modified) return result
+        val first = response.data
+        if (stamp == swrCache.sessionStamp.value) onLibraryPage(first, stamp)
+        var cursor = first.nextCursor?.takeIf { it.isNotBlank() } ?: return result
+        val seen = mutableSetOf<String>()
+        val favorites = first.favorites.associateByTo(linkedMapOf()) { it.id }
+        val progress = first.progress.associateByTo(linkedMapOf()) { it.work.id }
+        val personal = first.personalWorks.associateByTo(linkedMapOf()) { it.id }
+        while (true) {
+            if (stamp != swrCache.sessionStamp.value || !seen.add(cursor)) {
+                return ApiResult.Failure(ApiException(-1, "ink.library_changed", "书架已更新，请刷新"))
+            }
+            val page = when (val res = http.get<InkLibraryDto>(
+                path = "ink/library", query = mapOf("cursor" to cursor), requireAuth = true,
+            )) {
+                is ApiResult.Success -> res.data
+                is ApiResult.Failure -> return res
+            }
+            if (stamp != swrCache.sessionStamp.value) {
+                return ApiResult.Failure(ApiException(-1, "ink.library_changed", "书架已更新，请刷新"))
+            }
+            onLibraryPage(page, stamp)
+            page.favorites.associateByTo(favorites) { it.id }
+            page.personalWorks.associateByTo(personal) { it.id }
+            page.progress.associateByTo(progress) { it.work.id }
+            cursor = page.nextCursor?.takeIf { it.isNotBlank() } ?: break
+        }
+        // A first-page ETag cannot validate the rest of the shelf.
+        val library = first.copy(
+            favorites = favorites.values.toList(),
+            progress = progress.values.toList(),
+            personalWorks = personal.values.toList(),
+            nextCursor = null,
+        )
+        return ApiResult.Success(ConditionalJsonResponse.Modified(library))
+    }
 
     suspend fun getReadingStats(days: Int = 30): ApiResult<InkLibraryStatsDto> =
         http.get("ink/library/stats", query = mapOf("days" to days.toString()), requireAuth = true)
@@ -513,6 +557,7 @@ class InkLibraryRepository(
         ) { lib ->
             val existingProgress = lib.progress.firstOrNull { it.work.id == workId }
             val existingFav = lib.favorites.firstOrNull { it.id == workId }
+                ?: lib.personalWorks.firstOrNull { it.id == workId }
             val baseWorkRef = existingProgress?.work ?: existingFav?.let { fav ->
                 InkShelfWorkRefDto(
                     id = fav.id,
@@ -525,6 +570,9 @@ class InkLibraryRepository(
                     accessState = fav.accessState,
                     statusReason = fav.statusReason,
                     coverUrl = fav.coverUrl,
+                    coverDelivery = fav.coverDelivery,
+                    limited = fav.limited,
+                    recommendable = fav.recommendable,
                     author = fav.author,
                     nodeCount = fav.nodeCount,
                     firstNodeId = fav.firstNodeId,
@@ -676,6 +724,9 @@ class InkWorkRepository(
 
     suspend fun readOfflineWorkDetailRaw(workId: Int): String? =
         offlineStorage?.readWorkDetailRaw(workId)
+
+    suspend fun getCover(workId: Int): ApiResult<InkCoverResponseDto> =
+        http.get(path = "ink/works/$workId", query = mapOf("cover_only" to "true"), requireAuth = false)
 
     fun confirmReading(workId: Int, challenge: String?, subject: String = ""): Boolean =
         http.reviewSession.confirm(http.buildUrl("ink/works/$workId"), challenge, subject)

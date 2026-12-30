@@ -110,16 +110,8 @@ fun ExploreCollectionScreen(
     var showFilterSheet by remember { mutableStateOf(false) }
     var showAllTagsSheet by remember { mutableStateOf(false) }
 
-    var extraWorks by remember(workType, sortBy, selectedTag, includeAiFull) {
-        mutableStateOf<List<InkWorkSummaryDto>>(emptyList())
-    }
-    var nextCursorOverride by remember(workType, sortBy, selectedTag, includeAiFull) {
-        mutableStateOf<String?>(null)
-    }
-    var hasLoadedMore by remember(workType, sortBy, selectedTag, includeAiFull) {
-        mutableStateOf(false)
-    }
-    var loadingMore by remember { mutableStateOf(false) }
+    val stamp by container.swrCache.sessionStamp.collectAsState()
+    var refreshEpoch by remember { mutableStateOf(0) }
 
     val defaultCodec = if (selectedTag.isEmpty() && !includeAiFull) {
         when (sortBy) {
@@ -171,12 +163,11 @@ fun ExploreCollectionScreen(
         container.discoverRepository.listTagsConditional(ifNoneMatch = etag).toConditionalFetchResult()
     }
 
-    val baseWorks = worksState.data?.works.orEmpty()
-    val allWorks = remember(baseWorks, extraWorks) {
-        if (extraWorks.isEmpty()) baseWorks
-        else (baseWorks + extraWorks).distinctBy { it.id }
+    val pages = remember(stamp, workType, sortBy, selectedTag, includeAiFull, worksState.data, refreshEpoch) {
+        WorkPages(worksState.data?.works.orEmpty(), worksState.data?.nextCursor)
     }
-    val effectiveCursor = if (hasLoadedMore) nextCursorOverride else worksState.data?.nextCursor
+    val allWorks = pages.works
+    val effectiveCursor = pages.cursor
     val filtered = selectedTag.isNotEmpty() || includeAiFull
     val recommendations = if (!filtered) recState.data?.entries.orEmpty() else emptyList()
     val tags = tagsState.data?.tags.orEmpty()
@@ -184,16 +175,12 @@ fun ExploreCollectionScreen(
     // Fallback featured hero when recommendations < 3 (matches web Ink WorkCollection)
     val featuredHero = remember(filtered, recommendations, allWorks) {
         if (filtered || recommendations.size >= 3) null
-        else allWorks.filter { it.visibility == "PUBLIC" }
+        else allWorks.filter { it.canRecommend }
             .maxByOrNull { it.rating.average ?: 0.0 }
     }
 
     LaunchedEffect(worksState.data) {
         worksState.data?.works?.let { container.reconcileWorksSnapshot(it) }
-        if (!hasLoadedMore) {
-            extraWorks = emptyList()
-            nextCursorOverride = null
-        }
     }
 
     IgngAmbientCanvas {
@@ -261,8 +248,7 @@ fun ExploreCollectionScreen(
                 isRefreshing = worksState.isUserRefreshing,
                 isRevalidating = false,
                 onRefresh = {
-                    hasLoadedMore = false
-                    extraWorks = emptyList()
+                    refreshEpoch++
                     worksHandle.refresh()
                 },
                 modifier = Modifier.weight(1f),
@@ -444,12 +430,12 @@ fun ExploreCollectionScreen(
                         item(key = "load_more") {
                             Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                                 IgngButton(
-                                    text = if (loadingMore) "加载更多中…" else "加载更多",
+                                    text = pages.buttonText,
                                     style = IgngButtonStyle.Secondary,
-                                    enabled = !loadingMore,
+                                    enabled = !pages.loading,
                                     onClick = {
                                         scope.launch {
-                                            loadingMore = true
+                                            pages.loading = true
                                             when (
                                                 val res = container.discoverRepository.listWorks(
                                                     type = workType,
@@ -460,13 +446,12 @@ fun ExploreCollectionScreen(
                                                 )
                                             ) {
                                                 is ApiResult.Success -> {
-                                                    extraWorks = extraWorks + res.data.works
-                                                    nextCursorOverride = res.data.nextCursor
-                                                    hasLoadedMore = true
+                                                    if (stamp != container.swrCache.sessionStamp.value) return@launch
+                                                    pages.append(res.data.works, res.data.nextCursor)
                                                 }
-                                                is ApiResult.Failure -> Unit
+                                                is ApiResult.Failure -> pages.failed = true
                                             }
-                                            loadingMore = false
+                                            pages.loading = false
                                         }
                                     },
                                     modifier = Modifier.fillMaxWidth(),
@@ -625,6 +610,8 @@ private fun FeaturedHeroCard(
     ) {
         InkCoverArt(
             coverUrl = work.coverUrl,
+            workId = work.id,
+            coverDelivery = work.coverDelivery,
             title = work.title,
             isGallery = work.isGallery,
             endpoints = endpoints,
@@ -645,5 +632,26 @@ private fun FeaturedHeroCard(
                 Text(work.metadata.description.trim(), style = IgngTheme.type.caption, color = colors.textMuted, maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
         }
+    }
+}
+
+/** Owned by a single account, filter set and first page. Old requests can only update their own instance. */
+internal class WorkPages(first: List<InkWorkSummaryDto>, cursor: String?) {
+    var works by mutableStateOf(first)
+        private set
+    var cursor by mutableStateOf(cursor)
+        private set
+    var loading by mutableStateOf(false)
+    var failed by mutableStateOf(false)
+    val buttonText get() = when {
+        loading -> "加载更多中…"
+        failed -> "加载失败，点此重试"
+        else -> "加载更多"
+    }
+
+    fun append(items: List<InkWorkSummaryDto>, next: String?) {
+        works = (works + items).associateBy { it.id }.values.toList()
+        cursor = next?.takeUnless { it == cursor }
+        failed = false
     }
 }

@@ -754,6 +754,22 @@ public struct InkWorkMetadataDTO: Codable, Equatable, Sendable {
     }
 }
 
+/// The cover-only endpoint never authorizes reading the work.
+public struct InkCoverResponseDTO: Decodable, Sendable {
+    public let coverDelivery: InkMediaDeliveryDTO?
+    public let coverURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case coverDelivery = "cover_delivery"
+        case coverURL = "cover_url"
+    }
+
+    public var imageURL: String? {
+        guard coverDelivery?.display == "IMAGE" else { return nil }
+        return coverDelivery?.url?.nilIfBlank ?? coverURL?.nilIfBlank
+    }
+}
+
 public struct InkWorkSummaryDTO: Codable, Equatable, Identifiable, Sendable {
     public var id: Int
     public var type: String
@@ -768,6 +784,16 @@ public struct InkWorkSummaryDTO: Codable, Equatable, Identifiable, Sendable {
     public var updatedAt: String?
     public var nodeCount: Int
     public var coverURL: String?
+    public var limited = false
+    public var recommendable = false
+    public var coverDelivery: InkMediaDeliveryDTO?
+    public var mayRecommend: Bool {
+        recommendable && visibility == "PUBLIC" && !limited &&
+            (coverDelivery == nil || coverDelivery?.display == "IMAGE")
+    }
+    public var audienceLabel: String? {
+        InkFormatters.audienceLabel(visibility: visibility, limited: limited)
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, type, visibility, metadata, author, rating, stats
@@ -777,6 +803,8 @@ public struct InkWorkSummaryDTO: Codable, Equatable, Identifiable, Sendable {
         case updatedAt = "updated_at"
         case nodeCount = "node_count"
         case coverURL = "cover_url"
+        case limited, recommendable
+        case coverDelivery = "cover_delivery"
     }
 
     public var isGallery: Bool { type == "GALLERY" }
@@ -830,6 +858,9 @@ public struct InkWorkSummaryDTO: Codable, Equatable, Identifiable, Sendable {
         updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
         nodeCount = try c.decodeIfPresent(Int.self, forKey: .nodeCount) ?? 0
         coverURL = try c.decodeIfPresent(String.self, forKey: .coverURL)
+        coverDelivery = try c.decodeIfPresent(InkMediaDeliveryDTO.self, forKey: .coverDelivery)
+        limited = try c.decodeIfPresent(Bool.self, forKey: .limited) ?? false
+        recommendable = try c.decodeIfPresent(Bool.self, forKey: .recommendable) ?? false
     }
 }
 
@@ -860,6 +891,14 @@ public struct InkRecommendEntryDTO: Codable, Equatable, Identifiable, Sendable {
     public var title: String
     public var description: String
     public var coverURL: String?
+    public var limited = false
+    public var recommendable = false
+    public var coverDelivery: InkMediaDeliveryDTO?
+    public var visibility = "PUBLIC"
+    public var mayRecommend: Bool {
+        recommendable && visibility == "PUBLIC" && !limited &&
+            (coverDelivery == nil || coverDelivery?.display == "IMAGE")
+    }
     public var author: InkAuthorBriefDTO
     public var rating: InkRatingSummaryDTO
     public var completion: String
@@ -869,6 +908,9 @@ public struct InkRecommendEntryDTO: Codable, Equatable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, type, title, description, author, rating, completion, tags, reason
         case coverURL = "cover_url"
+        case limited, recommendable
+        case coverDelivery = "cover_delivery"
+        case visibility
     }
 
     public var isGallery: Bool { type == "GALLERY" }
@@ -904,6 +946,10 @@ public struct InkRecommendEntryDTO: Codable, Equatable, Identifiable, Sendable {
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
         description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
         coverURL = try c.decodeIfPresent(String.self, forKey: .coverURL)
+        coverDelivery = try c.decodeIfPresent(InkMediaDeliveryDTO.self, forKey: .coverDelivery)
+        limited = try c.decodeIfPresent(Bool.self, forKey: .limited) ?? false
+        recommendable = try c.decodeIfPresent(Bool.self, forKey: .recommendable) ?? true
+        visibility = try c.decodeIfPresent(String.self, forKey: .visibility) ?? "PUBLIC"
         author = try c.decodeIfPresent(InkAuthorBriefDTO.self, forKey: .author) ?? InkAuthorBriefDTO()
         rating = try c.decodeIfPresent(InkRatingSummaryDTO.self, forKey: .rating) ?? InkRatingSummaryDTO()
         completion = try c.decodeIfPresent(String.self, forKey: .completion) ?? "SERIAL"
@@ -1240,6 +1286,12 @@ public struct InkShelfWorkRefDTO: Codable, Equatable, Sendable {
     public var accessState: String
     public var statusReason: String?
     public var coverURL: String?
+    public var limited = false
+    public var recommendable = false
+    public var coverDelivery: InkMediaDeliveryDTO?
+    public var audienceLabel: String? {
+        InkFormatters.audienceLabel(visibility: visibility, limited: limited)
+    }
     public var author: InkAuthorBriefDTO?
     public var nodeCount: Int
     public var firstNodeID: String?
@@ -1250,6 +1302,8 @@ public struct InkShelfWorkRefDTO: Codable, Equatable, Sendable {
         case accessState = "access_state"
         case statusReason = "status_reason"
         case coverURL = "cover_url"
+        case limited, recommendable
+        case coverDelivery = "cover_delivery"
         case nodeCount = "node_count"
         case firstNodeID = "first_node_id"
     }
@@ -1294,10 +1348,13 @@ public struct InkShelfWorkRefDTO: Codable, Equatable, Sendable {
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "PUBLISHED"
         visibility = try c.decodeIfPresent(String.self, forKey: .visibility) ?? "PUBLIC"
         editionVersion = try c.decodeIfPresent(Int.self, forKey: .editionVersion) ?? 0
-        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? true
+        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
         accessState = try c.decodeIfPresent(String.self, forKey: .accessState) ?? "AVAILABLE"
         statusReason = try c.decodeIfPresent(String.self, forKey: .statusReason)
         coverURL = try c.decodeIfPresent(String.self, forKey: .coverURL)
+        coverDelivery = try c.decodeIfPresent(InkMediaDeliveryDTO.self, forKey: .coverDelivery)
+        limited = try c.decodeIfPresent(Bool.self, forKey: .limited) ?? false
+        recommendable = try c.decodeIfPresent(Bool.self, forKey: .recommendable) ?? false
         author = try c.decodeIfPresent(InkAuthorBriefDTO.self, forKey: .author)
         nodeCount = try c.decodeIfPresent(Int.self, forKey: .nodeCount) ?? 0
         firstNodeID = try c.decodeIfPresent(String.self, forKey: .firstNodeID)
@@ -1423,6 +1480,13 @@ public struct InkLibraryFavoriteDTO: Codable, Equatable, Identifiable, Sendable 
     public var accessState: String
     public var statusReason: String?
     public var coverURL: String?
+    public var isOwner = false
+    public var limited = false
+    public var recommendable = false
+    public var coverDelivery: InkMediaDeliveryDTO?
+    public var audienceLabel: String? {
+        InkFormatters.audienceLabel(visibility: visibility, limited: limited)
+    }
     public var author: InkAuthorBriefDTO?
     public var nodeCount: Int
     public var firstNodeID: String?
@@ -1439,6 +1503,9 @@ public struct InkLibraryFavoriteDTO: Codable, Equatable, Identifiable, Sendable 
         case accessState = "access_state"
         case statusReason = "status_reason"
         case coverURL = "cover_url"
+        case isOwner = "is_owner"
+        case limited, recommendable
+        case coverDelivery = "cover_delivery"
         case nodeCount = "node_count"
         case firstNodeID = "first_node_id"
         case readNodeID = "read_node_id"
@@ -1509,10 +1576,14 @@ public struct InkLibraryFavoriteDTO: Codable, Equatable, Identifiable, Sendable 
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "PUBLISHED"
         visibility = try c.decodeIfPresent(String.self, forKey: .visibility) ?? "PUBLIC"
         editionVersion = try c.decodeIfPresent(Int.self, forKey: .editionVersion) ?? 0
-        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? true
+        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
         accessState = try c.decodeIfPresent(String.self, forKey: .accessState) ?? "AVAILABLE"
         statusReason = try c.decodeIfPresent(String.self, forKey: .statusReason)
         coverURL = try c.decodeIfPresent(String.self, forKey: .coverURL)
+        coverDelivery = try c.decodeIfPresent(InkMediaDeliveryDTO.self, forKey: .coverDelivery)
+        isOwner = try c.decodeIfPresent(Bool.self, forKey: .isOwner) ?? false
+        limited = try c.decodeIfPresent(Bool.self, forKey: .limited) ?? false
+        recommendable = try c.decodeIfPresent(Bool.self, forKey: .recommendable) ?? false
         author = try c.decodeIfPresent(InkAuthorBriefDTO.self, forKey: .author)
         nodeCount = try c.decodeIfPresent(Int.self, forKey: .nodeCount) ?? 0
         firstNodeID = try c.decodeIfPresent(String.self, forKey: .firstNodeID)
@@ -1565,17 +1636,58 @@ public struct InkLibraryDTO: Codable, Equatable, Sendable {
     public var progress: [InkLibraryProgressDTO]
     public var favorites: [InkLibraryFavoriteDTO]
     public var followingUpdates: [InkFollowingUpdateDTO]
+    public var personalWorks: [InkLibraryFavoriteDTO]
+    public var ownedWorks: [InkLibraryFavoriteDTO] { personalWorks.filter(\.isOwner) }
+    public var invitedWorks: [InkLibraryFavoriteDTO] { personalWorks.filter { !$0.isOwner } }
+
+    public var nextCursor: String?
+
+    func continueReading(localHistory: [InkLocalReadRecord]) -> InkLibraryProgressDTO? {
+        let denied = Set((favorites + personalWorks).filter { !$0.available }.map(\.id))
+        let readable = progress.filter { $0.work.available && !denied.contains($0.id) }
+        guard let latest = readable.first else { return nil }
+        let lastRead = latest.lastReadAt.flatMap(IgngFormatters.parseDate)
+            .map { Int64($0.timeIntervalSince1970 * 1000) } ?? 0
+        for pending in localHistory where pending.pendingSync && pending.updatedAtMs > lastRead {
+            if let row = readable.first(where: { $0.id == pending.workID }) { return row }
+        }
+        return latest
+    }
+
+    var offlineExclusions: Set<Int> {
+        var ids = Set((favorites + personalWorks).filter { !$0.available || $0.visibility != "PUBLIC" || $0.limited }.map(\.id))
+        for record in progress where !record.work.available || record.work.visibility != "PUBLIC" || record.work.limited {
+            ids.insert(record.id)
+        }
+        return ids
+    }
+
+    /// A work may appear in favorites, history and personal works independently.
+    /// Keep the first page’s following updates and deduplicate within each list.
+    mutating func appendPage(_ page: InkLibraryDTO) {
+        var personal = Set(personalWorks.map(\.id))
+        var books = Set(favorites.map(\.id))
+        var history = Set(progress.map(\.id))
+        personalWorks.append(contentsOf: page.personalWorks.filter { personal.insert($0.id).inserted })
+        favorites.append(contentsOf: page.favorites.filter { books.insert($0.id).inserted })
+        progress.append(contentsOf: page.progress.filter { history.insert($0.id).inserted })
+        nextCursor = page.nextCursor
+    }
 
     enum CodingKeys: String, CodingKey {
         case progress, favorites
+        case personalWorks = "personal_works"
+        case nextCursor = "next_cursor"
         case followingUpdates = "following_updates"
     }
 
     public init(
         progress: [InkLibraryProgressDTO] = [],
         favorites: [InkLibraryFavoriteDTO] = [],
-        followingUpdates: [InkFollowingUpdateDTO] = []
+        followingUpdates: [InkFollowingUpdateDTO] = [],
+        personalWorks: [InkLibraryFavoriteDTO] = []
     ) {
+        self.personalWorks = personalWorks
         self.progress = progress
         self.favorites = favorites
         self.followingUpdates = followingUpdates
@@ -1583,6 +1695,8 @@ public struct InkLibraryDTO: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+        personalWorks = try c.decodeIfPresent([InkLibraryFavoriteDTO].self, forKey: .personalWorks) ?? []
         progress = try c.decodeIfPresent([InkLibraryProgressDTO].self, forKey: .progress) ?? []
         favorites = try c.decodeIfPresent([InkLibraryFavoriteDTO].self, forKey: .favorites) ?? []
         followingUpdates = try c.decodeIfPresent([InkFollowingUpdateDTO].self, forKey: .followingUpdates) ?? []
@@ -1999,6 +2113,7 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
     public var chapterProgress: [String: InkChapterProgressDTO]
     public var favorite: Bool
     public var coverURL: String?
+    public var coverDelivery: InkMediaDeliveryDTO?
     public var position: InkReadingPositionDTO?
     public var reading: InkReadingQualificationDTO?
     public var cursorSeq: Int64
@@ -2104,6 +2219,7 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
         case submittedAt = "submitted_at"
         case chapterProgress = "chapter_progress"
         case coverURL = "cover_url"
+        case coverDelivery = "cover_delivery"
         case cursorSeq = "cursor_seq"
         case readingEpoch = "reading_epoch"
         case activeLocator = "active_locator"
@@ -2276,6 +2392,7 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
         chapterProgress = try c.decodeIfPresent([String: InkChapterProgressDTO].self, forKey: .chapterProgress) ?? [:]
         favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         coverURL = try c.decodeIfPresent(String.self, forKey: .coverURL)
+        coverDelivery = try c.decodeIfPresent(InkMediaDeliveryDTO.self, forKey: .coverDelivery)
         position = try c.decodeIfPresent(InkReadingPositionDTO.self, forKey: .position)
         reading = try c.decodeIfPresent(InkReadingQualificationDTO.self, forKey: .reading)
         cursorSeq = try c.decodeIfPresent(Int64.self, forKey: .cursorSeq) ?? 0
