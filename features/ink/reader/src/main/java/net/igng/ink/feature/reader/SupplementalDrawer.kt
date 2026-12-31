@@ -85,6 +85,7 @@ internal fun SupplementalDrawerSheet(
     currentNodeId: String?,
     currentNodeTitle: String?,
     initialFocus: MatchedSupplementalTarget? = null,
+    downloadedWork: InkWorkDetailDto? = null,
     onOpenCharacterDiscussion: (InkCharacterDto) -> Unit,
     onOpenImageLightbox: (urls: List<String>, index: Int, titles: List<String>) -> Unit,
     onDismiss: () -> Unit,
@@ -96,10 +97,12 @@ internal fun SupplementalDrawerSheet(
     }
     var tab by remember(initialFocus) { mutableStateOf(initialTab) }
 
-    val projectedState = rememberInkReadingVisit(container, "supplement:$workId:$currentNodeId") {
+    val projectedState = rememberInkReadingVisit(
+        container, "supplement:$workId:$currentNodeId", enabled = downloadedWork == null,
+    ) {
         container.workRepository.getWorkDetail(workId, atNode = currentNodeId)
     }
-    val projectedWork = projectedState.data
+    val projectedWork = downloadedWork ?: projectedState.data
     if (projectedWork?.requiresWarning == true) {
         InkReadingWarning(container, workId, projectedWork.warningChallenge, projectedWork.warningMessage,
             onDismiss, projectedState::refresh, subject = "supplement:$currentNodeId")
@@ -130,7 +133,7 @@ internal fun SupplementalDrawerSheet(
         onDismiss = onDismiss,
         title = "角色与世界设定",
         subtitle = buildString {
-            append("已按当前阅读进度自动防剧透")
+            append(if (downloadedWork != null) "已下载的资料" else "已按当前阅读进度自动防剧透")
             if (!currentNodeTitle.isNullOrBlank()) append(" · $currentNodeTitle")
         },
         scrollable = false,
@@ -241,7 +244,7 @@ private fun CharacterCard(
         ) {
             if (portraitUrl != null) {
                 IgngThumbnailImage(
-                    model = portraitUrl,
+                    model = LocalReaderImages.current.model(portraitUrl),
                     contentDescription = "${character.name}立绘",
                     shape = RoundedCornerShape(8.dp),
                     contentScale = ContentScale.Crop,
@@ -306,7 +309,7 @@ private fun CharacterCard(
                     val ill = unlockedIllustrations[idx]
                     val url = urls.getOrNull(idx) ?: return@items
                     IgngThumbnailImage(
-                        model = url,
+                        model = LocalReaderImages.current.model(url),
                         contentDescription = ill.title ?: character.name,
                         shape = RoundedCornerShape(8.dp),
                         contentScale = ContentScale.Crop,
@@ -515,7 +518,7 @@ private fun LoreCard(
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     items(urls.indices.toList()) { idx ->
                                         IgngThumbnailImage(
-                                            model = urls[idx],
+                                            model = LocalReaderImages.current.model(urls[idx]),
                                             contentDescription = titles[idx],
                                             shape = RoundedCornerShape(6.dp),
                                             contentScale = ContentScale.Crop,

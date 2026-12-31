@@ -1,5 +1,6 @@
 package net.igng.ink.feature.reader
 
+import android.graphics.Bitmap
 import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.BackHandler
@@ -33,6 +34,8 @@ import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
 import androidx.test.platform.app.InstrumentationRegistry
+import coil3.request.ImageRequest
+import coil3.request.SuccessResult
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -96,6 +99,7 @@ class ReaderChapterDeviceTest {
     @Volatile private var multipageFirst = false
     @Volatile private var secondDirectoryWarning = false
     private val secondRequests = AtomicInteger()
+    private val imageRequests = AtomicInteger()
     private val chapterOpens = ConcurrentLinkedQueue<String>()
     private val releaseSecond = CountDownLatch(1)
     private val volumeBridge = InkVolumeKeyBridge()
@@ -124,6 +128,17 @@ class ReaderChapterDeviceTest {
                         readingSequence = listOf(FIRST, SECOND, THIRD),
                     ),
                 ))
+                "/api/v1/ink/works/$workId/media/panel" -> {
+                    imageRequests.incrementAndGet()
+                    val data = okio.Buffer()
+                    Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+                        .compress(Bitmap.CompressFormat.PNG, 100, data.outputStream())
+                    MockResponse()
+                        .setHeader("Content-Type", "image/png")
+                        .setHeader("X-IGNG-Image-State", "IMAGE")
+                        .setHeader("X-IGNG-Cacheable", "0")
+                        .setBody(data)
+                }
                 "/api/v1/ink/works/$workId/telemetry" -> {
                     val batch = IgngJson.instance.decodeFromString(InkTelemetryBatchRequest.serializer(), request.body.readUtf8())
                     batch.events.filter { it.type == "CHAPTER_OPEN" }.mapNotNullTo(chapterOpens) { it.targetId }
@@ -205,6 +220,30 @@ class ReaderChapterDeviceTest {
                 }
             } finally {
                 server.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun gatewayImageSurvivesBitmapEvictionButNotReaderExit() = runBlocking {
+        val url = container.endpoints.workMediaUrl(workId, "panel") + "?v=3&node=first"
+        val visits = container.readerImages
+        repeat(2) { visit ->
+            val images = visits.create(localCopy = false)
+            visits.attach(images)
+            try {
+                repeat(3) {
+                    container.imageLoader.memoryCache?.clear()
+                    val request = ImageRequest.Builder(container.appContext)
+                        .data(images.model(url))
+                        .size(8, 8)
+                        .build()
+                    val result = container.imageLoader.execute(request)
+                    assertTrue(result.toString(), result is SuccessResult)
+                }
+                assertEquals(visit + 1, imageRequests.get())
+            } finally {
+                visits.detach(images)
             }
         }
     }

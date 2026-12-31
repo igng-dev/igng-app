@@ -95,6 +95,14 @@ class ReaderOfflineLoadTest {
             assertTrue("Expected offline downloaded chapter to succeed", hit is ApiResult.Success)
             assertEquals("离线正文", (hit as ApiResult.Success).data.node.blocks.first().plainText())
 
+            val downloaded = ReaderChapterLoader(
+                workId = 77, repository = repo, scope = scope, mayPrefetch = { true },
+                isNetworkConnected = { true }, localCopy = true,
+            )
+            repo.updateCachedNode(77, "ch1", ch1.copy(revisionId = 999))
+            assertEquals(ch1, (downloaded.load("ch1", forceRefresh = true) as ApiResult.Success).data)
+            assertEquals("reader.offline_not_downloaded", (downloaded.load("ch2") as ApiResult.Failure).error.errorCode)
+
             // Non-downloaded chapter fails immediately with clear offline message
             val miss = loader.load("ch2")
             assertTrue("Expected non-downloaded chapter to fail offline", miss is ApiResult.Failure)

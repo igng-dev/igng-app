@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import net.igng.core.network.ApiException
 import net.igng.core.network.ApiResult
+import net.igng.ink.core.data.InkReaderImages
 import net.igng.ink.core.data.InkWorkRepository
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkWorkDetailDto
@@ -30,6 +31,7 @@ internal class ReaderChapterLoader(
     private val mayPrefetch: () -> Boolean,
     private val isNetworkConnected: () -> Boolean = { true },
     private val currentWork: () -> InkWorkDetailDto? = { null },
+    private val localCopy: Boolean = false,
 ) {
     private data class LoadKey(val nodeId: String, val refresh: Boolean)
 
@@ -80,6 +82,11 @@ internal class ReaderChapterLoader(
     }
     private suspend fun fetchNode(nodeId: String, forceRefresh: Boolean, speculative: Boolean): ApiResult<InkNodeDetailDto> {
         return try {
+            if (localCopy || !isNetworkConnected()) {
+                val saved = repository.readDownloadedNode(workId, nodeId)
+                if (saved != null) return ApiResult.Success(saved.copy(previous = null, next = null))
+                if (localCopy) return ApiResult.Failure(ApiException(0, "reader.offline_not_downloaded", "本章尚未下载到本地"))
+            }
             val offline = if (forceRefresh) null else repository.hydrateNode(workId, nodeId, currentWork())
                 ?.takeIf { permitsFallback(nodeId, it) }
             if (offline != null && repository.peekRecentPublicText(workId, nodeId, currentWork()) == offline) {
@@ -95,9 +102,11 @@ internal class ReaderChapterLoader(
                 )
             }
             val result = repository.getNode(workId, nodeId, forceRefresh = forceRefresh, speculative = speculative)
-            if (!speculative && offline != null && result is ApiResult.Failure && result.error.isNetworkOrServer) {
-                ApiResult.Success(offline)
-            } else result
+            if (!speculative && !forceRefresh && result is ApiResult.Failure && result.error.isNetworkOrServer) {
+                val fallback = offline ?: repository.readDownloadedNode(workId, nodeId)
+                if (fallback != null) return ApiResult.Success(fallback)
+            }
+            result
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -115,14 +124,17 @@ internal fun prefetchableReaderImages(urls: List<String>): List<String> =
  * Uses [Semaphore] (3 slots) with a 5s per-image soft timeout so one slow comic panel never
  * head-of-line blocks or prematurely aborts adjacent pages.
  */
-internal class ReaderMediaPrefetch(private val context: Context, private val loader: ImageLoader) {
+internal class ReaderMediaPrefetch(
+    private val context: Context,
+    private val loader: ImageLoader,
+    private val images: InkReaderImages,
+) {
     private val slots = Semaphore(permits = 3)
 
     suspend fun warm(urls: List<String>, widthPx: Int) {
         if (widthPx <= 0) return
         val width = widthPx.coerceAtMost(1440)
-        // The shared image loader disables both caches on gateway images. Warming them
-        // discards the bytes and charges a second request every time the window moves.
+        // Keep speculative gateway requests off. Visible pages retain their bytes for this visit.
         val targets = prefetchableReaderImages(urls)
         if (targets.isEmpty()) return
         coroutineScope {
@@ -132,7 +144,7 @@ internal class ReaderMediaPrefetch(private val context: Context, private val loa
                         withTimeoutOrNull(5_000L) {
                             loader.execute(
                                 ImageRequest.Builder(context)
-                                    .data(url)
+                                    .data(images.model(url))
                                     .size(Size(Dimension.Pixels(width), Dimension.Undefined))
                                     .precision(Precision.INEXACT)
                                     .build(),

@@ -414,6 +414,59 @@ public extension View {
 
 // MARK: - Trusted-Host Async Image
 
+/// One owner per reader presentation. In-flight requests outlive recycled cells,
+/// while encoded image bytes are backed by anonymous temporary files so the OS
+/// can reclaim decoded pixels and page data back in without another HTTP request.
+public actor BentoImageSession {
+    public nonisolated let localOnly: Bool
+    private typealias Result = (data: Data, state: String?)
+    private var images: [URL: Data] = [:]
+    private var pending: [URL: Task<Result, Error>] = [:]
+
+    public init(localOnly: Bool = false) { self.localOnly = localOnly }
+
+    public func image(url: URL, client: IgngHttpClient) async throws -> (data: Data, state: String?) {
+        guard !localOnly else { throw CocoaError(.fileReadNoSuchFile) }
+        if let bytes = images[url] { return (bytes, "IMAGE") }
+        if let task = pending[url] { return try await task.value }
+        let task = Task<Result, Error> {
+            let result = try await client.mediaResponse(url: url, allowAnonymousFallback: !url.path.hasPrefix("/api/v1/"))
+            return (result.data, result.state)
+        }
+        pending[url] = task
+        defer { pending[url] = nil }
+        let result = try await task.value
+        if result.state == "IMAGE", !result.data.isEmpty {
+            images[url] = mapped(result.data)
+        }
+        return result
+    }
+
+    private func mapped(_ bytes: Data) -> Data? {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        do {
+            try bytes.write(to: file)
+            return try Data(contentsOf: file, options: .alwaysMapped)
+        } catch {
+            // Keep rendering if temporary storage is unavailable; don't retain
+            // unbounded heap buffers when the disk is full.
+            return nil
+        }
+    }
+}
+
+private struct BentoImageSessionKey: EnvironmentKey {
+    static let defaultValue: BentoImageSession? = nil
+}
+
+public extension EnvironmentValues {
+    var bentoImageSession: BentoImageSession? {
+        get { self[BentoImageSessionKey.self] }
+        set { self[BentoImageSessionKey.self] = newValue }
+    }
+}
+
 /// Image loader that reuses `IgngHttpClient.mediaData` (when injected in environment) so trusted
 /// IGNG media hosts receive Bearer auth and safe anonymous fallback without leaking tokens to CDNs.
 public struct BentoAsyncImage: View {
@@ -424,15 +477,19 @@ public struct BentoAsyncImage: View {
     private let url: URL?
     private let contentMode: ContentMode
     private let fallbackSymbol: String
+    @Environment(\.bentoImageSession) private var imageSession
     private let offlineFile: URL?
+    private let preferOffline: Bool
     @State private var imageNotice: String?
 
     #if canImport(UIKit)
     @State private var loadedImage: UIImage?
+    @State private var loadedURL: URL?
     #endif
     @State private var failed = false
 
-    public init(url: URL?, contentMode: ContentMode = .fill, fallbackSymbol: String = "photo", offlineFile: URL? = nil) {
+    public init(url: URL?, contentMode: ContentMode = .fill, fallbackSymbol: String = "photo", offlineFile: URL? = nil, preferOffline: Bool = false) {
+        self.preferOffline = preferOffline
         self.offlineFile = offlineFile
         self.url = url
         self.contentMode = contentMode
@@ -477,7 +534,16 @@ public struct BentoAsyncImage: View {
 
     private func load() async {
         #if canImport(UIKit)
+        if imageSession != nil, loadedImage != nil, loadedURL == url { return }
+        loadedURL = url
         loadedImage = nil
+        if preferOffline || imageSession?.localOnly == true {
+            if let offlineFile, let image = UIImage(contentsOfFile: offlineFile.path) {
+                loadedImage = image
+                return
+            }
+            if imageSession?.localOnly == true { failed = true; return }
+        }
         #endif
         failed = false
         imageNotice = nil
@@ -485,7 +551,13 @@ public struct BentoAsyncImage: View {
         do {
             let data: Data
             if let httpClient {
-                let result = try await httpClient.mediaResponse(url: url, allowAnonymousFallback: !url.path.hasPrefix("/api/v1/"))
+                let result: (data: Data, state: String?)
+                if let imageSession {
+                    result = try await imageSession.image(url: url, client: httpClient)
+                } else {
+                    let response = try await httpClient.mediaResponse(url: url, allowAnonymousFallback: !url.path.hasPrefix("/api/v1/"))
+                    result = (response.data, response.state)
+                }
                 guard !Task.isCancelled else { return }
                 switch result.state {
                 case "PENDING_PLACEHOLDER": imageNotice = "图片正在审核"

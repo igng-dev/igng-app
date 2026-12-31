@@ -761,12 +761,10 @@ public struct InkWorkRepository: Sendable {
         } else {
             for id in nodeIDs { await swrCache.evict(key: InkCacheKeys.nodeDetail(workID, nodeID: id)) }
         }
-        await offlineStorage?.reconcileDenial(error, workID: workID, nodeIDs: nodeIDs)
     }
 
-    private func reconcileWork(_ work: InkWorkDetailDTO, workID: Int) async {
+    private func evictOnlineContent(workID: Int) async {
         await swrCache.evict(tag: InkCacheTags.work(workID), matching: [InkCacheTags.works, InkCacheTags.nodes])
-        await offlineStorage?.reconcileAccess(workID: workID, work: work)
     }
 
     public func getWorkDetail(
@@ -780,15 +778,11 @@ public struct InkWorkRepository: Sendable {
         do {
             let dto: InkWorkDetailDTO = try await http.get("ink/works/\(workID)", query: query, requireAuth: false)
             guard await swrCache.owner() == cacheOwner else { throw CancellationError() }
-            await reconcileWork(dto, workID: workID)
+            await evictOnlineContent(workID: workID)
             await swrCache.put(owner: cacheOwner, key: key, data: dto, scope: .sessionAware,
                                tags: [InkCacheTags.works, InkCacheTags.work(workID)])
             if atNode?.nilIfBlank == nil, let offlineStorage {
-                await offlineStorage.recordObservedRemoteVersion(
-                    workID: workID,
-                    editionVersion: dto.editionVersion,
-                    nodeCount: dto.readableDirectoryNodes().count
-                )
+                await offlineStorage.recordObservedRemoteVersion(dto)
             }
             return dto
         } catch {
@@ -827,12 +821,11 @@ public struct InkWorkRepository: Sendable {
                 requireAuth: false
             )
             guard await swrCache.owner() == cacheOwner else { throw CancellationError() }
-            await reconcileWork(bundle.work, workID: workID)
+            await evictOnlineContent(workID: workID)
             guard !bundle.work.requiresWarning else { return bundle }
             await swrCache.put(owner: cacheOwner, key: InkCacheKeys.workDetail(workID), data: bundle.work,
                                scope: .sessionAware, tags: [InkCacheTags.works, InkCacheTags.work(workID)])
             if let node = bundle.node, let id = node.node.id.nilIfBlank ?? bundle.resolvedNodeID {
-                await offlineStorage?.reconcileNode(workID: workID, nodeID: id, node: node)
                 await swrCache.put(owner: cacheOwner, key: InkCacheKeys.nodeDetail(workID, nodeID: id), data: node,
                                    scope: .sessionAware, tags: [InkCacheTags.nodes, InkCacheTags.work(workID)])
             }
@@ -886,7 +879,6 @@ public struct InkWorkRepository: Sendable {
                 "ink/works/\(workID)/nodes/\(cleanID)", requireAuth: false
             )
             guard await swrCache.owner() == cacheOwner else { throw CancellationError() }
-            await offlineStorage?.reconcileNode(workID: workID, nodeID: cleanID, node: node)
             await swrCache.put(owner: cacheOwner, key: key, data: node, scope: .sessionAware,
                                tags: [InkCacheTags.nodes, InkCacheTags.work(workID)])
             return node
@@ -924,7 +916,6 @@ public struct InkWorkRepository: Sendable {
                     await swrCache.evict(key: InkCacheKeys.nodeDetail(workID, nodeID: id))
                     continue
                 }
-                await offlineStorage?.reconcileNode(workID: workID, nodeID: id, node: node)
                 if node.node.id != id || !node.permitsOffline || node.redirectNodeID != nil {
                     await swrCache.evict(key: InkCacheKeys.nodeDetail(workID, nodeID: id))
                 }
@@ -1570,19 +1561,15 @@ public final class InkAppContext {
         guard isCurrentAccount else { throw CancellationError() }
         let result = try await libraryRepository.setFavorite(workID: workID, favorite: favorite, confirmLimited: confirmed)
         guard isCurrentAccount else { throw CancellationError() }
-        if !result.favorite {
-            if await offlineStorage.readWorkDetail(workID: workID)?.hasProtectedDownload == true {
-                await downloadManager.deleteOfflineWork(workID: workID)
-            } else if downloadManager.tasks[workID]?.isActive == true {
-                await recheckOfflineAccess([workID])
-            }
+        if !result.favorite, downloadManager.tasks[workID]?.isActive == true {
+            await recheckOfflineAccess([workID])
         }
         return result.favorite
     }
 
     // A summary can withdraw access, but cannot issue a protected download grant.
     private func recheckOfflineAccess(_ ids: Set<Int>) async {
-        let local = Set(downloadManager.catalog.keys).union(downloadManager.tasks.keys)
+        let local = Set(downloadManager.tasks.values.filter(\.isActive).map(\.workID))
         for id in ids.intersection(local) {
             guard isCurrentAccount, !Task.isCancelled else { return }
             do {
@@ -1597,10 +1584,10 @@ public final class InkAppContext {
 
     func reconcileOfflineAccess(_ ids: Set<Int>) async {
         guard isCurrentAccount, !ids.isEmpty else { return }
-        let local = Set(downloadManager.catalog.keys).union(downloadManager.tasks.keys)
+        let local = Set(downloadManager.tasks.values.filter(\.isActive).map(\.workID))
         for id in ids.intersection(local) {
             guard isCurrentAccount else { return }
-            await downloadManager.deleteOfflineWork(workID: id)
+            downloadManager.cancelDownload(workID: id)
         }
     }
 

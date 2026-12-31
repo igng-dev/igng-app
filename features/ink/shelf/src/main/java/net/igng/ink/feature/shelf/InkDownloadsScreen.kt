@@ -159,7 +159,7 @@ fun InkDownloadsScreen(
                 ?.id
                 ?: completedIds.firstOrNull()
             val targetNode = when {
-                localNode != null && (completedIds.isEmpty() || localNode in completedIds || container.isNetworkConnected()) -> localNode
+                localNode != null && (completedIds.isEmpty() || localNode in completedIds) -> localNode
                 else -> fallbackNode ?: localNode
             }
             onOpenReader(summary.workId, targetNode)
@@ -276,7 +276,7 @@ fun InkDownloadsScreen(
                         }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "离线小说与漫画独立保存在本机私有空间，清除临时缓存或退出账号均不会删除。",
+                            text = "已下载内容在本机长期保留。作者修改、删除或停止授权不会影响已有副本，更新只补充缺少的章节。",
                             style = IgngTheme.type.meta,
                             color = colors.textMuted,
                         )
@@ -679,6 +679,7 @@ private fun OfflineWorkCard(
         ) {
             InkCoverArt(
                 coverUrl = summary.coverUrl,
+                downloaded = summary,
                 title = summary.title,
                 isGallery = summary.isGallery,
                 endpoints = container.endpoints,

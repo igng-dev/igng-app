@@ -151,7 +151,7 @@ class InkDesignContractTest {
         assertTrue(
             "Only scoped coordinates may survive child navigation, never a previously authorized body",
             readerScreen.contains("rememberScreenHolder(key = positionKey) { ReaderSavedPositionState() }") &&
-                readerScreen.contains("remember(container, workId, scopedUserId, epoch)") &&
+                readerScreen.contains("remember(container, workId, scopedUserId, epoch, localCopy)") &&
                 readerScreen.contains("saved.firstOrNull() != scope"),
         )
         assertFalse(

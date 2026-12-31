@@ -49,6 +49,7 @@ public struct InkOfflineWorkManifest: Codable, Equatable, Sendable {
     public var totalReadableCount: Int
     public var latestKnownEditionVersion: Int
     public var latestKnownNodeCount: Int
+    public var latestDownloadableNodeIDs: [String]?
     public var nodes: [String: InkOfflineNodeRecord]
     public var updatedAtMs: Int64
 
@@ -69,6 +70,9 @@ public struct InkOfflineWorkManifest: Codable, Equatable, Sendable {
     }
 
     public func hasAvailableUpdate() -> Bool {
+        if let latestDownloadableNodeIDs {
+            return latestDownloadableNodeIDs.contains { nodes[$0]?.complete != true }
+        }
         let editionAdvanced = latestKnownEditionVersion > 0 && latestKnownEditionVersion > editionVersion
         let completedCount = completedNodeIDs().count
         let countAdvanced = latestKnownNodeCount > 0 &&
@@ -199,7 +203,6 @@ public struct InkDownloadTaskState: Codable, Equatable, Identifiable, Sendable {
     public var totalMediaCount: Int
     public var downloadedBytes: Int64
     public var allowMeteredOnce: Bool
-    public var forceUpdateExisting: Bool
     public var errorMessage: String?
     public var updatedAtMs: Int64
 
@@ -240,7 +243,6 @@ public struct InkDownloadTaskState: Codable, Equatable, Identifiable, Sendable {
         totalMediaCount: Int = 0,
         downloadedBytes: Int64 = 0,
         allowMeteredOnce: Bool = false,
-        forceUpdateExisting: Bool = false,
         errorMessage: String? = nil,
         updatedAtMs: Int64 = 0
     ) {
@@ -256,7 +258,6 @@ public struct InkDownloadTaskState: Codable, Equatable, Identifiable, Sendable {
         self.totalMediaCount = totalMediaCount
         self.downloadedBytes = downloadedBytes
         self.allowMeteredOnce = allowMeteredOnce
-        self.forceUpdateExisting = forceUpdateExisting
         self.errorMessage = errorMessage
         self.updatedAtMs = updatedAtMs
     }
@@ -272,6 +273,25 @@ public struct InkDownloadQueueSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+extension InkWorkDetailDTO {
+    /// Gallery directory counters describe inline blocks, not the IMAGE children of a FOLDER.
+    var comicPageCounts: [String: Int] {
+        guard isGallery else { return [:] }
+        var result = [String: Int]()
+        for node in nodes where node.kind == "IMAGE" {
+            result[node.parentID?.nilIfBlank ?? node.id, default: 0] += 1
+        }
+        for node in nodes where result[node.id] == nil && (node.imageCount ?? 0) > 0 {
+            result[node.id] = node.imageCount
+        }
+        return result
+    }
+
+    func undownloadedNodeIDs(excluding completed: Set<String>) -> [String] {
+        readableDirectoryNodes().map(\.id).filter { !completed.contains($0) && canDownload($0) }
+    }
+}
+
 public struct InkOfflineDownloadEstimate: Equatable, Sendable {
     public let selectedCount: Int
     public let toDownloadCount: Int
@@ -284,8 +304,9 @@ public struct InkOfflineDownloadEstimate: Equatable, Sendable {
         work: InkWorkDetailDTO,
         selectedNodeIDs: [String],
         alreadyDownloadedIDs: Set<String>,
-        forceRedownload: Bool = false
+        resolvedPages: [String: Int] = [:]
     ) -> InkOfflineDownloadEstimate {
+        let pages = work.comicPageCounts.merging(resolvedPages) { _, exact in exact }
         let avgNovelBytes: Int64 = 18_000
         let avgComicPageBytes: Int64 = 280_000
         let nodeMap = Dictionary(work.nodes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -306,14 +327,14 @@ public struct InkOfflineDownloadEstimate: Equatable, Sendable {
                 skippedBanned += 1
                 continue
             }
-            if !forceRedownload && alreadyDownloadedIDs.contains(nid) {
+            if alreadyDownloadedIDs.contains(nid) {
                 alreadyDownloaded += 1
                 continue
             }
             toDownload += 1
             let imgCount = max(0, node.imageCount ?? 0)
             if work.isGallery {
-                let effectivePages = imgCount > 0 ? imgCount : 18
+                let effectivePages = pages[nid] ?? 0
                 images += effectivePages
                 bytes += Int64(effectivePages) * avgComicPageBytes
             } else {
@@ -502,27 +523,23 @@ public enum InkOfflineMediaCollector {
 public final class InkOfflineMediaIndex: @unchecked Sendable {
     private let lock = NSLock()
     private var byWorkMedia: [Int: [String: URL]] = [:]
-    private var expiry: [Int: Int64] = [:]
     public init() {}
 
-    public func replaceWorkEntries(workID: Int, mediaFiles: [String: URL], protectedUntil: Int64? = nil) {
+    public func replaceWorkEntries(workID: Int, mediaFiles: [String: URL]) {
         lock.withLock {
             byWorkMedia[workID] = mediaFiles
-            expiry[workID] = protectedUntil
         }
     }
 
     public func removeWork(_ workID: Int) {
         lock.withLock {
             byWorkMedia[workID] = nil
-            expiry[workID] = nil
         }
     }
 
     public func clearAll() {
         lock.withLock {
             byWorkMedia.removeAll()
-            expiry.removeAll()
         }
     }
 
@@ -530,7 +547,6 @@ public final class InkOfflineMediaIndex: @unchecked Sendable {
         guard let workID, let remoteURL else { return nil }
         let variant = InkOfflineMediaKeys.variant(remoteURL)
         return lock.withLock {
-            if let until = expiry[workID], until <= Int64(Date().timeIntervalSince1970) { return nil }
             return byWorkMedia[workID]?[variant]
         }
     }
@@ -641,70 +657,26 @@ public actor InkOfflineStorage {
         decodeFile(InkOfflineWorkManifest.self, at: manifestFile(workID))
     }
 
-    private func savedDetail(workID: Int) -> InkWorkDetailDTO? {
-        guard let work = decodeFile(InkWorkDetailDTO.self, at: workDetailFile(workID)), work.id == workID else { return nil }
-        if work.protectedOfflineUntil != nil {
-            guard let ownerID, readManifest(workID: workID)?.downloadedByUserID == ownerID else { return nil }
-        }
-        return work
-    }
-
+    // The grant is checked on download only. An existing account-scoped copy
+    // remains readable even when its original grant or server edition changes.
     public func readWorkDetail(workID: Int) -> InkWorkDetailDTO? {
-        guard let work = savedDetail(workID: workID), work.permitsOffline else { return nil }
+        guard let work = decodeFile(InkWorkDetailDTO.self, at: workDetailFile(workID)), work.id == workID else { return nil }
+        guard let manifest = readManifest(workID: workID), manifest.downloadedByUserID == ownerID,
+              work.protectedOfflineUntil == nil || ownerID != nil else { return nil }
         return work
     }
 
-    public func reconcileDenial(_ error: ApiError, workID: Int, nodeIDs: [String] = []) {
-        guard error.revokesInkAccess else { return }
-        if nodeIDs.isEmpty || error.revokesEntireInkWork {
-            deleteWork(workID)
-        } else {
-            deleteNodes(workID: workID, nodeIDs: nodeIDs)
-        }
-    }
-
-    public func reconcileAccess(workID: Int, work: InkWorkDetailDTO) {
-        // A matching fresh server grant can renew an expired copy without re-downloading it.
-        let saved = savedDetail(workID: workID)
-        guard saved != nil || hasWork(workID) else { return }
-        guard let saved, work.id == workID, work.permitsOffline,
-              saved.editionVersion == work.editionVersion, saved.revisionID == work.revisionID,
-              (saved.protectedOfflineUntil != nil) == work.hasProtectedDownload, saved.visibility == work.visibility,
-              saved.coverDelivery == work.coverDelivery,
-              saved.coverURL == work.coverURL, saved.metadata.coverID == work.metadata.coverID,
-              saved.mediaDelivery == work.mediaDelivery, saved.mediaURLs == work.mediaURLs else {
-            deleteWork(workID)
-            return
-        }
-        if saved.protectedOfflineUntil != work.protectedOfflineUntil, let manifest = readManifest(workID: workID) {
-            do {
-                var renewed = saved
-                renewed.protectedOfflineUntil = work.protectedOfflineUntil
-                renewed.favorite = work.favorite
-                renewed.reviews = work.reviews
-                try writeDataAtomic(IgngJSON.makeEncoder().encode(renewed), to: workDetailFile(workID))
-                indexWorkMedia(manifest)
-            } catch {
-                deleteWork(workID)
-                return
-            }
-        }
-        let ids = readManifest(workID: workID).map { Set($0.nodes.keys) } ?? downloadedNodeIDs(workID: workID)
-        let revoked = ids.filter { !work.canDownload($0) }
-        if !revoked.isEmpty { deleteNodes(workID: workID, nodeIDs: Array(revoked)) }
-    }
-
-    public func reconcileNode(workID: Int, nodeID: String, node: InkNodeDetailDTO) {
-        guard isNodeDownloaded(workID: workID, nodeID: nodeID) ||
-                readManifest(workID: workID)?.nodes[nodeID]?.complete == true else { return }
-        guard let saved = readNode(workID: workID, nodeID: nodeID), let work = readWorkDetail(workID: workID),
-              node.permitsDownload(in: work), node.node.id == nodeID,
-              saved.editionVersion == node.editionVersion, saved.revisionID == node.revisionID,
-              saved.mediaDelivery == node.mediaDelivery, saved.mediaURLs == node.mediaURLs,
-              saved.pages == node.pages else {
-            deleteNodes(workID: workID, nodeIDs: [nodeID])
-            return
-        }
+    public func localReaderBundle(workID: Int, nodeID: String?) -> InkReaderBundleDTO? {
+        guard var work = readWorkDetail(workID: workID),
+              let manifest = readManifest(workID: workID) else { return nil }
+        let completed = manifest.completedNodeIDs()
+        let ids = work.readableDirectoryNodes().map(\.id).filter { completed.contains($0) }
+        guard let first = ids.first else { return nil }
+        let requested = work.resolveEpisodeNodeID(nodeID)
+        let target = requested.flatMap { ids.contains($0) ? $0 : nil } ?? first
+        guard let node = readNode(workID: workID, nodeID: target) else { return nil }
+        work.readingSequence = ids
+        return InkReaderBundleDTO(work: work, node: node, resolvedNodeID: target, bookmarks: [])
     }
 
     public func readNode(workID: Int, nodeID: String) -> InkNodeDetailDTO? {
@@ -717,9 +689,9 @@ public actor InkOfflineStorage {
                 return nil
             }
         }
-        guard let work = readWorkDetail(workID: workID), work.canDownload(nodeID),
+        guard readWorkDetail(workID: workID) != nil,
               let node = decodeFile(InkNodeDetailDTO.self, at: nodeFile(workID, nodeID: nodeID)),
-              node.node.id == nodeID && node.permitsDownload(in: work) else { return nil }
+              node.node.id == nodeID && !node.requiresWarning else { return nil }
         return node
     }
 
@@ -732,7 +704,7 @@ public actor InkOfflineStorage {
             throw ApiError(statusCode: 422, errorCode: "offline.invalid_image", serverMessage: "返回内容不是有效图片")
         }
         let target = mediaFile(workID, mediaID: cleanID)
-        try writeDataAtomic(data, to: target)
+        if !hasValidMedia(workID: workID, mediaID: cleanID) { try writeDataAtomic(data, to: target) }
         // The index gains access only after a snapshot or completed node references the file.
         return target
     }
@@ -745,15 +717,45 @@ public actor InkOfflineStorage {
         supplementalMediaIDs: [String],
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> InkOfflineWorkManifest {
-        guard work.permitsOffline,
-              !work.hasProtectedDownload || (ownerID != nil && ownerID == downloadedByUserID) else {
+        guard work.permitsOffline, ownerID == downloadedByUserID,
+              !work.hasProtectedDownload || ownerID != nil else {
             throw CocoaError(.fileWriteNoPermission)
         }
-        let encodedWork = try IgngJSON.makeEncoder().encode(work)
-        try writeDataAtomic(encodedWork, to: workDetailFile(work.id))
-
         let existing = readManifest(workID: work.id)
-        let readableCount = work.readableDirectoryNodes().count
+        var snapshot = work
+        if let prior = existing, !prior.completedNodeIDs().isEmpty {
+            guard let saved = readWorkDetail(workID: work.id), saved.type == work.type else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            // Keep the original cover, metadata and directory entries for every saved
+            // chapter (including removed ones). Append only newly available chapters.
+            snapshot = saved
+            let completed = prior.completedNodeIDs()
+            let currentIDs = work.readableDirectoryNodes().map(\.id)
+            let retained = completed.union(currentIDs)
+            let oldIDs = saved.readableDirectoryNodes().map(\.id).filter { retained.contains($0) }
+            let known = Set(oldIDs)
+            snapshot.readingSequence = oldIDs + currentIDs.filter { !known.contains($0) }
+            var savedIDs = completed
+            let byID = Dictionary(saved.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for id in completed {
+                var cursor = id
+                while let parent = byID[cursor]?.parentID, savedIDs.insert(parent).inserted { cursor = parent }
+            }
+            for entry in saved.nodes where entry.kind == "IMAGE" && completed.contains(entry.parentID ?? "") {
+                savedIDs.insert(entry.id)
+            }
+            snapshot.nodes = saved.nodes.filter { savedIDs.contains($0.id) } +
+                work.nodes.filter { !savedIDs.contains($0.id) && !completed.contains($0.parentID ?? "") }
+            snapshot.reviews = work.reviews.filter { !savedIDs.contains($0.key) }
+                .merging(saved.reviews.filter { savedIDs.contains($0.key) }) { _, old in old }
+            snapshot.directorySequence = snapshot.nodes.map(\.id)
+            snapshot.editionVersion = work.editionVersion
+            snapshot.revisionID = work.revisionID
+        }
+        try writeDataAtomic(IgngJSON.makeEncoder().encode(snapshot), to: workDetailFile(work.id))
+
+        let readableCount = snapshot.readableDirectoryNodes().count
         let cleanCoverID = InkOfflineMediaKeys.normalizeMediaID(coverMediaID)
         var suppSeen = Set<String>()
         var cleanSupp: [String] = []
@@ -765,16 +767,19 @@ public actor InkOfflineStorage {
 
         var updated = existing ?? InkOfflineWorkManifest(workID: work.id)
         updated.type = work.type
-        updated.title = work.title
-        updated.authorName = work.author.displayName
-        updated.visibility = work.visibility
+        updated.title = snapshot.title
+        updated.authorName = snapshot.author.displayName
+        updated.visibility = snapshot.visibility
         updated.downloadedByUserID = downloadedByUserID ?? existing?.downloadedByUserID
         updated.editionVersion = max(1, work.editionVersion)
         updated.revisionID = max(1, work.revisionID)
-        updated.coverURL = InkOfflineMediaCollector.collectCoverTarget(work: work, endpoints: endpoints)?.primaryURL
-        updated.coverMediaID = cleanCoverID
-        updated.supplementalMediaIDs = cleanSupp
+        if updated.completedNodeIDs().isEmpty {
+            updated.coverURL = InkOfflineMediaCollector.collectCoverTarget(work: work, endpoints: endpoints)?.primaryURL
+            updated.coverMediaID = cleanCoverID
+            updated.supplementalMediaIDs = cleanSupp
+        }
         updated.totalReadableCount = readableCount
+        updated.latestDownloadableNodeIDs = work.undownloadedNodeIDs(excluding: [])
         updated.latestKnownEditionVersion = max(existing?.latestKnownEditionVersion ?? 0, work.editionVersion)
         updated.latestKnownNodeCount = max(existing?.latestKnownNodeCount ?? 0, readableCount)
         updated.updatedAtMs = nowMs
@@ -789,12 +794,15 @@ public actor InkOfflineStorage {
         node: InkNodeDetailDTO,
         nodeTitle: String,
         mediaIDs: [String],
+        authorization: InkWorkDetailDTO? = nil,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws -> InkOfflineWorkManifest? {
-        guard let work = readWorkDetail(workID: workID), node.permitsDownload(in: work) else {
+        guard let work = authorization ?? readWorkDetail(workID: workID), work.id == workID,
+              !work.hasProtectedDownload || ownerID != nil, node.permitsDownload(in: work) else {
             throw CocoaError(.fileWriteNoPermission)
         }
         guard var existing = readManifest(workID: workID) else { throw CocoaError(.fileReadNoSuchFile) }
+        guard existing.nodes[node.node.id]?.complete != true else { return existing }
         var seen = Set<String>()
         var cleanMediaIDs: [String] = []
         for raw in mediaIDs {
@@ -834,15 +842,11 @@ public actor InkOfflineStorage {
         return existing
     }
 
-    public func recordObservedRemoteVersion(workID: Int, editionVersion: Int, nodeCount: Int) {
-        guard hasWork(workID), var existing = readManifest(workID: workID) else { return }
-        let nextEdition = max(existing.latestKnownEditionVersion, editionVersion)
-        let nextCount = max(existing.latestKnownNodeCount, nodeCount)
-        guard nextEdition != existing.latestKnownEditionVersion || nextCount != existing.latestKnownNodeCount else {
-            return
-        }
-        existing.latestKnownEditionVersion = nextEdition
-        existing.latestKnownNodeCount = nextCount
+    public func recordObservedRemoteVersion(_ work: InkWorkDetailDTO) {
+        guard hasWork(work.id), var existing = readManifest(workID: work.id) else { return }
+        let available = work.undownloadedNodeIDs(excluding: [])
+        guard existing.latestDownloadableNodeIDs != available else { return }
+        existing.latestDownloadableNodeIDs = available
         try? persistManifestAndRefreshIndexes(existing)
     }
 
@@ -904,7 +908,8 @@ public actor InkOfflineStorage {
         let dirs = (try? fileManager.contentsOfDirectory(at: worksDirectory(), includingPropertiesForKeys: [.isDirectoryKey])) ?? []
         for dir in dirs {
             guard let wid = Int(dir.lastPathComponent),
-                  var manifest = decodeFile(InkOfflineWorkManifest.self, at: manifestFile(wid)) else {
+                  var manifest = decodeFile(InkOfflineWorkManifest.self, at: manifestFile(wid)),
+                  manifest.downloadedByUserID == ownerID else {
                 continue
             }
             let verifiedNodes = manifest.nodes.filter { _, rec in
@@ -953,11 +958,11 @@ public actor InkOfflineStorage {
                 mediaFiles[mid] = file
             }
         }
-        guard let work = readWorkDetail(workID: wid) else {
+        guard readWorkDetail(workID: wid) != nil else {
             mediaIndex.removeWork(wid)
             return
         }
-        mediaIndex.replaceWorkEntries(workID: wid, mediaFiles: mediaFiles, protectedUntil: work.protectedOfflineUntil)
+        mediaIndex.replaceWorkEntries(workID: wid, mediaFiles: mediaFiles)
     }
 
     private func buildSummary(_ manifest: InkOfflineWorkManifest) -> InkOfflineWorkSummary {
@@ -1179,13 +1184,44 @@ public final class InkOfflineDownloadManager {
         tasks.values.contains(where: \.isActive)
     }
 
+    // Legacy directories may omit IMAGE rows. Resolve only those chapters before
+    // displaying a page total. Never transfer image data as part of this lookup.
+    func missingComicPages(
+        work: InkWorkDetailDTO, ids: [String], allowMetered: Bool = false
+    ) async throws -> [String: InkNodeDetailDTO] {
+        guard work.isGallery else { return [:] }
+        let counts = work.comicPageCounts
+        let missing = ids.filter { counts[$0] == nil && work.canDownload($0) }
+        guard !missing.isEmpty else { return [:] }
+        let limited = wifiOnlyProvider() && !allowMetered
+        guard !limited || !network.isMetered() else { throw CancellationError() }
+        return try await IgngHttpClient.$unmeteredOnly.withValue(limited) {
+            var resolved = [String: InkNodeDetailDTO]()
+            for start in stride(from: 0, to: missing.count, by: 20) {
+                try Task.checkCancellation()
+                let chunk = Array(missing.dropFirst(start).prefix(20))
+                guard activeUserIDProvider() == ownerID else { throw CancellationError() }
+                let batch: InkNodesBatchDTO = try await http.get(
+                    "ink/works/\(work.id)/nodes", query: ["ids": chunk.joined(separator: ",")], requireAuth: false
+                )
+                for id in chunk {
+                    guard let node = batch.nodes[id], node.node.id == id, node.permitsDownload(in: work),
+                          !node.pages.isEmpty else { continue }
+                    resolved[id] = node
+                }
+            }
+            guard activeUserIDProvider() == ownerID else { throw CancellationError() }
+            return resolved
+        }
+    }
+
     public func enqueueDownload(
         workID: Int,
         workTitle: String,
         workType: String,
         nodeIDs: [String],
         allowMeteredOnce: Bool = false,
-        forceUpdateExisting: Bool = false
+        pageCount: Int = 0
     ) {
         var seen = Set<String>()
         var cleanIDs: [String] = []
@@ -1207,7 +1243,7 @@ public final class InkOfflineDownloadManager {
             mergedTargets.append(id)
         }
 
-        let keepPrevProgress = prev != nil && prev?.isTerminal == false && !forceUpdateExisting
+        let keepPrevProgress = prev != nil && prev?.isTerminal == false
         let next = InkDownloadTaskState(
             workID: workID,
             workTitle: workTitle.nilIfBlank ?? prev?.workTitle ?? "作品 #\(workID)",
@@ -1218,10 +1254,9 @@ public final class InkOfflineDownloadManager {
             failedNodeIDs: [],
             skippedNodeIDs: keepPrevProgress ? (prev?.skippedNodeIDs ?? []) : [],
             completedMediaCount: keepPrevProgress ? (prev?.completedMediaCount ?? 0) : 0,
-            totalMediaCount: keepPrevProgress ? (prev?.totalMediaCount ?? 0) : 0,
+            totalMediaCount: keepPrevProgress ? (prev?.totalMediaCount ?? 0) : pageCount,
             downloadedBytes: keepPrevProgress ? (prev?.downloadedBytes ?? 0) : 0,
             allowMeteredOnce: allowMeteredOnce || (prev?.allowMeteredOnce == true && prev?.isTerminal == false),
-            forceUpdateExisting: forceUpdateExisting,
             errorMessage: nil,
             updatedAtMs: now
         )
@@ -1232,21 +1267,13 @@ public final class InkOfflineDownloadManager {
 
     public func enqueueUpdateForWork(
         workID: Int,
-        allowMeteredOnce: Bool = false,
-        includeRevisions: Bool = false
+        allowMeteredOnce: Bool = false
     ) async throws -> Int {
         let version = revisions[workID, default: 0]
         guard activeUserIDProvider() == ownerID else { throw CancellationError() }
-        let detail: InkWorkDetailDTO
-        do {
-            detail = try await IgngHttpClient.$unmeteredOnly.withValue(wifiOnlyProvider() && !allowMeteredOnce) {
-                try await http.get("ink/works/\(workID)", requireAuth: false)
-            }
-        } catch {
-            await storage.reconcileDenial(InkErrorMapper.wrap(error), workID: workID)
-            throw error
+        let detail: InkWorkDetailDTO = try await IgngHttpClient.$unmeteredOnly.withValue(wifiOnlyProvider() && !allowMeteredOnce) {
+            try await http.get("ink/works/\(workID)", requireAuth: false)
         }
-        await storage.reconcileAccess(workID: workID, work: detail)
         guard detail.permitsOffline else {
             throw ApiError(statusCode: 403, errorCode: "ink.online_only", serverMessage: "本作品仅支持在线阅读")
         }
@@ -1254,18 +1281,9 @@ public final class InkOfflineDownloadManager {
         let existingManifest = await storage.readManifest(workID: workID)
         guard revisions[workID, default: 0] == version, activeUserIDProvider() == ownerID else { throw CancellationError() }
         let existingNodes = existingManifest?.nodes ?? [:]
-        let targets = readable.filter { node in
-            guard let rec = existingNodes[node.id], rec.complete else { return true }
-            return includeRevisions && detail.editionVersion > rec.editionVersion
-        }.map(\.id)
-
-        if targets.isEmpty {
-            _ = try? await storage.saveWorkDetailSnapshot(
-                work: detail,
-                downloadedByUserID: ownerID,
-                coverMediaID: InkOfflineMediaCollector.collectCoverTarget(work: detail, endpoints: endpoints)?.mediaID,
-                supplementalMediaIDs: InkOfflineMediaCollector.collectSupplementalMediaTargets(work: detail, endpoints: endpoints).map(\.mediaID)
-            )
+        let targets = readable.filter { existingNodes[$0.id]?.complete != true }.map(\.id)
+        guard !targets.isEmpty else {
+            await storage.recordObservedRemoteVersion(detail)
             await refreshFromStorage()
             return 0
         }
@@ -1275,8 +1293,7 @@ public final class InkOfflineDownloadManager {
             workTitle: detail.title,
             workType: detail.type,
             nodeIDs: targets,
-            allowMeteredOnce: allowMeteredOnce,
-            forceUpdateExisting: includeRevisions
+            allowMeteredOnce: allowMeteredOnce
         )
         return targets.count
     }
@@ -1412,7 +1429,6 @@ public final class InkOfflineDownloadManager {
         do {
             workDetail = try await http.get("ink/works/\(workID)", requireAuth: false)
         } catch {
-            await storage.reconcileDenial(InkErrorMapper.wrap(error), workID: workID)
             guard !isStopped(workID, revision) else { return }
             task.status = .partialFailed
             task.failedNodeIDs = task.targetNodeIDs
@@ -1422,8 +1438,6 @@ public final class InkOfflineDownloadManager {
             return
         }
 
-        guard !isStopped(workID, revision) else { return }
-        await storage.reconcileAccess(workID: workID, work: workDetail)
         guard !isStopped(workID, revision) else { return }
         guard workDetail.permitsOffline, workDetail.id == workID,
               !workDetail.hasProtectedDownload || ownerID != nil else {
@@ -1435,8 +1449,9 @@ public final class InkOfflineDownloadManager {
             return
         }
 
-        let coverTarget = InkOfflineMediaCollector.collectCoverTarget(work: workDetail, endpoints: endpoints)
-        let suppTargets = InkOfflineMediaCollector.collectSupplementalMediaTargets(work: workDetail, endpoints: endpoints)
+        let hasSnapshot = !(await storage.downloadedNodeIDs(workID: workID)).isEmpty
+        let coverTarget = hasSnapshot ? nil : InkOfflineMediaCollector.collectCoverTarget(work: workDetail, endpoints: endpoints)
+        let suppTargets = hasSnapshot ? [] : InkOfflineMediaCollector.collectSupplementalMediaTargets(work: workDetail, endpoints: endpoints)
         var downloadedBytes = task.downloadedBytes
 
         do {
@@ -1473,14 +1488,13 @@ public final class InkOfflineDownloadManager {
         var pendingIDs: [String] = []
 
         for nid in task.targetNodeIDs {
-            if !workDetail.canDownload(nid) {
-                completedSet.remove(nid)
-                failedIDs.append(nid)
+            if existingNodes[nid]?.complete == true {
+                if !completedSet.contains(nid) { skippedSet.insert(nid) }
                 continue
             }
-            if let rec = existingNodes[nid], rec.complete,
-               (!task.forceUpdateExisting || rec.editionVersion >= workDetail.editionVersion) {
-                skippedSet.insert(nid)
+            completedSet.remove(nid)
+            if !workDetail.canDownload(nid) {
+                failedIDs.append(nid)
                 continue
             }
             pendingIDs.append(nid)
@@ -1502,8 +1516,16 @@ public final class InkOfflineDownloadManager {
             return
         }
 
-        var completedMediaCount = 0
-        var totalMediaCount = pendingIDs.reduce(0) { $0 + max(0, nodeDirMap[$1]?.imageCount ?? 0) }
+        let resolved = (try? await missingComicPages(
+            work: workDetail, ids: pendingIDs, allowMetered: task.allowMeteredOnce
+        )) ?? [:]
+        guard !isStopped(workID, revision) else { return }
+        let pages = workDetail.comicPageCounts.merging(resolved.mapValues { $0.pages.count }) { _, exact in exact }
+        var completedMediaCount = completedSet.reduce(0) { $0 + (pages[$1] ?? existingNodes[$1]?.mediaIDs.count ?? 0) }
+        let hasUnknownPages = workDetail.isGallery && pendingIDs.contains { pages[$0] == nil }
+        let totalMediaCount = hasUnknownPages ? 0 : pendingIDs.reduce(completedMediaCount) { count, id in
+            count + (workDetail.isGallery ? pages[id] ?? 0 : max(0, nodeDirMap[id]?.imageCount ?? 0))
+        }
 
         if var active = tasks[workID] {
             active.workTitle = workDetail.title
@@ -1512,6 +1534,7 @@ public final class InkOfflineDownloadManager {
             active.completedNodeIDs = Array(completedSet)
             active.skippedNodeIDs = Array(skippedSet)
             active.totalMediaCount = totalMediaCount
+            active.completedMediaCount = completedMediaCount
             active.downloadedBytes = downloadedBytes
             active.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
             tasks[workID] = active
@@ -1527,16 +1550,18 @@ public final class InkOfflineDownloadManager {
             idx = end
 
             var fetchedNodes: [String: InkNodeDetailDTO] = [:]
+            let remaining = chunk.filter { resolved[$0] == nil }
             do {
-                let batch: InkNodesBatchDTO = try await http.get(
-                    "ink/works/\(workID)/nodes",
-                    query: ["ids": chunk.joined(separator: ",")],
-                    requireAuth: false
-                )
-                fetchedNodes = batch.nodes
+                if !remaining.isEmpty {
+                    let batch: InkNodesBatchDTO = try await http.get(
+                        "ink/works/\(workID)/nodes",
+                        query: ["ids": remaining.joined(separator: ",")],
+                        requireAuth: false
+                    )
+                    fetchedNodes = batch.nodes
+                }
             } catch {
                 let denial = InkErrorMapper.wrap(error)
-                await storage.reconcileDenial(denial, workID: workID, nodeIDs: chunk)
                 if denial.revokesInkAccess {
                     failedIDs.append(contentsOf: chunk)
                     lastError = InkErrorMapper.describe(error)
@@ -1547,13 +1572,12 @@ public final class InkOfflineDownloadManager {
             for nid in chunk {
                 if isStopped(workID, revision) { return }
                 let nodePayload: InkNodeDetailDTO
-                if let batched = fetchedNodes[nid] {
+                if let batched = resolved[nid] ?? fetchedNodes[nid] {
                     nodePayload = batched
                 } else {
                     do {
                         nodePayload = try await http.get("ink/works/\(workID)/nodes/\(nid)", requireAuth: false)
                     } catch {
-                        await storage.reconcileDenial(InkErrorMapper.wrap(error), workID: workID, nodeIDs: [nid])
                         failedIDs.append(nid)
                         lastError = InkErrorMapper.describe(error)
                         continue
@@ -1561,7 +1585,6 @@ public final class InkOfflineDownloadManager {
                 }
 
                 guard !isStopped(workID, revision) else { return }
-                await storage.reconcileNode(workID: workID, nodeID: nid, node: nodePayload)
                 guard nodePayload.node.id == nid, nodePayload.permitsDownload(in: workDetail) else {
                     failedIDs.append(nid)
                     lastError = "章节已更新或授权已变更，请重新查看作品"
@@ -1580,17 +1603,28 @@ public final class InkOfflineDownloadManager {
                     lastError = "漫画页面缺失或未获离线授权"
                     continue
                 }
-                if mediaTargets.count > max(0, nodeDirMap[nid]?.imageCount ?? 0) {
-                    totalMediaCount += mediaTargets.count - max(0, nodeDirMap[nid]?.imageCount ?? 0)
+                let pageCounts = Dictionary(grouping: nodePayload.pages, by: {
+                    InkOfflineMediaKeys.normalizeMediaID($0.mediaID) ?? ""
+                }).mapValues(\.count)
+                var multiplicity = [String: Int]()
+                for (id, count) in pageCounts where count > 1 {
+                    if let raw = (nodePayload.mediaDelivery[id] ?? nodePayload.mediaDelivery["med_" + id])?.url,
+                       let url = endpoints.resolveMediaURLString(raw, workID: workID) {
+                        multiplicity[InkOfflineMediaKeys.variant(url)] = count
+                    }
                 }
-
                 var mediaFailed = false
                 for target in mediaTargets {
                     if isStopped(workID, revision) { return }
                     do {
                         let bytes = try await fetchAndStoreMedia(workID: workID, revision: revision, target: target)
                         downloadedBytes += bytes
-                        completedMediaCount += 1
+                        completedMediaCount += multiplicity[target.mediaID] ?? 1
+                        if var progress = tasks[workID], !isStopped(workID, revision) {
+                            progress.completedMediaCount = completedMediaCount
+                            progress.downloadedBytes = downloadedBytes
+                            tasks[workID] = progress
+                        }
                     } catch {
                         mediaFailed = true
                         lastError = InkErrorMapper.describe(error)
@@ -1611,7 +1645,8 @@ public final class InkOfflineDownloadManager {
                         workID: workID,
                         node: nodePayload,
                         nodeTitle: title,
-                        mediaIDs: mediaTargets.map(\.mediaID)
+                        mediaIDs: mediaTargets.map(\.mediaID),
+                        authorization: workDetail
                     )
                     completedSet.insert(nid)
                 } catch {

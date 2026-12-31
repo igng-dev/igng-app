@@ -157,12 +157,12 @@ struct InkShelfTabView: View {
                         BentoErrorState(title: "书架加载失败", message: errorMessage) {
                             Task { await refreshShelf(force: true) }
                         }
-                    } else if filter == .downloaded && visibleBooks.isEmpty && !offlineWorks.isEmpty {
-                        offlineBooksSection(offlineWorks, localByWork: localByWork)
+                    } else if filter == .downloaded && !offlineWorks.isEmpty {
+                        offlineBooksSection(offlineWorks)
                     } else if visibleBooks.isEmpty {
                         emptyShelfCard(isFiltered: filter != .all)
                         if filter == .all && !offlineWorks.isEmpty {
-                            offlineBooksSection(offlineWorks, localByWork: localByWork)
+                            offlineBooksSection(offlineWorks)
                         }
                     } else if viewMode == .grid {
                         let cols = Array(repeating: GridItem(.flexible(), spacing: BentoSpacing.gap, alignment: .top), count: 3)
@@ -186,7 +186,7 @@ struct InkShelfTabView: View {
                     }
                 } else {
                     if !offlineWorks.isEmpty {
-                        offlineBooksSection(offlineWorks, localByWork: localByWork)
+                        offlineBooksSection(offlineWorks)
                     } else {
                         emptyShelfCard(isFiltered: false)
                     }
@@ -692,10 +692,7 @@ struct InkShelfTabView: View {
     }
 
     @ViewBuilder
-    private func offlineBooksSection(
-        _ items: [InkOfflineWorkSummary],
-        localByWork: [Int: InkLocalReadRecord]
-    ) -> some View {
+    private func offlineBooksSection(_ items: [InkOfflineWorkSummary]) -> some View {
         VStack(alignment: .leading, spacing: BentoSpacing.small) {
             Text("本机离线作品 (\(items.count))")
                 .bentoType(.sectionTitle)
@@ -711,6 +708,7 @@ struct InkShelfTabView: View {
                             isGallery: summary.isGallery,
                             endpoints: context.endpoints,
                             mediaIndex: context.offlineStorage.mediaIndex,
+                            preferOffline: true,
                             topBadge: "离线"
                         )
                         .frame(width: 54)
@@ -727,13 +725,7 @@ struct InkShelfTabView: View {
                         }
                         Spacer()
                         Button("阅读") {
-                            Task {
-                                let targetNode = await resolveOfflineStartNode(
-                                    workID: summary.workID,
-                                    localRecord: localByWork[summary.workID]
-                                )
-                                nav.openReader(workID: summary.workID, nodeID: targetNode, explicitNode: false)
-                            }
+                            nav.openReader(workID: summary.workID, localOnly: true)
                         }
                         .buttonStyle(BentoButtonStyle(compact: true))
                     }
@@ -849,19 +841,6 @@ struct InkShelfTabView: View {
         let cloudNode = progressByWork[item.id]?.targetNodeID?.nilIfBlank
         let targetNode = pendingLocalNode ?? cloudNode ?? item.progressNodeID ?? item.firstNodeID
         nav.openReader(workID: item.id, nodeID: targetNode, explicitNode: false)
-    }
-
-    private func resolveOfflineStartNode(workID: Int, localRecord: InkLocalReadRecord?) async -> String? {
-        let localNode = localRecord?.nodeID?.nilIfBlank
-        let completed = context.downloadManager.completedNodesByWork[workID] ?? []
-        if let localNode, (completed.isEmpty || completed.contains(localNode) || context.downloadManager.isNetworkConnected()) {
-            return localNode
-        }
-        if let detail = await context.offlineStorage.readWorkDetail(workID: workID),
-           let firstOffline = detail.readableDirectoryNodes().first(where: { completed.contains($0.id) })?.id {
-            return firstOffline
-        }
-        return completed.first ?? localNode
     }
 
     private func refreshShelf(force: Bool) async {
@@ -1188,8 +1167,6 @@ struct InkDownloadsView: View {
         let updatableCount = works.filter(\.hasUpdate).count
         let totalBytes = works.reduce(Int64(0)) { $0 + $1.totalBytes }
         let wifiOnly = context.localStore.preferences.downloadWifiOnly
-        let localHistory = context.localStore.localReadHistory(userID: context.activeUserID)
-        let localByWork = Dictionary(localHistory.map { ($0.workID, $0) }, uniquingKeysWith: { a, _ in a })
 
         let filteredWorks: [InkOfflineWorkSummary] = {
             switch filter {
@@ -1303,7 +1280,7 @@ struct InkDownloadsView: View {
                         )
                     } else {
                         ForEach(filteredWorks) { summary in
-                            offlineWorkCard(summary, localRecord: localByWork[summary.workID], wifiOnly: wifiOnly)
+                            offlineWorkCard(summary, wifiOnly: wifiOnly)
                         }
                     }
                 } else if tasks.isEmpty {
@@ -1399,6 +1376,8 @@ struct InkDownloadsView: View {
             switch task.status {
             case .queued: return "排队中"
             case .preparing: return "正在准备目录…"
+            case .downloading where task.workType == "GALLERY" && task.totalMediaCount > 0:
+                return "下载中 \(task.completedMediaCount)/\(task.totalMediaCount) 页"
             case .downloading: return "下载中 \(task.doneCount)/\(task.totalTargetCount)"
             case .paused: return "已暂停"
             case .waitingWifi: return "等待 Wi-Fi"
@@ -1468,7 +1447,6 @@ struct InkDownloadsView: View {
 
     private func offlineWorkCard(
         _ summary: InkOfflineWorkSummary,
-        localRecord: InkLocalReadRecord?,
         wifiOnly: Bool
     ) -> some View {
         let unit = InkFormatters.episodeUnitLabel(summary.type)
@@ -1482,6 +1460,7 @@ struct InkDownloadsView: View {
                     isGallery: summary.isGallery,
                     endpoints: context.endpoints,
                     mediaIndex: context.offlineStorage.mediaIndex,
+                    preferOffline: true,
                     hasUpdateDot: summary.hasUpdate
                 )
                 .frame(width: 60)
@@ -1502,20 +1481,7 @@ struct InkDownloadsView: View {
 
                     HStack(spacing: 10) {
                         Button("离线阅读") {
-                            Task {
-                                let completed = context.downloadManager.completedNodesByWork[summary.workID] ?? []
-                                let localNode = localRecord?.nodeID?.nilIfBlank
-                                let target: String?
-                                if let localNode, (completed.isEmpty || completed.contains(localNode) || context.downloadManager.isNetworkConnected()) {
-                                    target = localNode
-                                } else if let detail = await context.offlineStorage.readWorkDetail(workID: summary.workID),
-                                          let first = detail.readableDirectoryNodes().first(where: { completed.contains($0.id) })?.id {
-                                    target = first
-                                } else {
-                                    target = completed.first ?? localNode
-                                }
-                                nav.openReader(workID: summary.workID, nodeID: target, explicitNode: false)
-                            }
+                            nav.openReader(workID: summary.workID, localOnly: true)
                         }
                         .buttonStyle(BentoButtonStyle(compact: true))
 

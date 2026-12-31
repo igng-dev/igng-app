@@ -185,7 +185,7 @@ class InkCacheLogicTest {
     }
 
     @Test
-    fun bundleRevocationSurvivesOfflineReopenAndKeepsUnrelatedWorks() = runTest {
+    fun bundleChangesEvictPreviewsButKeepDownloadedCopiesAndUnrelatedWorks() = runTest {
         val root = Files.createTempDirectory("ink_bundle_access").toFile()
         try {
             val storage = InkOfflineStorage(rootDir = root, endpoints = InkSiteEndpoints())
@@ -213,13 +213,13 @@ class InkCacheLogicTest {
             save()
             repo.updateCachedNode(102, "first", nodes.first())
             assertTrue(repo.getReaderBundle(101, "first") is ApiResult.Failure)
-            assertEquals(setOf("second"), storage.downloadedNodeIds(101))
+            assertEquals(ids.toSet(), storage.downloadedNodeIds(101))
             assertTrue(repo.peekNode(101, "first") == null)
             assertNotNull(repo.peekNode(101, "second"))
             save()
             status = 200
             assertTrue(repo.getReaderBundle(101, "first") is ApiResult.Success)
-            assertEquals(setOf("second"), storage.downloadedNodeIds(101))
+            assertEquals(ids.toSet(), storage.downloadedNodeIds(101))
             assertEquals(2, repo.peekNode(101, "first")?.revisionId)
             for ((denied, reason) in listOf(404 to "ink.work_not_found", 403 to "ink.work_forbidden", 410 to "gone")) {
                 status = denied
@@ -228,8 +228,8 @@ class InkCacheLogicTest {
                 assertTrue(repo.getReaderBundle(101, "first") is ApiResult.Failure)
                 assertTrue(repo.peekNode(101, "second") == null)
                 assertTrue(repo.hydrateNode(101, "first") == null)
-                assertTrue(storage.readWorkDetail(101) == null)
-                assertTrue(InkOfflineStorage(rootDir = root, endpoints = InkSiteEndpoints()).readNode(101, "second") == null)
+                assertNotNull(storage.readWorkDetail(101))
+                assertEquals(nodes.last(), InkOfflineStorage(rootDir = root, endpoints = InkSiteEndpoints()).readNode(101, "second"))
                 assertNotNull(repo.peekNode(102, "first"))
             }
         } finally {

@@ -122,6 +122,7 @@ fun ShelfHomeScreen(
     container: InkAppContainer,
     bottomPadding: Dp,
     onOpenReader: (workId: Int, nodeId: String?) -> Unit,
+    onOpenDownloaded: (workId: Int, nodeId: String?) -> Unit = onOpenReader,
     onOpenWorkDetail: (workId: Int) -> Unit,
     onOpenSearch: () -> Unit,
     onOpenHistory: () -> Unit,
@@ -563,7 +564,7 @@ fun ShelfHomeScreen(
                                                     val completed = completedByWork[off.workId].orEmpty()
                                                     val candidate = localRec?.nodeId?.takeIf { it.isNotBlank() }
                                                         ?: prog?.targetNodeId?.takeIf { it.isNotBlank() }
-                                                    val targetNode = if (candidate != null && (completed.isEmpty() || candidate in completed || container.isNetworkConnected())) {
+                                                    val targetNode = if (candidate != null && (completed.isEmpty() || candidate in completed)) {
                                                         candidate
                                                     } else {
                                                         container.offlineStorage.readWorkDetail(off.workId)
@@ -573,7 +574,7 @@ fun ShelfHomeScreen(
                                                             ?: completed.firstOrNull()
                                                             ?: candidate
                                                     }
-                                                    onOpenReader(off.workId, targetNode)
+                                                    onOpenDownloaded(off.workId, targetNode)
                                                 }
                                             },
                                             onOpenDetail = { onOpenWorkDetail(off.workId) },
@@ -614,7 +615,7 @@ fun ShelfHomeScreen(
                                             task = downloadTasks[off.workId],
                                             chapterHint = localByWorkId[off.workId]?.nodeTitle,
                                             endpoints = container.endpoints,
-                                            onClick = { onOpenReader(off.workId, localByWorkId[off.workId]?.nodeId ?: completedByWork[off.workId]?.firstOrNull()) },
+                                            onClick = { onOpenDownloaded(off.workId, localByWorkId[off.workId]?.nodeId ?: completedByWork[off.workId]?.firstOrNull()) },
                                             onOpenDetail = { onOpenWorkDetail(off.workId) },
                                         )
                                     }
@@ -643,7 +644,7 @@ fun ShelfHomeScreen(
                                             task = downloadTasks[off.workId],
                                             chapterHint = localByWorkId[off.workId]?.nodeTitle,
                                             endpoints = container.endpoints,
-                                            onClick = { onOpenReader(off.workId, localByWorkId[off.workId]?.nodeId ?: completedByWork[off.workId]?.firstOrNull()) },
+                                            onClick = { onOpenDownloaded(off.workId, localByWorkId[off.workId]?.nodeId ?: completedByWork[off.workId]?.firstOrNull()) },
                                             onOpenDetail = { onOpenWorkDetail(off.workId) },
                                         )
                                     }
@@ -1018,6 +1019,7 @@ private fun ShelfOfflineSummaryRow(
     ) {
         InkCoverArt(
             coverUrl = summary.coverUrl,
+            downloaded = summary,
             title = summary.title,
             isGallery = summary.isGallery,
             endpoints = endpoints,

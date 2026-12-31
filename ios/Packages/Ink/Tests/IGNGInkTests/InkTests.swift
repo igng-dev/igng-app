@@ -439,7 +439,7 @@ func persistsAtomicOfflineWorkChapterAndMediaIndex() async throws {
         .appendingPathComponent("ink_offline_test_\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-    let storage = InkOfflineStorage(rootDirectory: tempRoot)
+    let storage = InkOfflineStorage(rootDirectory: tempRoot, ownerID: 77)
     var work = InkWorkDetailDTO(
         id: 202,
         type: "MANUSCRIPT",
@@ -511,10 +511,10 @@ func persistsAtomicOfflineWorkChapterAndMediaIndex() async throws {
 }
 
 @Test
-func freshDirectoryAndBundleDecisionsRevokeOfflineWorkAndNodeAccess() async throws {
+func remoteDenialsEvictOnlinePreviewsButPreserveExplicitDownloads() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("ink-access-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: root) }
-    let storage = InkOfflineStorage(rootDirectory: root)
+    let storage = InkOfflineStorage(rootDirectory: root, ownerID: 8)
     let swr = IgngSwrCache(diskCache: nil)
     let id = UUID().uuidString
     defer { InkTestURLProtocol.unregister(id: id) }
@@ -536,25 +536,32 @@ func freshDirectoryAndBundleDecisionsRevokeOfflineWorkAndNodeAccess() async thro
     }
     try await seed()
     var changed = work
-    changed.offlineAllowed = false
-    #expect(changed.canPreview("first") && !changed.canDownload("first"))
-    await storage.reconcileAccess(workID: 101, work: changed)
-    #expect(await storage.readNode(workID: 101, nodeID: "first") == nil)
-    try await seed()
-    changed = work
-    changed.mediaURLs["cover"] = "/api/v1/ink/works/101/media/cover?v=1&g=2&a=1"
-    await storage.reconcileAccess(workID: 101, work: changed)
-    #expect(await storage.readWorkDetail(workID: 101) == nil)
-    try await seed()
-    changed = work
     changed.editionVersion += 1
-    await storage.reconcileAccess(workID: 101, work: changed)
-    #expect(await storage.readNode(workID: 101, nodeID: "first") == nil)
-    try await seed()
-    var first = try #require(await storage.readNode(workID: 101, nodeID: "first"))
-    first.revisionID += 1
-    await storage.reconcileNode(workID: 101, nodeID: "first", node: first)
-    #expect(await storage.downloadedNodeIDs(workID: 101) == ["second"])
+    changed.nodes = [.init(id: "first", name: "replaced"), .init(id: "new")]
+    try await storage.saveWorkDetailSnapshot(work: changed, downloadedByUserID: 8, coverMediaID: nil, supplementalMediaIDs: [])
+    for id in ["first", "new"] {
+        var node = InkNodeDetailDTO(editionVersion: changed.editionVersion, node: InkNodePayloadDTO(id: id))
+        node.accessState = "ALLOW"
+        try await storage.saveCompleteNode(workID: 101, node: node, nodeTitle: "replaced", mediaIDs: [], authorization: changed)
+    }
+    #expect(await storage.readNode(workID: 101, nodeID: "first")?.editionVersion == work.editionVersion)
+    #expect(await storage.readNode(workID: 101, nodeID: "new")?.editionVersion == changed.editionVersion)
+    let local = try #require(await storage.localReaderBundle(workID: 101, nodeID: "second"))
+    #expect(local.work.readingSequence == ["first", "second", "new"])
+    #expect(local.node?.node.id == "second")
+    let other = InkOfflineStorage(rootDirectory: root, ownerID: 9)
+    #expect(await other.localReaderBundle(workID: 101, nodeID: "second") == nil)
+    changed.editionVersion += 1
+    await storage.recordObservedRemoteVersion(changed)
+    #expect(await storage.readManifest(workID: 101)?.hasAvailableUpdate() == false)
+    changed.nodes.append(.init(id: "later"))
+    await storage.recordObservedRemoteVersion(changed)
+    #expect(await storage.readManifest(workID: 101)?.hasAvailableUpdate() == true)
+    changed.offlineAllowed = false
+    do {
+        try await storage.saveWorkDetailSnapshot(work: changed, downloadedByUserID: 8, coverMediaID: nil, supplementalMediaIDs: [])
+        Issue.record("a denied work must not be saved")
+    } catch { #expect(error is CocoaError) }
     for (status, code) in [(404, "ink.node_not_found"), (404, "ink.work_not_found"), (403, "ink.work_forbidden"), (410, "gone")] {
         try await seed()
         InkTestURLProtocol.register(id: id) { request in
@@ -567,12 +574,12 @@ func freshDirectoryAndBundleDecisionsRevokeOfflineWorkAndNodeAccess() async thro
         } catch {
             #expect(InkErrorMapper.wrap(error).statusCode == status)
         }
-        #expect(await storage.readNode(workID: 101, nodeID: "first") == nil)
+        #expect(await storage.readNode(workID: 101, nodeID: "first") != nil)
         let sibling = await swr.peek(key: key, as: InkNodeDetailDTO.self, scope: .sessionAware)
         #expect((sibling != nil) == (code == "ink.node_not_found"))
-        let cold = InkOfflineStorage(rootDirectory: root)
+        let cold = InkOfflineStorage(rootDirectory: root, ownerID: 8)
         let saved = await cold.readNode(workID: 101, nodeID: "second")
-        #expect((saved != nil) == (code == "ink.node_not_found"))
+        #expect(saved != nil)
     }
 }
 
@@ -1041,7 +1048,7 @@ func pausingCoverDownloadDoesNotReselectStoppedWork() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
     let probe = QueueProbe()
     let manager = InkOfflineDownloadManager(
-        storage: InkOfflineStorage(rootDirectory: dir), http: makeTestHTTPClient(testID: id),
+        storage: InkOfflineStorage(rootDirectory: dir, ownerID: 1), http: makeTestHTTPClient(testID: id),
         network: DownloadNetwork(), wifiOnlyProvider: { true }, activeUserIDProvider: { probe.owner() }
     )
     let cover = String(repeating: "c", count: 32)
@@ -1112,7 +1119,7 @@ func wifiPolicyWakesOneWaitingWorkerAndRestrictsRequests() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(id)
     let network = ChangingNetwork()
     let manager = InkOfflineDownloadManager(
-        storage: InkOfflineStorage(rootDirectory: dir), http: makeTestHTTPClient(testID: id),
+        storage: InkOfflineStorage(rootDirectory: dir, ownerID: 1), http: makeTestHTTPClient(testID: id),
         network: network, wifiOnlyProvider: { true }, activeUserIDProvider: { 1 }
     )
     InkTestURLProtocol.register(id: id) { request in
@@ -1269,8 +1276,54 @@ func shelfConsentIsExplicitAndIndependentOfTheCover() throws {
     #expect(try body(.init(favorite: true, confirmLimited: true)) == ["favorite": true, "confirm_limited": true])
 }
 
+@Test
+func gallerySelectionCountsEveryChildPageExactlyOnce() throws {
+    var work = InkWorkDetailDTO(id: 42, type: "GALLERY", visibility: "PRIVATE")
+    work.protectedOfflineUntil = Int64(Date().timeIntervalSince1970) + 300
+    work.accessState = "ALLOW"
+    work.limited = true
+    for i in 0..<25 {
+        let episode = "ep\(i)"
+        work.nodes.append(.init(id: episode, kind: "FOLDER", imageCount: 0))
+        work.readingSequence.append(episode)
+        for page in 0..<9 {
+            work.nodes.append(.init(id: "\(episode)-\(page)", kind: "IMAGE", parentID: episode))
+        }
+    }
+    let selected = work.undownloadedNodeIDs(excluding: ["ep0"])
+    #expect(selected.count == 24)
+    let estimate = InkOfflineDownloadEstimate.estimate(
+        work: work, selectedNodeIDs: selected + ["ep1"], alreadyDownloadedIDs: ["ep0"]
+    )
+    #expect(estimate.estimatedImageCount == 216)
+    #expect(estimate.toDownloadCount == 24)
+}
+
+@Test
+func readerSessionSharesCompletedImagesOnlyInsideOnePresentation() async throws {
+    let id = UUID().uuidString
+    defer { InkTestURLProtocol.unregister(id: id) }
+    let client = makeTestHTTPClient(testID: id)
+    let url = try #require(URL(string: "https://www.igng.net/api/v1/ink/works/42/media/img?v=1"))
+    let bytes = Data(repeating: 42, count: 256 * 1024)
+    InkTestURLProtocol.register(id: id) { request in
+        let headers = ["X-IGNG-Image-State": "IMAGE", "X-IGNG-Cacheable": "0"]
+        let reply = try #require(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: headers))
+        return (reply, bytes)
+    }
+    let session = BentoImageSession()
+    let initial = try await session.image(url: url, client: client)
+    #expect(initial.data == bytes)
+    InkTestURLProtocol.register(id: id) { _ in throw URLError(.notConnectedToInternet) }
+    let repeated = try await session.image(url: url, client: client)
+    #expect(repeated.data == bytes)
+    let next = BentoImageSession()
+    let reloaded = try? await next.image(url: url, client: client)
+    #expect(reloaded == nil)
+}
+
 @Test @MainActor
-func protectedComicDownloadRequiresRealImagesAndExpiresWithoutChangingPreviews() async throws {
+func protectedComicDownloadRequiresRealImagesButCompletedPagesNeverExpire() async throws {
     let remote = "https://www.igng.net/api/v1/ink/works/42/media/img?v=1&g=2&a=3&nodeId=ep"
     let until = Int64(Date().timeIntervalSince1970) + 600
     let workData = Data(#"{"id":42,"type":"GALLERY","visibility":"PRIVATE","favorite":true,"access_state":"ALLOW","limited":true,"protected_offline_until":\#(until),"nodes":[{"id":"ep","kind":"FOLDER"}],"reviews":{"ep":{"level":"LIMITED","access_state":"ALLOW"}}}"#.utf8)
@@ -1324,9 +1377,17 @@ func protectedComicDownloadRequiresRealImagesAndExpiresWithoutChangingPreviews()
         var expired = try #require(await storage.readWorkDetail(workID: 42))
         expired.protectedOfflineUntil = 1
         #expect(!expired.permitsOffline)
-        await storage.reconcileAccess(workID: 42, work: expired)
-        #expect(await storage.readNode(workID: 42, nodeID: "ep") == nil)
-        #expect(storage.mediaIndex.localFileURL(workID: 42, remoteURL: remote) == nil)
+        // Simulate a cold start with a saved legacy grant that has elapsed.
+        try JSONEncoder().encode(expired).write(to: root.appendingPathComponent("works/42/work_detail.json"))
+        let cold = InkOfflineStorage(rootDirectory: root, ownerID: 7)
+        _ = await cold.hydrateAndSweep()
+        #expect((await cold.readNode(workID: 42, nodeID: "ep") != nil) == grant)
+        #expect((cold.mediaIndex.localFileURL(workID: 42, remoteURL: remote) != nil) == grant)
+        #expect((await cold.localReaderBundle(workID: 42, nodeID: "ep") != nil) == grant)
+        #expect(manager.tasks[42]?.totalMediaCount == 1)
+        #expect(manager.tasks[42]?.completedMediaCount == (grant ? 1 : 0))
+        await cold.deleteWork(42)
+        #expect(await cold.localReaderBundle(workID: 42, nodeID: "ep") == nil)
     }
 }
 

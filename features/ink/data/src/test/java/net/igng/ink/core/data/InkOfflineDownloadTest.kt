@@ -147,7 +147,7 @@ class InkOfflineDownloadTest {
     }
 
     @Test
-    fun protectedComicRequiresLivePermissionAndExactVariantWithoutOpeningSharedCaches() = runTest {
+    fun protectedComicRequiresPermissionToDownloadButNeverExpiresAfterCompletion() = runTest {
         val root = tempRoot()
         try {
             val until = System.currentTimeMillis() / 1000L + 3600L
@@ -192,13 +192,17 @@ class InkOfflineDownloadTest {
             storage.saveCompleteNode(202, episode, "第一话", listOf(target.mediaId))
             assertNotNull(storage.mediaIndex.resolve(pageURL))
             assertNotNull(storage.readNode(202, "ep1"))
-            storage.reconcileAccess(202, work.copy(protectedOfflineUntil = until + 60))
-            assertEquals(until + 60, storage.readWorkDetail(202)?.protectedOfflineUntil)
-            storage.reconcileNode(202, "ep1", episode)
-            assertNotNull(storage.readNode(202, "ep1"))
-            storage.reconcileAccess(202, work.copy(protectedOfflineUntil = null))
-            assertNull(storage.readNode(202, "ep1"))
-            assertNull(storage.mediaIndex.resolve(pageURL))
+            // Simulate upgrading a v3.32.1 download after its original grant elapsed.
+            val detail = File(storage.workDir(202), "work_detail.json")
+            detail.writeText(IgngJson.instance.encodeToString(InkWorkDetailDto.serializer(), work.copy(protectedOfflineUntil = 1L)))
+            val restarted = InkOfflineStorage(rootDir = root)
+            restarted.warmIndexesAndSweepTempFiles()
+            assertFalse(restarted.readWorkDetail(202)!!.permitsOffline)
+            assertEquals(listOf("ep1"), restarted.downloadedDirectory(202)?.readingSequence)
+            assertEquals(episode, restarted.readNode(202, "ep1"))
+            assertNotNull(restarted.mediaIndex.resolve(pageURL))
+            restarted.deleteWork(202)
+            assertNull(restarted.mediaIndex.resolve(pageURL))
         } finally {
             root.deleteRecursively()
         }
@@ -229,8 +233,8 @@ class InkOfflineDownloadTest {
             assertNull(index.resolve("https://media.igng.net/i/abcdef1234.webp"))
             assertNull(index.resolve(url.replace("www.igng.net", "other.invalid")))
             assertEquals(3, listOf(null, 1L, 2L).map { InkOfflineStorage.accountDirectory(dir, it) }.distinct().size)
-            index.replaceWorkEntries(10, mapOf(InkOfflineMediaKeys.variantKey(url) to file), until = 1L)
-            assertNull(index.resolve(url))
+            index.replaceWorkEntries(10, mapOf(InkOfflineMediaKeys.variantKey(url) to file))
+            assertEquals(file, index.resolve(url))
             index.removeWork(10)
             assertNull(index.resolve(url))
         } finally {
@@ -239,7 +243,7 @@ class InkOfflineDownloadTest {
     }
 
     @Test
-    fun denyOfflineWithoutPositiveAuthorizationAndRevokeExistingCopy() = runTest {
+    fun denyNewDownloadsWithoutPositiveAuthorization() = runTest {
         val root = tempRoot()
         try {
             val storage = InkOfflineStorage(rootDir = root, endpoints = endpoints)
@@ -260,53 +264,61 @@ class InkOfflineDownloadTest {
                 assertTrue(targets(node.copy(mediaDelivery = mapOf("page1" to entry))).isEmpty())
             }
             storage.saveWorkDetailSnapshot(work, 9L, null, emptyList())
-            storage.reconcileAccess(202, work.copy(limited = true))
-            assertNull(storage.readWorkDetail(202))
+            assertTrue(runCatching { storage.saveWorkDetailSnapshot(work.copy(limited = true), 9L, null, emptyList()) }.isFailure)
+            assertEquals(work, storage.readWorkDetail(202))
         } finally {
             root.deleteRecursively()
         }
     }
 
     @Test
-    fun replacementEditionAndMediaGrantsRevokeTheOldCopyEvenBeforeIndexHydration() = runTest {
+    fun appendNewEditionWithoutReplacingDeletedChaptersOrRevisedPages() = runTest {
         val root = tempRoot()
         try {
-            val storage = InkOfflineStorage(rootDir = root, endpoints = endpoints)
+            val storage = InkOfflineStorage(rootDir = root)
             val work = sampleComicWork()
-            val node = sampleComicEpisode("ep1", listOf("img"))
-            val cover = work.mediaDelivery.getValue("cov1111")
-            val newGrant = cover.copy(url = variant(101, "cov1111").replace("&g=1", "&g=2"))
-            suspend fun store() {
-                storage.saveWorkDetailSnapshot(work, 99L, null, emptyList())
-                storage.saveCompleteNode(101, node, "第一话", emptyList())
-                storage.reconcileAccess(101, work)
-                storage.reconcileNode(101, "ep1", node)
-                assertNotNull(storage.readNode(101, "ep1"))
-            }
-            for (changed in listOf(
-                work.copy(offlineAllowed = false), work.copy(editionVersion = 3), work.copy(revisionId = 3),
-                work.copy(coverUrl = newGrant.url),
-                work.copy(mediaDelivery = work.mediaDelivery + ("cov1111" to newGrant)),
-                work.copy(mediaUrls = mapOf("img" to "changed")),
-            )) {
-                store()
-                InkOfflineStorage(rootDir = root, endpoints = endpoints).reconcileAccess(101, changed)
-                assertNull(storage.readWorkDetail(101))
-            }
-            for (changed in listOf(
-                node.copy(revisionId = 3), node.copy(accessState = "WARNING"),
-                node.copy(mediaUrls = mapOf("img" to "changed")),
-                node.copy(mediaDelivery = mapOf("img" to newGrant)),
-            )) {
-                store()
-                storage.reconcileNode(101, "ep1", changed)
-                assertNull(storage.readNode(101, "ep1"))
-            }
-            store()
-            assertTrue(runCatching { storage.saveCompleteNode(101, node.copy(editionVersion = 3), "old", emptyList()) }.isFailure)
+            val old = sampleComicEpisode("ep1", listOf("img"))
+            storage.saveWorkDetailSnapshot(work, 99L, "old-cover", listOf("art"))
+            storage.saveCompleteNode(101, old, "第一话", emptyList())
+            val newer = work.copy(
+                editionVersion = 3, revisionId = 3,
+                nodes = work.nodes.drop(1), readingSequence = listOf("ep2", "ep3"),
+                metadata = work.metadata.copy(title = "改名"),
+            )
+            val next = sampleComicEpisode("ep2", listOf("new"), 3)
+            val restarted = InkOfflineStorage(rootDir = root)
+            restarted.saveWorkDetailSnapshot(newer, 99L, "new-cover", emptyList())
+            restarted.saveCompleteNode(101, next, "第二话", emptyList(), authorization = newer)
+            val revised = newer.copy(nodes = work.nodes, readingSequence = work.readingSequence)
+            restarted.saveWorkDetailSnapshot(revised, 99L, "new-cover", emptyList())
+            restarted.saveCompleteNode(101, sampleComicEpisode("ep1", listOf("changed"), 3), "新第一话", emptyList(), authorization = revised)
+            assertEquals(old, restarted.readNode(101, "ep1"))
+            assertEquals(next, restarted.readNode(101, "ep2"))
+            assertEquals(listOf("ep1", "ep2"), restarted.downloadedDirectory(101)?.readingSequence)
+            assertEquals(work.title, restarted.readWorkDetail(101)?.title)
+            assertEquals("old-cover", restarted.readManifest(101)?.coverMediaId)
+            assertEquals(listOf("art"), restarted.readManifest(101)?.supplementalMediaIds)
         } finally {
             root.deleteRecursively()
         }
+    }
+
+    @Test
+    fun galleryAllSelectsWholeAllowedEpisodesAndCountsEachChildPageOnce() {
+        val original = sampleComicWork()
+        val pages = (1..26).map {
+            InkDirectoryNodeDto(id = "page$it", kind = "IMAGE", parentId = if (it <= 21) "ep1" else "ep2")
+        }
+        val work = original.copy(
+            protectedOfflineUntil = System.currentTimeMillis() / 1000L + 30,
+            limited = true, visibility = "PRIVATE", offlineAllowed = false,
+            nodes = original.nodes + pages,
+            reviews = original.reviews + ("ep1" to InkNodeReviewStatusDto("LIMITED", accessState = "ALLOW")),
+        )
+        val ids = work.readableDirectoryNodes().map { it.id }.filter { work.canDownloadNode(it) }
+        assertEquals(listOf("ep1", "ep2"), ids)
+        assertEquals(26, InkOfflineDownloadEstimate.estimate(work, ids, emptySet()).estimatedImageCount)
+        assertEquals(5, InkOfflineDownloadEstimate.estimate(work, ids, setOf("ep1")).estimatedImageCount)
     }
 
     @Test
@@ -396,7 +408,8 @@ class InkOfflineDownloadTest {
         val root = tempRoot()
         try {
             val storage = InkOfflineStorage(rootDir = root, endpoints = endpoints)
-            val work = sampleComicWork(202)
+            val original = sampleComicWork(202)
+            val work = original.copy(nodes = original.nodes.map { it.copy(imageCount = 0) })
             val ep1 = sampleComicEpisode("ep1", listOf("p1a", "p1b"))
             val ep2 = sampleComicEpisode("ep2", listOf("p2a", "p2b"))
             val failP2bOnce = AtomicInteger(0)
@@ -444,7 +457,9 @@ class InkOfflineDownloadTest {
             )
 
             manager.enqueueDownload(202, work.title, work.type, listOf("ep1", "ep2", "ep3"))
-            manager.runPendingQueue()
+            val totals = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+            manager.runPendingQueue { if (it.status == InkDownloadStatus.DOWNLOADING) totals.add(it.totalMediaCount) }
+            assertEquals(setOf(4), totals)
 
             val afterFirst = manager.tasks.value[202]
             assertNotNull(afterFirst)
@@ -472,6 +487,9 @@ class InkOfflineDownloadTest {
 
             val afterResume = manager.tasks.value[202]
             assertEquals(InkDownloadStatus.COMPLETED, afterResume?.status)
+            assertEquals(4, afterResume?.totalMediaCount)
+            assertEquals(4, afterResume?.completedMediaCount)
+            assertEquals(3, afterResume?.doneCount)
             assertEquals(setOf("ep1", "ep2"), storage.downloadedNodeIds(202))
             assertEquals(1, downloadCounts[variant(202, "p2a", "ep2")])
         } finally {

@@ -42,6 +42,7 @@ import androidx.compose.material3.TextButton
 import kotlinx.coroutines.launch
 import net.igng.core.network.ApiResult
 import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.model.InkOfflineWorkSummary
 import net.igng.ink.core.model.InkMediaDeliveryDto
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -155,6 +156,7 @@ fun InkCoverArt(
     workId: Int = 0,
     coverDelivery: InkMediaDeliveryDto? = null,
     limited: Boolean = false,
+    downloaded: InkOfflineWorkSummary? = null,
     onViewCover: ((String) -> Unit)? = null,
 ) {
     val container = LocalInkCoverContainer.current
@@ -169,8 +171,11 @@ fun InkCoverArt(
             coverDelivery.display == "IMAGE" -> coverDelivery.url ?: coverUrl
             else -> null
         })
+        val localFile = downloaded?.takeIf { it.downloadedByUserId == container?.activeUserIdOrNull() }
+            ?.let { item -> item.coverMediaId?.let { container?.offlineStorage?.mediaFile(item.workId, it) } }
         InkCoverFrame(
-            resolvedUrl, title, isGallery, modifier, cornerRadius, topStartBadge, showUpdateDot,
+            if (downloaded == null) resolvedUrl else null, localFile,
+            title, isGallery, modifier, cornerRadius, topStartBadge, showUpdateDot,
             lockedBadge, limited, onViewCover,
         ) {
             if (warning && container != null && workId > 0) {
@@ -186,6 +191,7 @@ fun InkCoverArt(
 @Composable
 private fun InkCoverFrame(
     resolvedUrl: String?,
+    localFile: java.io.File?,
     title: String,
     isGallery: Boolean,
     modifier: Modifier,
@@ -209,9 +215,9 @@ private fun InkCoverFrame(
             .background(colors.tileSoft)
             .border(0.75.dp, colors.line, shape),
     ) {
-        if (!resolvedUrl.isNullOrBlank() && lockedBadge == null) {
+        if ((localFile != null || !resolvedUrl.isNullOrBlank()) && lockedBadge == null) {
             IgngThumbnailImage(
-                model = resolvedUrl,
+                model = localFile ?: resolvedUrl,
                 contentDescription = "${title}封面",
                 shape = shape,
                 contentScale = ContentScale.Crop,
@@ -219,7 +225,7 @@ private fun InkCoverFrame(
                 decodeWidthPx = 360,
                 instantOnDiskCache = true,
                 delayPlaceholderMs = 150L,
-                modifier = if (onViewCover == null) Modifier.fillMaxSize()
+                modifier = if (onViewCover == null || resolvedUrl == null) Modifier.fillMaxSize()
                     else Modifier.fillMaxSize().clickable { onViewCover(resolvedUrl) },
             )
         } else {
