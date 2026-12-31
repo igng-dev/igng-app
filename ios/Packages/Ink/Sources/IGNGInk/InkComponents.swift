@@ -316,7 +316,7 @@ struct InkCoverView: View {
                             url: remoteURL,
                             contentMode: .fill,
                             fallbackSymbol: isGallery ? "photo.on.rectangle.angled" : "book.closed",
-                            offlineFile: delivery?.cacheable == false ? nil : localFile
+                            offlineFile: localFile
                         )
                     } else {
                         VStack(spacing: 4) {
@@ -826,7 +826,9 @@ struct InkOfflineDownloadSheet: View {
 
         NavigationStack {
             VStack(spacing: 0) {
-                Text("仅保存允许离线的公开内容。私密、受限内容和缺少可下载页的漫画请在线查看。离线时无法即时更新权限。")
+                Text(work.hasProtectedDownload
+                    ? "离线副本仅限当前账号使用。请每 7 天内联网打开作品以更新授权。"
+                    : "仅保存允许离线的章节。离线时无法即时更新访问权限。")
                     .bentoType(.caption)
                     .padding(.horizontal, BentoSpacing.inset)
                 HStack(spacing: BentoSpacing.small) {

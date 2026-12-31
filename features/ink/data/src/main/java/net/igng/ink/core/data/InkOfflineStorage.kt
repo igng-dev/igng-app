@@ -147,6 +147,8 @@ class InkOfflineStorage(
         val saved = readWorkDetail(workId)
         if (saved == null && !hasWork(workId)) return
         if (saved == null || work.id != workId || !work.permitsOffline ||
+            saved.permitsProtectedOffline != work.permitsProtectedOffline ||
+            saved.coverDelivery != work.coverDelivery ||
             saved.editionVersion != work.editionVersion || saved.revisionId != work.revisionId ||
             saved.coverUrl != work.coverUrl || saved.metadata.coverId != work.metadata.coverId ||
             saved.mediaDelivery != work.mediaDelivery || saved.mediaUrls != work.mediaUrls
@@ -156,13 +158,25 @@ class InkOfflineStorage(
         }
         val revoked = (readManifest(workId)?.nodes?.keys ?: downloadedNodeIds(workId)).filterNot { work.canDownloadNode(it) }
         if (revoked.isNotEmpty()) deleteNodes(workId, revoked)
+        if (work.permitsProtectedOffline && saved.protectedOfflineUntil != work.protectedOfflineUntil) {
+            workMutex(workId).withLock {
+                withContext(Dispatchers.IO) {
+                    val manifest = readManifestBlocking(workId) ?: return@withContext
+                    if (manifest.protectedOfflineUntil != saved.protectedOfflineUntil ||
+                        manifest.editionVersion != work.editionVersion || manifest.revisionId != work.revisionId) return@withContext
+                    writeTextAtomic(workDetailFile(workId), json.encodeToString(InkWorkDetailDto.serializer(), work))
+                    persistManifestAndRefreshIndexesLocked(manifest.copy(protectedOfflineUntil = work.protectedOfflineUntil))
+                }
+            }
+        }
     }
 
     /** A chapter ID can survive a text edit or a change of media access generation. */
     suspend fun reconcileNode(workId: Int, nodeId: String, node: InkNodeDetailDto) {
         if (!isNodeDownloaded(workId, nodeId) && readManifest(workId)?.nodes?.get(nodeId)?.complete != true) return
         val saved = readNode(workId, nodeId)
-        if (saved == null || !node.permitsOffline || node.node.id != nodeId || node.redirectNodeId != null ||
+        if (saved == null || !node.permitsDownload(readWorkDetail(workId)?.permitsProtectedOffline == true) ||
+            node.node.id != nodeId || node.redirectNodeId != null ||
             saved.editionVersion != node.editionVersion || saved.revisionId != node.revisionId ||
             saved.mediaDelivery != node.mediaDelivery || saved.mediaUrls != node.mediaUrls ||
             saved.pages != node.pages
@@ -186,13 +200,13 @@ class InkOfflineStorage(
         if (!file.isFile) return@withContext null
         runCatching {
             json.decodeFromString(InkNodeDetailDto.serializer(), file.readText(Charsets.UTF_8))
-                .takeIf { it.node.id == nodeId && it.permitsOffline && it.editionVersion == work.editionVersion && it.redirectNodeId == null }
+                .takeIf { it.node.id == nodeId && it.permitsDownload(work.permitsProtectedOffline) && it.editionVersion == work.editionVersion && it.redirectNodeId == null }
         }.getOrNull()
     }
 
     /**
      * Atomically writes one verified media asset under `works/<workId>/media/<mediaId>.img` and
-     * immediately registers it in [mediaIndex].
+     * registers it in [mediaIndex] only when the manifest commits the access deadline.
      */
     suspend fun writeMediaFileAtomic(
         workId: Int,
@@ -212,7 +226,6 @@ class InkOfflineStorage(
                 throw IllegalStateException("Media write produced empty file for $cleanId")
             }
             moveAtomically(tmp, target)
-            mediaIndex.registerMedia(workId, cleanId, target)
             target
         } catch (t: Throwable) {
             runCatching { tmp.delete() }
@@ -232,7 +245,9 @@ class InkOfflineStorage(
         nowMs: Long = System.currentTimeMillis(),
     ): InkOfflineWorkManifest = workMutex(work.id).withLock {
         withContext(Dispatchers.IO) {
-            require(work.permitsOffline) { "仅允许离线保存已获准的公开作品" }
+            require(work.permitsOffline && (!work.permitsProtectedOffline || downloadedByUserId != null)) {
+                "当前账号没有该作品的离线权限"
+            }
             val dir = workDir(work.id)
             if (!dir.exists()) dir.mkdirs()
             writeTextAtomic(
@@ -252,6 +267,7 @@ class InkOfflineStorage(
                 title = work.title,
                 authorName = work.author.displayName,
                 visibility = work.visibility,
+                protectedOfflineUntil = work.protectedOfflineUntil,
                 downloadedByUserId = downloadedByUserId ?: existing?.downloadedByUserId,
                 editionVersion = work.editionVersion.coerceAtLeast(1),
                 revisionId = work.revisionId.coerceAtLeast(1),
@@ -283,8 +299,8 @@ class InkOfflineStorage(
         withContext(Dispatchers.IO) {
             val existing = checkNotNull(readManifestBlocking(workId)) { "离线内容已失效，请刷新作品" }
             val work = readWorkDetail(workId)
-            require(node.permitsOffline && node.redirectNodeId == null &&
-                work?.canDownloadNode(node.node.id) == true && work.editionVersion == node.editionVersion) { "该章节仅支持在线阅读" }
+            require(work != null && work.canDownloadNode(node.node.id) && node.permitsDownload(work.permitsProtectedOffline) &&
+                node.redirectNodeId == null && work.editionVersion == node.editionVersion) { "该章节仅支持在线阅读" }
             val cleanMediaIds = mediaIds.mapNotNull { InkOfflineMediaKeys.normalizeMediaId(it) }.distinct()
             val missing = cleanMediaIds.filterNot { hasValidMedia(workId, it) }
             if (missing.isNotEmpty()) {
@@ -520,7 +536,7 @@ class InkOfflineStorage(
                 mediaMap[mid] = file
             }
         }
-        mediaIndex.replaceWorkEntries(wid, mediaMap)
+        mediaIndex.replaceWorkEntries(wid, mediaMap, manifest.protectedOfflineUntil)
     }
 
     private fun buildSummary(manifest: InkOfflineWorkManifest): InkOfflineWorkSummary {
@@ -531,6 +547,7 @@ class InkOfflineStorage(
             title = manifest.title,
             authorName = manifest.authorName,
             visibility = manifest.visibility,
+            protectedOfflineUntil = manifest.protectedOfflineUntil,
             downloadedByUserId = manifest.downloadedByUserId,
             coverUrl = manifest.coverUrl,
             coverMediaId = manifest.coverMediaId,

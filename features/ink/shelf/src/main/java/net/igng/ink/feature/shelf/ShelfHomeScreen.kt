@@ -877,31 +877,29 @@ fun ShelfHomeScreen(
                     )
                     IgngHairlineDivider()
                     val existingOffline = offlineCatalog[book.id]
-                    if (book.visibility == "PUBLIC" && !book.limited && book.coverDelivery?.display != "WARN_IMAGE") {
-                        IgngListRow(
-                            title = when {
-                                existingOffline?.hasUpdate == true -> "更新离线章节"
-                                existingOffline != null -> "管理 / 补下离线章节"
-                                else -> "离线下载到本地"
-                            },
-                            subtitle = existingOffline?.let {
-                                "已离线 ${it.downloadedNodeCount} ${InkFormatters.episodeUnitLabel(book.type)} · ${InkFormatters.formatStorageSize(it.totalBytes)}"
-                            },
-                            icon = Icons.Outlined.DownloadForOffline,
-                            onClick = {
-                                actionSheetBook = null
-                                scope.launch {
-                                    when (val res = container.workRepository.getWorkDetailCached(book.id)) {
-                                        is ApiResult.Success -> {
-                                            if (res.data.permitsOffline) downloadSheetWork = res.data
-                                            else onShowMessage("该作品暂不支持离线下载")
-                                        }
-                                        is ApiResult.Failure -> onShowMessage(res.error.message)
+                    IgngListRow(
+                        title = when {
+                            existingOffline?.hasUpdate == true -> "更新离线章节"
+                            existingOffline != null -> "管理 / 补下离线章节"
+                            else -> "离线下载到本地"
+                        },
+                        subtitle = existingOffline?.let {
+                            "已离线 ${it.downloadedNodeCount} ${InkFormatters.episodeUnitLabel(book.type)} · ${InkFormatters.formatStorageSize(it.totalBytes)}"
+                        },
+                        icon = Icons.Outlined.DownloadForOffline,
+                        onClick = {
+                            actionSheetBook = null
+                            scope.launch {
+                                when (val res = container.workRepository.getWorkDetailCached(book.id)) {
+                                    is ApiResult.Success -> {
+                                        if (res.data.permitsOffline) downloadSheetWork = res.data
+                                        else onShowMessage("该作品暂不支持离线下载")
                                     }
+                                    is ApiResult.Failure -> onShowMessage(res.error.message)
                                 }
-                            },
-                        )
-                    }
+                            }
+                        },
+                    )
                     if (existingOffline != null) {
                         IgngHairlineDivider()
                         IgngListRow(

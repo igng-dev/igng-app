@@ -1250,6 +1250,87 @@ func creatorLabelsPreserveOmittedItemsOverrideBatchAndReadAccurateReceipts() thr
 }
 
 @Test
+func shelfConsentIsExplicitAndIndependentOfTheCover() throws {
+    let warning = try JSONDecoder().decode(InkWorkDetailDTO.self, from: Data(
+        #"{"id":42,"access_state":"WARNING","shelf_warning":true,"cover_delivery":{"display":"IMAGE","url":"/api/v1/ink/works/42/media/img"}}"#.utf8
+    ))
+    #expect(warning.requiresWarning && warning.needsShelfConfirmation && !warning.permitsOffline)
+    #expect(warning.coverDelivery?.display == "IMAGE")
+    var ordinary = InkWorkDetailDTO(id: 42)
+    ordinary.accessState = "ALLOW"
+    #expect(!ordinary.needsShelfConfirmation)
+    ordinary.shelfWarning = true
+    #expect(ordinary.needsShelfConfirmation && !ordinary.requiresWarning)
+    func body(_ request: InkFavoriteRequest) throws -> [String: Bool] {
+        try JSONDecoder().decode([String: Bool].self, from: IgngJSON.makeEncoder().encode(request))
+    }
+    #expect(try body(.init(favorite: true)) == ["favorite": true])
+    #expect(try body(.init(favorite: false, confirmLimited: true)) == ["favorite": false])
+    #expect(try body(.init(favorite: true, confirmLimited: true)) == ["favorite": true, "confirm_limited": true])
+}
+
+@Test @MainActor
+func protectedComicDownloadRequiresRealImagesAndExpiresWithoutChangingPreviews() async throws {
+    let remote = "https://www.igng.net/api/v1/ink/works/42/media/img?v=1&g=2&a=3&nodeId=ep"
+    let until = Int64(Date().timeIntervalSince1970) + 600
+    let workData = Data(#"{"id":42,"type":"GALLERY","visibility":"PRIVATE","favorite":true,"access_state":"ALLOW","limited":true,"protected_offline_until":\#(until),"nodes":[{"id":"ep","kind":"FOLDER"}],"reviews":{"ep":{"level":"LIMITED","access_state":"ALLOW"}}}"#.utf8)
+    let batchData = Data(#"{"nodes":{"ep":{"access_state":"ALLOW","limited":true,"node":{"id":"ep","kind":"FOLDER"},"review":{"level":"LIMITED"},"pages":[{"id":"p1","media_id":"img"}],"media_delivery":{"img":{"display":"IMAGE","url":"\#(remote)","cacheable":false}}}}}"#.utf8)
+    var work = try JSONDecoder().decode(InkWorkDetailDTO.self, from: workData)
+    #expect(work.permitsOffline && work.canDownload("ep") && !work.canPreview("ep"))
+    #expect(!work.mayKeepExcerpt("ep"))
+    work.reviews["ep"]?.accessState = "WARNING"
+    #expect(!work.canDownload("ep"))
+    work.reviews["ep"]?.accessState = "ALLOW"
+    work.reviews["ep"]?.level = "BANNED"
+    #expect(!work.canDownload("ep"))
+
+    for grant in [true, false] {
+        let identity = UUID().uuidString
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(identity)
+        defer {
+            InkTestURLProtocol.unregister(id: identity)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let http = makeTestHTTPClient(testID: identity, authenticated: true)
+        let storage = InkOfflineStorage(rootDirectory: root, ownerID: 7)
+        let manager = InkOfflineDownloadManager(
+            storage: storage, http: http, network: DownloadNetwork(),
+            wifiOnlyProvider: { false }, activeUserIDProvider: { 7 }
+        )
+        InkTestURLProtocol.register(id: identity) { request in
+            let url = try #require(request.url)
+            let headers = [
+                "X-IGNG-Image-State": "IMAGE", "X-IGNG-Cacheable": grant ? "0" : "1",
+                "X-IGNG-Offline-Allowed": grant ? "1" : "0"
+            ]
+            let reply = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers))
+            if url.path.hasSuffix("/works/42") { return (reply, workData) }
+            if url.path.hasSuffix("/nodes") { return (reply, batchData) }
+            #expect(url.absoluteString == remote + "&offline=1")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(identity)")
+            return (reply, Data([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]))
+        }
+        manager.enqueueDownload(workID: 42, workTitle: "example", workType: "GALLERY", nodeIDs: ["ep"])
+        for _ in 0..<200 where manager.tasks[42]?.isActive == true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let expected: InkDownloadStatus = grant ? .completed : .partialFailed
+        #expect(manager.tasks[42]?.status == expected)
+        let saved = await storage.readNode(workID: 42, nodeID: "ep")
+        #expect((saved != nil) == grant)
+        #expect((storage.mediaIndex.localFileURL(workID: 42, remoteURL: remote) != nil) == grant)
+        let other = InkOfflineStorage(rootDirectory: root, ownerID: 8)
+        #expect(await other.readWorkDetail(workID: 42) == nil)
+        var expired = try #require(await storage.readWorkDetail(workID: 42))
+        expired.protectedOfflineUntil = 1
+        #expect(!expired.permitsOffline)
+        await storage.reconcileAccess(workID: 42, work: expired)
+        #expect(await storage.readNode(workID: 42, nodeID: "ep") == nil)
+        #expect(storage.mediaIndex.localFileURL(workID: 42, remoteURL: remote) == nil)
+    }
+}
+
+@Test
 func readingRequiresExplicitConfirmationAndCarriesScopeOnlyToSameWork() async throws {
     let identity = UUID().uuidString
     let http = makeTestHTTPClient(testID: identity, authenticated: true)
@@ -1370,7 +1451,8 @@ func readingRequiresExplicitConfirmationAndCarriesScopeOnlyToSameWork() async th
     #expect(result.ownedWorks.map(\.id) == [1, 5])
     #expect(result.invitedWorks.map(\.id) == [6])
     #expect(result.invitedWorks.first?.available == true)
-    #expect(result.offlineExclusions == Set([1, 2, 3]))
+    #expect(result.offlineExclusions == Set([3]))
+    #expect(result.offlineRechecks == Set([1, 2]))
     let pending = [InkLocalReadRecord(workID: 3, title: "旧记录", nodeID: "n", pendingSync: true)]
     #expect(result.continueReading(localHistory: pending)?.work.title == "可确认")
 }

@@ -252,6 +252,7 @@ class InkLibraryRepository(
     private val http: IgngHttpClient,
     private val swrCache: IgngSwrCache,
     private val onLibraryPage: suspend (InkLibraryDto, String) -> Unit = { _, _ -> },
+    private val onRemoved: suspend (Int, String) -> Unit = { _, _ -> },
 ) {
     suspend fun getLibrary(): ApiResult<InkLibraryDto> = when (val result = getLibraryConditional(null)) {
         is ApiResult.Failure -> result
@@ -389,21 +390,23 @@ class InkLibraryRepository(
         return res
     }
 
-    suspend fun setFavorite(workId: Int, favorite: Boolean): ApiResult<InkFavoriteResponseDto> {
+    suspend fun setFavorite(workId: Int, favorite: Boolean, confirmLimited: Boolean = false): ApiResult<InkFavoriteResponseDto> {
+        val stamp = swrCache.sessionStamp.value
         val res: ApiResult<InkFavoriteResponseDto> = http.post(
             path = "ink/works/$workId/favorite",
-            body = InkFavoriteRequest(favorite = favorite),
+            body = InkFavoriteRequest(favorite, confirmLimited = true.takeIf { favorite && confirmLimited }),
             requireAuth = true,
         )
+        if (stamp != swrCache.sessionStamp.value) {
+            return ApiResult.Failure(ApiException(-1, "ink.library_changed", "账号已切换，请刷新书架"))
+        }
         if (res is ApiResult.Success) {
+            http.reviewSession.forget(http.buildUrl("ink/works/$workId"))
+            swrCache.evictByTag(InkCacheTags.work(workId))
             if (!res.data.favorite) {
                 optimisticRemoveFavorite(workId)
+                onRemoved(workId, stamp)
             }
-            swrCache.patchAndPersist<InkWorkDetailDto>(
-                key = InkCacheKeys.workDetail(workId),
-                scope = IgngCacheScope.SESSION_AWARE,
-                diskCodec = null,
-            ) { detail -> detail.copy(favorite = res.data.favorite) }
             swrCache.markStale(InkCacheTags.LIBRARY, InkCacheTags.work(workId), InkCacheTags.BOOTSTRAP)
         }
         return res
@@ -675,7 +678,8 @@ class InkWorkRepository(
     private val chapterCache = Mutex()
 
     private fun verifiedText(work: InkWorkDetailDto, id: String, node: InkNodeDetailDto): Boolean =
-        !work.isGallery && work.reviews[id]?.level == "PASSED" && work.canDownloadNode(id) &&
+        !work.isGallery && work.protectedOfflineUntil == null && work.reviews[id]?.level == "PASSED" &&
+            work.canDownloadNode(id) &&
             node.node.id == id && node.editionVersion == work.editionVersion && node.permitsOffline &&
             node.review.level == "PASSED" && node.redirectNodeId == null &&
             node.mediaDelivery.isEmpty() && node.mediaUrls.isEmpty() && node.mediaMeta.isEmpty() &&
@@ -713,7 +717,7 @@ class InkWorkRepository(
             swrCache.evictByTag(InkCacheTags.work(workId), InkCacheTags.WORKS, InkCacheTags.NODES) {
                 work.id == workId && it is InkNodeDetailDto && verifiedText(work, it.node.id, it)
             }
-            if (work.id != workId || !work.permitsOffline || work.reviews.values.any {
+            if (work.id != workId || !work.permitsOffline || work.permitsProtectedOffline || work.reviews.values.any {
                     it.level in setOf("HIDDEN", "BANNED", "LIMITED")
                 }) {
                 swrCache.removeSessionContent(InkDiskCodecs.chapterPrefix(workId), stamp, byPrefix = true)
@@ -857,7 +861,8 @@ class InkWorkRepository(
             seedInMemoryNode(workId, nodeId, offlineNode)
             return@withContext offlineNode
         }
-        if (work?.id != workId || !work.canDownloadNode(nodeId) || work.reviews[nodeId]?.level != "PASSED") {
+        if (work?.id != workId || work.protectedOfflineUntil != null ||
+            !work.canDownloadNode(nodeId) || work.reviews[nodeId]?.level != "PASSED") {
             return@withContext null
         }
         val stamp = swrCache.sessionStamp.value
@@ -967,7 +972,7 @@ class InkWorkRepository(
             is ApiResult.Failure -> reconcileDenial(workId, listOf(nodeId), apiRes.error)
         }
         if (apiRes is ApiResult.Failure && !forceRefresh && apiRes.error.isNetworkOrServer) {
-            offlineStorage?.readNode(workId, nodeId)?.takeIf { it.permitsOffline }?.let { offlineNode ->
+            offlineStorage?.readNode(workId, nodeId)?.let { offlineNode ->
                 seedInMemoryNode(workId, nodeId, offlineNode)
                 return@withContext ApiResult.Success(offlineNode)
             }

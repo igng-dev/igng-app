@@ -477,15 +477,19 @@ public struct InkLibraryRepository: Sendable {
         }
     }
 
-    public func setFavorite(workID: Int, favorite: Bool) async throws -> InkFavoriteResponseDTO {
+    public func setFavorite(workID: Int, favorite: Bool, confirmLimited: Bool = false) async throws -> InkFavoriteResponseDTO {
         let cacheOwner = await swrCache.owner()
         do {
             let res: InkFavoriteResponseDTO = try await http.post(
                 "ink/works/\(workID)/favorite",
-                body: InkFavoriteRequest(favorite: favorite),
+                body: InkFavoriteRequest(favorite: favorite, confirmLimited: confirmLimited),
                 requireAuth: true
             )
+            guard await swrCache.owner() == cacheOwner else { throw CancellationError() }
             if !res.favorite {
+                if let url = try? http.buildURL(path: "ink/works/\(workID)") {
+                    http.reviewSession.forget(url)
+                }
                 await swrCache.patch(owner: cacheOwner, key: InkCacheKeys.library, as: InkLibraryDTO.self) { lib in
                     var copy = lib
                     copy.favorites.removeAll { $0.id == workID }
@@ -1562,8 +1566,35 @@ public final class InkAppContext {
         )
     }
 
-    // A grant may change between visits. An explicit denial or a switch to
-    // private/limited must also invalidate a previously public offline copy.
+    func changeShelf(workID: Int, favorite: Bool, confirmed: Bool = false) async throws -> Bool {
+        guard isCurrentAccount else { throw CancellationError() }
+        let result = try await libraryRepository.setFavorite(workID: workID, favorite: favorite, confirmLimited: confirmed)
+        guard isCurrentAccount else { throw CancellationError() }
+        if !result.favorite {
+            if await offlineStorage.readWorkDetail(workID: workID)?.hasProtectedDownload == true {
+                await downloadManager.deleteOfflineWork(workID: workID)
+            } else if downloadManager.tasks[workID]?.isActive == true {
+                await recheckOfflineAccess([workID])
+            }
+        }
+        return result.favorite
+    }
+
+    // A summary can withdraw access, but cannot issue a protected download grant.
+    private func recheckOfflineAccess(_ ids: Set<Int>) async {
+        let local = Set(downloadManager.catalog.keys).union(downloadManager.tasks.keys)
+        for id in ids.intersection(local) {
+            guard isCurrentAccount, !Task.isCancelled else { return }
+            do {
+                let detail = try await workRepository.getWorkDetail(workID: id, force: true)
+                if !detail.permitsOffline { await reconcileOfflineAccess([id]) }
+            } catch {
+                if InkErrorMapper.wrap(error).revokesInkAccess { await reconcileOfflineAccess([id]) }
+            }
+        }
+        await downloadManager.refreshFromStorage()
+    }
+
     func reconcileOfflineAccess(_ ids: Set<Int>) async {
         guard isCurrentAccount, !ids.isEmpty else { return }
         let local = Set(downloadManager.catalog.keys).union(downloadManager.tasks.keys)
@@ -1574,13 +1605,14 @@ public final class InkAppContext {
     }
 
     func reconcileAudience(_ works: [InkWorkSummaryDTO]) async {
-        await reconcileOfflineAccess(Set(works.filter { $0.limited || $0.visibility != "PUBLIC" }.map(\.id)))
+        await recheckOfflineAccess(Set(works.filter { $0.limited || $0.visibility != "PUBLIC" }.map(\.id)))
     }
 
     func loadLibrary() async throws -> InkLibraryDTO {
         let library = try await libraryRepository.getLibrary()
         guard isCurrentAccount else { throw CancellationError() }
         await reconcileOfflineAccess(library.offlineExclusions)
+        await recheckOfflineAccess(library.offlineRechecks)
         return library
     }
 

@@ -1,6 +1,11 @@
 package net.igng.ink.common
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.DropdownMenu
@@ -13,6 +18,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import kotlinx.coroutines.launch
+import net.igng.core.designsystem.IgngConfirmDialog
+import net.igng.ink.core.model.InkWorkDetailDto
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
@@ -65,6 +75,93 @@ fun <T> rememberInkReadingVisit(
     val visit = remember(key, stamp, enabled) { InkReadingVisit<T>() }
     LaunchedEffect(visit, visit.request) { if (enabled) visit.load(fetch) }
     return visit
+}
+
+class InkShelfAction(val busy: Boolean, val toggle: () -> Unit)
+
+@Composable
+fun rememberInkShelfAction(
+    container: InkAppContainer,
+    work: InkWorkDetailDto?,
+    signedIn: Boolean,
+    onRequireLogin: () -> Unit,
+    onShowMessage: (String) -> Unit,
+    reload: () -> Unit,
+): InkShelfAction {
+    val stamp by container.swrCache.sessionStamp.collectAsState()
+    val scope = rememberCoroutineScope()
+    var confirming by remember(work, stamp) { mutableStateOf(false) }
+    var busy by remember(work, stamp) { mutableStateOf(false) }
+    fun submit(confirmed: Boolean) {
+        if (work == null || busy || stamp != container.swrCache.sessionStamp.value) return
+        busy = true
+        scope.launch {
+            try {
+                when (val result = container.libraryRepository.setFavorite(work.id, !work.favorite, confirmed)) {
+                    is ApiResult.Success -> {
+                        onShowMessage(if (result.data.favorite) "已加入书架" else "已移出书架")
+                        // Re-fetch the server's cover, chapter and offline decisions together.
+                        reload()
+                    }
+                    is ApiResult.Failure -> {
+                        onShowMessage(result.error.message)
+                        if (result.error.statusCode == 409) reload()
+                    }
+                }
+            } finally {
+                busy = false
+            }
+        }
+    }
+    if (confirming) {
+        IgngConfirmDialog(
+            title = "将限制查看的作品加入书架？",
+            message = "作品可能含敏感或尚未审核的内容。加入后，封面、正文和附图中的受限内容将直接显示，移出书架后恢复提示。",
+            confirmLabel = "确认加入",
+            onConfirm = { confirming = false; submit(true) },
+            onDismiss = { confirming = false },
+        )
+    }
+    return InkShelfAction(busy) {
+        when {
+            !signedIn -> onRequireLogin()
+            work?.needsShelfConfirmation == true -> confirming = true
+            else -> submit(false)
+        }
+    }
+}
+
+@Composable
+fun InkWorkWarning(
+    container: InkAppContainer,
+    work: InkWorkDetailDto,
+    signedIn: Boolean,
+    onRequireLogin: () -> Unit,
+    onShowMessage: (String) -> Unit,
+    onBack: () -> Unit,
+    reload: () -> Unit,
+) {
+    val shelf = rememberInkShelfAction(container, work, signedIn, onRequireLogin, onShowMessage, reload)
+    Column(
+        Modifier.fillMaxWidth().statusBarsPadding().verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (work.coverDelivery != null) {
+            InkCoverArt(
+                coverUrl = work.coverUrl, title = work.title, isGallery = work.isGallery,
+                endpoints = container.endpoints, modifier = Modifier.size(120.dp, 160.dp),
+                workId = work.id, coverDelivery = work.coverDelivery,
+            )
+        }
+        InkReadingWarning(container, work.id, work.warningChallenge, work.warningMessage, onBack, reload)
+        if (!work.favorite) {
+            IgngSecondaryButton(
+                text = if (shelf.busy) "正在加入…" else "加入书架",
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                onClick = shelf.toggle,
+            )
+        }
+    }
 }
 
 @Composable

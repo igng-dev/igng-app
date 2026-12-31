@@ -2,6 +2,80 @@
 import IGNGCore
 import SwiftUI
 
+struct InkShelfButton: View {
+    @Environment(\.bentoHaptics) private var haptics
+    let context: InkAppContext
+    let work: InkWorkDetailDTO
+    let reload: @MainActor () async -> Void
+    @State private var confirming = false
+    @State private var busy = false
+    @State private var failure: String?
+    @State private var feedback = 0
+
+    var body: some View {
+        Button(work.favorite ? "移出书架" : "加入书架") {
+            guard context.session.isSignedIn else {
+                Task { await context.session.signIn() }
+                return
+            }
+            if !work.favorite && work.needsShelfConfirmation {
+                confirming = true
+            } else {
+                submit(confirmed: false)
+            }
+        }
+        .buttonStyle(BentoSecondaryButtonStyle())
+        .disabled(busy)
+        .sensoryFeedback(.impact(weight: .light), trigger: feedback) { _, _ in haptics }
+        .confirmationDialog("加入《\(work.title)》到书架？", isPresented: $confirming, titleVisibility: .visible) {
+            Button("确认加入书架") { submit(confirmed: true) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("这部作品含限制查看内容。加入后，作品及后续更新中的受限章节、封面和插图将直接显示。允许下载时也可保存离线副本。移出书架后恢复提示，已导出的文件无法撤回。")
+        }
+        .alert("书架操作失败", isPresented: Binding(
+            get: { failure != nil }, set: { if !$0 { failure = nil } }
+        )) {
+            Button("关闭", role: .cancel) {}
+        } message: { Text(failure ?? "") }
+    }
+
+    private func submit(confirmed: Bool) {
+        guard !busy, context.isCurrentAccount else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                _ = try await context.changeShelf(workID: work.id, favorite: !work.favorite, confirmed: confirmed)
+                feedback += 1
+                await reload()
+            } catch {
+                failure = InkErrorMapper.describe(error)
+            }
+        }
+    }
+}
+
+struct InkWorkWarningView: View {
+    let context: InkAppContext
+    let work: InkWorkDetailDTO
+    let reload: @MainActor () async -> Void
+
+    var body: some View {
+        VStack {
+            InkCoverView(workID: work.id, coverURL: work.coverURL, mediaID: work.metadata.coverID,
+                         title: work.title, isGallery: work.isGallery, endpoints: context.endpoints,
+                         mediaIndex: nil, delivery: work.coverDelivery)
+                .frame(width: 104)
+            Text(work.title).bentoType(.sectionTitle)
+            InkRestrictionPrompt(context: context, workID: work.id, challenge: work.warningChallenge,
+                                 message: work.warningMessage, reload: reload)
+            InkShelfButton(context: context, work: work, reload: reload)
+                .padding(.horizontal, BentoSpacing.inset)
+        }
+    }
+}
+
 /// A warning contains no readable payload. The action always reruns the original request.
 struct InkRestrictionPrompt: View {
     let context: InkAppContext
@@ -84,7 +158,6 @@ struct InkAdditionalWarnings: View {
 
 struct InkWorkDetailView: View {
     @Environment(\.bentoPalette) private var palette
-    @Environment(\.bentoHaptics) private var haptics
     @Environment(\.openURL) private var openURL
     let context: InkAppContext
     let nav: InkNavigationCoordinator
@@ -99,8 +172,6 @@ struct InkWorkDetailView: View {
     @State private var commentsPreview: [InkCommentItemDTO] = []
     @State private var totalCommentsCount = 0
 
-    @State private var favoriteOverride: Bool?
-    @State private var favoriteBusy = false
     @State private var synopsisExpanded = false
 
     @State private var showTocSheet = false
@@ -133,7 +204,6 @@ struct InkWorkDetailView: View {
         let resumeNode = readableNodes.first { $0.id == resumeEpisodeID }
         let hasStartedReading = (isAuthenticated && (work?.position?.nodeID?.nilIfBlank != nil || work?.activeLocator != nil))
             || (localRecord?.nodeID?.nilIfBlank != nil)
-        let isFavorited = favoriteOverride ?? work?.favorite ?? false
 
         VStack(spacing: 0) {
             InkSubpageHeader(
@@ -163,6 +233,7 @@ struct InkWorkDetailView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("离线缓存")
+                        .disabled(!work.permitsOffline)
 
                         if let shareURL = context.endpoints.workWebURL(workID: work.id) {
                             ShareLink(
@@ -195,8 +266,7 @@ struct InkWorkDetailView: View {
 
             BentoListPage("", onRefresh: { await reloadAll(force: true) }) {
                 if let warning {
-                    InkRestrictionPrompt(context: context, workID: workID, challenge: warning.warningChallenge,
-                        message: warning.warningMessage) { await reloadAll(force: true) }
+                    InkWorkWarningView(context: context, work: warning) { await reloadAll(force: true) }
                 } else if loading && work == nil {
                     BentoLoadingView("正在加载作品详情…")
                 } else if let errorMessage, work == nil {
@@ -245,7 +315,6 @@ struct InkWorkDetailView: View {
             if let work {
                 bottomActionBar(
                     work: work,
-                    isFavorited: isFavorited,
                     hasStartedReading: hasStartedReading,
                     resumeLabel: resumeNode.map(InkFormatters.displayNodeTitle),
                     canStart: !readableNodes.isEmpty,
@@ -257,7 +326,6 @@ struct InkWorkDetailView: View {
         .task(id: workID) {
             await reloadAll(force: false)
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: favoriteOverride) { _, _ in haptics }
         .sheet(isPresented: $showTocSheet) {
             if let work {
                 InkTocAndBookmarksSheet(
@@ -692,7 +760,6 @@ struct InkWorkDetailView: View {
 
     private func bottomActionBar(
         work: InkWorkDetailDTO,
-        isFavorited: Bool,
         hasStartedReading: Bool,
         resumeLabel: String?,
         canStart: Bool,
@@ -701,30 +768,8 @@ struct InkWorkDetailView: View {
         VStack(spacing: 0) {
             BentoDivider()
             HStack(spacing: BentoSpacing.small) {
-                Button(isFavorited ? "已在书架" : "加入书架") {
-                    guard context.session.isSignedIn else {
-                        Task { await context.session.signIn() }
-                        return
-                    }
-                    guard !favoriteBusy else { return }
-                    let target = !isFavorited
-                    Task {
-                        favoriteBusy = true
-                        favoriteOverride = target
-                        do {
-                            let res = try await context.libraryRepository.setFavorite(workID: work.id, favorite: target)
-                            favoriteOverride = res.favorite
-                            nav.showToast(res.favorite ? "已加入书架" : "已移出书架", kind: .success)
-                        } catch {
-                            favoriteOverride = nil
-                            nav.showToast(InkErrorMapper.describe(error), kind: .error)
-                        }
-                        favoriteBusy = false
-                    }
-                }
-                .buttonStyle(BentoSecondaryButtonStyle())
-                .frame(width: 118)
-                .disabled(favoriteBusy)
+                InkShelfButton(context: context, work: work) { await reloadAll(force: true) }
+                    .frame(width: 118)
 
                 let readTitle: String = {
                     if !canStart { return "暂无可读章节" }
@@ -768,7 +813,6 @@ struct InkWorkDetailView: View {
             let loaded = try await context.workRepository.getWorkDetail(workID: workID, force: force)
             warning = loaded.requiresWarning ? loaded : nil
             work = loaded.requiresWarning ? nil : loaded
-            favoriteOverride = nil
         } catch {
             warning = nil
             work = nil

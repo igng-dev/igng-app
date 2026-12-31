@@ -561,12 +561,25 @@ data class InkWorkDetailDto(
     @SerialName("supplemental_warnings") val supplementalWarnings: List<InkSupplementalWarningDto> = emptyList(),
     @SerialName("supplemental_limited") val supplementalLimited: Boolean = false,
     @SerialName("offline_allowed") val offlineAllowed: Boolean = false,
+    @SerialName("protected_offline_until") val protectedOfflineUntil: Long? = null,
+    @SerialName("shelf_warning") val shelfWarning: Boolean = false,
     @SerialName("cover_delivery") val coverDelivery: InkMediaDeliveryDto? = null,
 ) {
     val requiresWarning: Boolean
         get() = accessState?.let { it != "ALLOW" } ?: (limited || moderation.level == "LIMITED")
+    val needsShelfConfirmation: Boolean
+        get() = !favorite && (shelfWarning || requiresWarning || limited || moderation.level == "LIMITED" ||
+            coverDelivery?.display == "WARN_IMAGE" || supplementalLimited || supplementalWarnings.isNotEmpty() ||
+            mediaDelivery.values.any { it.display == "WARN_IMAGE" } || reviews.values.any { it.level == "LIMITED" })
+
+    // A private download grant never authorizes shared preview, automatic caching or excerpts.
+    val permitsProtectedOffline: Boolean
+        get() = (protectedOfflineUntil ?: 0L) > System.currentTimeMillis() / 1000L &&
+            accessState == "ALLOW" && warningChallenge == null && moderation.level !in setOf("BANNED", "HIDDEN")
+
     val permitsOffline: Boolean
-        get() = offlineAllowed && permitsOnlinePreview && (coverDelivery == null || coverDelivery.display == "IMAGE")
+        get() = if (protectedOfflineUntil != null) permitsProtectedOffline
+            else offlineAllowed && permitsOnlinePreview && (coverDelivery == null || coverDelivery.display == "IMAGE")
     val permitsOnlinePreview: Boolean
         get() = visibility == "PUBLIC" && !supplementalLimited && supplementalWarnings.isEmpty() &&
             accessState == "ALLOW" && !limited && warningChallenge == null &&
@@ -613,15 +626,19 @@ data class InkWorkDetailDto(
         }
     }
 
-    fun canDownloadNode(id: String): Boolean = permitsOffline && canPreviewNode(id)
+    fun canDownloadNode(id: String): Boolean = permitsOffline && allowsPath(id, permitsProtectedOffline)
 
-    fun canPreviewNode(id: String): Boolean {
-        if (!permitsOnlinePreview || id.isBlank()) return false
+    fun canPreviewNode(id: String): Boolean = permitsOnlinePreview && allowsPath(id, false)
+
+    private fun allowsPath(id: String, protectedDownload: Boolean): Boolean {
+        if (id.isBlank()) return false
         val seen = mutableSetOf<String>()
         var current = id
         while (current.isNotBlank()) {
-            if (!seen.add(current) || reviews[current]?.accessState == "WARNING" ||
-                reviews[current]?.level in setOf("LIMITED", "BANNED", "HIDDEN")) return false
+            val review = reviews[current]
+            if (!seen.add(current) || review?.accessState?.let { it != "ALLOW" } == true ||
+                review?.level in setOf("BANNED", "HIDDEN") ||
+                (review?.level == "LIMITED" && (!protectedDownload || review.accessState != "ALLOW"))) return false
             val entry = nodes.firstOrNull { it.id == current } ?: return false
             current = entry.parentId.orEmpty()
         }
@@ -790,6 +807,12 @@ data class InkNodeDetailDto(
         get() = accessState == "ALLOW" && !limited && warningChallenge == null &&
             mediaDelivery.values.none { it.warningChallenge != null } &&
             review.level !in setOf("LIMITED", "BANNED", "HIDDEN")
+
+    fun permitsDownload(protectedDownload: Boolean): Boolean =
+        if (!protectedDownload) permitsOffline
+        else accessState == "ALLOW" && warningChallenge == null && review.level !in setOf("BANNED", "HIDDEN") &&
+            (review.accessState == null || review.accessState == "ALLOW") &&
+            mediaDelivery.values.none { it.warningChallenge != null }
 
     fun resolvePageUrl(workId: Int, page: InkComicPageDto, endpoints: InkSiteEndpoints): String? {
         if (requiresWarning) return null
@@ -1386,7 +1409,10 @@ data class InkCreateBookmarkResponseDto(
 // -----------------------------------------------------------------------------
 
 @Serializable
-data class InkFavoriteRequest(val favorite: Boolean)
+data class InkFavoriteRequest(
+    val favorite: Boolean,
+    @SerialName("confirm_limited") val confirmLimited: Boolean? = null,
+)
 
 @Serializable
 data class InkFollowAuthorRequest(val follow: Boolean)

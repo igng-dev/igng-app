@@ -71,6 +71,15 @@ public final class ReviewSession: @unchecked Sendable {
         return true
     }
 
+    /// Drop earlier acknowledgments when the user revokes persistent consent.
+    public func forget(_ url: URL) {
+        guard let target = key(url) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        syncOwner()
+        grants.removeAll { $0.target == target }
+    }
+
     /// A hint for revalidation only. A server response is still required before display.
     public func hasConfirmation(_ url: URL, subjects: Set<String>) -> Bool {
         guard let target = key(url) else { return false }

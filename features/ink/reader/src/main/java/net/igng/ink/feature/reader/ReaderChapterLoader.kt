@@ -41,7 +41,7 @@ internal class ReaderChapterLoader(
 
     private fun permitsFallback(id: String, node: InkNodeDetailDto): Boolean {
         val work = currentWork()
-        return node.permitsOffline && node.node.id == id && (work == null ||
+        return node.permitsDownload(work?.permitsProtectedOffline == true) && node.node.id == id && (work == null ||
             (work.canDownloadNode(id) && work.editionVersion == node.editionVersion))
     }
 
@@ -107,6 +107,9 @@ internal class ReaderChapterLoader(
 
 }
 
+internal fun prefetchableReaderImages(urls: List<String>): List<String> =
+    urls.asSequence().filter { it.isNotBlank() && "/api/v1/" !in it }.distinct().take(4).toList()
+
 /**
  * Bounded concurrent image prefetcher across the visible page and neighboring chapter.
  * Uses [Semaphore] (3 slots) with a 5s per-image soft timeout so one slow comic panel never
@@ -118,7 +121,9 @@ internal class ReaderMediaPrefetch(private val context: Context, private val loa
     suspend fun warm(urls: List<String>, widthPx: Int) {
         if (widthPx <= 0) return
         val width = widthPx.coerceAtMost(1440)
-        val targets = urls.asSequence().filter { it.isNotBlank() }.distinct().take(4).toList()
+        // The shared image loader disables both caches on gateway images. Warming them
+        // discards the bytes and charges a second request every time the window moves.
+        val targets = prefetchableReaderImages(urls)
         if (targets.isEmpty()) return
         coroutineScope {
             targets.map { url ->

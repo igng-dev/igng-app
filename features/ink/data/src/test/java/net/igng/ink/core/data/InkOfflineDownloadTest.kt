@@ -8,6 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.test.runTest
 import net.igng.core.network.ApiResult
+import net.igng.core.network.IgngJson
+import net.igng.ink.core.model.InkFavoriteRequest
 import net.igng.ink.core.model.InkAuthorBriefDto
 import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkBookmarkDto
@@ -127,6 +129,92 @@ class InkOfflineDownloadTest {
         )
 
     @Test
+    fun shelfConsentIsExplicitEvenWhenOnlyADescendantIsRestricted() {
+        val json = IgngJson.instance
+        val warning = json.decodeFromString(InkWorkDetailDto.serializer(), """
+            {"id":202,"favorite":false,"shelf_warning":true,"access_state":"WARNING",
+            "cover_delivery":{"display":"IMAGE","url":"/api/v1/ink/works/202/media/cover"}}
+        """.trimIndent())
+        assertTrue(warning.needsShelfConfirmation)
+        assertEquals("IMAGE", warning.coverDelivery?.display)
+        assertTrue(warning.copy(accessState = "ALLOW").needsShelfConfirmation)
+        assertFalse(warning.copy(favorite = true).needsShelfConfirmation)
+        assertFalse(warning.copy(accessState = "ALLOW", shelfWarning = false).needsShelfConfirmation)
+        val confirmed = json.encodeToString(InkFavoriteRequest.serializer(), InkFavoriteRequest(true, true))
+        assertTrue(confirmed.contains("\"confirm_limited\":true"))
+        val plain = json.encodeToString(InkFavoriteRequest.serializer(), InkFavoriteRequest(true))
+        assertFalse(plain.contains("confirm_limited"))
+    }
+
+    @Test
+    fun protectedComicRequiresLivePermissionAndExactVariantWithoutOpeningSharedCaches() = runTest {
+        val root = tempRoot()
+        try {
+            val until = System.currentTimeMillis() / 1000L + 3600L
+            val allowed = InkNodeReviewStatusDto("LIMITED", accessState = "ALLOW")
+            val work = sampleComicWork(202).copy(
+                favorite = true, visibility = "PRIVATE", limited = true, offlineAllowed = false,
+                protectedOfflineUntil = until, shelfWarning = true, moderation = allowed,
+                reviews = mapOf("ep1" to allowed, "ep2" to allowed.copy(accessState = "WARNING"),
+                    "ep3" to InkNodeReviewStatusDto("BANNED")),
+            )
+            assertTrue(work.permitsOffline)
+            assertTrue(work.canDownloadNode("ep1"))
+            assertFalse(work.canDownloadNode("ep2"))
+            assertFalse(work.canDownloadNode("ep3"))
+            assertFalse(work.permitsOnlinePreview)
+            assertFalse(work.canPreviewNode("ep1"))
+            assertFalse(work.copy(protectedOfflineUntil = 1L).permitsOffline)
+            assertFalse(work.copy(accessState = "WARNING").permitsOffline)
+
+            val pageURL = variant(202, "page1", "ep1")
+            val image = InkMediaDeliveryDto(url = pageURL, cacheable = false, display = "IMAGE")
+            val episode = sampleComicEpisode("ep1", listOf("page1")).copy(
+                limited = true, review = allowed, mediaDelivery = mapOf("page1" to image),
+            )
+            assertFalse(episode.permitsOffline)
+            assertFalse(episode.copy(accessState = "WARNING").permitsDownload(true))
+            assertFalse(episode.copy(review = InkNodeReviewStatusDto("BANNED")).permitsDownload(true))
+            val target = InkOfflineMediaCollector.collectChapterMediaTargets(202, episode, endpoints, true).single()
+            assertEquals("$pageURL&offline=1", target.downloadUrl)
+            assertEquals(InkOfflineMediaKeys.variantKey(pageURL), target.mediaId)
+            val hidden = episode.copy(mediaDelivery = mapOf("page1" to image.copy(display = "WARN_IMAGE")))
+            assertTrue(InkOfflineMediaCollector.collectChapterMediaTargets(202, hidden, endpoints, true).isEmpty())
+
+            val storage = InkOfflineStorage(rootDir = root)
+            assertTrue(runCatching { storage.saveWorkDetailSnapshot(work, null, null, emptyList()) }.isFailure)
+            storage.saveWorkDetailSnapshot(work, 42L, null, emptyList())
+            storage.writeMediaFileAtomic(202, target.mediaId) { file ->
+                file.writeBytes(fakePngBytes)
+                fakePngBytes.size.toLong()
+            }
+            assertNull(storage.mediaIndex.resolve(pageURL))
+            storage.saveCompleteNode(202, episode, "第一话", listOf(target.mediaId))
+            assertNotNull(storage.mediaIndex.resolve(pageURL))
+            assertNotNull(storage.readNode(202, "ep1"))
+            storage.reconcileAccess(202, work.copy(protectedOfflineUntil = until + 60))
+            assertEquals(until + 60, storage.readWorkDetail(202)?.protectedOfflineUntil)
+            storage.reconcileNode(202, "ep1", episode)
+            assertNotNull(storage.readNode(202, "ep1"))
+            storage.reconcileAccess(202, work.copy(protectedOfflineUntil = null))
+            assertNull(storage.readNode(202, "ep1"))
+            assertNull(storage.mediaIndex.resolve(pageURL))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun imageCooldownKeepsLongestRetryAfterEvenBeyondThirtySeconds() = runTest {
+        val cooldown = InkMediaCooldown { testScheduler.currentTime }
+        cooldown.record(45)
+        cooldown.record(2)
+        cooldown.awaitReady()
+        assertEquals(45_000L, testScheduler.currentTime)
+    }
+
+    @Test
     fun exactVariantOnlyAndNoFallbackAcrossAccountsOrChapters() {
         val dir = tempRoot()
         try {
@@ -141,6 +229,8 @@ class InkOfflineDownloadTest {
             assertNull(index.resolve("https://media.igng.net/i/abcdef1234.webp"))
             assertNull(index.resolve(url.replace("www.igng.net", "other.invalid")))
             assertEquals(3, listOf(null, 1L, 2L).map { InkOfflineStorage.accountDirectory(dir, it) }.distinct().size)
+            index.replaceWorkEntries(10, mapOf(InkOfflineMediaKeys.variantKey(url) to file), until = 1L)
+            assertNull(index.resolve(url))
             index.removeWork(10)
             assertNull(index.resolve(url))
         } finally {
