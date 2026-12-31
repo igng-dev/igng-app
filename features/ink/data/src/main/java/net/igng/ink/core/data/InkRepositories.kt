@@ -752,6 +752,73 @@ class InkWorkRepository(
     suspend fun readOfflineWorkDetailRaw(workId: Int): String? =
         offlineStorage?.readWorkDetailRaw(workId)
 
+    /**
+     * Only explicit downloads are eligible. A cover check carries the current viewer, edition,
+     * shelf and access flags without transferring the directory or chapter bodies. It never
+     * authorizes a new chapter, a new download, or a warning acknowledgement.
+     */
+    suspend fun openDownloadedWork(
+        workId: Int,
+        onLocal: (InkWorkDetailDto) -> Unit,
+    ): ApiResult<InkWorkDetailDto>? {
+        val storage = offlineStorage ?: return null
+        val stamp = swrCache.sessionStamp.value
+        val summary = storage.catalog.value[workId]?.takeIf { it.downloadedNodeCount > 0 } ?: return null
+        val saved = storage.readWorkDetail(workId)?.takeIf {
+            it.accessState == "ALLOW" && !it.requiresWarning && it.warningChallenge == null && it.editionVersion > 0 &&
+                it.moderation.level !in setOf("HIDDEN", "BANNED")
+        }?.copy(fromDownload = true) ?: return null
+        if (stamp != swrCache.sessionStamp.value) return null
+
+        val shelf = swrCache.peek<InkLibraryDto>(InkCacheKeys.LIBRARY, IgngCacheScope.USER_ONLY)
+            ?.takeIf { !it.isFromDisk && it.isFresh(System.currentTimeMillis(), IgngFreshnessPolicy.Realtime) }
+            ?.data
+        val currentFavorite = shelf?.favorites?.firstOrNull { it.id == workId }
+        val onShelf = saved.favorite && currentFavorite != null && currentFavorite.available &&
+            currentFavorite.editionVersion == saved.editionVersion && currentFavorite.visibility == saved.visibility &&
+            currentFavorite.limited == saved.limited && currentFavorite.coverDelivery?.display != "WARN_IMAGE"
+        val ordinary = saved.permitsOnlinePreview && !saved.needsShelfConfirmation && saved.protectedOfflineUntil == null
+        if ((ordinary || onShelf) && shelf?.allowsResume(workId) != false &&
+            summary.editionVersion == saved.editionVersion && (currentFavorite == null || onShelf)
+        ) onLocal(saved)
+
+        val response = getCover(workId)
+        if (stamp != swrCache.sessionStamp.value) {
+            return ApiResult.Failure(ApiException(0, "ink.session_changed", "账号已切换"))
+        }
+        return when (response) {
+            is ApiResult.Failure -> {
+                if (response.error.isNetworkOrServer) ApiResult.Success(saved)
+                else {
+                    reconcileDenial(workId, emptyList(), response.error)
+                    response
+                }
+            }
+            is ApiResult.Success -> {
+                val check = response.data
+                if (check.viewerId != summary.downloadedByUserId ||
+                    check.editionVersion != saved.editionVersion || check.visibility != saved.visibility ||
+                    check.limited != saved.limited || check.favorite != saved.favorite ||
+                    saved.needsShelfConfirmation ||
+                    check.coverDelivery?.display == "WARN_IMAGE" || check.coverDelivery?.warningChallenge != null
+                ) {
+                    getWorkDetail(workId)
+                } else {
+                    // Never reuse a stale cover grant. The check can carry a new generation or
+                    // an unavailable cover even when the work's published edition is unchanged.
+                    val cover = check.coverDelivery
+                    val coverId = saved.metadata.coverId
+                    ApiResult.Success(saved.copy(
+                        coverUrl = check.coverUrl,
+                        coverDelivery = cover,
+                        mediaDelivery = if (coverId == null) saved.mediaDelivery else saved.mediaDelivery - coverId,
+                        mediaUrls = if (coverId == null) saved.mediaUrls else saved.mediaUrls - coverId,
+                    ))
+                }
+            }
+        }
+    }
+
     fun shouldRecheckCover(workId: Int): Boolean =
         http.reviewSession.hasConfirmation(http.buildUrl("ink/works/$workId"), setOf("", "cover"))
 

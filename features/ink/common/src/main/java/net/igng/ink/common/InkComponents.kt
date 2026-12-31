@@ -74,7 +74,7 @@ val LocalInkCoverContainer = staticCompositionLocalOf<InkAppContainer?> { null }
 
 /** No challenge or confirmed URL is saved, shared with another account, or copied into list DTOs. */
 @Composable
-private fun InkCoverWarning(container: InkAppContainer, workId: Int, onReveal: (String) -> Unit) {
+private fun InkCoverWarning(container: InkAppContainer, workId: Int, recheck: Boolean, onReveal: (InkMediaDeliveryDto) -> Unit) {
     val stamp by container.swrCache.sessionStamp.collectAsState()
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(false) }
@@ -96,7 +96,7 @@ private fun InkCoverWarning(container: InkAppContainer, workId: Int, onReveal: (
                     val delivery = result.data.coverDelivery
                     val url = delivery?.url ?: result.data.coverUrl
                     when {
-                        delivery?.display == "IMAGE" && !url.isNullOrBlank() -> onReveal(url)
+                        delivery?.display == "IMAGE" && !url.isNullOrBlank() -> onReveal(delivery.copy(url = url))
                         delivery?.display == "WARN_IMAGE" && !delivery.warningChallenge.isNullOrBlank() -> prompt = delivery
                         else -> error = "封面暂不可查看，请稍后重试"
                     }
@@ -106,7 +106,7 @@ private fun InkCoverWarning(container: InkAppContainer, workId: Int, onReveal: (
     }
 
     LaunchedEffect(stamp, workId) {
-        if (container.workRepository.shouldRecheckCover(workId)) load(silent = true)
+        if (recheck || container.workRepository.shouldRecheckCover(workId)) load(silent = true)
     }
 
     Text(
@@ -161,16 +161,23 @@ fun InkCoverArt(
 ) {
     val container = LocalInkCoverContainer.current
     val stamp = container?.swrCache?.sessionStamp?.collectAsState()?.value
-    key(stamp, workId, coverUrl, coverDelivery, lockedBadge, limited) {
-        var revealed by remember { mutableStateOf<String?>(null) }
-        val warning = lockedBadge == null && coverDelivery?.display == "WARN_IMAGE" && revealed == null
-        val resolvedUrl = endpoints.resolveMediaUrl(when {
-            lockedBadge != null -> null
-            revealed != null -> revealed
-            coverDelivery == null -> coverUrl
-            coverDelivery.display == "IMAGE" -> coverDelivery.url ?: coverUrl
-            else -> null
-        })
+    val revoked = container?.coverImages?.revocations?.collectAsState()?.value.orEmpty()
+    val revokedHere = downloaded == null && container?.coverImages?.requiresRecheck(workId, revoked) == true
+    val recheck = revokedHere && coverDelivery?.display == "IMAGE"
+    key(stamp, workId, coverUrl, coverDelivery, lockedBadge, limited, revokedHere) {
+        var revealed by remember { mutableStateOf<InkMediaDeliveryDto?>(null) }
+        val warning = lockedBadge == null && (coverDelivery?.display == "WARN_IMAGE" || recheck) && revealed == null
+        val delivery = revealed ?: coverDelivery
+        val resolvedUrl = remember(delivery, warning) {
+            when {
+                lockedBadge != null || warning -> null
+                delivery == null -> endpoints.resolveMediaUrl(coverUrl)
+                delivery.display == "IMAGE" && delivery.warningChallenge == null ->
+                    container?.coverImages?.model(workId, delivery, rechecked = revealed != null)
+                        ?: endpoints.resolveMediaUrl(delivery.url ?: coverUrl)
+                else -> null
+            }
+        }
         val localFile = downloaded?.takeIf { it.downloadedByUserId == container?.activeUserIdOrNull() }
             ?.let { item -> item.coverMediaId?.let { container?.offlineStorage?.mediaFile(item.workId, it) } }
         InkCoverFrame(
@@ -179,7 +186,7 @@ fun InkCoverArt(
             lockedBadge, limited, onViewCover,
         ) {
             if (warning && container != null && workId > 0) {
-                InkCoverWarning(container, workId) { revealed = it }
+                InkCoverWarning(container, workId, recheck) { revealed = it }
             } else if (coverDelivery?.display == "PENDING_PLACEHOLDER" && lockedBadge == null) {
                 Text("封面审核中", style = IgngTheme.type.meta, color = Color.White,
                     modifier = Modifier.background(Color(0xD011161E)).padding(4.dp))

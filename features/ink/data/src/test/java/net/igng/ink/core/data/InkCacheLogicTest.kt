@@ -70,6 +70,102 @@ class InkCacheLogicTest {
     )
 
     @Test
+    fun completedDownloadOnlyChecksTheSmallProjectionAndNeverOverwritesSavedBytes() = runTest {
+        val root = Files.createTempDirectory("ink_download_probe").toFile()
+        try {
+            val storage = InkOfflineStorage(rootDir = root, endpoints = InkSiteEndpoints())
+            val requests = mutableListOf<String>()
+            var edition = 2
+            var denied = false
+            var localShown = false
+            val http = testHttpClient { chain ->
+                val req = chain.request()
+                val probe = req.url.queryParameter("cover_only") == "true"
+                requests += if (probe) "probe" else "detail"
+                val body = when {
+                    denied -> """{"error":{"code":"ink.work_not_found","message":"gone"}}"""
+                    probe -> """{"viewer_id":8,"edition_version":$edition,"visibility":"PUBLIC","favorite":false,"limited":false}"""
+                    else -> """{"id":101,"edition_version":$edition,"access_state":"ALLOW"}"""
+                }
+                Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(if (denied) 404 else 200).message("Fixture")
+                    .body(body.toResponseBody("application/json".toMediaType())).build()
+            }
+            val repo = InkWorkRepository(http, IgngSwrCache(cacheScope = backgroundScope), storage)
+            val work = InkWorkDetailDto(id = 101, editionVersion = 2, offlineAllowed = true, accessState = "ALLOW",
+                nodes = listOf(InkDirectoryNodeDto(id = "ch")), readingSequence = listOf("ch"))
+            storage.saveWorkDetailSnapshot(work, 8L, null, emptyList())
+            assertEquals(null, repo.openDownloadedWork(101) { error("Incomplete download") })
+            assertTrue(requests.isEmpty())
+            val node = InkNodeDetailDto(editionVersion = 2, accessState = "ALLOW", node = InkNodePayloadDto(id = "ch"))
+            storage.saveCompleteNode(101, node, "chapter", emptyList())
+            val hit = repo.openDownloadedWork(101) {
+                assertTrue(requests.isEmpty())
+                localShown = it.fromDownload
+            }
+            assertTrue(localShown)
+            assertTrue((hit as ApiResult.Success).data.fromDownload)
+            assertEquals(listOf("probe"), requests)
+
+            edition++
+            val changed = repo.openDownloadedWork(101) {}
+            assertEquals(3, (changed as ApiResult.Success).data.editionVersion)
+            assertFalse(changed.data.fromDownload)
+            assertEquals(listOf("probe", "probe", "detail"), requests)
+            denied = true
+            assertTrue(repo.openDownloadedWork(101) {} is ApiResult.Failure)
+            assertEquals(node, storage.readNode(101, "ch"))
+            assertEquals(work, storage.readWorkDetail(101))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun privateShelfDownloadChecksViewerAndShelfBeforeReusingRestrictedContent() = runTest {
+        val root = Files.createTempDirectory("ink_protected_probe").toFile()
+        try {
+            val storage = InkOfflineStorage(rootDir = root, endpoints = InkSiteEndpoints())
+            val work = InkWorkDetailDto(id = 101, visibility = "PRIVATE", accessState = "ALLOW",
+                favorite = true, limited = true, protectedOfflineUntil = Long.MAX_VALUE,
+                nodes = listOf(InkDirectoryNodeDto(id = "ch")), readingSequence = listOf("ch"))
+            storage.saveWorkDetailSnapshot(work, 8L, null, emptyList())
+            val node = InkNodeDetailDto(limited = true, accessState = "ALLOW", node = InkNodePayloadDto(id = "ch"))
+            storage.saveCompleteNode(101, node, "chapter", emptyList())
+            var viewer = 8
+            var favorite = true
+            var details = 0
+            val http = testHttpClient { chain ->
+                val req = chain.request()
+                val body = if (req.url.queryParameter("cover_only") == "true") {
+                    """{"viewer_id":$viewer,"edition_version":1,"visibility":"PRIVATE","favorite":$favorite,"limited":true}"""
+                } else {
+                    details++
+                    """{"id":101,"access_state":"WARNING","limited":true}"""
+                }
+                Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("Fixture")
+                    .body(body.toResponseBody("application/json".toMediaType())).build()
+            }
+            val repo = InkWorkRepository(http, IgngSwrCache(cacheScope = backgroundScope), storage)
+            suspend fun open() = (repo.openDownloadedWork(101) { error("No known shelf entry") } as ApiResult.Success).data
+            val stored = open()
+            assertTrue(stored.fromDownload)
+            assertTrue(stored.copy(protectedOfflineUntil = 1).canOpenDownloadSheet)
+            assertFalse(stored.copy(protectedOfflineUntil = 1).canDownloadNode("ch"))
+            assertEquals(0, details)
+            favorite = false
+            assertTrue(open().requiresWarning)
+            favorite = true
+            viewer = 9
+            assertTrue(open().requiresWarning)
+            assertEquals(2, details)
+            assertEquals(node, storage.readNode(101, "ch"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun signedInDiscoveryAndCoverRequestsCarryViewerAndOnlyExplicitAcknowledgement() = runTest {
         val swr = IgngSwrCache(cacheScope = backgroundScope)
         var calls = 0

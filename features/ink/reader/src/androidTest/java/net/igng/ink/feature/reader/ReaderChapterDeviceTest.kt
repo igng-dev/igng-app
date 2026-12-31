@@ -67,6 +67,7 @@ import net.igng.ink.core.data.InkNetworkInspector
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkBodyBlockDto
 import net.igng.ink.core.model.InkDirectoryNodeDto
+import net.igng.ink.core.model.InkMediaDeliveryDto
 import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNodePayloadDto
 import net.igng.ink.core.model.InkNodeReviewStatusDto
@@ -100,6 +101,7 @@ class ReaderChapterDeviceTest {
     @Volatile private var secondDirectoryWarning = false
     private val secondRequests = AtomicInteger()
     private val imageRequests = AtomicInteger()
+    private val imageState = AtomicReference("IMAGE")
     private val chapterOpens = ConcurrentLinkedQueue<String>()
     private val releaseSecond = CountDownLatch(1)
     private val volumeBridge = InkVolumeKeyBridge()
@@ -135,7 +137,7 @@ class ReaderChapterDeviceTest {
                         .compress(Bitmap.CompressFormat.PNG, 100, data.outputStream())
                     MockResponse()
                         .setHeader("Content-Type", "image/png")
-                        .setHeader("X-IGNG-Image-State", "IMAGE")
+                        .setHeader("X-IGNG-Image-State", imageState.get())
                         .setHeader("X-IGNG-Cacheable", "0")
                         .setBody(data)
                 }
@@ -221,6 +223,59 @@ class ReaderChapterDeviceTest {
             } finally {
                 server.shutdown()
             }
+        }
+    }
+
+    @Test
+    fun coverAndLightboxReuseOnlyConfirmedImagesAcrossBitmapEvictions() = runBlocking {
+        val url = container.endpoints.workMediaUrl(workId, "panel") + "?v=3&g=2&a=1"
+        val delivery = InkMediaDeliveryDto(display = "IMAGE", url = url, cacheable = false)
+        assertNull(container.coverImages.model(workId, delivery.copy(display = "WARN_IMAGE")))
+        suspend fun load(image: InkMediaDeliveryDto, full: Boolean = false): Boolean {
+            val loader = if (full) container.imageLoader else container.coverImageLoader
+            loader.memoryCache?.clear()
+            val model = requireNotNull(container.coverImages.model(workId, image))
+            return loader.execute(ImageRequest.Builder(container.appContext)
+                .data(model).size(8, 8).build()) is SuccessResult
+        }
+        imageState.set("WARN_IMAGE")
+        assertFalse(load(delivery))
+        imageState.set("IMAGE")
+        assertTrue(load(delivery))
+        assertTrue(load(delivery, full = true))
+        assertTrue(load(delivery))
+        assertEquals(2, imageRequests.get())
+        assertTrue(load(delivery.copy(url = url.replace("g=2", "g=3"))))
+        assertEquals(3, imageRequests.get())
+    }
+
+    @Test
+    fun downloadedPagesAndCoversWinEvenWhenConnected() = runBlocking {
+        val cover = container.endpoints.workMediaUrl(workId, "panel") + "?v=3&g=2&a=1"
+        val page = "$cover&nodeId=first"
+        val file = java.io.File.createTempFile("saved", ".png", container.appContext.cacheDir)
+        val images = container.readerImages.create(localCopy = false)
+        container.readerImages.attach(images)
+        try {
+            file.outputStream().use {
+                Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.PNG, 100, it)
+            }
+            for (url in listOf(cover, page)) {
+                container.offlineStorage.mediaIndex.registerMedia(
+                    workId, net.igng.ink.core.data.InkOfflineMediaKeys.variantKey(url), file,
+                )
+            }
+            val delivery = InkMediaDeliveryDto(display = "IMAGE", url = cover)
+            val model = requireNotNull(container.coverImages.model(workId, delivery))
+            for (source in listOf(model, images.model(page), page)) {
+                val request = ImageRequest.Builder(container.appContext).data(source).size(8, 8).build()
+                assertTrue(container.imageLoader.execute(request) is SuccessResult)
+            }
+            assertEquals(0, imageRequests.get())
+        } finally {
+            container.readerImages.detach(images)
+            container.offlineStorage.mediaIndex.removeWork(workId)
+            file.delete()
         }
     }
 

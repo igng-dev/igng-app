@@ -171,6 +171,7 @@ struct InkReaderView: View {
     @State private var paginationCache = NovelPaginationCache(capacity: 6)
 
     @State private var work: InkWorkDetailDTO?
+    @State private var validatedDownloadEdition: Int?
     @State private var currentChapter: InkNodeDetailDTO?
     @State private var workWarning: InkWorkDetailDTO?
     @State private var prevNeighborChapter: InkNodeDetailDTO?
@@ -596,9 +597,9 @@ struct InkReaderView: View {
         }
         .sheet(isPresented: $showDownloadSheet) {
             if let work {
-                InkOfflineDownloadSheet(
+                InkDownloadAccessSheet(
                     context: context,
-                    work: work,
+                    workID: work.id,
                     currentNodeID: visibleEpisode?.node.id ?? activeNodeID,
                     onOpenDownloads: {
                         chromeVisible = false
@@ -1443,7 +1444,7 @@ struct InkReaderView: View {
                             onPushRoute(.essays(workID))
                         }
                     }
-                    if !localOnly, work?.permitsOffline == true {
+                    if !localOnly, work?.canOpenDownloadMenu == true {
                         Button("离线缓存章节") { showDownloadSheet = true }
                     }
                     Button("重新加载本章") {
@@ -1784,18 +1785,26 @@ struct InkReaderView: View {
         let authed = uid != nil && !context.session.authStatus.requiresReauth
         let localRecord = context.localStore.localReadHistory(userID: uid).first { $0.workID == workID }
 
+        validatedDownloadEdition = nil
+        let requested = activeNodeID ?? initialNodeID ?? localRecord?.effectiveEpisodeNodeID ?? localRecord?.nodeID
+        let downloaded: InkReaderBundleDTO?
         if localOnly {
-            let requested = activeNodeID ?? initialNodeID ?? localRecord?.effectiveEpisodeNodeID ?? localRecord?.nodeID
-            guard let bundle = await context.offlineStorage.localReaderBundle(workID: workID, nodeID: requested),
-                  let chapter = bundle.node, context.isCurrentAccount else {
-                loadingInitial = false
-                fatalError = "本机尚无完整的离线章节"
-                return
-            }
-            work = bundle.work
-            tracker.seed(work: bundle.work, localRecord: localRecord)
+            downloaded = await context.offlineStorage.localReaderBundle(workID: workID, nodeID: requested)
+        } else if !force {
+            downloaded = await context.offlineStorage.downloadedReaderBundle(workID: workID, nodeID: requested)
+        } else {
+            downloaded = nil
+        }
+        guard context.isCurrentAccount, !Task.isCancelled else { return }
+        if let downloaded, let chapter = downloaded.node {
+            work = downloaded.work
+            workWarning = nil
+            tracker.seed(work: downloaded.work, localRecord: localRecord)
             let resume = InkReaderResumeResolver.resolveInitialTarget(
-                explicitNode: false, routeNodeID: nil, work: bundle.work, localRecord: localRecord, authenticated: false
+                explicitNode: explicitNode, routeNodeID: requested,
+                targetBlockID: initialTargetBlockID, targetCharOffset: initialTargetCharOffset,
+                targetPageID: initialTargetPageID, targetPageIndex: initialTargetPageIndex,
+                work: downloaded.work, localRecord: localRecord, authenticated: false
             )
             if resume.episodeNodeID == chapter.node.id {
                 activeBlockID = resume.blockID
@@ -1806,6 +1815,35 @@ struct InkReaderView: View {
             }
             applyLoadedPrimaryChapter(chapter)
             loadingInitial = false
+            if localOnly { return }
+
+            // Display only a completed local chapter while the small status request runs.
+            // Never use the response to authorize a new chapter or download.
+            let request = chapterRequest
+            do {
+                let current = try await context.workRepository.downloadIsCurrent(downloaded.work)
+                guard context.isCurrentAccount, !Task.isCancelled, request == chapterRequest else { return }
+                if current {
+                    validatedDownloadEdition = downloaded.work.editionVersion
+                    await loadReaderExtras(authed: authed, force: false, pendingSync: localRecord?.pendingSync == true)
+                    return
+                }
+            } catch {
+                guard context.isCurrentAccount, !Task.isCancelled else { return }
+                if InkErrorMapper.wrap(error).revokesInkAccess {
+                    revokeReaderContent(error)
+                    return
+                }
+                guard request == chapterRequest else { return }
+            }
+            currentChapter = nil
+            preparedCurrent = nil
+            scrollEpisodes = []
+            work = nil
+            loadingInitial = true
+        } else if localOnly {
+            loadingInitial = false
+            fatalError = "本机尚无完整的离线章节"
             return
         }
 
@@ -1823,6 +1861,9 @@ struct InkReaderView: View {
             workWarning = detail.requiresWarning ? detail : nil
             if !detail.requiresWarning {
                 work = detail
+                if !force, context.downloadManager.catalog[workID]?.editionVersion == detail.editionVersion {
+                    validatedDownloadEdition = detail.editionVersion
+                }
                 return true
             }
             chapterRequest += 1
@@ -1923,6 +1964,10 @@ struct InkReaderView: View {
 
         loadingInitial = false
 
+        await loadReaderExtras(authed: authed, force: force, pendingSync: refreshedLocal?.pendingSync == true)
+    }
+
+    private func loadReaderExtras(authed: Bool, force: Bool, pendingSync: Bool) async {
         // Secondary non-blocking fetches: essays, bookmarks, live reading session, mark seen
         if let loadedWork = work, currentChapter?.requiresWarning != true {
             if !loadedWork.isGallery,
@@ -1938,7 +1983,7 @@ struct InkReaderView: View {
                 if let remoteLoc = await tracker.openOnlineSessionIfAuthenticated(),
                    !explicitNode,
                    !hasManualNavigation,
-                   refreshedLocal?.pendingSync != true,
+                   !pendingSync,
                    let remoteTarget = InkReaderResumeResolver.targetFromLocator(remoteLoc, work: loadedWork),
                    let remoteEp = remoteTarget.episodeNodeID,
                    remoteEp != activeNodeID {
@@ -1950,7 +1995,16 @@ struct InkReaderView: View {
     }
 
     private func readerNode(_ id: String, force: Bool = false) async throws -> InkNodeDetailDTO {
-        if !localOnly { return try await context.workRepository.getNode(workID: workID, nodeID: id, force: force) }
+        if !localOnly {
+            if !force, let work, validatedDownloadEdition == work.editionVersion,
+               let saved = await context.offlineStorage.downloadedNode(in: work, nodeID: id),
+               context.isCurrentAccount { return saved }
+            let fresh = try await context.workRepository.getNode(workID: workID, nodeID: id, force: force)
+            if force || fresh.requiresWarning || fresh.editionVersion != validatedDownloadEdition {
+                validatedDownloadEdition = nil
+            }
+            return fresh
+        }
         guard let node = await context.offlineStorage.readNode(workID: workID, nodeID: id),
               context.isCurrentAccount else {
             throw ApiError(statusCode: 0, errorCode: "offline.missing_node", serverMessage: "本章尚未下载")
@@ -2033,6 +2087,7 @@ struct InkReaderView: View {
     }
 
     private func revokeReaderContent(_ error: Error) {
+        validatedDownloadEdition = nil
         clearNeighborPreviews()
         chapterRequest += 1
         currentChapter = nil
@@ -2091,7 +2146,7 @@ struct InkReaderView: View {
         guard currentChapter == chapter else { return }
         clearNeighborPreviews()
         let request = neighborRequest
-        guard !localOnly, let directory = work, chapter.permitsOffline, directory.canPreview(chapter.node.id),
+        guard !localOnly, validatedDownloadEdition == nil, let directory = work, chapter.permitsOffline, directory.canPreview(chapter.node.id),
               chapter.editionVersion == directory.editionVersion else { return }
         let prevID = resolveNeighborID(from: chapter, direction: -1)
         let nextID = resolveNeighborID(from: chapter, direction: 1)

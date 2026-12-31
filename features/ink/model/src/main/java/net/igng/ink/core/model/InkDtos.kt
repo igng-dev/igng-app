@@ -133,6 +133,11 @@ data class InkWorkMetadataDto(
 
 @Serializable
 data class InkCoverResponseDto(
+    @SerialName("viewer_id") val viewerId: Long? = null,
+    @SerialName("edition_version") val editionVersion: Int? = null,
+    val visibility: String? = null,
+    val favorite: Boolean? = null,
+    val limited: Boolean? = null,
     @SerialName("cover_delivery") val coverDelivery: InkMediaDeliveryDto? = null,
     @SerialName("cover_url") val coverUrl: String? = null,
 )
@@ -564,6 +569,7 @@ data class InkWorkDetailDto(
     @SerialName("protected_offline_until") val protectedOfflineUntil: Long? = null,
     @SerialName("shelf_warning") val shelfWarning: Boolean = false,
     @SerialName("cover_delivery") val coverDelivery: InkMediaDeliveryDto? = null,
+    @kotlinx.serialization.Transient val fromDownload: Boolean = false,
 ) {
     val requiresWarning: Boolean
         get() = accessState?.let { it != "ALLOW" } ?: (limited || moderation.level == "LIMITED")
@@ -580,6 +586,9 @@ data class InkWorkDetailDto(
     val permitsOffline: Boolean
         get() = if (protectedOfflineUntil != null) permitsProtectedOffline
             else offlineAllowed && permitsOnlinePreview && (coverDelivery == null || coverDelivery.display == "IMAGE")
+    val canOpenDownloadSheet: Boolean
+        get() = fromDownload || permitsOffline
+
     val permitsOnlinePreview: Boolean
         get() = visibility == "PUBLIC" && !supplementalLimited && supplementalWarnings.isEmpty() &&
             accessState == "ALLOW" && !limited && warningChallenge == null &&
@@ -627,6 +636,13 @@ data class InkWorkDetailDto(
     }
 
     fun canDownloadNode(id: String): Boolean = permitsOffline && allowsPath(id, permitsProtectedOffline)
+
+    /** Only for reading an existing copy. Download grants govern writes, never stored bytes. */
+    fun canReadDownloadedNode(chapter: InkNodeDetailDto): Boolean =
+        accessState == "ALLOW" && warningChallenge == null && moderation.level !in setOf("BANNED", "HIDDEN") &&
+            (favorite || (!limited && !chapter.limited && chapter.review.level != "LIMITED")) &&
+            editionVersion == chapter.editionVersion && chapter.permitsDownload(protectedDownload = true) &&
+            allowsPath(chapter.node.id, protectedDownload = favorite)
 
     fun canPreviewNode(id: String): Boolean = permitsOnlinePreview && allowsPath(id, false)
 
@@ -813,6 +829,7 @@ data class InkNodeDetailDto(
     @SerialName("access_state") val accessState: String? = null,
     @SerialName("warning_challenge") val warningChallenge: String? = null,
     @SerialName("warning_message") val warningMessage: String? = null,
+    @kotlinx.serialization.Transient val fromDownload: Boolean = false,
 ) {
     val requiresWarning: Boolean
         get() = accessState?.let { it != "ALLOW" } ?: (limited || review.level == "LIMITED")

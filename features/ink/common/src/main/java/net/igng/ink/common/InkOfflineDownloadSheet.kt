@@ -173,6 +173,41 @@ fun InkOfflineDownloadSheet(
     onShowMessage: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    // A snapshot can outlive the grant that created it. Only renew on an explicit download action.
+    val current = if (work.fromDownload) {
+        val visit = rememberInkReadingVisit(container, "download:${work.id}") {
+            container.workRepository.getWorkDetail(work.id)
+        }
+        val fresh = visit.data
+        if (fresh?.permitsOffline != true) {
+            if (visit.isInitialLoading) {
+                IgngDetailSheet(onDismiss = onDismiss, title = "正在检查下载权限", subtitle = work.title) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            } else {
+                LaunchedEffect(visit) {
+                    onShowMessage(visit.error ?: "当前无法下载新章节，已下载内容仍可查看")
+                    onDismiss()
+                }
+            }
+            return
+        }
+        fresh
+    } else work
+    DownloadSelection(container, current, currentNodeId, preferRemainingPreset, onOpenDownloadsManager, onShowMessage, onDismiss)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DownloadSelection(
+    container: InkAppContainer,
+    work: InkWorkDetailDto,
+    currentNodeId: String?,
+    preferRemainingPreset: Boolean,
+    onOpenDownloadsManager: (() -> Unit)?,
+    onShowMessage: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
     val colors = IgngTheme.colors
     val haptic = rememberIgngHaptics()
     val prefs by container.settingsRepository.preferences.collectAsState(initial = InkAppPreferences())

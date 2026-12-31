@@ -210,6 +210,7 @@ private struct InkRestrictedCover: View {
     @Environment(\.scenePhase) private var phase
     let workID: Int
     @State private var image: URL?
+    @State private var confirmedDelivery: InkMediaDeliveryDTO?
     @State private var warning: InkMediaDeliveryDTO?
     @State private var notice: String?
     @State private var request = 0
@@ -218,7 +219,10 @@ private struct InkRestrictedCover: View {
     var body: some View {
         Group {
             if let image {
-                BentoAsyncImage(url: image, contentMode: .fill)
+                let local = context.offlineStorage.mediaIndex.localFileURL(workID: workID, remoteURL: image.absoluteString)
+                BentoAsyncImage(url: image, contentMode: .fill, offlineFile: local, preferOffline: true)
+                    .environment(\.bentoImageSession, InkCoverCache.allowsReuse(image, workID: workID, delivery: confirmedDelivery)
+                        ? context.coverImages : nil)
             } else {
                 VStack(spacing: 4) {
                     if loading { ProgressView() }
@@ -256,6 +260,7 @@ private struct InkRestrictedCover: View {
                 let result = try await context.workRepository.getCover(workID: workID)
                 guard !Task.isCancelled, context.isCurrentAccount, phase == .active else { return }
                 if let url = context.endpoints.resolveMediaURL(result.imageURL, workID: workID) {
+                    confirmedDelivery = result.coverDelivery
                     image = url
                 } else if silent {
                     return
@@ -284,6 +289,7 @@ private struct InkRestrictedCover: View {
 }
 
 struct InkCoverView: View {
+    @Environment(InkAppContext.self) private var context
     @Environment(\.bentoPalette) private var palette
     let workID: Int?
     let coverURL: String?
@@ -318,13 +324,18 @@ struct InkCoverView: View {
                     } else if delivery?.display == "UNAVAILABLE" || delivery?.display == "LIMITED_PLACEHOLDER" {
                         Image(systemName: "eye.slash")
                     } else if let remoteURL = resolvedString.flatMap(URL.init(string:)) {
+                        let approved = InkCoverCache.allowsReuse(remoteURL, workID: workID, delivery: delivery)
+                        let downloaded = approved ? context.offlineStorage.mediaIndex.localFileURL(
+                            workID: workID, remoteURL: remoteURL.absoluteString
+                        ) : localFile
                         BentoAsyncImage(
                             url: remoteURL,
                             contentMode: .fill,
                             fallbackSymbol: isGallery ? "photo.on.rectangle.angled" : "book.closed",
-                            offlineFile: localFile,
-                            preferOffline: preferOffline
+                            offlineFile: downloaded,
+                            preferOffline: preferOffline || approved
                         )
+                        .environment(\.bentoImageSession, approved ? context.coverImages : nil)
                     } else {
                         VStack(spacing: 4) {
                             Image(systemName: isGallery ? "photo.on.rectangle.angled" : "book.closed")
@@ -394,7 +405,8 @@ struct InkMediaImageView: View {
             url: remoteURLString.flatMap(URL.init(string:)),
             contentMode: contentMode,
             fallbackSymbol: fallbackSymbol,
-            offlineFile: localFile
+            offlineFile: localFile,
+            preferOffline: true
         )
     }
 }
@@ -807,6 +819,48 @@ struct InkTocAndBookmarksSheet: View {
 }
 
 // MARK: - Offline Chapter Download Picker Sheet
+
+/// A cached reading snapshot may outlive the permission to download new chapters.
+struct InkDownloadAccessSheet: View {
+    let context: InkAppContext
+    let workID: Int
+    let currentNodeID: String?
+    let onOpenDownloads: (() -> Void)?
+    let onShowToast: (String) -> Void
+    let onDismiss: () -> Void
+
+    @State private var detail: InkWorkDetailDTO?
+    @State private var failure: String?
+
+    var body: some View {
+        Group {
+            if let detail {
+                InkOfflineDownloadSheet(context: context, work: detail, currentNodeID: currentNodeID,
+                                        onOpenDownloads: onOpenDownloads, onShowToast: onShowToast, onDismiss: onDismiss)
+            } else if let failure {
+                BentoErrorState(title: "无法新增下载", message: failure, retryTitle: "关闭", onRetry: onDismiss)
+            } else {
+                BentoLoadingView("正在检查下载权限…")
+            }
+        }
+        .task(id: workID) {
+            guard detail == nil, failure == nil, context.isCurrentAccount else { return }
+            do {
+                let fresh = try await context.workRepository.getWorkDetail(workID: workID, force: true)
+                guard !Task.isCancelled, context.isCurrentAccount else { return }
+                if fresh.requiresWarning {
+                    failure = "请先在作品详情确认查看限制内容"
+                } else if fresh.id == workID, fresh.permitsOffline {
+                    detail = fresh
+                } else {
+                    failure = "本作品目前仅支持在线阅读"
+                }
+            } catch {
+                if !Task.isCancelled { failure = InkErrorMapper.describe(error) }
+            }
+        }
+    }
+}
 
 struct InkOfflineDownloadSheet: View {
     @Environment(\.bentoPalette) private var palette

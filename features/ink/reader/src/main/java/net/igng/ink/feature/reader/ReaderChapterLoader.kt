@@ -87,6 +87,12 @@ internal class ReaderChapterLoader(
                 if (saved != null) return ApiResult.Success(saved.copy(previous = null, next = null))
                 if (localCopy) return ApiResult.Failure(ApiException(0, "reader.offline_not_downloaded", "本章尚未下载到本地"))
             }
+            if (!forceRefresh && currentWork()?.id == workId) {
+                val saved = repository.readDownloadedNode(workId, nodeId)
+                if (saved != null && saved.node.id == nodeId && currentWork()?.canReadDownloadedNode(saved) == true) {
+                    return ApiResult.Success(saved.copy(fromDownload = true))
+                }
+            }
             val offline = if (forceRefresh) null else repository.hydrateNode(workId, nodeId, currentWork())
                 ?.takeIf { permitsFallback(nodeId, it) }
             if (offline != null && repository.peekRecentPublicText(workId, nodeId, currentWork()) == offline) {
@@ -102,9 +108,8 @@ internal class ReaderChapterLoader(
                 )
             }
             val result = repository.getNode(workId, nodeId, forceRefresh = forceRefresh, speculative = speculative)
-            if (!speculative && !forceRefresh && result is ApiResult.Failure && result.error.isNetworkOrServer) {
-                val fallback = offline ?: repository.readDownloadedNode(workId, nodeId)
-                if (fallback != null) return ApiResult.Success(fallback)
+            if (!speculative && !forceRefresh && result is ApiResult.Failure && result.error.isNetworkOrServer && offline != null) {
+                return ApiResult.Success(offline)
             }
             result
         } catch (cancelled: CancellationException) {

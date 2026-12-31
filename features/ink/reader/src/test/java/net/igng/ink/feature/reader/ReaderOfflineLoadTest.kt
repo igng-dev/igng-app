@@ -103,6 +103,21 @@ class ReaderOfflineLoadTest {
             assertEquals(ch1, (downloaded.load("ch1", forceRefresh = true) as ApiResult.Success).data)
             assertEquals("reader.offline_not_downloaded", (downloaded.load("ch2") as ApiResult.Failure).error.errorCode)
 
+            // Normal online entry must use the complete local body even if a different
+            // speculative SWR payload exists. No new download grant is required.
+            val online = ReaderChapterLoader(
+                workId = 77, repository = repo, scope = scope, mayPrefetch = { false },
+                isNetworkConnected = { true }, currentWork = { work },
+            )
+            val local = (online.load("ch1", speculative = true) as ApiResult.Success).data
+            assertEquals(ch1.copy(fromDownload = true), local)
+            assertTrue(online.load("ch1", forceRefresh = true, speculative = true) is ApiResult.Failure)
+            val expired = work.copy(favorite = true, limited = true, protectedOfflineUntil = 1)
+            assertTrue(expired.canReadDownloadedNode(ch1.copy(limited = true)))
+            assertTrue(!expired.copy(favorite = false).canReadDownloadedNode(ch1.copy(limited = true)))
+            assertTrue(!work.copy(editionVersion = 2).canReadDownloadedNode(ch1))
+            assertTrue(!work.copy(accessState = "WARNING").canReadDownloadedNode(ch1))
+
             // Non-downloaded chapter fails immediately with clear offline message
             val miss = loader.load("ch2")
             assertTrue("Expected non-downloaded chapter to fail offline", miss is ApiResult.Failure)

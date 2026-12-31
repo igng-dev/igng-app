@@ -34,7 +34,7 @@ class InkReaderImages internal constructor(
     directory: () -> File,
     private val active: () -> Boolean,
     private val localCopy: Boolean,
-    private val offline: (String) -> File?,
+    private val offline: suspend (String) -> File?,
     private val fetch: suspend (String, File) -> Unit,
 ) {
     internal val id = UUID.randomUUID().toString()
@@ -105,8 +105,7 @@ class InkReaderImages internal constructor(
 /** Only explicit reader models participate. Covers, feeds and new visits still reauthorize. */
 class InkReaderImageInterceptor internal constructor(
     private val container: InkAppContainer,
-    private val client: OkHttpClient,
-    private val cooldown: InkMediaCooldown,
+    private val fetcher: InkMediaFileFetcher,
 ) : Interceptor {
     private val sessions = ConcurrentHashMap<String, InkReaderImages>()
     private val root by lazy {
@@ -117,15 +116,13 @@ class InkReaderImageInterceptor internal constructor(
     fun create(localCopy: Boolean): InkReaderImages {
         val owner = container.activeUserIdOrNull()
         val epoch = container.sessionEpoch.value
-        val index = container.offlineStorage.mediaIndex
+        val storage = container.offlineStorage
         return InkReaderImages(
             directory = { root },
             active = { owner == container.activeUserIdOrNull() && epoch == container.sessionEpoch.value },
             localCopy = localCopy,
-            offline = { url ->
-                if (localCopy || !container.isNetworkConnected()) index.resolve(url) else null
-            },
-            fetch = ::fetch,
+            offline = storage::downloadedImage,
+            fetch = { url, file -> fetcher.fetch(url, file) },
         )
     }
 
@@ -163,13 +160,17 @@ class InkReaderImageInterceptor internal constructor(
         if (result is ErrorResult) session.invalidate(url, file)
         return result
     }
+}
 
-    private suspend fun fetch(url: String, target: File) {
+internal class InkMediaFileFetcher(
+    private val client: OkHttpClient,
+    private val cooldown: InkMediaCooldown,
+) {
+    suspend fun fetch(url: String, target: File, cover: Boolean = false) {
         val request = Request.Builder().url(url).get().build()
         repeat(2) { attempt ->
             cooldown.awaitReady()
-            // Run on the visit's bounded IO scope. Closing the reader interrupts even a
-            // blocked socket read, so cleanup never races a writer recreating the directory.
+            // Cancelling a visit or thumbnail must also interrupt a blocked socket read.
             val retry = suspendCancellableCoroutine<Boolean> { continuation ->
                 val call = client.newCall(request)
                 continuation.invokeOnCancellation { call.cancel() }
@@ -178,6 +179,13 @@ class InkReaderImageInterceptor internal constructor(
                         // The shared media client records Retry-After before we get a 429.
                         if (response.code == 429 && attempt == 0) true
                         else {
+                            if (cover && (
+                                    response.request.url != request.url ||
+                                        response.header("X-IGNG-Image-State") != "IMAGE"
+                                    )
+                            ) {
+                                throw IOException("封面暂不可查看")
+                            }
                             response.copyImageTo(target)
                             false
                         }

@@ -748,6 +748,20 @@ public struct InkWorkRepository: Sendable {
         }
     }
 
+    /// Compare the current viewer, publication and cover against a completed
+    /// local snapshot. Only connectivity failures may keep the offline view.
+    func downloadIsCurrent(_ work: InkWorkDetailDTO) async throws -> Bool {
+        guard let offlineStorage else { return false }
+        do {
+            let status = try await getCover(workID: work.id)
+            return await offlineStorage.matchesDownload(status, work: work)
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if InkErrorMapper.wrap(error).isNetworkOrServer { return true }
+            throw error
+        }
+    }
+
     @discardableResult
     public func confirmReading(workID: Int, challenge: String?, subject: String = "") -> Bool {
         guard let url = try? http.buildURL(path: "ink/works/\(workID)") else { return false }
@@ -1483,6 +1497,7 @@ public struct InkCurrentBookmarkSnapshot: Equatable, Sendable {
 public final class InkAppContext {
     public let session: IgngSessionManager
     public let localStore: InkLocalStore
+    let coverImages: BentoImageSession
     public let offlineStorage: InkOfflineStorage
     public let downloadManager: InkOfflineDownloadManager
     public let clockCalibrator: InkClockCalibrator
@@ -1518,6 +1533,9 @@ public final class InkAppContext {
         ownerID = session.isSignedIn ? session.activeAccount?.userID : nil
         let storage = offlineStorage ?? InkOfflineStorage(ownerID: ownerID)
         self.offlineStorage = storage
+        let generation = ownerGeneration
+        let cache = InkCoverCache(ownerID: ownerID) { [weak session] in session?.sessionGeneration == generation }
+        coverImages = BentoImageSession { url, client in try await cache.load(url: url, client: client) }
         let calibrator = InkClockCalibrator()
         self.clockCalibrator = calibrator
 

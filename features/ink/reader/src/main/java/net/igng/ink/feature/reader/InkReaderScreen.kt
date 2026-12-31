@@ -503,6 +503,7 @@ fun InkReaderScreen(
         if (holder.previewSessionStamp != container.swrCache.sessionStamp.value) return false
         val current = holder.nodeDetail?.node?.id
         if (localCopy) return chapter.node.id in downloadedNodeIds && chapter.accessState == "ALLOW"
+        if (chapter.fromDownload) return chapter.node.id != current && holder.work?.canReadDownloadedNode(chapter) == true
         if (!confirmedLimited && (holder.work?.canPreviewNode(chapter.node.id) != true ||
                 holder.work?.editionVersion != chapter.editionVersion)) return false
         val knownLevel = holder.work?.reviews?.get(chapter.node.id)?.level
@@ -746,6 +747,51 @@ fun InkReaderScreen(
             }
         }
 
+        fun showDirectory(loadedWork: InkWorkDetailDto) {
+            holder.work = loadedWork
+            tracker.seedFromWorkAndLocal(loadedWork, localRecord)
+            val curActive = holder.targetNodeId
+            if (localCopy && loadedWork.resolveEpisodeNodeId(curActive) !in loadedWork.readingSequence) {
+                holder.requestChapter(loadedWork.readingSequence.first())
+            } else if (curActive.isNullOrBlank()) {
+                val target = ReaderResumeResolver.resolveInitialTarget(
+                    explicitNode = explicitNode,
+                    routeNodeId = initialNodeId,
+                    work = loadedWork,
+                    localNodeId = localRecord?.nodeId,
+                    localEpisodeNodeId = localRecord?.episodeNodeId,
+                    localBlockId = localRecord?.blockId,
+                    localOffset = localRecord?.offset ?: 0.0,
+                    localPendingSync = localRecord?.pendingSync == true,
+                    authenticated = authed,
+                    token = holder.nextRestoreToken(),
+                    localCharOffset = localRecord?.charOffset,
+                    localPageIndex = localRecord?.pageIndex,
+                    localTextQuotePrefix = localRecord?.textQuotePrefix,
+                    localTextQuoteExact = localRecord?.textQuoteExact,
+                    localChapterProgress = localRecord?.chapterProgress ?: 0.0,
+                )
+                holder.requestChapter(target.episodeNodeId, restore = target.restore)
+            } else if (loadedWork.isGallery) {
+                // Normalize comic page ID (`pg_...`) into `(episodeId, pendingRestore(comicPageId))`
+                val resolvedEp = loadedWork.resolveEpisodeNodeId(curActive)
+                val resolvedPage = loadedWork.resolveComicPageId(curActive)
+                if (!resolvedEp.isNullOrBlank() && resolvedEp != curActive && holder.transition != null) {
+                    val currentRequest = holder.transition?.request
+                    holder.requestChapter(
+                        resolvedEp,
+                        restore = PendingChapterRestore(
+                            episodeNodeId = resolvedEp,
+                            comicPageId = resolvedPage ?: curActive,
+                            token = holder.nextRestoreToken(),
+                        ),
+                        jump = currentRequest?.jump,
+                    )
+                }
+            }
+        }
+
+        var provisional = false
         val detailRes: ApiResult<InkWorkDetailDto> = try {
             val offline = if (localCopy || !container.isNetworkConnected()) container.offlineStorage.downloadedDirectory(workId) else null
             if (offline != null) {
@@ -753,7 +799,16 @@ fun InkReaderScreen(
             } else if (localCopy) {
                 ApiResult.Failure(ApiException(0, "reader.offline_not_downloaded", "本机没有已下载的章节"))
             } else {
-                when (val bundle = container.workRepository.getReaderBundle(
+                val repository = container.workRepository
+                val downloaded = if (holder.workLoadAttempt != 0) null else repository.openDownloadedWork(workId) { saved ->
+                    val target = saved.resolveEpisodeNodeId(holder.targetNodeId ?: initialNodeId ?: localRecord?.nodeId
+                        ?: saved.position?.nodeId ?: saved.readingSequence.firstOrNull())
+                    if (target != null && repository.isNodeOfflineAvailable(workId, target)) {
+                        provisional = true
+                        showDirectory(saved)
+                    }
+                }
+                downloaded ?: when (val bundle = repository.getReaderBundle(
                     workId = workId, nodeId = holder.targetNodeId ?: initialNodeId, includeBookmarks = authed,
                 )) {
                     is ApiResult.Success -> ApiResult.Success(bundle.data.work)
@@ -774,50 +829,17 @@ fun InkReaderScreen(
                     holder.blockVisibleWork(warning = loadedWork)
                     return@LaunchedEffect
                 }
-                holder.work = loadedWork
-                tracker.seedFromWorkAndLocal(loadedWork, localRecord)
-                val curActive = holder.targetNodeId
-                if (localCopy && loadedWork.resolveEpisodeNodeId(curActive) !in loadedWork.readingSequence) {
-                    holder.requestChapter(loadedWork.readingSequence.first())
-                } else if (curActive.isNullOrBlank()) {
-                    val target = ReaderResumeResolver.resolveInitialTarget(
-                        explicitNode = explicitNode,
-                        routeNodeId = initialNodeId,
-                        work = loadedWork,
-                        localNodeId = localRecord?.nodeId,
-                        localEpisodeNodeId = localRecord?.episodeNodeId,
-                        localBlockId = localRecord?.blockId,
-                        localOffset = localRecord?.offset ?: 0.0,
-                        localPendingSync = localRecord?.pendingSync == true,
-                        authenticated = authed,
-                        token = holder.nextRestoreToken(),
-                        localCharOffset = localRecord?.charOffset,
-                        localPageIndex = localRecord?.pageIndex,
-                        localTextQuotePrefix = localRecord?.textQuotePrefix,
-                        localTextQuoteExact = localRecord?.textQuoteExact,
-                        localChapterProgress = localRecord?.chapterProgress ?: 0.0,
-                    )
-                    holder.requestChapter(target.episodeNodeId, restore = target.restore)
-                } else if (loadedWork.isGallery) {
-                    // Normalize comic page ID (`pg_...`) into `(episodeId, pendingRestore(comicPageId))`
-                    val resolvedEp = loadedWork.resolveEpisodeNodeId(curActive)
-                    val resolvedPage = loadedWork.resolveComicPageId(curActive)
-                    if (!resolvedEp.isNullOrBlank() && resolvedEp != curActive && holder.transition != null) {
-                        val currentRequest = holder.transition?.request
-                        holder.requestChapter(
-                            resolvedEp,
-                            restore = PendingChapterRestore(
-                                episodeNodeId = resolvedEp,
-                                comicPageId = resolvedPage ?: curActive,
-                                token = holder.nextRestoreToken(),
-                            ),
-                            jump = currentRequest?.jump,
-                        )
-                    }
+                if (provisional && !loadedWork.fromDownload) {
+                    // The probe found a new edition or changed rights. Cancel any old in-flight turn.
+                    val target = loadedWork.resolveEpisodeNodeId(holder.targetNodeId)
+                    holder.blockVisibleWork()
+                    val sequence = loadedWork.readableDirectoryNodes()
+                    holder.requestChapter(target?.takeIf { id -> sequence.any { it.id == id } } ?: sequence.firstOrNull()?.id)
                 }
+                showDirectory(loadedWork)
             }
             is ApiResult.Failure -> {
-                if (detailRes.error.statusCode in setOf(403, 404, 410) || holder.nodeDetail == null) {
+                if (provisional || detailRes.error.statusCode in setOf(401, 403, 404, 410) || holder.nodeDetail == null) {
                     holder.blockVisibleWork(message = detailRes.error.message)
                 }
                 return@LaunchedEffect
@@ -919,7 +941,7 @@ fun InkReaderScreen(
                     val peek = if (request.direction < 0) holder.pagedPeekPrev else holder.pagedPeekNext
                     peek?.takeIf {
                         it.chapter.node.id == targetId && canPreview(it.chapter) &&
-                            container.workRepository.peekRecentPublicText(workId, targetId, holder.work) == it.chapter
+                            (it.chapter.fromDownload || container.workRepository.peekRecentPublicText(workId, targetId, holder.work) == it.chapter)
                     }
                 } else null
                 val payload = warm?.chapter ?: when (val result = withTimeoutOrNull(12_000L) {
@@ -948,7 +970,7 @@ fun InkReaderScreen(
                     continue
                 }
 
-                fun cachedChapter() = if (localCopy) payload else container.workRepository.peekNode(workId, payload.node.id)
+                fun cachedChapter() = if (localCopy || payload.fromDownload) payload else container.workRepository.peekNode(workId, payload.node.id)
                 fun reviewLevel(): String? {
                     val chapterLevel = payload.review.level
                     val cachedLevel = cachedChapter()?.review?.level
@@ -1131,6 +1153,7 @@ fun InkReaderScreen(
     // Revalidate the displayed chapter independently of cached neighbor preparation.
     LaunchedEffect(holder, visibleEpoch) {
         val current = nodeDetail ?: return@LaunchedEffect
+        if (current.fromDownload) return@LaunchedEffect
         delay(300L)
         // The foreground load may have just joined the neighbor's request.
         // Do not immediately issue a second GET for the same public text.
@@ -1949,7 +1972,7 @@ fun InkReaderScreen(
                 chromeVisible = false
                 onOpenEssays(workId)
             },
-            onOpenDownload = if (!localCopy && work?.permitsOffline == true) ({
+            onOpenDownload = if (!localCopy && work?.canOpenDownloadSheet == true) ({
                 chromeVisible = false
                 showDownloadSheet = true
             }) else null,
@@ -2225,7 +2248,7 @@ fun InkReaderScreen(
         )
     }
 
-    if (showDownloadSheet && work?.permitsOffline == true) {
+    if (showDownloadSheet && work?.canOpenDownloadSheet == true) {
         InkOfflineDownloadSheet(
             container = container,
             work = work,

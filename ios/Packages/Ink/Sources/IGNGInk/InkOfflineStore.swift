@@ -1,8 +1,79 @@
 import Foundation
 import CryptoKit
+import ImageIO
 import IGNGCore
 import Network
 import Observation
+
+/// A replaceable cache, separate from explicit offline downloads. A current IMAGE
+/// decision is required before this loader is attached to a cover view.
+actor InkCoverCache {
+    private let directory: URL
+    private let isCurrent: @MainActor @Sendable () -> Bool
+    private var writesBeforeTrim = 0
+    private let limit = 64 * 1024 * 1024
+
+    init(ownerID: Int64?, root: URL? = nil, isCurrent: @escaping @MainActor @Sendable () -> Bool = { true }) {
+        let base = root ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        directory = base.appendingPathComponent("IGNGInkCovers", isDirectory: true)
+            .appendingPathComponent(ownerID.map(String.init) ?? "guest", isDirectory: true)
+        self.isCurrent = isCurrent
+    }
+
+    static func allowsReuse(_ url: URL, workID: Int?, delivery: InkMediaDeliveryDTO?) -> Bool {
+        guard let workID, delivery?.display == "IMAGE", delivery?.warningChallenge == nil,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = components.queryItems,
+              let mediaURL = InkSiteEndpoints.production.workMediaURL(workID: workID, mediaID: url.lastPathComponent),
+              url.absoluteString.split(separator: "?").first.map(String.init) == mediaURL.absoluteString,
+              !items.contains(where: { $0.name == "display" || $0.name == "offline" }) else { return false }
+        if let raw = delivery?.url?.nilIfBlank,
+           InkSiteEndpoints.production.resolveMediaURL(raw, workID: workID) != url { return false }
+        return ["v", "g", "a"].allSatisfy { name in
+            let matches = items.filter { $0.name == name }
+            return matches.count == 1 && (Int64(matches[0].value ?? "") ?? -1) >= 0
+        }
+    }
+
+    func load(url: URL, client: IgngHttpClient) async throws -> (data: Data, state: String?) {
+        guard await isCurrent() else { throw CancellationError() }
+        let file = directory.appendingPathComponent(InkOfflineMediaKeys.variant(url.absoluteString))
+        if let data = try? Data(contentsOf: file, options: .mappedIfSafe), valid(data) {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+            return (data, "IMAGE")
+        }
+        let result = try await client.mediaResponse(url: url)
+        guard await isCurrent() else { throw CancellationError() }
+        if result.state == "IMAGE", result.challenge == nil, result.data.count <= limit, valid(result.data) {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try? result.data.write(to: file, options: .atomic)
+            writesBeforeTrim -= 1
+            if writesBeforeTrim <= 0 { trim(); writesBeforeTrim = 12 }
+        }
+        return (result.data, result.state)
+    }
+
+    private func valid(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
+        return CGImageSourceGetCount(source) > 0 && CGImageSourceGetStatus(source) == .statusComplete
+    }
+
+    private func trim() {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]
+        )) ?? []
+        let entries = files.compactMap { file -> (URL, Date, Int)? in
+            guard let info = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else { return nil }
+            return (file, info.contentModificationDate ?? .distantPast, info.fileSize ?? 0)
+        }
+        var size = 0
+        for (file, _, bytes) in entries.sorted(by: { $0.1 > $1.1 }) {
+            size += bytes
+            if size > limit { try? FileManager.default.removeItem(at: file) }
+        }
+    }
+}
 
 // MARK: - Offline Manifest & Queue Models
 
@@ -664,6 +735,48 @@ public actor InkOfflineStorage {
         guard let manifest = readManifest(workID: workID), manifest.downloadedByUserID == ownerID,
               work.protectedOfflineUntil == nil || ownerID != nil else { return nil }
         return work
+    }
+
+    /// This is only an update comparison. It must never grant access to content
+    /// outside this account's completed downloads or authorize a new download.
+    func matchesDownload(_ status: InkCoverResponseDTO, work: InkWorkDetailDTO) -> Bool {
+        guard status.viewerID == ownerID, status.editionVersion == work.editionVersion,
+              work.editionVersion > 0, status.visibility == work.visibility,
+              status.limited == work.limited, status.favorite == work.favorite,
+              !work.needsShelfConfirmation || status.favorite == true,
+              let manifest = readManifest(workID: work.id), manifest.downloadedByUserID == ownerID,
+              !manifest.completedNodeIDs().isEmpty,
+              manifest.nodes.values.allSatisfy({ !$0.complete || $0.editionVersion == work.editionVersion })
+        else { return false }
+        let oldCover = work.coverDelivery?.url ?? work.coverURL
+        if oldCover == nil, status.coverDelivery?.display == "UNAVAILABLE" { return true }
+        return status.coverDelivery?.display == work.coverDelivery?.display &&
+            status.coverDelivery?.warningChallenge == nil &&
+            endpoints.resolveMediaURL(status.imageURL, workID: work.id) == endpoints.resolveMediaURL(oldCover, workID: work.id)
+    }
+
+    /// Full saved directory for online navigation, unlike the downloads screen
+    /// where only completed chapters are navigable.
+    func downloadedDetail(workID: Int) -> InkWorkDetailDTO? {
+        guard let manifest = readManifest(workID: workID), !manifest.completedNodeIDs().isEmpty,
+              let work = readWorkDetail(workID: workID), !work.requiresWarning,
+              !work.needsShelfConfirmation || work.favorite else { return nil }
+        return work
+    }
+
+    func downloadedReaderBundle(workID: Int, nodeID: String?) -> InkReaderBundleDTO? {
+        guard let work = downloadedDetail(workID: workID) else { return nil }
+        let target = work.resolveEpisodeNodeID(nodeID) ?? work.readableDirectoryNodes().first?.id
+        guard let target, let node = downloadedNode(in: work, nodeID: target) else { return nil }
+        return InkReaderBundleDTO(work: work, node: node, resolvedNodeID: target, bookmarks: [])
+    }
+
+    func downloadedNode(in work: InkWorkDetailDTO, nodeID: String) -> InkNodeDetailDTO? {
+        guard work.canUseDownloadedChapter(nodeID),
+              work.readableDirectoryNodes().contains(where: { $0.id == nodeID }),
+              let node = readNode(workID: work.id, nodeID: nodeID),
+              node.editionVersion == work.editionVersion else { return nil }
+        return node
     }
 
     public func localReaderBundle(workID: Int, nodeID: String?) -> InkReaderBundleDTO? {
