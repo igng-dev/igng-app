@@ -30,6 +30,7 @@ sealed interface InkRoute {
         val targetCharOffset: Int = 0,
         val targetPageId: String? = null,
         val targetPageIndex: Int? = null,
+        val localCopy: Boolean = false,
     ) : InkRoute
     @Serializable data class Essays(val workId: Int) : InkRoute
     @Serializable data class EssayDetail(val workId: Int, val essayId: Int) : InkRoute

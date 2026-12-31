@@ -136,51 +136,24 @@ class InkOfflineStorage(
         if (!file.isFile) return@withContext null
         runCatching {
             json.decodeFromString(InkWorkDetailDto.serializer(), file.readText(Charsets.UTF_8))
-        }.getOrNull()?.takeIf { it.id == workId && it.permitsOffline }
+        }.getOrNull()?.takeIf { it.id == workId }
     }
 
     suspend fun readWorkDetailRaw(workId: Int): String? =
         readWorkDetail(workId)?.let { json.encodeToString(InkWorkDetailDto.serializer(), it) }
 
-    /** A new server decision always wins over the previously downloaded copy. */
-    suspend fun reconcileAccess(workId: Int, work: InkWorkDetailDto) {
-        val saved = readWorkDetail(workId)
-        if (saved == null && !hasWork(workId)) return
-        if (saved == null || work.id != workId || !work.permitsOffline ||
-            saved.permitsProtectedOffline != work.permitsProtectedOffline ||
-            saved.coverDelivery != work.coverDelivery ||
-            saved.editionVersion != work.editionVersion || saved.revisionId != work.revisionId ||
-            saved.coverUrl != work.coverUrl || saved.metadata.coverId != work.metadata.coverId ||
-            saved.mediaDelivery != work.mediaDelivery || saved.mediaUrls != work.mediaUrls
-        ) {
-            deleteWork(workId)
-            return
-        }
-        val revoked = (readManifest(workId)?.nodes?.keys ?: downloadedNodeIds(workId)).filterNot { work.canDownloadNode(it) }
-        if (revoked.isNotEmpty()) deleteNodes(workId, revoked)
-        if (work.permitsProtectedOffline && saved.protectedOfflineUntil != work.protectedOfflineUntil) {
-            workMutex(workId).withLock {
-                withContext(Dispatchers.IO) {
-                    val manifest = readManifestBlocking(workId) ?: return@withContext
-                    if (manifest.protectedOfflineUntil != saved.protectedOfflineUntil ||
-                        manifest.editionVersion != work.editionVersion || manifest.revisionId != work.revisionId) return@withContext
-                    writeTextAtomic(workDetailFile(workId), json.encodeToString(InkWorkDetailDto.serializer(), work))
-                    persistManifestAndRefreshIndexesLocked(manifest.copy(protectedOfflineUntil = work.protectedOfflineUntil))
-                }
-            }
-        }
-    }
-
-    /** A chapter ID can survive a text edit or a change of media access generation. */
-    suspend fun reconcileNode(workId: Int, nodeId: String, node: InkNodeDetailDto) {
-        if (!isNodeDownloaded(workId, nodeId) && readManifest(workId)?.nodes?.get(nodeId)?.complete != true) return
-        val saved = readNode(workId, nodeId)
-        if (saved == null || !node.permitsDownload(readWorkDetail(workId)?.permitsProtectedOffline == true) ||
-            node.node.id != nodeId || node.redirectNodeId != null ||
-            saved.editionVersion != node.editionVersion || saved.revisionId != node.revisionId ||
-            saved.mediaDelivery != node.mediaDelivery || saved.mediaUrls != node.mediaUrls ||
-            saved.pages != node.pages
-        ) deleteNodes(workId, listOf(nodeId))
+    /** Present only complete local chapters. Their original editions may differ. */
+    suspend fun downloadedDirectory(workId: Int): InkWorkDetailDto? {
+        val work = readWorkDetail(workId) ?: return null
+        val ids = readManifest(workId)?.completedNodeIds() ?: return null
+        val sequence = work.readableDirectoryNodes().map { it.id }.filter { it in ids }
+        if (sequence.isEmpty()) return null
+        val parents = work.nodes.filter { it.id in ids }.mapNotNull { it.parentId }.toSet()
+        return work.copy(
+            nodes = work.nodes.filter { it.id in ids || it.id in parents || it.parentId in ids },
+            readingSequence = sequence,
+            directorySequence = sequence,
+        )
     }
 
     /**
@@ -188,25 +161,19 @@ class InkOfflineStorage(
      * (meaning its JSON and all referenced media files passed verification).
      */
     suspend fun readNode(workId: Int, nodeId: String): InkNodeDetailDto? = withContext(Dispatchers.IO) {
-        val work = readWorkDetail(workId) ?: return@withContext null
-        if (!work.canDownloadNode(nodeId)) return@withContext null
-        val knownComplete = _completedNodesByWork.value[workId]
-        if (knownComplete != null && nodeId !in knownComplete) return@withContext null
-        if (knownComplete == null) {
-            val manifest = readManifestBlocking(workId) ?: return@withContext null
-            if (manifest.nodes[nodeId]?.complete != true) return@withContext null
-        }
+        val record = readManifestBlocking(workId)?.nodes?.get(nodeId)
+            ?.takeIf { it.complete } ?: return@withContext null
         val file = nodeFile(workId, nodeId)
         if (!file.isFile) return@withContext null
         runCatching {
             json.decodeFromString(InkNodeDetailDto.serializer(), file.readText(Charsets.UTF_8))
-                .takeIf { it.node.id == nodeId && it.permitsDownload(work.permitsProtectedOffline) && it.editionVersion == work.editionVersion && it.redirectNodeId == null }
+                .takeIf { it.node.id == nodeId && it.editionVersion == record.editionVersion && it.redirectNodeId == null }
         }.getOrNull()
     }
 
     /**
      * Atomically writes one verified media asset under `works/<workId>/media/<mediaId>.img` and
-     * registers it in [mediaIndex] only when the manifest commits the access deadline.
+     * registers it in [mediaIndex] only when a completed manifest references it.
      */
     suspend fun writeMediaFileAtomic(
         workId: Int,
@@ -250,30 +217,47 @@ class InkOfflineStorage(
             }
             val dir = workDir(work.id)
             if (!dir.exists()) dir.mkdirs()
-            writeTextAtomic(
-                target = workDetailFile(work.id),
-                content = json.encodeToString(InkWorkDetailDto.serializer(), work),
-            )
-
             val existing = readManifestBlocking(work.id)
-            val readableCount = work.readableDirectoryNodes().size
+            val previous = existing?.takeIf { it.nodes.isNotEmpty() }?.let {
+                checkNotNull(readWorkDetail(work.id)) { "本地作品目录无法读取" }
+            }
+            // Keep downloaded chapters, their page references, cover and illustrations exactly as saved.
+            // Undownloaded entries follow the latest directory so they can be added later.
+            val snapshot = if (previous == null) work else {
+                val prior = checkNotNull(existing)
+                val completed = prior.completedNodeIds()
+                require(previous.type == work.type && prior.downloadedByUserId == downloadedByUserId)
+                val parents = previous.nodes.filter { it.id in completed }.mapNotNull { it.parentId }.toSet()
+                val pinned = previous.nodes.filter { it.id in completed || it.id in parents || it.parentId in completed }
+                val pinnedIds = pinned.mapTo(mutableSetOf()) { it.id }
+                val incoming = work.readableDirectoryNodes().map { it.id }
+                val keep = completed + incoming
+                val sequence = (previous.readableDirectoryNodes().map { it.id }.filter { it in keep } + incoming).distinct()
+                previous.copy(
+                    nodes = pinned + work.nodes.filterNot { it.id in pinnedIds || it.parentId in completed },
+                    reviews = work.reviews + previous.reviews.filterKeys { it in pinnedIds },
+                    readingSequence = sequence,
+                    directorySequence = sequence,
+                )
+            }
+            writeTextAtomic(workDetailFile(work.id), json.encodeToString(InkWorkDetailDto.serializer(), snapshot))
+            val readableCount = snapshot.readableDirectoryNodes().size
             val cleanCoverId = InkOfflineMediaKeys.normalizeMediaId(coverMediaId)
             val cleanSupp = supplementalMediaIds
                 .mapNotNull { InkOfflineMediaKeys.normalizeMediaId(it) }
                 .distinct()
 
             val updated = (existing ?: InkOfflineWorkManifest(workId = work.id)).copy(
-                type = work.type,
-                title = work.title,
-                authorName = work.author.displayName,
-                visibility = work.visibility,
-                protectedOfflineUntil = work.protectedOfflineUntil,
+                type = snapshot.type,
+                title = snapshot.title,
+                authorName = snapshot.author.displayName,
+                visibility = snapshot.visibility,
                 downloadedByUserId = downloadedByUserId ?: existing?.downloadedByUserId,
                 editionVersion = work.editionVersion.coerceAtLeast(1),
                 revisionId = work.revisionId.coerceAtLeast(1),
-                coverUrl = InkOfflineMediaCollector.collectCoverTarget(work, endpoints)?.primaryUrl,
-                coverMediaId = cleanCoverId,
-                supplementalMediaIds = cleanSupp,
+                coverUrl = existing?.coverUrl ?: InkOfflineMediaCollector.collectCoverTarget(work, endpoints)?.primaryUrl,
+                coverMediaId = existing?.coverMediaId ?: cleanCoverId,
+                supplementalMediaIds = (existing?.supplementalMediaIds.orEmpty() + cleanSupp).distinct(),
                 totalReadableCount = readableCount,
                 latestKnownEditionVersion = maxOf(existing?.latestKnownEditionVersion ?: 0, work.editionVersion),
                 latestKnownNodeCount = maxOf(existing?.latestKnownNodeCount ?: 0, readableCount),
@@ -294,13 +278,15 @@ class InkOfflineStorage(
         node: InkNodeDetailDto,
         nodeTitle: String,
         mediaIds: List<String>,
+        authorization: InkWorkDetailDto? = null,
         nowMs: Long = System.currentTimeMillis(),
     ): InkOfflineWorkManifest? = workMutex(workId).withLock {
         withContext(Dispatchers.IO) {
             val existing = checkNotNull(readManifestBlocking(workId)) { "离线内容已失效，请刷新作品" }
-            val work = readWorkDetail(workId)
-            require(work != null && work.canDownloadNode(node.node.id) && node.permitsDownload(work.permitsProtectedOffline) &&
+            val work = authorization ?: readWorkDetail(workId)
+            require(work != null && work.id == workId && work.canDownloadNode(node.node.id) && node.permitsDownload(work.permitsProtectedOffline) &&
                 node.redirectNodeId == null && work.editionVersion == node.editionVersion) { "该章节仅支持在线阅读" }
+            if (existing.nodes[node.node.id]?.complete == true) return@withContext existing
             val cleanMediaIds = mediaIds.mapNotNull { InkOfflineMediaKeys.normalizeMediaId(it) }.distinct()
             val missing = cleanMediaIds.filterNot { hasValidMedia(workId, it) }
             if (missing.isNotEmpty()) {
@@ -317,7 +303,7 @@ class InkOfflineStorage(
             val record = InkOfflineNodeRecord(
                 nodeId = node.node.id,
                 title = nodeTitle,
-                editionVersion = node.editionVersion.coerceAtLeast(existing.editionVersion),
+                editionVersion = node.editionVersion,
                 mediaIds = cleanMediaIds,
                 byteSize = targetNodeFile.length() + chapterMediaBytes,
                 downloadedAtMs = nowMs,
@@ -536,7 +522,7 @@ class InkOfflineStorage(
                 mediaMap[mid] = file
             }
         }
-        mediaIndex.replaceWorkEntries(wid, mediaMap, manifest.protectedOfflineUntil)
+        mediaIndex.replaceWorkEntries(wid, mediaMap)
     }
 
     private fun buildSummary(manifest: InkOfflineWorkManifest): InkOfflineWorkSummary {
@@ -547,7 +533,6 @@ class InkOfflineStorage(
             title = manifest.title,
             authorName = manifest.authorName,
             visibility = manifest.visibility,
-            protectedOfflineUntil = manifest.protectedOfflineUntil,
             downloadedByUserId = manifest.downloadedByUserId,
             coverUrl = manifest.coverUrl,
             coverMediaId = manifest.coverMediaId,

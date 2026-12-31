@@ -668,6 +668,19 @@ data class InkWorkDetailDto(
         }
     }
 
+    /** A gallery downloads whole episodes. IMAGE children are pages, never separate tasks. */
+    fun downloadPageCounts(): Map<String, Int> {
+        val pages = nodes.asSequence()
+            .filter { it.space == "BODY" && it.kind == "IMAGE" && it.parentId != null }
+            .distinctBy { it.id }.groupingBy { it.parentId }.eachCount()
+        return readableDirectoryNodes().associate { node ->
+            node.id to when {
+                node.kind == "IMAGE" -> 1
+                else -> pages[node.id] ?: (node.imageCount ?: 0).coerceAtLeast(0)
+            }
+        }
+    }
+
     /**
      * Resolves a chapter/episode/comic-page `nodeId` to its readable chapter/episode ID.
      * For comics, server progress stores `IMAGE` page IDs (`pg_...`) whose `parentId` is the episode (`ep_...`).

@@ -356,7 +356,6 @@ class InkOfflineDownloadManager(
         workType: String,
         nodeIds: List<String>,
         allowMeteredOnce: Boolean = false,
-        forceUpdateExisting: Boolean = false,
     ) {
         val cleanIds = nodeIds.filter { it.isNotBlank() }.distinct()
         if (workId <= 0 || cleanIds.isEmpty()) return
@@ -379,14 +378,13 @@ class InkOfflineDownloadManager(
                 workType = workType.ifBlank { prev?.workType ?: "MANUSCRIPT" },
                 status = InkDownloadStatus.QUEUED,
                 targetNodeIds = mergedTargets,
-                completedNodeIds = if (prev != null && !prev.isTerminal && !forceUpdateExisting) prev.completedNodeIds else emptyList(),
+                completedNodeIds = if (prev != null && !prev.isTerminal) prev.completedNodeIds else emptyList(),
                 failedNodeIds = emptyList(),
-                skippedNodeIds = if (prev != null && !prev.isTerminal && !forceUpdateExisting) prev.skippedNodeIds else emptyList(),
-                completedMediaCount = if (prev != null && !prev.isTerminal && !forceUpdateExisting) prev.completedMediaCount else 0,
-                totalMediaCount = if (prev != null && !prev.isTerminal && !forceUpdateExisting) prev.totalMediaCount else 0,
-                downloadedBytes = if (prev != null && !prev.isTerminal && !forceUpdateExisting) prev.downloadedBytes else 0L,
+                skippedNodeIds = if (prev != null && !prev.isTerminal) prev.skippedNodeIds else emptyList(),
+                completedMediaCount = if (prev != null && !prev.isTerminal) prev.completedMediaCount else 0,
+                totalMediaCount = if (prev != null && !prev.isTerminal) prev.totalMediaCount else 0,
+                downloadedBytes = if (prev != null && !prev.isTerminal) prev.downloadedBytes else 0L,
                 allowMeteredOnce = allowMeteredOnce || (prev?.allowMeteredOnce == true && !prev.isTerminal),
-                forceUpdateExisting = forceUpdateExisting,
                 errorMessage = null,
                 updatedAtMs = now,
             )
@@ -400,12 +398,11 @@ class InkOfflineDownloadManager(
 
     /**
      * Convenience helper: fetches latest work detail and enqueues all chapters not yet downloaded
-     * (or all chapters if [includeRevisions] is true).
+     * without overwriting a locally saved edition.
      */
     suspend fun enqueueUpdateForWork(
         workId: Int,
         allowMeteredOnce: Boolean = false,
-        includeRevisions: Boolean = false,
     ): ApiResult<Int> {
         val detailRes = remote.fetchWorkDetail(workId)
         val detail = when (detailRes) {
@@ -419,31 +416,16 @@ class InkOfflineDownloadManager(
         val existingManifest = storage.readManifest(workId)
         val existingNodes = existingManifest?.nodes.orEmpty()
         val targets = readable.filter { node ->
-            val rec = existingNodes[node.id]
-            if (rec == null || !rec.complete) {
-                true
-            } else {
-                includeRevisions && detail.editionVersion > rec.editionVersion
-            }
+            existingNodes[node.id]?.complete != true
         }.map { it.id }
 
-        if (targets.isEmpty()) {
-            // Still refresh WorkDetail snapshot so `hasUpdate` clears cleanly
-            storage.saveWorkDetailSnapshot(
-                work = detail,
-                downloadedByUserId = activeUserIdProvider(),
-                coverMediaId = InkOfflineMediaCollector.collectCoverTarget(detail, endpoints)?.mediaId,
-                supplementalMediaIds = InkOfflineMediaCollector.collectSupplementalMediaTargets(detail, endpoints).map { it.mediaId },
-            )
-            return ApiResult.Success(0)
-        }
+        if (targets.isEmpty()) return ApiResult.Success(0)
         enqueueDownload(
             workId = detail.id,
             workTitle = detail.title,
             workType = detail.type,
             nodeIds = targets,
             allowMeteredOnce = allowMeteredOnce,
-            forceUpdateExisting = includeRevisions,
         )
         return ApiResult.Success(targets.size)
     }
@@ -682,8 +664,10 @@ class InkOfflineDownloadManager(
             return
         }
 
-        val coverTarget = InkOfflineMediaCollector.collectCoverTarget(workDetail, endpoints)
-        val supplementalTargets = InkOfflineMediaCollector.collectSupplementalMediaTargets(workDetail, endpoints)
+        val savedManifest = storage.readManifest(workId)
+        val keepMetadata = savedManifest?.nodes?.isNotEmpty() == true
+        val coverTarget = if (keepMetadata) null else InkOfflineMediaCollector.collectCoverTarget(workDetail, endpoints)
+        val supplementalTargets = if (keepMetadata) emptyList() else InkOfflineMediaCollector.collectSupplementalMediaTargets(workDetail, endpoints)
         val metadataTargets = buildList {
             if (coverTarget != null) add(coverTarget)
             addAll(supplementalTargets)
@@ -706,25 +690,19 @@ class InkOfflineDownloadManager(
             supplementalMediaIds = supplementalTargets.map { it.mediaId },
         )
 
-        val existingManifest = storage.readManifest(workId)
-        val existingCompleted = existingManifest?.nodes.orEmpty()
-        val nodeDirMap = workDetail.nodes.associateBy { it.id }
-
-        val completedSet = LinkedHashSet<String>(taskAtStart.completedNodeIds)
-        val skippedSet = LinkedHashSet<String>(taskAtStart.skippedNodeIds)
+        val existingCompleted = savedManifest?.nodes.orEmpty()
+        val completedSet = taskAtStart.completedNodeIds.filterTo(linkedSetOf()) { existingCompleted[it]?.complete == true }
+        val skippedSet = linkedSetOf<String>()
         val failedSet = LinkedHashSet<String>()
         val pendingIds = ArrayList<String>()
 
         for (nid in taskAtStart.targetNodeIds) {
+            if (nid in completedSet) continue
             if (!workDetail.canDownloadNode(nid)) {
                 skippedSet.add(nid)
                 continue
             }
-            val existing = existingCompleted[nid]
-            val alreadyFresh = existing != null &&
-                existing.complete &&
-                (!taskAtStart.forceUpdateExisting || existing.editionVersion >= workDetail.editionVersion)
-            if (alreadyFresh) {
+            if (existingCompleted[nid]?.complete == true) {
                 skippedSet.add(nid)
                 continue
             }
@@ -748,12 +726,27 @@ class InkOfflineDownloadManager(
             return
         }
 
-        // Estimate initial total media count from directory metadata (updated dynamically as real batches arrive)
-        val initialEstimatedMedia = pendingIds.sumOf { nid ->
-            (nodeDirMap[nid]?.imageCount ?: 0).coerceAtLeast(0)
+        // The directory contains IMAGE children even when a folder's image_count is zero.
+        // For legacy directories, resolve missing counts before showing any download progress.
+        val pageCounts = workDetail.downloadPageCounts().toMutableMap()
+        val prepared = mutableMapOf<String, InkNodeDetailDto>()
+        val chunkSize = chapterChunkSize.coerceIn(1, 35)
+        if (workDetail.isGallery) {
+            for (chunk in pendingIds.filter { (pageCounts[it] ?: 0) == 0 }.chunked(chunkSize)) {
+                if (isStopped(workId)) return
+                fetchChunkWithRetry(workId, chunk) {}.forEach { (id, node) ->
+                    if (id in chunk) {
+                        prepared[id] = node
+                        pageCounts[id] = node.pages.size
+                    }
+                }
+            }
         }
-        val completedMediaAcc = AtomicInteger(0)
-        val totalMediaAcc = AtomicInteger(initialEstimatedMedia)
+        val completedMedia = completedSet.sumOf { id ->
+            if (workDetail.isGallery) storage.readNode(workId, id)?.pages?.size ?: 0 else pageCounts[id] ?: 0
+        }
+        val completedMediaAcc = AtomicInteger(completedMedia)
+        val totalMedia = completedMedia + pendingIds.sumOf { pageCounts[it] ?: 0 }
 
         updateTask(workId) {
             it.copy(
@@ -763,14 +756,14 @@ class InkOfflineDownloadManager(
                 completedNodeIds = completedSet.toList(),
                 skippedNodeIds = skippedSet.toList(),
                 failedNodeIds = emptyList(),
-                completedMediaCount = 0,
-                totalMediaCount = totalMediaAcc.get(),
+                completedMediaCount = completedMedia,
+                totalMediaCount = totalMedia,
                 downloadedBytes = downloadedBytesAcc.get(),
                 updatedAtMs = System.currentTimeMillis(),
             )
         }?.let { onProgress(it) }
 
-        val chunks = pendingIds.chunked(chapterChunkSize.coerceIn(1, 35))
+        val chunks = pendingIds.chunked(chunkSize)
         var lastErrorMsg: String? = null
 
         for (chunk in chunks) {
@@ -814,13 +807,14 @@ class InkOfflineDownloadManager(
                 return
             }
 
-            val batchPayloads = fetchChunkWithRetry(workId, chunk) { err ->
+            val missing = chunk.filterNot { it in prepared }
+            val batchPayloads = if (missing.isEmpty()) emptyMap() else fetchChunkWithRetry(workId, missing) { err ->
                 lastErrorMsg = err.message
             }
 
             for (nid in chunk) {
                 if (isStopped(workId)) return
-                val payload = batchPayloads[nid]
+                val payload = prepared.remove(nid) ?: batchPayloads[nid]
                 if (payload == null) {
                     failedSet.add(nid)
                     continue
@@ -840,11 +834,10 @@ class InkOfflineDownloadManager(
                     lastErrorMsg = "该话缺少可下载的页面，请刷新作品后重试"
                     continue
                 }
-                val expectedForNode = (nodeDirMap[nid]?.imageCount ?: 0).coerceAtLeast(0)
-                if (mediaTargets.size > expectedForNode) {
-                    totalMediaAcc.addAndGet(mediaTargets.size - expectedForNode)
-                } else if (expectedForNode > mediaTargets.size && totalMediaAcc.get() >= (expectedForNode - mediaTargets.size)) {
-                    totalMediaAcc.addAndGet(-(expectedForNode - mediaTargets.size))
+                val pagesByMedia = payload.pages.groupingBy { InkOfflineMediaKeys.normalizeMediaId(it.mediaId) }.eachCount()
+                val weights = mediaTargets.associate { target ->
+                    val id = target.primaryUrl.substringBefore('?').substringAfterLast('/')
+                    target.mediaId to (pagesByMedia[InkOfflineMediaKeys.normalizeMediaId(id)] ?: 1)
                 }
 
                 var lastMediaNotifyMs = 0L
@@ -855,15 +848,15 @@ class InkOfflineDownloadManager(
                         workId = workId,
                         targets = mediaTargets,
                         downloadedBytesAcc = downloadedBytesAcc,
-                        onOneDone = {
-                            val doneMedia = completedMediaAcc.incrementAndGet()
+                        onOneDone = { target ->
+                            val doneMedia = completedMediaAcc.addAndGet(weights[target.mediaId] ?: 1)
                             val now = System.currentTimeMillis()
-                            if (now - lastMediaNotifyMs >= 350L || doneMedia >= totalMediaAcc.get()) {
+                            if (now - lastMediaNotifyMs >= 350L || doneMedia >= totalMedia) {
                                 lastMediaNotifyMs = now
                                 updateTask(workId) { cur ->
                                     cur.copy(
-                                        completedMediaCount = doneMedia,
-                                        totalMediaCount = maxOf(totalMediaAcc.get(), doneMedia),
+                                        completedMediaCount = maxOf(cur.completedMediaCount, doneMedia),
+                                        totalMediaCount = maxOf(totalMedia, doneMedia),
                                         downloadedBytes = downloadedBytesAcc.get(),
                                         updatedAtMs = now,
                                     )
@@ -884,6 +877,7 @@ class InkOfflineDownloadManager(
                             node = payload,
                             nodeTitle = title,
                             mediaIds = mediaTargets.map { it.mediaId },
+                            authorization = workDetail,
                         )
                     }.onSuccess {
                         completedSet.add(nid)
@@ -902,7 +896,7 @@ class InkOfflineDownloadManager(
                         skippedNodeIds = skippedSet.toList(),
                         failedNodeIds = failedSet.toList(),
                         completedMediaCount = completedMediaAcc.get(),
-                        totalMediaCount = maxOf(totalMediaAcc.get(), completedMediaAcc.get()),
+                        totalMediaCount = maxOf(totalMedia, completedMediaAcc.get()),
                         downloadedBytes = downloadedBytesAcc.get(),
                         updatedAtMs = System.currentTimeMillis(),
                     )
@@ -929,7 +923,7 @@ class InkOfflineDownloadManager(
                 skippedNodeIds = skippedSet.toList(),
                 failedNodeIds = failedSet.toList(),
                 completedMediaCount = completedMediaAcc.get(),
-                totalMediaCount = maxOf(totalMediaAcc.get(), completedMediaAcc.get()),
+                totalMediaCount = maxOf(totalMedia, completedMediaAcc.get()),
                 downloadedBytes = downloadedBytesAcc.get(),
                 errorMessage = finalError,
                 updatedAtMs = System.currentTimeMillis(),
@@ -985,7 +979,7 @@ class InkOfflineDownloadManager(
         workId: Int,
         targets: List<InkOfflineMediaTarget>,
         downloadedBytesAcc: AtomicLong,
-        onOneDone: suspend () -> Unit,
+        onOneDone: suspend (InkOfflineMediaTarget) -> Unit,
         bestEffort: Boolean,
     ): Boolean = coroutineScope {
         val semaphore = Semaphore(mediaConcurrency.coerceIn(1, 6))
@@ -994,12 +988,12 @@ class InkOfflineDownloadManager(
                 semaphore.withPermit {
                     if (isStopped(workId)) return@withPermit false
                     if (storage.hasValidMedia(workId, target.mediaId)) {
-                        onOneDone()
+                        onOneDone(target)
                         return@withPermit true
                     }
                     val ok = downloadSingleMediaWithRetry(workId, target, downloadedBytesAcc)
                     if (ok || bestEffort) {
-                        onOneDone()
+                        onOneDone(target)
                     }
                     ok || bestEffort
                 }

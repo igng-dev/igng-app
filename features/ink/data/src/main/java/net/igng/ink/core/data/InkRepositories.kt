@@ -698,13 +698,11 @@ class InkWorkRepository(
             if (wholeWork) {
                 swrCache.evictByTag(InkCacheTags.work(workId))
                 swrCache.removeSessionContent(InkDiskCodecs.chapterPrefix(workId), stamp, byPrefix = true)
-                offlineStorage?.deleteWork(workId)
             } else {
                 nodeIds.forEach { id ->
                     swrCache.evict(InkCacheKeys.nodeDetail(workId, id))
                     forgetText(workId, id, stamp)
                 }
-                offlineStorage?.deleteNodes(workId, nodeIds)
             }
         }
     }
@@ -722,7 +720,6 @@ class InkWorkRepository(
                 }) {
                 swrCache.removeSessionContent(InkDiskCodecs.chapterPrefix(workId), stamp, byPrefix = true)
             }
-            offlineStorage?.reconcileAccess(workId, work)
         }
     }
 
@@ -742,6 +739,9 @@ class InkWorkRepository(
     }
 
     private val speculativeNodeFetch = Semaphore(1)
+
+    suspend fun readDownloadedNode(workId: Int, nodeId: String): InkNodeDetailDto? =
+        offlineStorage?.readNode(workId, nodeId)
 
     fun isNodeOfflineAvailable(workId: Int, nodeId: String): Boolean =
         offlineStorage?.isNodeDownloaded(workId, nodeId) == true
@@ -796,7 +796,6 @@ class InkWorkRepository(
             if (bundleNode != null && !actualNodeId.isNullOrBlank()) {
                 chapterCache.withLock {
                     if (stamp != swrCache.sessionStamp.value) return@withContext res
-                    offlineStorage?.reconcileNode(workId, actualNodeId, bundleNode)
                     val persist = bundle.work.id == workId && verifiedText(bundle.work, actualNodeId, bundleNode)
                     if (!persist) forgetText(workId, actualNodeId, stamp)
                     if (stamp != swrCache.sessionStamp.value) return@withContext res
@@ -857,10 +856,6 @@ class InkWorkRepository(
     ): InkNodeDetailDto? = withContext(Dispatchers.Default) {
         if (nodeId.isBlank()) return@withContext null
         peekNode(workId, nodeId)?.takeIf { it.permitsOffline }?.let { return@withContext it }
-        offlineStorage?.readNode(workId, nodeId)?.let { offlineNode ->
-            seedInMemoryNode(workId, nodeId, offlineNode)
-            return@withContext offlineNode
-        }
         if (work?.id != workId || work.protectedOfflineUntil != null ||
             !work.canDownloadNode(nodeId) || work.reviews[nodeId]?.level != "PASSED") {
             return@withContext null
@@ -923,7 +918,7 @@ class InkWorkRepository(
     ): ApiResult<InkWorkDetailDto> {
         val result = getWorkDetail(workId, atNode)
         if (result is ApiResult.Failure && atNode.isNullOrBlank() && !forceRefresh && result.error.isNetworkOrServer) {
-            readOfflineWorkDetail(workId)?.takeIf { it.permitsOffline }?.let { return ApiResult.Success(it) }
+            readOfflineWorkDetail(workId)?.let { return ApiResult.Success(it) }
         }
         return result
     }
@@ -966,16 +961,9 @@ class InkWorkRepository(
                 if (stamp == swrCache.sessionStamp.value) {
                     // A standalone network result supersedes the earlier bundle.
                     forgetText(workId, nodeId, stamp)
-                    offlineStorage?.reconcileNode(workId, nodeId, apiRes.data)
                 }
             }
             is ApiResult.Failure -> reconcileDenial(workId, listOf(nodeId), apiRes.error)
-        }
-        if (apiRes is ApiResult.Failure && !forceRefresh && apiRes.error.isNetworkOrServer) {
-            offlineStorage?.readNode(workId, nodeId)?.let { offlineNode ->
-                seedInMemoryNode(workId, nodeId, offlineNode)
-                return@withContext ApiResult.Success(offlineNode)
-            }
         }
         apiRes
     }
@@ -1007,8 +995,6 @@ class InkWorkRepository(
                             forgetText(workId, id, stamp)
                         }
                     }
-                    // A missing batch item can be a partial response. Only explicit decisions revoke a download.
-                    if (node != null) offlineStorage?.reconcileNode(workId, id, node)
                 }
                 is ApiResult.Failure -> reconcileDenial(workId, clean, result.error)
             }

@@ -31,17 +31,16 @@ object InkOfflineMediaKeys {
 
 /** Only an exact, server-approved URL within the active account's library may resolve a local file. */
 class InkOfflineMediaIndex {
-    private class Entries(val files: ConcurrentHashMap<String, File>, val until: Long?)
-    private val workEntries = ConcurrentHashMap<Int, Entries>()
+    private val workEntries = ConcurrentHashMap<Int, ConcurrentHashMap<String, File>>()
 
     fun registerMedia(workId: Int, mediaId: String, file: File) {
         if (file.isFile && file.length() > 0L) {
-            workEntries.computeIfAbsent(workId) { Entries(ConcurrentHashMap(), null) }.files[mediaId] = file
+            workEntries.computeIfAbsent(workId) { ConcurrentHashMap() }[mediaId] = file
         }
     }
 
-    fun replaceWorkEntries(workId: Int, mediaFiles: Map<String, File>, until: Long? = null) {
-        workEntries[workId] = Entries(ConcurrentHashMap(mediaFiles), until)
+    fun replaceWorkEntries(workId: Int, mediaFiles: Map<String, File>) {
+        workEntries[workId] = ConcurrentHashMap(mediaFiles)
     }
 
     fun removeWork(workId: Int) { workEntries.remove(workId) }
@@ -52,8 +51,7 @@ class InkOfflineMediaIndex {
         val url = rawUrl?.trim() ?: return null
         val id = InkOfflineMediaKeys.workId(url) ?: return null
         val entries = workEntries[id] ?: return null
-        if (entries.until != null && entries.until <= System.currentTimeMillis() / 1000L) return null
-        return entries.files[InkOfflineMediaKeys.variantKey(url)]
+        return entries[InkOfflineMediaKeys.variantKey(url)]
             ?.takeIf { it.isFile && it.length() > 0L }
     }
 }

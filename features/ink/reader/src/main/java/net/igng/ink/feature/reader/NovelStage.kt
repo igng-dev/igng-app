@@ -3740,7 +3740,7 @@ private fun NovelImageBlockView(
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         IgngContentImage(
-            model = url,
+            model = LocalReaderImages.current.model(url),
             contentDescription = block.alt ?: block.caption ?: "章节插图",
             fixedHeight = boxHeightDp,
             contentScale = ContentScale.Fit,

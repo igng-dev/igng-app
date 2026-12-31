@@ -129,6 +129,7 @@ class InkAppContainer(
             }
         }
     }.build()
+    val readerImages = InkReaderImageInterceptor(this, readingMediaClient, mediaCooldown)
     private val offlineMediaInterceptor = InkOfflineMediaInterceptor {
         if (networkInspector.isConnected()) null else offlineStorage.mediaIndex
     }
@@ -164,6 +165,7 @@ class InkAppContainer(
         maxDiskCacheBytes = CONTENT_IMAGE_CACHE_MAX_BYTES,
         memoryCachePercent = 0.22,
         extraComponents = {
+            add(readerImages)
             add(offlineMediaInterceptor)
             add(mediaCooldown)
         },
@@ -206,14 +208,9 @@ class InkAppContainer(
     val discoverRepository = InkDiscoverRepository(httpClient, swrCache)
     val libraryRepository = InkLibraryRepository(httpClient, swrCache, ::reconcileFreshLibraryPage) { id, stamp ->
         val downloads = offlineDownloadManager
-        if (stamp == currentSessionStamp()) {
-            val saved = downloads.storage.readWorkDetail(id)
-            if (saved?.permitsProtectedOffline == true && saved.favorite && (saved.shelfWarning || saved.limited)) {
-                downloads.deleteOfflineWork(id)
-            } else if (saved == null && downloads.tasks.value[id]?.isActive == true) {
-                // A task preparing its first snapshot must obtain a new decision before saving it.
-                downloads.pauseDownload(id)
-            }
+        if (stamp == currentSessionStamp() && downloads.tasks.value[id]?.isActive == true) {
+            // Resume requires fresh permission for new bytes. Completed downloads remain intact.
+            downloads.pauseDownload(id)
         }
     }
     private class OfflineLibrary(
@@ -725,9 +722,8 @@ class InkAppContainer(
         }
     }
 
-    /** Only current network observations may revoke a download, never an old disk snapshot. */
+    /** New online restrictions invalidate transient previews only. */
     private suspend fun reconcileFreshLibraryPage(page: InkLibraryDto, stamp: String) {
-        val downloads = offlineDownloadManager
         val blocked = buildSet {
             (page.favorites + page.personalWorks).forEach {
                 if (!it.available || it.limited || it.visibility != "PUBLIC" || it.coverDelivery?.display == "WARN_IMAGE") add(it.id)
@@ -741,20 +737,6 @@ class InkAppContainer(
             if (stamp != currentSessionStamp() || stamp != swrCache.sessionStamp.value) return
             swrCache.evictByTag(InkCacheTags.work(id), InkCacheTags.WORKS, InkCacheTags.NODES)
             swrCache.removeSessionContent(InkDiskCodecs.chapterPrefix(id), stamp, byPrefix = true)
-            if (downloads.storage.hasWork(id) || downloads.tasks.value[id]?.isActive == true) {
-                if (!page.allowsResume(id)) {
-                    downloads.deleteOfflineWork(id)
-                } else if (downloads.storage.catalog.value[id]?.protectedOfflineUntil != null ||
-                    downloads.tasks.value[id]?.isActive == true) {
-                    // Summary visibility alone does not revoke a private grant. Only a fresh,
-                    // account-scoped detail response can renew or invalidate the saved edition.
-                    val snapshot = currentLibrary()
-                    if (snapshot.downloads !== downloads) return
-                    snapshot.repository.getWorkDetail(id)
-                } else {
-                    downloads.deleteOfflineWork(id)
-                }
-            }
         }
     }
 

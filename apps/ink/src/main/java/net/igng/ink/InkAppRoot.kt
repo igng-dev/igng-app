@@ -291,6 +291,9 @@ fun InkAppRoot(
                     // Tab 1: Aggregated Bookshelf (Default Start)
                     igngComposable<InkRoute.Shelf> {
                         ShelfHomeScreen(
+                            onOpenDownloaded = { workId, nodeId ->
+                                navController.navigate(InkRoute.Reader(workId, nodeId, localCopy = true))
+                            },
                             container = container,
                             bottomPadding = LocalIgngDockBottomPadding.current.calculateBottomPadding(),
                             onOpenReader = { workId, nodeId ->
@@ -383,7 +386,7 @@ fun InkAppRoot(
                             container = container,
                             onBack = { navController.popBackStack() },
                             onOpenReader = { workId, nodeId ->
-                                navController.navigate(InkRoute.Reader(workId, nodeId, explicitNode = false))
+                                navController.navigate(InkRoute.Reader(workId, nodeId, localCopy = true))
                             },
                             onOpenWorkDetail = { workId -> navController.navigate(InkRoute.WorkDetail(workId)) },
                             onShowMessage = ::showToast,
@@ -494,6 +497,7 @@ fun InkAppRoot(
                             workId = route.workId,
                             initialNodeId = route.nodeId,
                             explicitNode = route.explicitNode,
+                            localCopy = route.localCopy,
                             initialTargetBlockId = route.targetBlockId,
                             initialTargetCharOffset = route.targetCharOffset,
                             initialTargetPageId = route.targetPageId,

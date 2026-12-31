@@ -22,6 +22,7 @@ struct InkReaderModalHost: View {
                 workID: presentation.workID,
                 initialNodeID: presentation.nodeID,
                 explicitNode: presentation.explicitNode,
+                localOnly: presentation.localOnly,
                 initialTargetBlockID: presentation.targetBlockID,
                 initialTargetCharOffset: presentation.targetCharOffset,
                 initialTargetPageID: presentation.targetPageID,
@@ -156,6 +157,8 @@ struct InkReaderView: View {
     let workID: Int
     let initialNodeID: String?
     let explicitNode: Bool
+    let localOnly: Bool
+    @State private var imageSession: BentoImageSession
     let initialTargetBlockID: String?
     let initialTargetCharOffset: Int
     let initialTargetPageID: String?
@@ -231,6 +234,7 @@ struct InkReaderView: View {
         workID: Int,
         initialNodeID: String?,
         explicitNode: Bool,
+        localOnly: Bool,
         initialTargetBlockID: String?,
         initialTargetCharOffset: Int,
         initialTargetPageID: String?,
@@ -243,6 +247,8 @@ struct InkReaderView: View {
         self.workID = workID
         self.initialNodeID = initialNodeID
         self.explicitNode = explicitNode
+        self.localOnly = localOnly
+        _imageSession = State(initialValue: BentoImageSession(localOnly: localOnly))
         self.initialTargetBlockID = initialTargetBlockID
         self.initialTargetCharOffset = initialTargetCharOffset
         self.initialTargetPageID = initialTargetPageID
@@ -353,6 +359,11 @@ struct InkReaderView: View {
     }
 
     var body: some View {
+        readerContent.environment(\.bentoImageSession, imageSession)
+    }
+
+    @ViewBuilder
+    private var readerContent: some View {
         let theme = resolvedTheme
         let stageBg = isGallery ? ARGB(0xFF0E1013).color : ARGB(theme.bgHex).color
         let isNight = isGallery || theme.isDark
@@ -467,7 +478,7 @@ struct InkReaderView: View {
                 guard !Task.isCancelled else { break }
                 statusClockText = Self.currentClockString()
                 batteryLevel = UIDevice.current.batteryLevel
-                if scenePhase == .active {
+                if !localOnly, scenePhase == .active {
                     let modeStr = isGallery ? prefs.comicReadMode.rawValue : prefs.novelFlipMode.rawValue
                     await tracker.periodicTick(isGallery: isGallery, readingMode: modeStr)
                 }
@@ -479,7 +490,7 @@ struct InkReaderView: View {
             if previewDeadline == deadline { clearNeighborPreviews() }
         }
         .task(id: tracker.mutationSeq) {
-            guard tracker.mutationSeq > 0 else { return }
+            guard !localOnly, tracker.mutationSeq > 0 else { return }
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             let mode = isGallery ? prefs.comicReadMode.rawValue : prefs.novelFlipMode.rawValue
             // A later turn may cancel the debounce, but must not interrupt a submitted request.
@@ -502,7 +513,7 @@ struct InkReaderView: View {
             ReaderDeviceLease.set(leaseID, awake: awake)
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
+            if !localOnly && phase != .active {
                 clearNeighborPreviews()
                 let modeStr = isGallery ? prefs.comicReadMode.rawValue : prefs.novelFlipMode.rawValue
                 Task { await tracker.flushAllOnExit(isGallery: isGallery, readingMode: modeStr) }
@@ -616,7 +627,7 @@ struct InkReaderView: View {
                     Task { await context.session.signIn() }
                 },
                 onPosted: {
-                    if let nid = target.nodeID {
+                    if !localOnly, let nid = target.nodeID {
                         Task {
                             if let refreshed = try? await context.workRepository.getNode(workID: workID, nodeID: nid, force: true) {
                                 if currentChapter?.node.id == nid { currentChapter = refreshed }
@@ -1432,7 +1443,7 @@ struct InkReaderView: View {
                             onPushRoute(.essays(workID))
                         }
                     }
-                    if work?.permitsOffline == true {
+                    if !localOnly, work?.permitsOffline == true {
                         Button("离线缓存章节") { showDownloadSheet = true }
                     }
                     Button("重新加载本章") {
@@ -1773,6 +1784,31 @@ struct InkReaderView: View {
         let authed = uid != nil && !context.session.authStatus.requiresReauth
         let localRecord = context.localStore.localReadHistory(userID: uid).first { $0.workID == workID }
 
+        if localOnly {
+            let requested = activeNodeID ?? initialNodeID ?? localRecord?.effectiveEpisodeNodeID ?? localRecord?.nodeID
+            guard let bundle = await context.offlineStorage.localReaderBundle(workID: workID, nodeID: requested),
+                  let chapter = bundle.node, context.isCurrentAccount else {
+                loadingInitial = false
+                fatalError = "本机尚无完整的离线章节"
+                return
+            }
+            work = bundle.work
+            tracker.seed(work: bundle.work, localRecord: localRecord)
+            let resume = InkReaderResumeResolver.resolveInitialTarget(
+                explicitNode: false, routeNodeID: nil, work: bundle.work, localRecord: localRecord, authenticated: false
+            )
+            if resume.episodeNodeID == chapter.node.id {
+                activeBlockID = resume.blockID
+                activeCharOffset = resume.charOffset
+                activeComicPageID = resume.comicPageID
+                activeComicPageIndex = resume.pageIndex ?? 0
+                activeChapterProgress = resume.chapterProgress
+            }
+            applyLoadedPrimaryChapter(chapter)
+            loadingInitial = false
+            return
+        }
+
         if authed, localRecord?.pendingSync == true {
             await context.syncPendingLocalProgress(workIDFilter: workID)
         }
@@ -1913,6 +1949,15 @@ struct InkReaderView: View {
         }
     }
 
+    private func readerNode(_ id: String, force: Bool = false) async throws -> InkNodeDetailDTO {
+        if !localOnly { return try await context.workRepository.getNode(workID: workID, nodeID: id, force: force) }
+        guard let node = await context.offlineStorage.readNode(workID: workID, nodeID: id),
+              context.isCurrentAccount else {
+            throw ApiError(statusCode: 0, errorCode: "offline.missing_node", serverMessage: "本章尚未下载")
+        }
+        return node
+    }
+
     private func loadChapter(
         nodeID: String,
         startFromEnd: Bool,
@@ -1946,10 +1991,10 @@ struct InkReaderView: View {
         }
 
         do {
-            let loaded = try await context.workRepository.getNode(workID: workID, nodeID: cleanID, force: forceNetwork)
+            let loaded = try await readerNode(cleanID, force: forceNetwork)
             guard chapterRequest == request else { return }
             if let redirect = loaded.redirectNodeID?.nilIfBlank, redirect != cleanID {
-                let redirected = try await context.workRepository.getNode(workID: workID, nodeID: redirect, force: forceNetwork)
+                let redirected = try await readerNode(redirect, force: forceNetwork)
                 guard chapterRequest == request else { return }
                 commit(redirected)
                 loadingTransition = false
@@ -2046,7 +2091,7 @@ struct InkReaderView: View {
         guard currentChapter == chapter else { return }
         clearNeighborPreviews()
         let request = neighborRequest
-        guard let directory = work, chapter.permitsOffline, directory.canPreview(chapter.node.id),
+        guard !localOnly, let directory = work, chapter.permitsOffline, directory.canPreview(chapter.node.id),
               chapter.editionVersion == directory.editionVersion else { return }
         let prevID = resolveNeighborID(from: chapter, direction: -1)
         let nextID = resolveNeighborID(from: chapter, direction: 1)
@@ -2235,7 +2280,7 @@ struct InkReaderView: View {
         defer { appendingNextScroll = false }
         let request = chapterRequest
         do {
-            let nextNode = try await context.workRepository.getNode(workID: workID, nodeID: nextID)
+            let nextNode = try await readerNode(nextID)
             guard request == chapterRequest, !Task.isCancelled,
                   (scrollEpisodes.last ?? currentChapter)?.node.id == tail.node.id,
                   nextNode.node.id == nextID, nextNode.redirectNodeID?.nilIfBlank == nil,
@@ -2298,7 +2343,7 @@ struct InkReaderView: View {
 
     private func resolveNeighborID(from chapter: InkNodeDetailDTO, direction: Int) -> String? {
         let explicit = direction < 0 ? chapter.previous?.nilIfBlank : chapter.next?.nilIfBlank
-        if let explicit { return explicit }
+        if !localOnly, let explicit { return explicit }
         let ids = readableNodes.map(\.id)
         guard let idx = ids.firstIndex(of: chapter.node.id) else { return nil }
         let nextIdx = idx + direction
@@ -2664,6 +2709,8 @@ func novelEssayCardView(essay: InkEssaySummaryDTO, theme: InkReaderThemeID) -> s
 }
 
 struct NovelPageCanvasView: View {
+    let imageSession: BentoImageSession?
+    let httpClient: IgngHttpClient?
     let workID: Int
     let slice: NovelPageSlice
     let spec: NovelPaginationSpec
@@ -2725,6 +2772,8 @@ struct NovelPageCanvasView: View {
                                         contentMode: .fit,
                                         mediaIndex: mediaIndex
                                     )
+                                    .environment(\.bentoImageSession, imageSession)
+                                    .environment(\.bentoHttpClient, httpClient)
                                     .frame(maxWidth: .infinity)
                                     .frame(height: displayHeight)
                                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -2943,6 +2992,9 @@ final class NovelPagerHostController: UIViewController {
 }
 
 struct NovelPagerRepresentable: UIViewControllerRepresentable {
+    // The pager creates separate SwiftUI hosting roots for each page.
+    @Environment(\.bentoImageSession) private var imageSession
+    @Environment(\.bentoHttpClient) private var httpClient
     let workID: Int
     let prevChapter: NovelPreparedChapter?
     let currentChapter: NovelPreparedChapter
@@ -3261,6 +3313,8 @@ struct NovelPagerRepresentable: UIViewControllerRepresentable {
 
         private func makeCanvasView(slice: NovelPageSlice, spec: NovelPaginationSpec) -> NovelPageCanvasView {
             NovelPageCanvasView(
+                imageSession: parent.imageSession,
+                httpClient: parent.httpClient,
                 workID: parent.workID,
                 slice: slice,
                 spec: spec,

@@ -26,7 +26,9 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -95,6 +97,7 @@ import net.igng.ink.common.InkAdditionalWarnings
 import net.igng.ink.common.InkWorkWarning
 import net.igng.ink.common.rememberInkReadingVisit
 import net.igng.ink.core.data.InkAppContainer
+import net.igng.ink.core.data.InkReaderImages
 import net.igng.ink.core.data.InkCachePolicies
 import net.igng.ink.core.data.InkCacheKeys
 import net.igng.ink.core.data.InkCacheTags
@@ -175,6 +178,8 @@ private class NeighborPrefetchPosition {
         else listOf(1, -1)
 }
 
+internal val LocalReaderImages = staticCompositionLocalOf<InkReaderImages> { error("缺少阅读会话") }
+
 private data class LongPressedComicTarget(
     val page: InkComicPageDto,
     val url: String,
@@ -223,6 +228,7 @@ fun InkReaderScreen(
     workId: Int,
     initialNodeId: String?,
     explicitNode: Boolean = false,
+    localCopy: Boolean = false,
     initialTargetBlockId: String? = null,
     initialTargetCharOffset: Int = 0,
     initialTargetPageId: String? = null,
@@ -256,7 +262,7 @@ fun InkReaderScreen(
 
     // Keep navigation anchors, never previously authorized body/bitmap state, across visits.
     val epoch by container.sessionEpoch.collectAsState()
-    val holder = remember(container, workId, scopedUserId, epoch) {
+    val holder = remember(container, workId, scopedUserId, epoch, localCopy) {
         InkReaderSessionHolder(container = container, workId = workId)
     }
     val browser = androidx.compose.ui.platform.LocalUriHandler.current
@@ -335,12 +341,20 @@ fun InkReaderScreen(
             mayPrefetch = container.swrCache::isPrefetchAllowed,
             isNetworkConnected = container::isNetworkConnected,
             currentWork = { holder.work },
+            localCopy = localCopy,
         )
     }
     val completedByWork by container.offlineStorage.completedNodesByWork.collectAsState()
     val downloadedNodeIds = completedByWork[workId].orEmpty()
     SideEffect { holder.resetPreviewsForSession(cacheSessionStamp) }
-    val mediaPrefetch = remember(holder) { ReaderMediaPrefetch(container.appContext, container.imageLoader) }
+    val images = remember(holder) { container.readerImages.create(localCopy) }
+    DisposableEffect(images) {
+        container.readerImages.attach(images)
+        onDispose { container.readerImages.detach(images) }
+    }
+    val mediaPrefetch = remember(images) {
+        ReaderMediaPrefetch(container.appContext, container.imageLoader, images)
+    }
     val work = holder.work
     val workError = holder.workError
     val nodeDetail = holder.nodeDetail
@@ -416,9 +430,9 @@ fun InkReaderScreen(
     var supplementalFocus by remember { mutableStateOf<MatchedSupplementalTarget?>(null) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var discussionTarget by remember { mutableStateOf<DiscussionTarget?>(null) }
-    var longPressedComicPage by remember { mutableStateOf<LongPressedComicTarget?>(null) }
+    var longPressedComicPage by remember(images) { mutableStateOf<LongPressedComicTarget?>(null) }
     var reportTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var lightboxPayload by remember { mutableStateOf<LightboxPayload?>(null) }
+    var lightboxPayload by remember(images) { mutableStateOf<LightboxPayload?>(null) }
 
     val liveQualification by tracker.qualification.collectAsState()
     val remoteSyncEvent by tracker.remotePositionSync.collectAsState()
@@ -488,6 +502,7 @@ fun InkReaderScreen(
     ): Boolean {
         if (holder.previewSessionStamp != container.swrCache.sessionStamp.value) return false
         val current = holder.nodeDetail?.node?.id
+        if (localCopy) return chapter.node.id in downloadedNodeIds && chapter.accessState == "ALLOW"
         if (!confirmedLimited && (holder.work?.canPreviewNode(chapter.node.id) != true ||
                 holder.work?.editionVersion != chapter.editionVersion)) return false
         val knownLevel = holder.work?.reviews?.get(chapter.node.id)?.level
@@ -732,9 +747,11 @@ fun InkReaderScreen(
         }
 
         val detailRes: ApiResult<InkWorkDetailDto> = try {
-            val offline = if (!container.isNetworkConnected()) container.workRepository.readOfflineWorkDetail(workId) else null
-            if (offline?.permitsOffline == true) {
+            val offline = if (localCopy || !container.isNetworkConnected()) container.offlineStorage.downloadedDirectory(workId) else null
+            if (offline != null) {
                 ApiResult.Success(offline)
+            } else if (localCopy) {
+                ApiResult.Failure(ApiException(0, "reader.offline_not_downloaded", "本机没有已下载的章节"))
             } else {
                 when (val bundle = container.workRepository.getReaderBundle(
                     workId = workId, nodeId = holder.targetNodeId ?: initialNodeId, includeBookmarks = authed,
@@ -760,7 +777,9 @@ fun InkReaderScreen(
                 holder.work = loadedWork
                 tracker.seedFromWorkAndLocal(loadedWork, localRecord)
                 val curActive = holder.targetNodeId
-                if (curActive.isNullOrBlank()) {
+                if (localCopy && loadedWork.resolveEpisodeNodeId(curActive) !in loadedWork.readingSequence) {
+                    holder.requestChapter(loadedWork.readingSequence.first())
+                } else if (curActive.isNullOrBlank()) {
                     val target = ReaderResumeResolver.resolveInitialTarget(
                         explicitNode = explicitNode,
                         routeNodeId = initialNodeId,
@@ -805,7 +824,7 @@ fun InkReaderScreen(
             }
         }
 
-        if (authed) {
+        if (authed && !localCopy) {
             // Upload any dirty offline read & queued bookmarks for this work BEFORE opening session
             if (localRecord?.pendingSync == true) {
                 container.syncPendingLocalProgress(workIdFilter = workId)
@@ -929,7 +948,7 @@ fun InkReaderScreen(
                     continue
                 }
 
-                fun cachedChapter() = container.workRepository.peekNode(workId, payload.node.id)
+                fun cachedChapter() = if (localCopy) payload else container.workRepository.peekNode(workId, payload.node.id)
                 fun reviewLevel(): String? {
                     val chapterLevel = payload.review.level
                     val cachedLevel = cachedChapter()?.review?.level
@@ -1115,7 +1134,7 @@ fun InkReaderScreen(
         delay(300L)
         // The foreground load may have just joined the neighbor's request.
         // Do not immediately issue a second GET for the same public text.
-        if (!container.isNetworkConnected() ||
+        if (localCopy || !container.isNetworkConnected() ||
             container.workRepository.peekRecentPublicText(workId, current.node.id, holder.work) == current
         ) return@LaunchedEffect
         if (!container.swrCache.isPrefetchAllowed()) return@LaunchedEffect
@@ -1229,7 +1248,7 @@ fun InkReaderScreen(
                     val pausedAt = holder.lastPausedAtMs
                     val awayMs = if (pausedAt > 0L) System.currentTimeMillis() - pausedAt else 0L
                     holder.lastPausedAtMs = 0L
-                    if (latestAuthed && awayMs >= 5_000L) {
+                    if (!localCopy && latestAuthed && awayMs >= 5_000L) {
                         val resumeRevision = holder.navigationRevision
                         val resumeUserId = latestScopedUserId
                         scope.launch {
@@ -1570,7 +1589,7 @@ fun InkReaderScreen(
                 )
             }
 
-            currentDetail != null -> {
+            currentDetail != null -> CompositionLocalProvider(LocalReaderImages provides images) {
                 if (isGallery) {
                     ComicStage(
                         container = container,
@@ -1930,7 +1949,7 @@ fun InkReaderScreen(
                 chromeVisible = false
                 onOpenEssays(workId)
             },
-            onOpenDownload = if (work?.permitsOffline == true) ({
+            onOpenDownload = if (!localCopy && work?.permitsOffline == true) ({
                 chromeVisible = false
                 showDownloadSheet = true
             }) else null,
@@ -2171,7 +2190,7 @@ fun InkReaderScreen(
             bookmarks = bookmarks,
             showBookmarksTab = true,
             downloadedNodeIds = downloadedNodeIds,
-            isOffline = !container.isNetworkConnected(),
+            isOffline = localCopy || !container.isNetworkConnected(),
             onSelectChapter = { node ->
                 showTocSheet = false
                 navigateToNode(node.id, recordUndo = true)
@@ -2219,8 +2238,9 @@ fun InkReaderScreen(
     }
 
     // 2. Spoiler-Projected Characters & Lore Drawer
-    if (showSupplementalSheet) {
+    if (showSupplementalSheet && (!localCopy || work != null)) CompositionLocalProvider(LocalReaderImages provides images) {
         SupplementalDrawerSheet(
+            downloadedWork = if (localCopy) work else null,
             container = container,
             workId = workId,
             currentNodeId = activeNodeId,
@@ -2416,7 +2436,7 @@ fun InkReaderScreen(
     // 8. Image Lightbox
     lightboxPayload?.let { payload ->
         IgngImageLightbox(
-            imageUrls = payload.urls,
+            imageUrls = remember(images, payload.urls) { payload.urls.map(images::model) },
             initialIndex = payload.initialIndex.coerceIn(0, (payload.urls.size - 1).coerceAtLeast(0)),
             titles = payload.titles,
             onDismiss = { lightboxPayload = null },

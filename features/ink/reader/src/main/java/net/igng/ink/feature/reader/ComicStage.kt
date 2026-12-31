@@ -705,7 +705,7 @@ private fun ComicStripScrollStage(
                                     ),
                             ) {
                                 IgngThumbnailImage(
-                                    model = row.pageUrl,
+                                    model = LocalReaderImages.current.model(row.pageUrl),
                                     contentDescription = page.alt ?: page.caption ?: "${row.episodeTitle} 第 ${row.pageIndexInEpisode + 1} 页",
                                     shape = RoundedCornerShape(0.dp),
                                     contentScale = ContentScale.FillWidth,
@@ -1172,7 +1172,7 @@ private fun ComicSinglePageStage(
                         contentAlignment = Alignment.Center,
                     ) {
                         IgngThumbnailImage(
-                            model = url,
+                            model = LocalReaderImages.current.model(url),
                             contentDescription = page.alt ?: "$episodeTitle 第 ${slideIdx + 1} 页",
                             shape = RoundedCornerShape(0.dp),
                             contentScale = ContentScale.Fit,

@@ -60,11 +60,11 @@ import net.igng.core.designsystem.IgngDetailSheet
 import net.igng.core.designsystem.IgngEmptyTile
 import net.igng.core.designsystem.IgngHairlineDivider
 import net.igng.core.designsystem.IgngHapticKind
-import net.igng.core.designsystem.IgngSwitchRow
 import net.igng.core.designsystem.IgngTagChip
 import net.igng.core.designsystem.IgngTheme
 import net.igng.core.designsystem.IgngTone
 import net.igng.core.designsystem.rememberIgngHaptics
+import net.igng.core.network.ApiResult
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.model.InkAppPreferences
 import net.igng.ink.core.model.InkDirectoryNodeDto
@@ -76,7 +76,7 @@ import net.igng.ink.core.model.InkOfflineWorkManifest
 import net.igng.ink.core.model.InkWorkDetailDto
 
 private enum class DownloadPreset(val label: String) {
-    ALL("全本"),
+    ALL("全选"),
     UNREAD_REMAINING("从当前往后"),
     NEXT_50("后续 50"),
     UNDOWNLOADED("仅未下载"),
@@ -188,7 +188,7 @@ fun InkOfflineDownloadSheet(
     val readableNodes = remember(work.nodes, work.readingSequence, work.type) {
         work.readableDirectoryNodes()
     }
-    val selectableNodes = remember(readableNodes, work.reviews) {
+    val selectableNodes = remember(work, readableNodes) {
         readableNodes.filter { work.canDownloadNode(it.id) }
     }
     val currentReadableIndex = remember(readableNodes, currentNodeId) {
@@ -222,34 +222,36 @@ fun InkOfflineDownloadSheet(
         }
     }
 
-    var preset by remember(work.id) { mutableStateOf(initialPreset) }
-    var selectedIds by remember(work.id) { mutableStateOf(idsForPreset(initialPreset)) }
-    var forceRedownload by remember(work.id) { mutableStateOf(false) }
+    var preset by remember(work.id, selectableNodes) { mutableStateOf(initialPreset) }
+    var selectedIds by remember(work.id, selectableNodes) { mutableStateOf(idsForPreset(initialPreset)) }
+    var pageCounts by remember(work) { mutableStateOf(work.downloadPageCounts()) }
+    LaunchedEffect(work) {
+        if (!work.isGallery) return@LaunchedEffect
+        val missing = selectableNodes.map { it.id }.filter { pageCounts[it] == 0 }
+        for (chunk in missing.chunked(35)) {
+            val result = container.workRepository.fetchNodesBatch(work.id, chunk)
+            if (result is ApiResult.Success) {
+                pageCounts += result.data.nodes.filter { (id, node) ->
+                    id in chunk && id == node.node.id && node.editionVersion == work.editionVersion &&
+                        node.permitsDownload(work.permitsProtectedOffline)
+                }.mapValues { it.value.pages.size }
+            }
+        }
+    }
     var showManageChapters by remember { mutableStateOf(false) }
     var pendingMeteredIds by remember { mutableStateOf<List<String>?>(null) }
     val collapsedVolumes = remember(work.id) { mutableStateMapOf<String, Boolean>() }
 
-    val nodeById = remember(work.nodes) { work.nodes.associateBy { it.id } }
-    val orderedBodyNodes = remember(work.nodes, work.directorySequence) {
-        val body = work.nodes.filter { it.space == "BODY" || it.space.isBlank() }
-        if (work.directorySequence.isNotEmpty()) {
-            val seq = work.directorySequence.mapNotNull { nodeById[it] }
-            val seqIds = seq.map { it.id }.toSet()
-            seq + body.filterNot { it.id in seqIds }
-        } else {
-            body.sortedBy { it.order }
-        }
-    }
-
-    val pickerRows = remember(orderedBodyNodes, collapsedVolumes.toMap(), work.reviews) {
-        val volumes = orderedBodyNodes.filter { it.kind == "VOLUME" }
-        val chapters = orderedBodyNodes.filter { it.kind != "VOLUME" }
+    val pickerRows = remember(work, readableNodes, collapsedVolumes.toMap()) {
+        val volumes = work.nodes.filter { !work.isGallery && it.space == "BODY" && it.kind in setOf("VOLUME", "FOLDER") }
+        val chapters = readableNodes.distinctBy { it.id }
         if (volumes.isEmpty()) {
             chapters.map { DownloadPickerRow.Chapter(it, indented = false) }
         } else {
             val byParent = chapters.groupBy { it.parentId }
             buildList<DownloadPickerRow> {
-                byParent[null].orEmpty().forEach { add(DownloadPickerRow.Chapter(it, indented = false)) }
+                val volumeIds = volumes.map { it.id }.toSet()
+                chapters.filterNot { it.parentId in volumeIds }.forEach { add(DownloadPickerRow.Chapter(it, indented = false)) }
                 volumes.forEach { vol ->
                     val kids = byParent[vol.id].orEmpty()
                     val selectableKids = kids.filter { work.canDownloadNode(it.id) }.map { it.id }
@@ -266,12 +268,12 @@ fun InkOfflineDownloadSheet(
     val orderedSelectedIds = remember(readableNodes, selectedIds) {
         readableNodes.map { it.id }.filter { it in selectedIds }
     }
-    val estimate = remember(work, orderedSelectedIds, downloadedIds, forceRedownload) {
+    val estimate = remember(work, orderedSelectedIds, downloadedIds, pageCounts) {
         InkOfflineDownloadEstimate.estimate(
             work = work,
             selectedNodeIds = orderedSelectedIds,
             alreadyDownloadedIds = downloadedIds,
-            forceRedownload = forceRedownload,
+            pageCounts = pageCounts,
         )
     }
 
@@ -282,7 +284,6 @@ fun InkOfflineDownloadSheet(
             workType = work.type,
             nodeIds = targetIds,
             allowMeteredOnce = allowMeteredOnce,
-            forceUpdateExisting = forceRedownload,
         )
         val msg = if (!allowMeteredOnce && prefs.downloadWifiOnly && container.isMeteredNetwork()) {
             "已加入队列，连接 Wi-Fi 后自动下载"
@@ -371,21 +372,12 @@ fun InkOfflineDownloadSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                if (offlineSummary?.hasUpdate == true) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        IgngSwitchRow(
-                            title = "重下已修订章节",
-                            checked = forceRedownload,
-                            onCheckedChange = { forceRedownload = it },
-                        )
-                    }
-                } else {
-                    Text(
-                        text = "仅保存已获准离线的公开内容与图片。私密、受限内容和含不可下载页的漫画请在线阅读。",
-                        style = IgngTheme.type.meta,
-                        color = colors.textMuted,
-                    )
-                }
+                Text(
+                    text = "只补下未保存的内容，已有副本不会过期或被覆盖。",
+                    modifier = Modifier.weight(1f),
+                    style = IgngTheme.type.meta,
+                    color = colors.textMuted,
+                )
                 if (downloadedIds.isNotEmpty()) {
                     TextButton(onClick = { showManageChapters = true }) {
                         Text(
@@ -411,7 +403,7 @@ fun InkOfflineDownloadSheet(
         // Volume / chapter picker list
         if (pickerRows.isEmpty()) {
             Box(Modifier.padding(vertical = 20.dp)) {
-                IgngEmptyTile(title = "暂无可下载章节", subtitle = "当前没有可离线的公开章节。")
+                IgngEmptyTile(title = "暂无可下载章节", subtitle = "当前没有可离线的章节。")
             }
         } else {
             LazyColumn(
@@ -534,7 +526,7 @@ fun InkOfflineDownloadSheet(
                                     )
                                     val meta = when {
                                         isBanned -> "当前章节不支持离线保存"
-                                        work.isGallery && (row.node.imageCount ?: 0) > 0 -> "${row.node.imageCount} 页"
+                                        work.isGallery && (pageCounts[nid] ?: 0) > 0 -> "${pageCounts[nid]} 页"
                                         !work.isGallery && (row.node.chars ?: 0) > 0 -> "${InkFormatters.formatCount(row.node.chars ?: 0)} 字"
                                         else -> null
                                     }
@@ -562,9 +554,18 @@ fun InkOfflineDownloadSheet(
 
         // Estimate & Primary Download CTA
         val summaryLine = buildString {
+            if (work.isGallery) {
+                append("已选 ${orderedSelectedIds.size} $unitLabel")
+                if (orderedSelectedIds.all { (pageCounts[it] ?: 0) > 0 }) {
+                    append("（${orderedSelectedIds.sumOf { pageCounts[it] ?: 0 }} 页）")
+                }
+                append(" · ")
+            }
             append("将下载 ${estimate.toDownloadCount} $unitLabel")
-            if (estimate.estimatedImageCount > 0) {
-                append(" · 约 ${estimate.estimatedImageCount} 张图")
+            if (work.isGallery && orderedSelectedIds.any { it !in downloadedIds && (pageCounts[it] ?: 0) == 0 }) {
+                append(" · 页数待核实")
+            } else if (estimate.estimatedImageCount > 0) {
+                append(" · ${estimate.estimatedImageCount} 张图")
             }
             if (estimate.estimatedBytes > 0L) {
                 append(" · 约 ${InkFormatters.formatStorageSize(estimate.estimatedBytes)}")

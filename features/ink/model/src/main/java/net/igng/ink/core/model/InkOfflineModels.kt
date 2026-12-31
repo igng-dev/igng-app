@@ -29,7 +29,6 @@ data class InkOfflineWorkManifest(
     val authorName: String = "",
     val visibility: String = "PUBLIC",
     val downloadedByUserId: Long? = null,
-    val protectedOfflineUntil: Long? = null,
     val editionVersion: Int = 1,
     val revisionId: Int = 1,
     val coverUrl: String? = null,
@@ -73,7 +72,6 @@ data class InkOfflineWorkSummary(
     val authorName: String = "",
     val visibility: String = "PUBLIC",
     val downloadedByUserId: Long? = null,
-    val protectedOfflineUntil: Long? = null,
     val coverUrl: String? = null,
     val coverMediaId: String? = null,
     val editionVersion: Int = 1,
@@ -121,7 +119,6 @@ data class InkDownloadTaskState(
     val totalMediaCount: Int = 0,
     val downloadedBytes: Long = 0L,
     val allowMeteredOnce: Boolean = false,
-    val forceUpdateExisting: Boolean = false,
     val errorMessage: String? = null,
     val updatedAtMs: Long = 0L,
 ) {
@@ -176,7 +173,7 @@ data class InkOfflineDownloadEstimate(
             work: InkWorkDetailDto,
             selectedNodeIds: Collection<String>,
             alreadyDownloadedIds: Set<String>,
-            forceRedownload: Boolean = false,
+            pageCounts: Map<String, Int> = work.downloadPageCounts(),
         ): InkOfflineDownloadEstimate {
             val nodeMap = work.nodes.associateBy { it.id }
             var toDownload = 0
@@ -186,18 +183,18 @@ data class InkOfflineDownloadEstimate(
             var bytes = 0L
             for (nid in selectedNodeIds.distinct()) {
                 val node = nodeMap[nid] ?: continue
-                if (work.reviews[nid]?.level == "BANNED") {
+                if (!work.canDownloadNode(nid)) {
                     skippedBanned++
                     continue
                 }
-                if (!forceRedownload && nid in alreadyDownloadedIds) {
+                if (nid in alreadyDownloadedIds) {
                     alreadyDownloaded++
                     continue
                 }
                 toDownload++
                 val imgCount = (node.imageCount ?: 0).coerceAtLeast(0)
                 if (work.isGallery) {
-                    val effectivePages = if (imgCount > 0) imgCount else 18
+                    val effectivePages = pageCounts[nid] ?: 0
                     images += effectivePages
                     bytes += effectivePages * AVG_COMIC_PAGE_BYTES
                 } else {

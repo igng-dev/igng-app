@@ -37,6 +37,7 @@ public struct InkReaderPresentation: Identifiable, Equatable, Sendable {
     public let workID: Int
     public let nodeID: String?
     public let explicitNode: Bool
+    public let localOnly: Bool
     public let targetBlockID: String?
     public let targetCharOffset: Int
     public let targetPageID: String?
@@ -46,6 +47,7 @@ public struct InkReaderPresentation: Identifiable, Equatable, Sendable {
         workID: Int,
         nodeID: String? = nil,
         explicitNode: Bool = false,
+        localOnly: Bool = false,
         targetBlockID: String? = nil,
         targetCharOffset: Int = 0,
         targetPageID: String? = nil,
@@ -54,6 +56,7 @@ public struct InkReaderPresentation: Identifiable, Equatable, Sendable {
         self.workID = workID
         self.nodeID = nodeID
         self.explicitNode = explicitNode
+        self.localOnly = localOnly
         self.targetBlockID = targetBlockID
         self.targetCharOffset = targetCharOffset
         self.targetPageID = targetPageID
@@ -73,6 +76,7 @@ public final class InkNavigationCoordinator {
         workID: Int,
         nodeID: String? = nil,
         explicitNode: Bool = false,
+        localOnly: Bool = false,
         targetBlockID: String? = nil,
         targetCharOffset: Int = 0,
         targetPageID: String? = nil,
@@ -82,6 +86,7 @@ public final class InkNavigationCoordinator {
             workID: workID,
             nodeID: nodeID,
             explicitNode: explicitNode,
+            localOnly: localOnly,
             targetBlockID: targetBlockID,
             targetCharOffset: targetCharOffset,
             targetPageID: targetPageID,
@@ -287,6 +292,7 @@ struct InkCoverView: View {
     let isGallery: Bool
     let endpoints: InkSiteEndpoints
     let mediaIndex: InkOfflineMediaIndex?
+    var preferOffline = false
     var cornerRadius: CGFloat = BentoRadius.xs
     var topBadge: String? = nil
     var hasUpdateDot: Bool = false
@@ -316,7 +322,8 @@ struct InkCoverView: View {
                             url: remoteURL,
                             contentMode: .fill,
                             fallbackSymbol: isGallery ? "photo.on.rectangle.angled" : "book.closed",
-                            offlineFile: localFile
+                            offlineFile: localFile,
+                            preferOffline: preferOffline
                         )
                     } else {
                         VStack(spacing: 4) {
@@ -810,6 +817,7 @@ struct InkOfflineDownloadSheet: View {
     let onShowToast: (String) -> Void
     let onDismiss: () -> Void
 
+    @State private var resolvedPages: [String: Int] = [:]
     @State private var selectedNodeIDs: Set<String> = []
     @State private var initialized = false
     @State private var confirmMetered = false
@@ -818,26 +826,23 @@ struct InkOfflineDownloadSheet: View {
         let readable = work.readableDirectoryNodes()
         let downloaded = context.downloadManager.completedNodesByWork[work.id] ?? []
         let unit = InkFormatters.episodeUnitLabel(work.type, galleryFormat: work.metadata.galleryFormat)
+        let pages = work.comicPageCounts.merging(resolvedPages) { _, exact in exact }
+        let hasMissingPages = work.isGallery && selectedNodeIDs.contains { pages[$0] == nil }
         let estimate = InkOfflineDownloadEstimate.estimate(
             work: work,
             selectedNodeIDs: Array(selectedNodeIDs),
-            alreadyDownloadedIDs: downloaded
+            alreadyDownloadedIDs: downloaded,
+            resolvedPages: resolvedPages
         )
 
         NavigationStack {
             VStack(spacing: 0) {
-                Text(work.hasProtectedDownload
-                    ? "离线副本仅限当前账号使用。请每 7 天内联网打开作品以更新授权。"
-                    : "仅保存允许离线的章节。离线时无法即时更新访问权限。")
+                Text("离线副本仅限当前账号使用。已下载的章节会一直保留，补下只会添加新章节。")
                     .bentoType(.caption)
                     .padding(.horizontal, BentoSpacing.inset)
                 HStack(spacing: BentoSpacing.small) {
                     Button("全选未下") {
-                        selectedNodeIDs = Set(
-                            readable
-                                .filter { work.canDownload($0.id) && !downloaded.contains($0.id) }
-                                .map(\.id)
-                        )
+                        selectedNodeIDs = Set(work.undownloadedNodeIDs(excluding: downloaded))
                     }
                     .buttonStyle(BentoSecondaryButtonStyle(compact: true))
 
@@ -875,7 +880,7 @@ struct InkOfflineDownloadSheet: View {
                             let isSelected = selectedNodeIDs.contains(node.id)
 
                             Button {
-                                guard !banned else { return }
+                                guard !banned, !isDone else { return }
                                 if isSelected {
                                     selectedNodeIDs.remove(node.id)
                                 } else {
@@ -894,10 +899,13 @@ struct InkOfflineDownloadSheet: View {
                                         .foregroundStyle(banned ? palette.textMuted.color : palette.textPrimary.color)
                                         .lineLimit(1)
                                     Spacer()
-                                    if banned {
-                                        InkBadge(text: "仅在线", tone: .warning)
-                                    } else if isDone {
+                                    if let count = pages[node.id] {
+                                        Text("\(count) 页").bentoType(.caption)
+                                    }
+                                    if isDone {
                                         InkBadge(text: "已离线", tone: .success)
+                                    } else if banned {
+                                        InkBadge(text: "仅在线", tone: .warning)
                                     }
                                 }
                                 .padding(.horizontal, BentoSpacing.inset)
@@ -905,7 +913,7 @@ struct InkOfflineDownloadSheet: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .disabled(banned)
+                            .disabled(banned || isDone)
                             BentoDivider()
                         }
                     }
@@ -913,11 +921,14 @@ struct InkOfflineDownloadSheet: View {
 
                 BentoDivider()
                 VStack(alignment: .leading, spacing: BentoSpacing.small) {
-                    Text(
-                        estimate.toDownloadCount > 0
-                            ? "将新增下载 \(estimate.toDownloadCount) \(unit) · 预计占用 \(InkFormatters.formatStorageSize(estimate.estimatedBytes))"
-                            : "请选择尚未离线的章节"
-                    )
+                    if work.isGallery, estimate.toDownloadCount > 0 {
+                        Text(hasMissingPages ? "部分页数待联网核实" : "已选 \(estimate.estimatedImageCount) 页")
+                            .bentoType(.body)
+                    }
+                    Text(estimate.toDownloadCount > 0
+                        ? "将新增下载 \(estimate.toDownloadCount) \(unit)" +
+                            (hasMissingPages ? "" : " · 预计占用 \(InkFormatters.formatStorageSize(estimate.estimatedBytes))")
+                        : "请选择尚未离线的章节")
                     .bentoType(.caption)
                     .foregroundStyle(palette.textSecondary.color)
 
@@ -948,6 +959,12 @@ struct InkOfflineDownloadSheet: View {
                         .map(\.id)
                 )
             }
+            .task(id: work.id) {
+                let missing = try? await context.downloadManager.missingComicPages(
+                    work: work, ids: work.undownloadedNodeIDs(excluding: downloaded)
+                )
+                resolvedPages = missing?.mapValues { $0.pages.count } ?? [:]
+            }
             .alert("当前使用移动网络", isPresented: $confirmMetered) {
                 Button("本次允许移动网络下载") {
                     enqueue(allowMeteredOnce: true, bypassMeteredPrompt: true)
@@ -957,7 +974,8 @@ struct InkOfflineDownloadSheet: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("当前开启了「仅 Wi-Fi 下载」，预计消耗流量约 \(InkFormatters.formatStorageSize(estimate.estimatedBytes))。")
+                Text(hasMissingPages ? "当前开启了「仅 Wi-Fi 下载」，本次流量待核实。" :
+                    "当前开启了「仅 Wi-Fi 下载」，预计消耗流量约 \(InkFormatters.formatStorageSize(estimate.estimatedBytes))。")
             }
         }
     }
@@ -970,14 +988,17 @@ struct InkOfflineDownloadSheet: View {
             confirmMetered = true
             return
         }
-        let ordered = work.readableDirectoryNodes().map(\.id).filter { selectedNodeIDs.contains($0) }
+        let completed = context.downloadManager.completedNodesByWork[work.id] ?? []
+        let ordered = work.undownloadedNodeIDs(excluding: completed).filter { selectedNodeIDs.contains($0) }
+        let pages = work.comicPageCounts.merging(resolvedPages) { _, exact in exact }
         guard !ordered.isEmpty else { return }
         context.downloadManager.enqueueDownload(
             workID: work.id,
             workTitle: work.title,
             workType: work.type,
             nodeIDs: ordered,
-            allowMeteredOnce: allowMeteredOnce
+            allowMeteredOnce: allowMeteredOnce,
+            pageCount: ordered.reduce(0) { $0 + (pages[$1] ?? 0) }
         )
         onShowToast("已加入离线下载队列（\(ordered.count) 节）")
         onDismiss()
