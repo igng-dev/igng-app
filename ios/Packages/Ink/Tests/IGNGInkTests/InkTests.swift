@@ -1376,7 +1376,9 @@ func protectedComicDownloadRequiresRealImagesButCompletedPagesNeverExpire() asyn
         #expect(await other.readWorkDetail(workID: 42) == nil)
         var expired = try #require(await storage.readWorkDetail(workID: 42))
         expired.protectedOfflineUntil = 1
+        #expect(expired.canOpenDownloadMenu)
         #expect(!expired.permitsOffline)
+        #expect(!expired.canDownload("ep"))
         // Simulate a cold start with a saved legacy grant that has elapsed.
         try JSONEncoder().encode(expired).write(to: root.appendingPathComponent("works/42/work_detail.json"))
         let cold = InkOfflineStorage(rootDirectory: root, ownerID: 7)
@@ -1553,6 +1555,112 @@ func readingRequiresExplicitConfirmationAndCarriesScopeOnlyToSameWork() async th
     let limited = try await repo.getReaderBundle(workID: 101, nodeID: "limited", includeBookmarks: true)
     #expect(limited.work.requiresWarning)
     _ = try await repo.getReaderBundle(workID: 101, nodeID: "guest")
+}
+
+@Test func approvedCoverCacheSurvivesRestartAndIsScopedToAccountAndURL() async throws {
+    let id = UUID().uuidString
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+    defer {
+        InkTestURLProtocol.unregister(id: id)
+        try? FileManager.default.removeItem(at: root)
+    }
+    let client = makeTestHTTPClient(testID: id, authenticated: true)
+    let raw = "https://www.igng.net/api/v1/ink/works/42/media/cover?v=8&g=3&a=2"
+    let url = try #require(URL(string: raw))
+    let bytes = try #require(Data(base64Encoded:
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+    var delivery = InkMediaDeliveryDTO(url: raw, cacheable: false, display: "IMAGE")
+    #expect(InkCoverCache.allowsReuse(url, workID: 42, delivery: delivery))
+    #expect(!InkCoverCache.allowsReuse(url, workID: 41, delivery: delivery))
+    #expect(!InkCoverCache.allowsReuse(URL(string: raw + "&display=LIMITED_PLACEHOLDER")!, workID: 42, delivery: delivery))
+    #expect(!InkCoverCache.allowsReuse(URL(string: raw.components(separatedBy: "?")[0])!, workID: 42, delivery: delivery))
+    for state in ["WARN_IMAGE", "PENDING_PLACEHOLDER", "UNAVAILABLE"] {
+        delivery.display = state
+        #expect(!InkCoverCache.allowsReuse(url, workID: 42, delivery: delivery))
+    }
+
+    let cache = InkCoverCache(ownerID: 7, root: root)
+    let session = BentoImageSession { url, http in try await cache.load(url: url, client: http) }
+    for state in ["LIMITED_PLACEHOLDER", "IMAGE"] {
+        InkTestURLProtocol.register(id: id) { request in
+            let headers = ["X-IGNG-Image-State": state, "X-IGNG-Cacheable": "0"]
+            let reply = try #require(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: headers))
+            return (reply, bytes)
+        }
+        let result = try await session.image(url: url, client: client)
+        #expect(result.state == state)
+    }
+    InkTestURLProtocol.register(id: id) { _ in throw URLError(.notConnectedToInternet) }
+    let cold = InkCoverCache(ownerID: 7, root: root)
+    let hit = try await cold.load(url: url, client: client)
+    #expect(hit.data == bytes)
+    for suffix in ["v=9&g=3&a=2", "v=8&g=4&a=2", "v=8&g=3&a=3"] {
+        let changed = try #require(URL(string: raw.components(separatedBy: "?")[0] + "?" + suffix))
+        let miss = try? await cold.load(url: changed, client: client)
+        #expect(miss == nil)
+    }
+    let other = InkCoverCache(ownerID: 8, root: root)
+    let miss = try? await other.load(url: url, client: client)
+    #expect(miss == nil)
+    let signedOut = InkCoverCache(ownerID: 7, root: root, isCurrent: { false })
+    let denied = try? await signedOut.load(url: url, client: client)
+    #expect(denied == nil)
+}
+
+@Test func downloadedChapterChecksOnlyCurrentViewerAndEditionBeforeReuse() async throws {
+    let id = UUID().uuidString
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+    defer {
+        InkTestURLProtocol.unregister(id: id)
+        try? FileManager.default.removeItem(at: root)
+    }
+    let client = makeTestHTTPClient(testID: id, authenticated: true)
+    let storage = InkOfflineStorage(rootDirectory: root, ownerID: 7)
+    let repo = InkWorkRepository(http: client, swrCache: IgngSwrCache(diskCache: nil), offlineStorage: storage)
+    var work = InkWorkDetailDTO(id: 42, visibility: "PRIVATE", editionVersion: 8, nodes: [
+        .init(id: "one", order: 1), .init(id: "two", order: 2)
+    ])
+    work.favorite = true
+    work.limited = true
+    work.accessState = "ALLOW"
+    work.protectedOfflineUntil = Int64(Date().timeIntervalSince1970) + 3600
+    try await storage.saveWorkDetailSnapshot(work: work, downloadedByUserID: 7, coverMediaID: nil, supplementalMediaIDs: [])
+    var node = InkNodeDetailDTO(editionVersion: 8, node: InkNodePayloadDTO(id: "one"))
+    node.accessState = "ALLOW"
+    try await storage.saveCompleteNode(workID: 42, node: node, nodeTitle: "one", mediaIDs: [])
+    let cached = try #require(await storage.downloadedReaderBundle(workID: 42, nodeID: "one"))
+    #expect(cached.work.readableDirectoryNodes().count == 2)
+    #expect(await storage.downloadedReaderBundle(workID: 42, nodeID: "two") == nil)
+    let status = #"{"viewer_id":7,"edition_version":8,"visibility":"PRIVATE","limited":true,"favorite":true,"cover_delivery":{"display":"UNAVAILABLE"}}"#
+    let changes = [
+        status, status.replacingOccurrences(of: ":8", with: ":9"),
+        status.replacingOccurrences(of: ":7", with: ":2"),
+        status.replacingOccurrences(of: "PRIVATE", with: "PUBLIC"),
+        status.replacingOccurrences(of: "true", with: "false"), "{}"
+    ]
+    for body in changes {
+        InkTestURLProtocol.register(id: id) { request in
+            let url = try #require(request.url)
+            #expect(url.path.hasSuffix("/works/42") && url.query == "cover_only=true")
+            return (try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)), Data(body.utf8))
+        }
+        let matches = try await repo.downloadIsCurrent(cached.work)
+        #expect(matches == (body == status))
+    }
+    var deniedChapter = work
+    deniedChapter.nodes[0].parentID = "hidden"
+    deniedChapter.nodes.append(.init(id: "hidden", kind: "VOLUME"))
+    deniedChapter.reviews["hidden"] = .init(level: "BANNED")
+    #expect(await storage.downloadedNode(in: deniedChapter, nodeID: "one") == nil)
+    work.editionVersion = 9
+    #expect(await storage.downloadedNode(in: work, nodeID: "one") == nil)
+    InkTestURLProtocol.register(id: id) { request in
+        let reply = try #require(HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil))
+        return (reply, Data(#"{"error":{"code":"ink.work_forbidden","message":"denied"}}"#.utf8))
+    }
+    let denied = try? await repo.downloadIsCurrent(cached.work)
+    #expect(denied == nil)
+    #expect(await storage.localReaderBundle(workID: 42, nodeID: "one")?.node == node)
 }
 
 @Test func restrictedCoverRequiresItsOwnConfirmationAndDoesNotUnlockTheWork() async throws {

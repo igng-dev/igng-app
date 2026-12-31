@@ -179,6 +179,8 @@ struct InkWorkDetailView: View {
     @State private var showReviewsSheet = false
     @State private var showReportSheet = false
     @State private var coverLightboxURL: String?
+    @State private var reloadGeneration = 0
+    @State private var comparingDownload = false
 
     private var isAuthenticated: Bool {
         context.session.isSignedIn && !context.session.authStatus.requiresReauth
@@ -233,7 +235,7 @@ struct InkWorkDetailView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("离线缓存")
-                        .disabled(!work.permitsOffline)
+                        .disabled(!work.canOpenDownloadMenu)
 
                         if let shareURL = context.endpoints.workWebURL(workID: work.id) {
                             ShareLink(
@@ -366,9 +368,9 @@ struct InkWorkDetailView: View {
         }
         .sheet(isPresented: $showDownloadSheet) {
             if let work {
-                InkOfflineDownloadSheet(
+                InkDownloadAccessSheet(
                     context: context,
-                    work: work,
+                    workID: work.id,
                     currentNodeID: hasStartedReading ? resumeEpisodeID : nil,
                     onOpenDownloads: nil,
                     onShowToast: { nav.showToast($0, kind: .success) },
@@ -431,6 +433,9 @@ struct InkWorkDetailView: View {
                     mediaIndex: context.offlineStorage.mediaIndex,
                     onDismiss: { coverLightboxURL = nil }
                 )
+                .environment(\.bentoImageSession, URL(string: url).map {
+                    InkCoverCache.allowsReuse($0, workID: workID, delivery: work?.coverDelivery)
+                } == true ? context.coverImages : nil)
             }
         }
     }
@@ -455,7 +460,8 @@ struct InkWorkDetailView: View {
                         title: work.title,
                         isGallery: work.isGallery,
                         endpoints: context.endpoints,
-                        mediaIndex: work.permitsOffline ? context.offlineStorage.mediaIndex : nil,
+                        mediaIndex: context.offlineStorage.mediaIndex,
+                        preferOffline: comparingDownload,
                         cornerRadius: BentoRadius.sm,
                         delivery: cover
                     )
@@ -803,24 +809,42 @@ struct InkWorkDetailView: View {
     }
 
     private func reloadAll(force: Bool) async {
+        reloadGeneration += 1
+        let generation = reloadGeneration
         loading = work == nil
         errorMessage = nil
-        if isAuthenticated {
-            await context.syncPendingLocalProgress(workIDFilter: workID)
-            await context.syncPendingLocalBookmarks(workIDFilter: workID)
+        comparingDownload = false
+        let saved = !force ? await context.offlineStorage.downloadedDetail(workID: workID) : nil
+        guard generation == reloadGeneration, !Task.isCancelled, context.isCurrentAccount else { return }
+        if let saved, !saved.requiresWarning {
+            comparingDownload = true
+            warning = nil
+            work = saved
+            loading = false
         }
         do {
-            let loaded = try await context.workRepository.getWorkDetail(workID: workID, force: force)
+            let loaded: InkWorkDetailDTO
+            if let saved, comparingDownload, try await context.workRepository.downloadIsCurrent(saved) {
+                loaded = saved
+            } else {
+                loaded = try await context.workRepository.getWorkDetail(workID: workID, force: force)
+            }
+            guard generation == reloadGeneration, !Task.isCancelled, context.isCurrentAccount else { return }
             warning = loaded.requiresWarning ? loaded : nil
             work = loaded.requiresWarning ? nil : loaded
         } catch {
+            guard generation == reloadGeneration, !Task.isCancelled, context.isCurrentAccount else { return }
             warning = nil
             work = nil
             errorMessage = InkErrorMapper.describe(error)
         }
+        comparingDownload = false
         loading = false
-
-        guard let loaded = work else { return }
+        if isAuthenticated, work != nil {
+            await context.syncPendingLocalProgress(workIDFilter: workID)
+            await context.syncPendingLocalBookmarks(workIDFilter: workID)
+        }
+        guard generation == reloadGeneration, !Task.isCancelled, context.isCurrentAccount, let loaded = work else { return }
         let repo = context.workRepository
         let libRepo = context.libraryRepository
         let wid = loaded.id

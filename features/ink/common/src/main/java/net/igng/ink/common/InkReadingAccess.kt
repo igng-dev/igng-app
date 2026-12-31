@@ -50,6 +50,10 @@ class InkReadingVisit<T> {
 
     fun refresh() { request++ }
 
+    fun showLocal(value: T) {
+        if (request == 0 && loading) data = value
+    }
+
     suspend fun load(fetch: suspend () -> ApiResult<T>) {
         error = null
         loading = true
@@ -69,11 +73,11 @@ fun <T> rememberInkReadingVisit(
     container: InkAppContainer,
     key: String,
     enabled: Boolean = true,
-    fetch: suspend () -> ApiResult<T>,
+    fetch: suspend InkReadingVisit<T>.() -> ApiResult<T>,
 ): InkReadingVisit<T> {
     val stamp by container.swrCache.sessionStamp.collectAsState()
     val visit = remember(key, stamp, enabled) { InkReadingVisit<T>() }
-    LaunchedEffect(visit, visit.request) { if (enabled) visit.load(fetch) }
+    LaunchedEffect(visit, visit.request) { if (enabled) visit.load { visit.fetch() } }
     return visit
 }
 

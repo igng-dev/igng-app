@@ -756,10 +756,18 @@ public struct InkWorkMetadataDTO: Codable, Equatable, Sendable {
 
 /// The cover-only endpoint never authorizes reading the work.
 public struct InkCoverResponseDTO: Decodable, Sendable {
+    public let viewerID: Int64?
+    public let editionVersion: Int?
+    public let visibility: String?
+    public let limited: Bool?
+    public let favorite: Bool?
     public let coverDelivery: InkMediaDeliveryDTO?
     public let coverURL: String?
 
     enum CodingKeys: String, CodingKey {
+        case viewerID = "viewer_id"
+        case editionVersion = "edition_version"
+        case visibility, limited, favorite
         case coverDelivery = "cover_delivery"
         case coverURL = "cover_url"
     }
@@ -2171,6 +2179,12 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
     public var permitsOffline: Bool {
         protectedOfflineUntil == nil ? offlineAllowed && permitsOnlinePreview : hasProtectedDownload
     }
+    // An elapsed grant can open the picker to ask for a new decision, but
+    // must never authorize an individual node or media request.
+    var canOpenDownloadMenu: Bool {
+        permitsOffline || (protectedOfflineUntil != nil && !requiresWarning)
+    }
+
     public var permitsOnlinePreview: Bool {
         visibility == "PUBLIC" && !supplementalLimited && supplementalWarnings.isEmpty &&
             accessState == "ALLOW" && !limited && warningChallenge == nil &&
@@ -2222,6 +2236,14 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
 
     public func canDownload(_ nodeID: String) -> Bool {
         permitsOffline && allowsPath(nodeID, allowConfirmed: hasProtectedDownload)
+    }
+
+    /// A saved chapter requires no new download grant. The online directory
+    /// still controls which ancestors and warnings may be shown in this reader.
+    func canUseDownloadedChapter(_ nodeID: String) -> Bool {
+        accessState == "ALLOW" && warningChallenge == nil &&
+            !["BANNED", "HIDDEN"].contains(moderation.level) &&
+            (!needsShelfConfirmation || favorite) && allowsPath(nodeID, allowConfirmed: favorite)
     }
 
     public func canPreview(_ nodeID: String) -> Bool {

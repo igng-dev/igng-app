@@ -8,6 +8,7 @@ import coil3.request.ErrorResult
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.delay
 import java.io.File
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -21,6 +22,11 @@ object InkOfflineMediaKeys {
         .joinToString("") { "%02x".format(it) }
 
     fun workId(url: String): Int? = V1_WORK_MEDIA_RE.find(url)?.groupValues?.get(1)?.toIntOrNull()
+
+    internal fun hasReadingContext(url: String): Boolean {
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        return !parsed.queryParameter("nodeId").isNullOrBlank() || !parsed.queryParameter("atNode").isNullOrBlank()
+    }
 
     fun normalizeMediaId(raw: String?): String? {
         val clean = raw?.trim()?.removePrefix("med_")?.trim().orEmpty()
@@ -42,6 +48,8 @@ class InkOfflineMediaIndex {
     fun replaceWorkEntries(workId: Int, mediaFiles: Map<String, File>) {
         workEntries[workId] = ConcurrentHashMap(mediaFiles)
     }
+
+    internal fun hasEntries(workId: Int): Boolean = workEntries.containsKey(workId)
 
     fun removeWork(workId: Int) { workEntries.remove(workId) }
 
@@ -95,7 +103,7 @@ internal class InkMediaCooldown(
  * multi-hundred-MB comics from duplicating into Coil's volatile 256 MB cacheDir LRU).
  */
 class InkOfflineMediaInterceptor(
-    private val offlineIndex: () -> InkOfflineMediaIndex?,
+    private val offline: suspend (String) -> File?,
 ) : Interceptor {
     override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
         val data = chain.request.data
@@ -105,8 +113,8 @@ class InkOfflineMediaInterceptor(
             is Uri -> data.toString()
             else -> null
         }
-        if (rawUrl != null && (rawUrl.startsWith("http://") || rawUrl.startsWith("https://"))) {
-            val localFile = offlineIndex()?.resolve(rawUrl)
+        if (rawUrl != null && InkOfflineMediaKeys.workId(rawUrl) != null) {
+            val localFile = offline(rawUrl)
             if (localFile != null) {
                 val updated = chain.request.newBuilder()
                     .data(localFile)

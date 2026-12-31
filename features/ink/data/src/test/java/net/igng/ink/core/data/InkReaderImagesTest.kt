@@ -24,7 +24,7 @@ class InkReaderImagesTest {
     private fun visit(
         localCopy: Boolean = false,
         active: () -> Boolean = { true },
-        offline: (String) -> File? = { null },
+        offline: suspend (String) -> File? = { null },
         fetch: suspend (String, File) -> Unit,
     ) = InkReaderImages({ root.root }, active, localCopy, offline, fetch)
 

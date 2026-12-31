@@ -129,9 +129,15 @@ class InkAppContainer(
             }
         }
     }.build()
-    val readerImages = InkReaderImageInterceptor(this, readingMediaClient, mediaCooldown)
-    private val offlineMediaInterceptor = InkOfflineMediaInterceptor {
-        if (networkInspector.isConnected()) null else offlineStorage.mediaIndex
+    private val mediaFetcher = InkMediaFileFetcher(readingMediaClient, mediaCooldown)
+    val readerImages = InkReaderImageInterceptor(this, mediaFetcher)
+    val coverImages = InkCoverImages(this, mediaFetcher)
+    private val offlineMediaInterceptor = InkOfflineMediaInterceptor { url ->
+        // Legacy history rows have only a cover_url. They cannot authorize a cached
+        // online cover. Explicit IMAGE projections go through coverImages above.
+        if (InkOfflineMediaKeys.hasReadingContext(url) || !isNetworkConnected()) {
+            offlineStorage.downloadedImage(url)
+        } else null
     }
 
     /**
@@ -147,6 +153,7 @@ class InkAppContainer(
         maxDiskCacheBytes = COVER_CACHE_MAX_BYTES,
         memoryCachePercent = 0.08,
         extraComponents = {
+            add(coverImages)
             add(offlineMediaInterceptor)
             add(mediaCooldown)
         },
@@ -166,6 +173,7 @@ class InkAppContainer(
         memoryCachePercent = 0.22,
         extraComponents = {
             add(readerImages)
+            add(coverImages)
             add(offlineMediaInterceptor)
             add(mediaCooldown)
         },
@@ -207,6 +215,7 @@ class InkAppContainer(
 
     val discoverRepository = InkDiscoverRepository(httpClient, swrCache)
     val libraryRepository = InkLibraryRepository(httpClient, swrCache, ::reconcileFreshLibraryPage) { id, stamp ->
+        if (stamp == currentSessionStamp()) coverImages.setRevoked(id, removed = true)
         val downloads = offlineDownloadManager
         if (stamp == currentSessionStamp() && downloads.tasks.value[id]?.isActive == true) {
             // Resume requires fresh permission for new bytes. Completed downloads remain intact.
@@ -724,6 +733,16 @@ class InkAppContainer(
 
     /** New online restrictions invalidate transient previews only. */
     private suspend fun reconcileFreshLibraryPage(page: InkLibraryDto, stamp: String) {
+        if (stamp != currentSessionStamp()) return
+        page.favorites.forEach { item ->
+            if (item.available && item.coverDelivery?.display == "IMAGE") coverImages.setRevoked(item.id, removed = false)
+        }
+        // A revocation on another device can leave old IMAGE cards in other tabs.
+        page.progress.forEach { entry ->
+            if (!entry.work.available || entry.work.coverDelivery?.display == "WARN_IMAGE") {
+                coverImages.setRevoked(entry.work.id, removed = true)
+            }
+        }
         val blocked = buildSet {
             (page.favorites + page.personalWorks).forEach {
                 if (!it.available || it.limited || it.visibility != "PUBLIC" || it.coverDelivery?.display == "WARN_IMAGE") add(it.id)
@@ -844,16 +863,15 @@ class InkAppContainer(
     fun prefetchShelfCovers(library: InkLibraryDto) {
         val now = System.currentTimeMillis()
         val urls = buildList {
-            library.progress.firstOrNull {
-                it.work.available && !it.work.limited && it.work.coverDelivery?.display != "WARN_IMAGE"
-            }?.work?.coverUrl?.let { add(it) }
-            library.favorites.asSequence()
-                .filter { it.available && !it.limited && it.coverDelivery?.display != "WARN_IMAGE" && !it.coverUrl.isNullOrBlank() }
-                .mapNotNull { it.coverUrl }
-                .forEach { add(it) }
+            library.progress.firstOrNull { it.work.available }?.work?.let { item ->
+                coverImages.prefetchModel(item.id, item.coverDelivery, item.coverUrl, item.limited)?.let { add(it) }
+            }
+            for (item in library.favorites) {
+                if (!item.available) continue
+                coverImages.prefetchModel(item.id, item.coverDelivery, item.coverUrl, item.limited)?.let { add(it) }
+                if (size >= COVER_PREFETCH_MAX_BURST) break
+            }
         }
-            .mapNotNull { endpoints.resolveMediaUrl(it) }
-            .filterNot { "/api/v1/" in it }
             .distinct()
             .take(COVER_PREFETCH_MAX_BURST)
 

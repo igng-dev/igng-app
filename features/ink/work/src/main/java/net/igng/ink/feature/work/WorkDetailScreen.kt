@@ -145,8 +145,13 @@ fun WorkDetailScreen(
         container.settingsRepository.localReadHistoryFlow(scopedUserId)
     }.collectAsState(initial = emptyList())
 
-    val workState = rememberInkReadingVisit(container, "work:$workId") {
-        container.workRepository.getWorkDetailCached(workId)
+    val workState = rememberInkReadingVisit<InkWorkDetailDto>(container, "work:$workId") {
+        val repository = container.workRepository
+        if (request == 0) {
+            repository.openDownloadedWork(workId) { showLocal(it) } ?: repository.getWorkDetailCached(workId)
+        } else {
+            repository.getWorkDetailCached(workId, forceRefresh = true)
+        }
     }
     val warning = workState.data?.takeIf { it.requiresWarning }
     if (warning != null) {
@@ -263,7 +268,7 @@ fun WorkDetailScreen(
             !isAuthenticated ->
                 localRecord?.nodeId?.takeIf { it.isNotBlank() }
                     ?: readableNodes.firstOrNull()?.id
-            localRecord?.pendingSync == true ->
+            localRecord != null && (localRecord.pendingSync || work?.fromDownload == true) ->
                 localRecord.nodeId?.takeIf { it.isNotBlank() }
                     ?: work?.position?.nodeId?.takeIf { it.isNotBlank() }
                     ?: readableNodes.firstOrNull()?.id
@@ -302,7 +307,7 @@ fun WorkDetailScreen(
                     onBack = onBack,
                     actions = {
                         if (work != null) {
-                            if (work.permitsOffline) {
+                            if (work.canOpenDownloadSheet) {
                                 IconButton(
                                     onClick = { showDownloadSheet = true },
                                     modifier = Modifier.size(40.dp),
@@ -641,7 +646,7 @@ fun WorkDetailScreen(
         )
     }
 
-    if (showDownloadSheet && work?.permitsOffline == true) {
+    if (showDownloadSheet && work?.canOpenDownloadSheet == true) {
         InkOfflineDownloadSheet(
             container = container,
             work = work,
@@ -978,7 +983,7 @@ private fun DirectoryEntryCard(
         }
 
         // Compact inline offline status / quick download bar
-        if (work.permitsOffline) {
+        if (work.canOpenDownloadSheet) {
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier

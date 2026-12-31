@@ -127,6 +127,19 @@ class InkOfflineStorage(
         return file.isFile && file.length() > 0L
     }
 
+    /** A cold reader can arrive after catalog hydration but before the background index sweep. */
+    internal suspend fun downloadedImage(url: String): File? = withContext(Dispatchers.IO) {
+        val workId = InkOfflineMediaKeys.workId(url) ?: return@withContext null
+        if (hasWork(workId) && !mediaIndex.hasEntries(workId)) {
+            workMutex(workId).withLock {
+                if (!mediaIndex.hasEntries(workId)) {
+                    readManifestBlocking(workId)?.takeIf { it.workId == workId }?.let(::indexWorkMedia)
+                }
+            }
+        }
+        mediaIndex.resolve(url)
+    }
+
     suspend fun readManifest(workId: Int): InkOfflineWorkManifest? = withContext(Dispatchers.IO) {
         readManifestBlocking(workId)
     }

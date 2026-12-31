@@ -423,20 +423,27 @@ public actor BentoImageSession {
     private var images: [URL: Data] = [:]
     private var pending: [URL: Task<Result, Error>] = [:]
 
-    public init(localOnly: Bool = false) { self.localOnly = localOnly }
+    public typealias Loader = @Sendable (URL, IgngHttpClient) async throws -> (data: Data, state: String?)
+    private let loader: Loader?
+
+    public init(localOnly: Bool = false, loader: Loader? = nil) {
+        self.localOnly = localOnly
+        self.loader = loader
+    }
 
     public func image(url: URL, client: IgngHttpClient) async throws -> (data: Data, state: String?) {
         guard !localOnly else { throw CocoaError(.fileReadNoSuchFile) }
         if let bytes = images[url] { return (bytes, "IMAGE") }
         if let task = pending[url] { return try await task.value }
-        let task = Task<Result, Error> {
+        let task = Task<Result, Error> { [loader] in
+            if let loader { return try await loader(url, client) }
             let result = try await client.mediaResponse(url: url, allowAnonymousFallback: !url.path.hasPrefix("/api/v1/"))
             return (result.data, result.state)
         }
         pending[url] = task
         defer { pending[url] = nil }
         let result = try await task.value
-        if result.state == "IMAGE", !result.data.isEmpty {
+        if loader == nil, result.state == "IMAGE", !result.data.isEmpty {
             images[url] = mapped(result.data)
         }
         return result
