@@ -117,16 +117,16 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Configure self-hosted Xcode 26.6 + iOS 27.0 SDK
+      - name: Configure self-hosted Xcode 26.6 for Simulator tests
         if: runner.environment == 'self-hosted'
         shell: bash
         run: |
           set -euo pipefail
-          source /usr/local/etc/xcode-ios27-env.sh
-          printf 'DEVELOPER_DIR=%s\nTOOLCHAINS=%s\n' "$DEVELOPER_DIR" "$TOOLCHAINS" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+          printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
           printf '%s\n/usr/local/opt/node@24/bin\n/usr/local/bin\n' "$DEVELOPER_DIR/usr/bin" >> "$GITHUB_PATH"
           xcodebuild -version
-          xcodebuild -showsdks | grep -i iphoneos
+          xcodebuild -showsdks | grep -i iphonesimulator
       - name: 校验检出提交与工作树
         run: |
           set -euo pipefail
