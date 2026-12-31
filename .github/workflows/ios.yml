@@ -90,8 +90,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
           GITHUB_SHA_VALUE: ${{ github.sha }}
-          FORCE_SELF_HOSTED: ${{ vars.FORCE_SELF_HOSTED_IOS }}
-          FALLBACK_ENABLED: ${{ vars.IOS_FALLBACK_ENABLED }}
+          FORCE_SELF_HOSTED: 'false'
+          FALLBACK_ENABLED: 'false'
         run: python3 scripts/ci.py ios-preflight
 
   ios_tests:
@@ -305,172 +305,9 @@ jobs:
             echo "coverage=$TESTS"
           } >> "$GITHUB_OUTPUT"
 
-  ios_self_hosted:
-    name: iOS 受控自托管 (${{ inputs.mode }})
-    needs: [preflight, ios_official]
-    # Hosted-first: only trusted refs with IOS_FALLBACK_ENABLED == 'true' and
-    # an eligible force/retryable official outcome may enter this runner pool.
-    if: >-
-      always() && !cancelled() &&
-      needs.preflight.result == 'success' &&
-      needs.preflight.outputs.plan_ok == 'true' &&
-      needs.preflight.outputs.eligible == 'true' &&
-      ((needs.preflight.outputs.force == 'true' && needs.ios_official.result == 'skipped') ||
-       (needs.ios_official.result == 'success' &&
-        needs.ios_official.outputs.infra_retryable == 'true' &&
-        needs.ios_official.outputs.passed != 'true'))
-    runs-on: [self-hosted, X64, macOS, macos26-dev]
-    timeout-minutes: ${{ inputs.mode == 'package' && 25 || 60 }}
-    permissions:
-      contents: read
-    env:
-      LEG: self-hosted
-      SOURCE_SHA: ${{ inputs.source_sha }}
-      VERSION: ${{ inputs.version }}
-      BUILD: ${{ inputs.build }}
-      MODE: ${{ inputs.mode }}
-      SCHEMES: ${{ needs.preflight.outputs.schemes }}
-      TESTS: ${{ needs.preflight.outputs.tests }}
-      FAMILIES: ${{ needs.preflight.outputs.families }}
-      TREE: ${{ needs.preflight.outputs.tree }}
-      POLICY: ${{ needs.preflight.outputs.policy }}
-    outputs:
-      passed: ${{ steps.final.outputs.passed }}
-      infra_retryable: ${{ steps.final.outputs.infra_retryable }}
-      coverage: ${{ steps.final.outputs.coverage }}
-      artifact_id: ${{ steps.final.outputs.artifact_id }}
-      artifact_name: ${{ steps.final.outputs.artifact_name }}
-      sdk: ${{ steps.final.outputs.sdk }}
-      toolchain: ${{ steps.final.outputs.toolchain }}
-    steps:
-      - name: 校验目标自托管 runner 身份
-        run: test "$RUNNER_NAME" = "macos26-dev-igng-dev"
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-      - name: 校验检出提交与工作树
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test "$(git rev-parse HEAD^{tree})" = "$TREE"
-      - name: 探测 Xcode、SDK 与模拟器并准备隔离目录
-        id: probe_env
-        run: python3 ios/scripts/probe.py --ci --out "$RUNNER_TEMP/ios-probe.json" --families "$FAMILIES"
-      - name: 校验边界与设计同步
-        id: boundaries
-        if: steps.probe_env.outputs.ok == 'true'
-        run: |
-          set -euo pipefail
-          python3 ios/scripts/sync-design.py --check
-          python3 ios/scripts/check-boundaries.py
-      - name: 运行 Swift 包与模拟器测试
-        id: tests
-        if: steps.probe_env.outputs.ok == 'true' && inputs.mode != 'package'
-        run: python3 ios/scripts/run-tests.py 40
-      - name: 构建并校验未签名 IPA
-        id: build
-        if: steps.probe_env.outputs.ok == 'true'
-        run: |
-          set -euo pipefail
-          scratch="$IOS_SCRATCH"
-          export BUILD_SCRATCH_ROOT="$scratch/package"
-          packages=()
-          case "$MODE" in
-            package|regression)
-              packages=(all)
-              ;;
-            verify)
-              IFS=',' read -ra schemes <<< "$SCHEMES"
-              for scheme in "${schemes[@]}"; do
-                packages+=("$(printf '%s' "$scheme" | tr '[:upper:]' '[:lower:]')")
-              done
-              ;;
-          esac
-          bash ios/scripts/build-unsigned-ipa.sh "${packages[@]}"
-          tests_value="package"
-          if [ -f "$scratch/reports/tests.txt" ]; then tests_value=$(cat "$scratch/reports/tests.txt"); fi
-          python3 ios/scripts/write-evidence.py \
-            --ipa-dir "$scratch/package/ipa" \
-            --out-dir "$scratch/artifact" \
-            --source-sha "$SOURCE_SHA" \
-            --tree "$TREE" \
-            --version "$VERSION" \
-            --build "$BUILD" \
-            --mode "$MODE" \
-            --schemes "$SCHEMES" \
-            --tests "$tests_value" \
-            --sdk "$IOS_SDK" \
-            --toolchain "$IOS_TOOLCHAIN" \
-            --policy "$POLICY" \
-            --reports-dir "$scratch/reports"
-      - name: 上传 iOS 产物与验证证据
-        id: upload
-        if: steps.probe_env.outputs.ok == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ios-${{ inputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.LEG }}
-          path: ${{ steps.probe_env.outputs.dir }}/artifact
-          if-no-files-found: error
-          retention-days: 1
-      - name: 汇总生产者结果
-        id: final
-        if: always()
-        env:
-          PROBE_OK: ${{ steps.probe_env.outputs.ok }}
-          RETRYABLE: ${{ steps.probe_env.outputs.retryable }}
-          BOUNDARY_OUTCOME: ${{ steps.boundaries.outcome }}
-          TEST_OUTCOME: ${{ steps.tests.outcome }}
-          BUILD_OUTCOME: ${{ steps.build.outcome }}
-          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
-          UPLOAD_ID: ${{ steps.upload.outputs.artifact-id }}
-        run: |
-          set -euo pipefail
-          artifact_name="ios-${SOURCE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${LEG}"
-          artifact_id="${UPLOAD_ID:-$artifact_name}"
-          {
-            echo "artifact_id=$artifact_id"
-            echo "artifact_name=$artifact_name"
-            echo "sdk=${IOS_SDK:-}"
-            echo "toolchain=${IOS_TOOLCHAIN:-}"
-          } >> "$GITHUB_OUTPUT"
-          if [ "$RETRYABLE" = "true" ]; then
-            {
-              echo "passed=false"
-              echo "infra_retryable=true"
-              echo "coverage="
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "$PROBE_OK" != "true" ]; then
-            {
-              echo "passed=false"
-              echo "infra_retryable=false"
-              echo "coverage="
-            } >> "$GITHUB_OUTPUT"
-            echo "::error::iOS probe failed without recognized retryable classification"
-            exit 1
-          fi
-          expected_tests=success
-          if [ "$MODE" = "package" ]; then expected_tests=skipped; fi
-          if [ "$BOUNDARY_OUTCOME" != "success" ] || [ "$TEST_OUTCOME" != "$expected_tests" ] || [ "$BUILD_OUTCOME" != "success" ] || [ "$UPLOAD_OUTCOME" != "success" ]; then
-            {
-              echo "passed=false"
-              echo "infra_retryable=false"
-              echo "coverage="
-            } >> "$GITHUB_OUTPUT"
-            echo "::error::iOS leg failed (boundary=$BOUNDARY_OUTCOME test=$TEST_OUTCOME build=$BUILD_OUTCOME upload=$UPLOAD_OUTCOME)"
-            exit 1
-          fi
-          {
-            echo "passed=true"
-            echo "infra_retryable=false"
-            echo "coverage=$TESTS"
-          } >> "$GITHUB_OUTPUT"
-
   ios_gate:
     name: iOS Gate
-    needs: [preflight, ios_official, ios_self_hosted]
+    needs: [preflight, ios_official]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -499,14 +336,14 @@ jobs:
           OFFICIAL_ARTIFACT_NAME: ${{ needs.ios_official.outputs.artifact_name }}
           OFFICIAL_SDK: ${{ needs.ios_official.outputs.sdk }}
           OFFICIAL_TOOLCHAIN: ${{ needs.ios_official.outputs.toolchain }}
-          FALLBACK_RESULT: ${{ needs.ios_self_hosted.result }}
-          FALLBACK_PASSED: ${{ needs.ios_self_hosted.outputs.passed }}
-          FALLBACK_RETRYABLE: ${{ needs.ios_self_hosted.outputs.infra_retryable }}
-          FALLBACK_COVERAGE: ${{ needs.ios_self_hosted.outputs.coverage }}
-          FALLBACK_ARTIFACT_ID: ${{ needs.ios_self_hosted.outputs.artifact_id }}
-          FALLBACK_ARTIFACT_NAME: ${{ needs.ios_self_hosted.outputs.artifact_name }}
-          FALLBACK_SDK: ${{ needs.ios_self_hosted.outputs.sdk }}
-          FALLBACK_TOOLCHAIN: ${{ needs.ios_self_hosted.outputs.toolchain }}
+          FALLBACK_RESULT: skipped
+          FALLBACK_PASSED: ''
+          FALLBACK_RETRYABLE: ''
+          FALLBACK_COVERAGE: ''
+          FALLBACK_ARTIFACT_ID: ''
+          FALLBACK_ARTIFACT_NAME: ''
+          FALLBACK_SDK: ''
+          FALLBACK_TOOLCHAIN: ''
           TREE: ${{ needs.preflight.outputs.tree }}
           SCHEMES: ${{ needs.preflight.outputs.schemes }}
           REQUIRED_TESTS: ${{ needs.preflight.outputs.tests }}
