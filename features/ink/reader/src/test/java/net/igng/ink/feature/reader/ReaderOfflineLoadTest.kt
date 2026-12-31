@@ -26,6 +26,15 @@ import org.junit.Test
 class ReaderOfflineLoadTest {
 
     @Test
+    fun overlappingComicWindowsNeverRequestUncacheableGatewayPages() {
+        val api = InkSiteEndpoints()
+        val pages = (1..24).map { api.workMediaUrl(7, "page$it")!! }
+        assertTrue(pages.windowed(4).flatMap(::prefetchableReaderImages).isEmpty())
+        val reusable = "https://images.example.org/cover.webp"
+        assertEquals(listOf(reusable), prefetchableReaderImages(pages + listOf(reusable, reusable)))
+    }
+
+    @Test
     fun offlineDownloadedChapterLoadsWithoutNetworkAndMissingFailsFast() = runBlocking {
         val root = Files.createTempDirectory("ink_reader_offline_test_").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)

@@ -120,6 +120,15 @@ class InkAppContainer(
     val readingEventStream = InkReadingEventStream(httpClient)
     val deviceId: String get() = sessionStore.getOrCreateDeviceId()
     val deviceDisplayName: String = InkClockCalibrator.friendlyDeviceName()
+    private val mediaCooldown = InkMediaCooldown()
+    private val readingMediaClient = httpClient.mediaOkHttpClient.newBuilder().addInterceptor { chain ->
+        val request = chain.request()
+        chain.proceed(request).also { response ->
+            if (response.code == 429 && InkOfflineMediaKeys.workId(request.url.toString()) != null) {
+                mediaCooldown.record(response.header("Retry-After")?.trim()?.toLongOrNull())
+            }
+        }
+    }.build()
     private val offlineMediaInterceptor = InkOfflineMediaInterceptor {
         if (networkInspector.isConnected()) null else offlineStorage.mediaIndex
     }
@@ -131,12 +140,15 @@ class InkAppContainer(
      */
     val coverImageLoader: ImageLoader = IgngImageLoaderFactory.create(
         context = appContext,
-        mediaOkHttpClient = httpClient.mediaOkHttpClient,
+        mediaOkHttpClient = readingMediaClient,
         diskCacheDirName = COVER_CACHE_DIR,
         useFilesDir = true,
         maxDiskCacheBytes = COVER_CACHE_MAX_BYTES,
         memoryCachePercent = 0.08,
-        extraComponents = { add(offlineMediaInterceptor) },
+        extraComponents = {
+            add(offlineMediaInterceptor)
+            add(mediaCooldown)
+        },
     )
 
     /**
@@ -146,12 +158,15 @@ class InkAppContainer(
      */
     val imageLoader: ImageLoader = IgngImageLoaderFactory.create(
         context = appContext,
-        mediaOkHttpClient = httpClient.mediaOkHttpClient,
+        mediaOkHttpClient = readingMediaClient,
         diskCacheDirName = IgngImageLoaderFactory.DEFAULT_DISK_CACHE_DIR_NAME,
         useFilesDir = false,
         maxDiskCacheBytes = CONTENT_IMAGE_CACHE_MAX_BYTES,
         memoryCachePercent = 0.22,
-        extraComponents = { add(offlineMediaInterceptor) },
+        extraComponents = {
+            add(offlineMediaInterceptor)
+            add(mediaCooldown)
+        },
     )
 
     val settingsRepository = InkSettingsRepository(appContext)
@@ -189,7 +204,18 @@ class InkAppContainer(
     )
 
     val discoverRepository = InkDiscoverRepository(httpClient, swrCache)
-    val libraryRepository = InkLibraryRepository(httpClient, swrCache, ::reconcileFreshLibraryPage)
+    val libraryRepository = InkLibraryRepository(httpClient, swrCache, ::reconcileFreshLibraryPage) { id, stamp ->
+        val downloads = offlineDownloadManager
+        if (stamp == currentSessionStamp()) {
+            val saved = downloads.storage.readWorkDetail(id)
+            if (saved?.permitsProtectedOffline == true && saved.favorite && (saved.shelfWarning || saved.limited)) {
+                downloads.deleteOfflineWork(id)
+            } else if (saved == null && downloads.tasks.value[id]?.isActive == true) {
+                // A task preparing its first snapshot must obtain a new decision before saving it.
+                downloads.pauseDownload(id)
+            }
+        }
+    }
     private class OfflineLibrary(
         val owner: Long?,
         val storage: InkOfflineStorage,
@@ -716,7 +742,18 @@ class InkAppContainer(
             swrCache.evictByTag(InkCacheTags.work(id), InkCacheTags.WORKS, InkCacheTags.NODES)
             swrCache.removeSessionContent(InkDiskCodecs.chapterPrefix(id), stamp, byPrefix = true)
             if (downloads.storage.hasWork(id) || downloads.tasks.value[id]?.isActive == true) {
-                downloads.deleteOfflineWork(id)
+                if (!page.allowsResume(id)) {
+                    downloads.deleteOfflineWork(id)
+                } else if (downloads.storage.catalog.value[id]?.protectedOfflineUntil != null ||
+                    downloads.tasks.value[id]?.isActive == true) {
+                    // Summary visibility alone does not revoke a private grant. Only a fresh,
+                    // account-scoped detail response can renew or invalidate the saved edition.
+                    val snapshot = currentLibrary()
+                    if (snapshot.downloads !== downloads) return
+                    snapshot.repository.getWorkDetail(id)
+                } else {
+                    downloads.deleteOfflineWork(id)
+                }
             }
         }
     }
@@ -834,6 +871,7 @@ class InkAppContainer(
                 .forEach { add(it) }
         }
             .mapNotNull { endpoints.resolveMediaUrl(it) }
+            .filterNot { "/api/v1/" in it }
             .distinct()
             .take(COVER_PREFETCH_MAX_BURST)
 

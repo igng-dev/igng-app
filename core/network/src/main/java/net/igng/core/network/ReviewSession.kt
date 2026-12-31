@@ -59,6 +59,14 @@ class ReviewSession internal constructor(
         return true
     }
 
+    /** An explicit change to a saved consent supersedes the visit's temporary confirmations. */
+    @Synchronized
+    fun forget(target: String) {
+        syncOwner()
+        val url = key(target.toHttpUrlOrNull()) ?: return
+        grants.removeAll { it.target == url }
+    }
+
     /** A hint for revalidation only. A server response is still required before display. */
     @Synchronized
     fun hasConfirmation(target: String, subjects: Set<String>): Boolean {

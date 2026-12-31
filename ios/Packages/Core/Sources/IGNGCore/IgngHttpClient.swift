@@ -589,7 +589,7 @@ public final class IgngHttpClient: @unchecked Sendable {
 
     /// Header evidence is from the exact requested URL. A redirect never grants access or caching.
     public func mediaResponse(url: URL, allowAnonymousFallback: Bool = false) async throws
-        -> (data: Data, state: String?, challenge: String?, cacheable: Bool) {
+        -> (data: Data, state: String?, challenge: String?, cacheable: Bool, offlineAllowed: Bool) {
         let session = tokenRefresher?.snapshot()
         let outcome = await executeWithSessionHandling(
             useMediaSession: true,
@@ -615,11 +615,12 @@ public final class IgngHttpClient: @unchecked Sendable {
         }
         switch outcome {
         case .success(let data, _, let response):
-            guard response.url == url else { return (data, nil, nil, false) }
+            guard response.url == url else { return (data, nil, nil, false, false) }
             let state = response.value(forHTTPHeaderField: "X-IGNG-Image-State")
             return (data, state, response.value(forHTTPHeaderField: "X-IGNG-Review-Challenge"),
-                    state == "IMAGE" && response.value(forHTTPHeaderField: "X-IGNG-Cacheable") == "1")
-        case .notModified: return (Data(), nil, nil, false)
+                    state == "IMAGE" && response.value(forHTTPHeaderField: "X-IGNG-Cacheable") == "1",
+                    state == "IMAGE" && response.value(forHTTPHeaderField: "X-IGNG-Offline-Allowed") == "1")
+        case .notModified: return (Data(), nil, nil, false, false)
         case .failure(_, _, let error): throw error
         }
     }

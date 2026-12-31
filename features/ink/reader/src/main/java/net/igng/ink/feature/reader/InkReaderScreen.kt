@@ -92,7 +92,7 @@ import net.igng.ink.common.InkOfflineDownloadSheet
 import net.igng.ink.common.InkReportSheet
 import net.igng.ink.common.InkTocSheet
 import net.igng.ink.common.InkAdditionalWarnings
-import net.igng.ink.common.InkReadingWarning
+import net.igng.ink.common.InkWorkWarning
 import net.igng.ink.common.rememberInkReadingVisit
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCachePolicies
@@ -871,7 +871,7 @@ fun InkReaderScreen(
     }
 
     if (work?.requiresWarning == true) {
-        InkReadingWarning(container, workId, work.warningChallenge, work.warningMessage, onBack, {
+        InkWorkWarning(container, work, authed, onRequireLogin, onShowMessage, onBack, {
             holder.work = null
             holder.workLoadAttempt++
         })

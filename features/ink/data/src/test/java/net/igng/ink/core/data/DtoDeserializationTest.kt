@@ -118,6 +118,9 @@ class DtoDeserializationTest {
     fun warningsExcludeReaderDataAndCannotSeedOffline() {
         val work = json.decodeFromString(InkWorkDetailDto.serializer(), loadFixture("work_warning.json"))
         assertTrue(work.requiresWarning && !work.permitsOffline)
+        assertTrue(work.needsShelfConfirmation && !work.favorite)
+        assertEquals("IMAGE", work.coverDelivery?.display)
+        assertEquals(work.coverUrl, work.coverDelivery?.url)
         assertTrue(work.nodes.isEmpty() && work.mediaUrls.isEmpty() && !work.warningChallenge.isNullOrBlank())
         val node = json.decodeFromString(InkNodeDetailDto.serializer(), loadFixture("node_warning.json"))
         assertTrue(node.requiresWarning && !node.permitsOffline)

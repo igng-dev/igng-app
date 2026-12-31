@@ -245,11 +245,13 @@ struct InkShelfTabView: View {
                     }
                     NavigationLink("查看作品详情", value: InkRoute.workDetail(book.id))
                 }
-                if book.available && book.visibility == "PUBLIC" && !book.limited {
+                if book.available {
                     Button("离线缓存章节") {
                         Task {
                             if let detail = try? await context.workRepository.getWorkDetail(workID: book.id) {
-                                if detail.permitsOffline {
+                                if detail.requiresWarning {
+                                    nav.showToast("请先在作品详情确认查看限制内容", kind: .warning)
+                                } else if detail.permitsOffline {
                                     downloadPickerWork = detail
                                 } else {
                                     nav.showToast("该作品仅支持在线阅读", kind: .warning)
@@ -272,7 +274,7 @@ struct InkShelfTabView: View {
                     Button("移出书架", role: .destructive) {
                         Task {
                             do {
-                                _ = try await context.libraryRepository.setFavorite(workID: book.id, favorite: false)
+                                _ = try await context.changeShelf(workID: book.id, favorite: false)
                                 library?.favorites.removeAll { $0.id == book.id }
                                 nav.showToast("已移出书架", kind: .success)
                             } catch {
@@ -776,7 +778,7 @@ struct InkShelfTabView: View {
                     Task {
                         batchBusy = true
                         var queuedWorks = 0
-                        let eligible = favorites.filter { $0.available && !$0.limited && $0.visibility == "PUBLIC" }
+                        let eligible = favorites.filter { $0.available }
                         for wid in selectedIDs.intersection(eligible.map(\.id)) {
                             if let count = try? await context.downloadManager.enqueueUpdateForWork(workID: wid), count > 0 {
                                 queuedWorks += 1
@@ -797,7 +799,7 @@ struct InkShelfTabView: View {
                         guard !filter.isPersonal else { batchBusy = false; return }
                         let targets = selectedIDs.intersection(favorites.map(\.id))
                         for wid in targets {
-                            _ = try? await context.libraryRepository.setFavorite(workID: wid, favorite: false)
+                            _ = try? await context.changeShelf(workID: wid, favorite: false)
                         }
                         library?.favorites.removeAll { targets.contains($0.id) }
                         selectedIDs.removeAll()

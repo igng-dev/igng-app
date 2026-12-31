@@ -1655,11 +1655,14 @@ public struct InkLibraryDTO: Codable, Equatable, Sendable {
     }
 
     var offlineExclusions: Set<Int> {
-        var ids = Set((favorites + personalWorks).filter { !$0.available || $0.visibility != "PUBLIC" || $0.limited }.map(\.id))
-        for record in progress where !record.work.available || record.work.visibility != "PUBLIC" || record.work.limited {
-            ids.insert(record.id)
-        }
-        return ids
+        Set((favorites + personalWorks).filter { !$0.available }.map(\.id))
+            .union(progress.filter { !$0.work.available }.map(\.id))
+    }
+
+    var offlineRechecks: Set<Int> {
+        Set((favorites + personalWorks).filter { $0.visibility != "PUBLIC" || $0.limited }.map(\.id))
+            .union(progress.filter { $0.work.visibility != "PUBLIC" || $0.work.limited }.map(\.id))
+            .subtracting(offlineExclusions)
     }
 
     /// A work may appear in favorites, history and personal works independently.
@@ -2149,8 +2152,25 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var limited = false
+    public var shelfWarning = false
+    public var needsShelfConfirmation: Bool {
+        shelfWarning || requiresWarning || limited || moderation.level == "LIMITED" || supplementalLimited ||
+            coverDelivery?.display == "WARN_IMAGE" || reviews.values.contains { $0.level == "LIMITED" } ||
+            mediaDelivery.values.contains { $0.display == "WARN_IMAGE" }
+    }
+
     public var offlineAllowed = false
-    public var permitsOffline: Bool { offlineAllowed && permitsOnlinePreview }
+    public var protectedOfflineUntil: Int64?
+    public var hasProtectedDownload: Bool {
+        guard let until = protectedOfflineUntil, until > Int64(Date().timeIntervalSince1970) else { return false }
+        return accessState == "ALLOW" && warningChallenge == nil &&
+            supplementalWarnings.isEmpty && coverDelivery?.warningChallenge == nil &&
+            !mediaDelivery.values.contains(where: { $0.warningChallenge != nil }) &&
+            !["BANNED", "HIDDEN"].contains(moderation.level)
+    }
+    public var permitsOffline: Bool {
+        protectedOfflineUntil == nil ? offlineAllowed && permitsOnlinePreview : hasProtectedDownload
+    }
     public var permitsOnlinePreview: Bool {
         visibility == "PUBLIC" && !supplementalLimited && supplementalWarnings.isEmpty &&
             accessState == "ALLOW" && !limited && warningChallenge == nil &&
@@ -2200,15 +2220,23 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    public func canDownload(_ nodeID: String) -> Bool { offlineAllowed && canPreview(nodeID) }
+    public func canDownload(_ nodeID: String) -> Bool {
+        permitsOffline && allowsPath(nodeID, allowConfirmed: hasProtectedDownload)
+    }
 
     public func canPreview(_ nodeID: String) -> Bool {
-        guard permitsOnlinePreview, !nodeID.isEmpty else { return false }
+        permitsOnlinePreview && allowsPath(nodeID, allowConfirmed: false)
+    }
+
+    private func allowsPath(_ nodeID: String, allowConfirmed: Bool) -> Bool {
+        guard !nodeID.isEmpty else { return false }
         var seen = Set<String>()
         var current = nodeID
         while !current.isEmpty {
-            guard seen.insert(current).inserted, reviews[current]?.accessState != "WARNING",
-                  !["LIMITED", "BANNED", "HIDDEN"].contains(reviews[current]?.level ?? ""),
+            let review = reviews[current]
+            guard seen.insert(current).inserted, review?.accessState != "WARNING",
+                  !["BANNED", "HIDDEN"].contains(review?.level ?? ""),
+                  review?.level != "LIMITED" || (allowConfirmed && review?.accessState == "ALLOW"),
                   let entry = nodes.first(where: { $0.id == current }) else { return false }
             current = entry.parentID ?? ""
         }
@@ -2223,6 +2251,8 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
         case supplementalWarnings = "supplemental_warnings"
         case supplementalLimited = "supplemental_limited"
         case offlineAllowed = "offline_allowed"
+        case shelfWarning = "shelf_warning"
+        case protectedOfflineUntil = "protected_offline_until"
         case id, type, visibility, metadata, nodes, reviews, moderation, rights, author, rating, stats, favorite, position, reading
         case isOwner = "is_owner"
         case editionVersion = "edition_version"
@@ -2385,6 +2415,8 @@ public struct InkWorkDetailDTO: Codable, Equatable, Identifiable, Sendable {
         supplementalWarnings = try c.decodeIfPresent([InkSupplementalWarningDTO].self, forKey: .supplementalWarnings) ?? []
         supplementalLimited = try c.decodeIfPresent(Bool.self, forKey: .supplementalLimited) ?? false
         offlineAllowed = try c.decodeIfPresent(Bool.self, forKey: .offlineAllowed) ?? false
+        shelfWarning = try c.decodeIfPresent(Bool.self, forKey: .shelfWarning) ?? false
+        protectedOfflineUntil = try c.decodeIfPresent(Int64.self, forKey: .protectedOfflineUntil)
         id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
         type = try c.decodeIfPresent(String.self, forKey: .type) ?? "MANUSCRIPT"
         visibility = try c.decodeIfPresent(String.self, forKey: .visibility) ?? "PUBLIC"
@@ -2699,6 +2731,15 @@ public struct InkNodeDetailDTO: Codable, Equatable, Sendable {
         accessState == "ALLOW" && !limited && warningChallenge == nil &&
             !mediaDelivery.values.contains(where: { $0.warningChallenge != nil }) &&
             !["LIMITED", "BANNED", "HIDDEN"].contains(review.level)
+    }
+
+    // Explicit downloads never grant permission to keep excerpts or prefetch neighbors.
+    public func permitsDownload(in work: InkWorkDetailDTO) -> Bool {
+        guard work.editionVersion == editionVersion, work.canDownload(node.id), redirectNodeID == nil else { return false }
+        if !work.hasProtectedDownload { return permitsOffline }
+        return accessState == "ALLOW" && warningChallenge == nil &&
+            !mediaDelivery.values.contains(where: { $0.warningChallenge != nil }) &&
+            !["BANNED", "HIDDEN"].contains(review.level) && review.accessState != "WARNING"
     }
 
     public func resolvePageURL(_ page: InkComicPageDTO, workID: Int, endpoints: InkSiteEndpoints) -> String? {
@@ -4332,7 +4373,17 @@ public struct InkMyModerationDTO: Codable, Equatable, Sendable {
 
 public struct InkFavoriteRequest: Codable, Equatable, Sendable {
     public let favorite: Bool
-    public init(favorite: Bool) { self.favorite = favorite }
+    public let confirmLimited: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case favorite
+        case confirmLimited = "confirm_limited"
+    }
+
+    public init(favorite: Bool, confirmLimited: Bool = false) {
+        self.favorite = favorite
+        self.confirmLimited = favorite && confirmLimited ? true : nil
+    }
 }
 
 public struct InkFollowAuthorRequest: Codable, Equatable, Sendable {

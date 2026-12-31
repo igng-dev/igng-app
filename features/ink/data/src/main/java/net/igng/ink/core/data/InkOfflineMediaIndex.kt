@@ -4,6 +4,9 @@ import android.net.Uri
 import coil3.intercept.Interceptor
 import coil3.request.CachePolicy
 import coil3.request.ImageResult
+import coil3.request.ErrorResult
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.delay
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -28,16 +31,17 @@ object InkOfflineMediaKeys {
 
 /** Only an exact, server-approved URL within the active account's library may resolve a local file. */
 class InkOfflineMediaIndex {
-    private val workEntries = ConcurrentHashMap<Int, ConcurrentHashMap<String, File>>()
+    private class Entries(val files: ConcurrentHashMap<String, File>, val until: Long?)
+    private val workEntries = ConcurrentHashMap<Int, Entries>()
 
     fun registerMedia(workId: Int, mediaId: String, file: File) {
         if (file.isFile && file.length() > 0L) {
-            workEntries.computeIfAbsent(workId) { ConcurrentHashMap() }[mediaId] = file
+            workEntries.computeIfAbsent(workId) { Entries(ConcurrentHashMap(), null) }.files[mediaId] = file
         }
     }
 
-    fun replaceWorkEntries(workId: Int, mediaFiles: Map<String, File>) {
-        workEntries[workId] = ConcurrentHashMap(mediaFiles)
+    fun replaceWorkEntries(workId: Int, mediaFiles: Map<String, File>, until: Long? = null) {
+        workEntries[workId] = Entries(ConcurrentHashMap(mediaFiles), until)
     }
 
     fun removeWork(workId: Int) { workEntries.remove(workId) }
@@ -47,8 +51,41 @@ class InkOfflineMediaIndex {
     fun resolve(rawUrl: String?): File? {
         val url = rawUrl?.trim() ?: return null
         val id = InkOfflineMediaKeys.workId(url) ?: return null
-        return workEntries[id]?.get(InkOfflineMediaKeys.variantKey(url))
+        val entries = workEntries[id] ?: return null
+        if (entries.until != null && entries.until <= System.currentTimeMillis() / 1000L) return null
+        return entries.files[InkOfflineMediaKeys.variantKey(url)]
             ?.takeIf { it.isFile && it.length() > 0L }
+    }
+}
+
+/** Shared by visible images only. Never block a network thread, or hold up unrelated JSON reads. */
+internal class InkMediaCooldown(
+    private val now: () -> Long = { System.nanoTime() / 1_000_000L },
+) : Interceptor {
+    private val deadline = AtomicLong()
+
+    fun record(seconds: Long?) {
+        val until = now() + (seconds ?: 2L).coerceIn(1L, Int.MAX_VALUE.toLong()) * 1000L
+        deadline.updateAndGet { maxOf(it, until) }
+    }
+
+    suspend fun awaitReady() {
+        while (true) {
+            val wait = deadline.get() - now()
+            if (wait <= 0L) return
+            delay(wait)
+        }
+    }
+
+    override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
+        val request = chain.request
+        if (InkOfflineMediaKeys.workId(request.data.toString()) == null) return chain.proceed()
+        awaitReady()
+        val result = chain.proceed()
+        if (result !is ErrorResult || deadline.get() <= now()) return result
+        // A single retry after Retry-After, automatically cancelled when the page leaves composition.
+        awaitReady()
+        return chain.proceed()
     }
 }
 

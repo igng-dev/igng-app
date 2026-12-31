@@ -93,7 +93,8 @@ import net.igng.ink.common.InkOfflineDownloadSheet
 import net.igng.ink.common.InkReportSheet
 import net.igng.ink.common.InkTocSheet
 import net.igng.ink.common.InkAdditionalWarnings
-import net.igng.ink.common.InkReadingWarning
+import net.igng.ink.common.InkWorkWarning
+import net.igng.ink.common.rememberInkShelfAction
 import net.igng.ink.common.rememberInkReadingVisit
 import net.igng.ink.core.data.InkAppContainer
 import net.igng.ink.core.data.InkCacheKeys
@@ -149,7 +150,7 @@ fun WorkDetailScreen(
     }
     val warning = workState.data?.takeIf { it.requiresWarning }
     if (warning != null) {
-        InkReadingWarning(container, workId, warning.warningChallenge, warning.warningMessage, onBack, workState::refresh)
+        InkWorkWarning(container, warning, authed, onRequireLogin, onShowMessage, onBack, workState::refresh)
         return
     }
 
@@ -161,13 +162,9 @@ fun WorkDetailScreen(
     val activeDownloadTask = downloadTasks[workId]
 
     val work = workState.data
-    var favoriteOverride by remember(workId) { mutableStateOf<Boolean?>(null) }
-    var favoriteBusy by remember { mutableStateOf(false) }
+    val shelf = rememberInkShelfAction(container, work, authed, onRequireLogin, onShowMessage, workState::refresh)
     var synopsisExpanded by remember { mutableStateOf(false) }
 
-    LaunchedEffect(work?.favorite) {
-        favoriteOverride = null
-    }
     LaunchedEffect(work?.editionVersion, work?.nodes?.size) {
         val loaded = work ?: return@LaunchedEffect
         if (container.offlineStorage.hasWork(workId)) {
@@ -254,7 +251,6 @@ fun WorkDetailScreen(
     var showReportSheet by remember { mutableStateOf(false) }
     var coverLightboxUrl by remember(workState, work?.coverUrl, work?.coverDelivery) { mutableStateOf<String?>(null) }
 
-    val isFavorited = favoriteOverride ?: work?.favorite ?: false
     val localRecord = remember(localHistory, workId) { localHistory.firstOrNull { it.workId == workId } }
 
     // Resolve resume chapter/episode node + readable chapter list (comic IMAGE page IDs map cleanly to their parent episode)
@@ -589,34 +585,14 @@ fun WorkDetailScreen(
             // Fixed Bottom Dual-Action Bar (Shelf Toggle + Single Primary Read CTA)
             if (work != null) {
                 WorkDetailBottomBar(
-                    isFavorited = isFavorited,
-                    favoriteBusy = favoriteBusy,
+                    isFavorited = work.favorite,
+                    favoriteBusy = shelf.busy || workState.isUserRefreshing,
                     hasStartedReading = hasStartedReading,
                     resumeLabel = resumeNode?.let { InkFormatters.displayNodeTitle(it) },
                     canStart = readableNodes.isNotEmpty(),
                     onToggleShelf = {
-                        if (!authed) {
-                            onRequireLogin()
-                            return@WorkDetailBottomBar
-                        }
-                        if (favoriteBusy) return@WorkDetailBottomBar
-                        val targetFav = !isFavorited
                         haptic(IgngHapticKind.Confirm)
-                        scope.launch {
-                            favoriteBusy = true
-                            favoriteOverride = targetFav
-                            when (val res = container.libraryRepository.setFavorite(work.id, targetFav)) {
-                                is ApiResult.Success -> {
-                                    favoriteOverride = res.data.favorite
-                                    onShowMessage(if (res.data.favorite) "已加入书架" else "已移出书架")
-                                }
-                                is ApiResult.Failure -> {
-                                    favoriteOverride = null
-                                    onShowMessage(res.error.message)
-                                }
-                            }
-                            favoriteBusy = false
-                        }
+                        shelf.toggle()
                     },
                     onPrimaryRead = {
                         haptic(IgngHapticKind.Confirm)

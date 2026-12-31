@@ -35,6 +35,17 @@ class ReviewSessionTest {
     }
 
     @Test
+    fun forgettingOneTargetDropsAllItsSubjectsOnly() {
+        val root = "$base/resource/1"
+        assertTrue(session.confirm(root, "root", ""))
+        assertTrue(session.confirm(root, "cover", "cover"))
+        assertTrue(session.confirm("${root}0", "other", ""))
+        session.forget(root)
+        assertNull(ack("$root/media/7"))
+        assertEquals("other", ack("${root}0"))
+    }
+
+    @Test
     fun rootAndChildAreScopedAndExpireWithSession() {
         val root = "$base/resource/1"
         val identifier = headers(root)[ReviewSession.SESSION_HEADER]

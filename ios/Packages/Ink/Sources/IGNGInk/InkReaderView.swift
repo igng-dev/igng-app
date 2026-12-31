@@ -362,9 +362,8 @@ struct InkReaderView: View {
                 stageBg.ignoresSafeArea()
 
                 if let warning = workWarning {
-                    VStack {
-                        InkRestrictionPrompt(context: context, workID: workID, challenge: warning.warningChallenge,
-                            message: warning.warningMessage) { await bootstrapReader(force: true) }
+                    ScrollView {
+                        InkWorkWarningView(context: context, work: warning) { await bootstrapReader(force: true) }
                         Button("返回上一页") { closeAndFlush() }.buttonStyle(BentoSecondaryButtonStyle(compact: true))
                     }
                 } else if loadingInitial && currentChapter == nil {
@@ -1433,8 +1432,8 @@ struct InkReaderView: View {
                             onPushRoute(.essays(workID))
                         }
                     }
-                    Button("离线缓存章节") {
-                        showDownloadSheet = true
+                    if work?.permitsOffline == true {
+                        Button("离线缓存章节") { showDownloadSheet = true }
                     }
                     Button("重新加载本章") {
                         if let nid = visibleEpisode?.node.id {

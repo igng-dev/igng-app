@@ -36,13 +36,19 @@ import net.igng.ink.core.model.InkNodeDetailDto
 import net.igng.ink.core.model.InkNodesBatchDto
 import net.igng.ink.core.model.InkSiteEndpoints
 import net.igng.ink.core.model.InkWorkDetailDto
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
 data class InkOfflineMediaTarget(
     val mediaId: String,
     val primaryUrl: String,
-)
+    val protectedDownload: Boolean = false,
+) {
+    // The index matches the original, versioned reading URL. Only the download request opts in.
+    val downloadUrl: String get() = if (!protectedDownload) primaryUrl else
+        requireNotNull(primaryUrl.toHttpUrlOrNull()).newBuilder().setQueryParameter("offline", "1").build().toString()
+}
 
 class InkOfflineRateLimitException(
     val retryAfterMs: Long,
@@ -63,26 +69,31 @@ object InkOfflineMediaCollector {
         rawMediaId: String?,
         deliveries: Map<String, InkMediaDeliveryDto>,
         endpoints: InkSiteEndpoints,
+        protectedDownload: Boolean,
     ): InkOfflineMediaTarget? {
         val id = InkOfflineMediaKeys.normalizeMediaId(rawMediaId) ?: return null
         val delivery = deliveries[id] ?: deliveries["med_$id"] ?: return null
-        if (!delivery.permitsOffline) return null
+        if (delivery.display != "IMAGE" || delivery.warningChallenge != null ||
+            (!protectedDownload && !delivery.permitsOffline)) return null
         val url = endpoints.resolveMediaUrl(delivery.url, workId) ?: return null
         if (url.substringBefore('?') != endpoints.workMediaUrl(workId, id)) return null
-        return InkOfflineMediaTarget(mediaId = InkOfflineMediaKeys.variantKey(url), primaryUrl = url)
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        if ("offline" in parsed.queryParameterNames || parsed.fragment != null) return null
+        return InkOfflineMediaTarget(InkOfflineMediaKeys.variantKey(url), url, protectedDownload)
     }
 
     fun collectChapterMediaTargets(
         workId: Int,
         payload: InkNodeDetailDto,
         endpoints: InkSiteEndpoints,
+        protectedDownload: Boolean = false,
     ): List<InkOfflineMediaTarget> {
         val seen = LinkedHashSet<String>()
         val out = ArrayList<InkOfflineMediaTarget>()
 
-        if (!payload.permitsOffline) return emptyList()
+        if (!payload.permitsDownload(protectedDownload)) return emptyList()
         fun addTarget(rawMediaId: String?) {
-            val target = approvedTarget(workId, rawMediaId, payload.mediaDelivery, endpoints) ?: return
+            val target = approvedTarget(workId, rawMediaId, payload.mediaDelivery, endpoints, protectedDownload) ?: return
             if (seen.add(target.mediaId)) out.add(target)
         }
         payload.pages.forEach { addTarget(it.mediaId) }
@@ -110,7 +121,7 @@ object InkOfflineMediaCollector {
 
         if (!work.permitsOffline) return emptyList()
         fun addMediaId(raw: String?) {
-            val target = approvedTarget(work.id, raw, work.mediaDelivery, endpoints) ?: return
+            val target = approvedTarget(work.id, raw, work.mediaDelivery, endpoints, work.permitsProtectedOffline) ?: return
             if (seen.add(target.mediaId)) out.add(target)
         }
 
@@ -139,7 +150,9 @@ object InkOfflineMediaCollector {
         endpoints: InkSiteEndpoints,
     ): InkOfflineMediaTarget? {
         if (!work.permitsOffline) return null
-        return approvedTarget(work.id, work.metadata.coverId, work.mediaDelivery, endpoints)
+        val id = work.metadata.coverId ?: return null
+        val delivery = work.coverDelivery?.let { mapOf(id.removePrefix("med_") to it) } ?: work.mediaDelivery
+        return approvedTarget(work.id, id, delivery, endpoints, work.permitsProtectedOffline)
     }
 
     /**
@@ -210,13 +223,15 @@ class DefaultInkOfflineRemoteGateway(
                 val code = response.code
                 if (code == 429 || code == 503 || code == 502 || code == 504) {
                     val retryAfterSec = response.header("Retry-After")?.trim()?.toLongOrNull()
-                    val delayMs = ((retryAfterSec ?: 2L).coerceIn(1L, 30L)) * 1000L
+                    val delayMs = (retryAfterSec ?: 2L).coerceIn(1L, Long.MAX_VALUE / 1000L) * 1000L
                     throw InkOfflineRateLimitException(delayMs, "服务器繁忙 ($code)")
                 }
                 if (!response.isSuccessful) {
                     throw InkOfflineHttpStatusException(code, "图片下载失败 ($code)")
                 }
-                if (response.header("X-IGNG-Cacheable") != "1" || response.header("X-IGNG-Image-State") != "IMAGE") {
+                val permission = if (request.url.queryParameter("offline") == "1") "X-IGNG-Offline-Allowed" else "X-IGNG-Cacheable"
+                if (response.request.url != request.url || response.header(permission) != "1" ||
+                    response.header("X-IGNG-Image-State") != "IMAGE") {
                     throw InkOfflineHttpStatusException(403, "此图片仅限在线查看")
                 }
                 val body = response.body ?: throw IOException("响应内容为空")
@@ -306,6 +321,7 @@ class InkOfflineDownloadManager(
 ) {
     private val stateLock = Any()
     private val queueRunMutex = Mutex()
+    private val downloadCooldown = InkMediaCooldown()
     @Volatile
     private var queueRunning = false
     private val pausedWorkIds = ConcurrentHashMap.newKeySet<Int>()
@@ -396,7 +412,7 @@ class InkOfflineDownloadManager(
             is ApiResult.Success -> detailRes.data
             is ApiResult.Failure -> return detailRes
         }
-        if (!activeOwner() || !detail.permitsOffline) {
+        if (!activeOwner() || !detail.permitsOffline || (detail.permitsProtectedOffline && activeUserIdProvider() == null)) {
             return ApiResult.Failure(ApiException(403, "ink.online_only", "当前作品仅支持在线阅读"))
         }
         val readable = detail.readableDirectoryNodes().filter { detail.canDownloadNode(it.id) }
@@ -653,7 +669,8 @@ class InkOfflineDownloadManager(
             }
         }
         if (isStopped(workId)) return
-        if (!workDetail.permitsOffline || workDetail.id != workId) {
+        if (!workDetail.permitsOffline || workDetail.id != workId ||
+            (workDetail.permitsProtectedOffline && activeUserIdProvider() == null)) {
             updateTask(workId) {
                 it.copy(
                     status = InkDownloadStatus.PARTIAL_FAILED,
@@ -808,16 +825,19 @@ class InkOfflineDownloadManager(
                     failedSet.add(nid)
                     continue
                 }
-                if (!payload.permitsOffline || payload.node.id != nid || payload.redirectNodeId != null ||
+                val protectedDownload = workDetail.permitsProtectedOffline
+                if (!workDetail.canDownloadNode(nid) || !payload.permitsDownload(protectedDownload) ||
+                    payload.node.id != nid || payload.redirectNodeId != null ||
                     payload.editionVersion != workDetail.editionVersion) {
                     skippedSet.add(nid)
                     continue
                 }
 
-                val mediaTargets = InkOfflineMediaCollector.collectChapterMediaTargets(workId, payload, endpoints)
-                if (payload.pages.map { it.mediaId }.distinct().size > mediaTargets.size) {
-                    // A comic with missing or restricted pages would be an incomplete offline copy.
-                    skippedSet.add(nid)
+                val mediaTargets = InkOfflineMediaCollector.collectChapterMediaTargets(workId, payload, endpoints, protectedDownload)
+                if ((workDetail.isGallery && payload.pages.isEmpty()) ||
+                    payload.pages.map { it.mediaId }.distinct().size > mediaTargets.size) {
+                    failedSet.add(nid)
+                    lastErrorMsg = "该话缺少可下载的页面，请刷新作品后重试"
                     continue
                 }
                 val expectedForNode = (nodeDirMap[nid]?.imageCount ?: 0).coerceAtLeast(0)
@@ -946,7 +966,8 @@ class InkOfflineDownloadManager(
                     onError(res.error)
                     if (res.error.isRateLimited) {
                         onRateLimited()
-                        delay(RETRY_BACKOFF_MS.getOrElse(attempt) { 5_000L })
+                        delay(res.error.retryAfterSeconds?.coerceIn(1L, Long.MAX_VALUE / 1000L)?.times(1000L)
+                            ?: RETRY_BACKOFF_MS.getOrElse(attempt) { 5_000L })
                         attempt++
                     } else if (res.error.isNetworkOrServer) {
                         delay(RETRY_BACKOFF_MS.getOrElse(attempt) { 4_000L })
@@ -992,11 +1013,13 @@ class InkOfflineDownloadManager(
         target: InkOfflineMediaTarget,
         downloadedBytesAcc: AtomicLong,
     ): Boolean {
-        val url = target.primaryUrl
+        val url = target.downloadUrl
         var attempt = 0
         while (attempt < 3) {
             if (isStopped(workId)) return false
             try {
+                downloadCooldown.awaitReady()
+                if (isStopped(workId)) return false
                 val savedFile = storage.writeMediaFileAtomic(workId, target.mediaId) { tmp ->
                     remote.downloadImageToFile(url, tmp).also { check(activeOwner()) }
                 }
@@ -1006,7 +1029,7 @@ class InkOfflineDownloadManager(
                 throw ce
             } catch (rl: InkOfflineRateLimitException) {
                 onRateLimited()
-                delay(rl.retryAfterMs.coerceIn(500L, 30_000L))
+                downloadCooldown.record(rl.retryAfterMs / 1000L)
                 attempt++
             } catch (httpErr: InkOfflineHttpStatusException) {
                 if (httpErr.code == 403 || httpErr.code == 404 || httpErr.code == 410) {
