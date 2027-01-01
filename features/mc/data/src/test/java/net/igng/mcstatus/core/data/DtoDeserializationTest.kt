@@ -1,5 +1,8 @@
 package net.igng.mcstatus.core.data
 
+import net.igng.mcstatus.core.model.McAccess
+import net.igng.mcstatus.core.model.McAdminRole
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -30,9 +33,22 @@ class DtoDeserializationTest {
         }.bufferedReader(Charsets.UTF_8).use { it.readText() }
 
     @Test
+    fun decodesTicketActorWithHiddenIdentity() {
+        val actor = json.decodeFromString<TicketActorDto>("""{"id":null,"display_name":"匿名"}""")
+        assertTrue(actor.id == null)
+        assertEquals("匿名", actor.displayName)
+    }
+
+    @Test
     fun decodesBootstrapAndOAuthTokenFixtures() {
         val boot = json.decodeFromString<BootstrapResponse>(fixture("bootstrap.json"))
-        assertEquals("1.21", boot.apiVersion)
+        assertEquals("1.22", boot.apiVersion)
+        val access = McAccess.resolve(boot.viewer, null)
+        assertTrue(access.roles.containsAll(setOf(McAdminRole.DISCIPLINE, McAdminRole.SUPERADMIN, McAdminRole.TECHADMIN)))
+        assertTrue(access.allows("canManageDiscipline"))
+        assertFalse(access.copy(capabilities = mapOf("canManageDiscipline" to false)).allows("canManageDiscipline"))
+        assertTrue(McAccess.resolve(null, McAdminRole.CHAT).allows("canAccessAdminConsole"))
+        assertFalse(McAccess.resolve(null, McAdminRole.CHAT).allows("canAccessOps"))
         assertEquals("https://www.igng.net", boot.urls.apiBaseUrl)
         assertTrue(boot.features.loginHistory.available)
         assertTrue(boot.features.penaltyHistory.available)
@@ -121,6 +137,42 @@ class DtoDeserializationTest {
     }
 
     @Test
+    fun verifiesDisciplineListsAndDossiers() {
+        val mine = json.parseToJsonElement(fixture("discipline_list.json")).jsonObject
+        val claim = json.parseToJsonElement(fixture("discipline_detail.json")).jsonObject.getValue("case").jsonObject
+        val queue = json.parseToJsonElement(fixture("discipline_queue.json")).jsonObject
+        val detail = json.parseToJsonElement(fixture("discipline_dossier.json")).jsonObject
+        val admin = detail.getValue("case").jsonObject
+        assertEquals(claim["case_code"], mine.getValue("cases").jsonArray.first().jsonObject["case_code"])
+        assertEquals(admin["case_code"], queue.getValue("cases").jsonArray.first().jsonObject["case_code"])
+        assertEquals("2048", admin.getValue("source_ticket_id").jsonPrimitive.content)
+        assertTrue(detail.getValue("access").jsonObject.getValue("can_manage_discipline").jsonPrimitive.content.toBoolean())
+        assertNull(claim["source_ticket_id"])
+        assertNull(claim["events"])
+        assertEquals(claim.getValue("sanctions").jsonArray.first().jsonObject["id"],
+            claim.getValue("appeal_choices").jsonArray.first().jsonObject["sanction_id"])
+        assertEquals("confirmed", admin.getValue("sanctions").jsonArray.first().jsonObject.getValue("sync_status").jsonPrimitive.content)
+    }
+
+    @Test
+    fun verifiesScopeAndPagingParameters() {
+        val base = "https://www.igng.net"
+        val queue = TicketQuery(admin = true, relation = "participated", text = "A&B", server = "srv_4")
+        val all = queue.url(base, 5)
+        assertTrue(all.contains("/api/v1/mc/admin/tickets?"))
+        assertFalse(all.contains("relation="))
+        assertFalse(all.contains("ticket_status="))
+        assertTrue(all.contains("page=5"))
+        assertTrue(all.contains("include_closed=true"))
+        assertTrue(all.contains("q=A%26B"))
+        assertTrue(queue.copy(pending = true).url(base, 1).contains("ticket_status=open"))
+        val eligible = TicketQuery(relation = "eligible", status = "closed").url(base, 2)
+        assertTrue(eligible.contains("relation=eligible"))
+        assertTrue(eligible.contains("ticket_status=closed"))
+        assertFalse(eligible.contains("include_closed="))
+    }
+
+    @Test
     fun decodesTicketsFixtures() {
         val list = json.decodeFromString<TicketListResponse>(fixture("tickets_list.json"))
         assertEquals(1, list.total)
@@ -131,7 +183,16 @@ class DtoDeserializationTest {
 
         val detail = json.decodeFromString<TicketDetailDto>(fixture("ticket_detail.json"))
         assertEquals(2048, detail.id)
-        assertEquals("\"tk-2048-95ce5f92\"", detail.etag)
+        assertEquals("\"tk-2048-16a3c03f\"", detail.etag)
+        assertEquals("Alice", list.data.first().creatorName)
+        assertEquals("请协助核实", list.data.first().preview)
+        assertTrue(detail.canManagePolicy && detail.canManageAdminPolicy)
+        assertEquals(listOf("mc.discipline.admin"), detail.accessPolicy.manage.groupCodes)
+        assertTrue(detail.messages.first().isMine)
+        assertFalse(detail.canCreateCase)
+        assertNull(detail.accessPolicy.validationError(true))
+        assertNotNull(detail.accessPolicy.validationError(false))
+        assertNotNull(detail.accessPolicy.copy(manage = detail.accessPolicy.view).validationError(true))
         assertTrue(detail.effectiveCanReply)
         assertTrue(detail.effectiveCanEdit)
         assertTrue(detail.effectiveCanClose)

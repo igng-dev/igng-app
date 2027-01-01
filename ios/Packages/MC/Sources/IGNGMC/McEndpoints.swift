@@ -110,29 +110,32 @@ public enum ServerThemeKey: String, CaseIterable, Sendable {
     }
 }
 
-public enum McAdminRole: Int, Comparable, Sendable {
+public enum McAdminRole: Int, Hashable, Sendable {
     case admin = 1
     case techAdmin = 2
     case superAdmin = 3
 
-    public static func < (lhs: McAdminRole, rhs: McAdminRole) -> Bool {
-        lhs.rawValue < rhs.rawValue
-    }
+    case discipline = 4
+    case chat = 5
 
     public var label: String {
         switch self {
         case .admin: "管理员"
         case .techAdmin: "技术管理员"
-        case .superAdmin: "超级管理员"
+        case .superAdmin: "服主"
+        case .chat: "社群管理"
+        case .discipline: "裁决管理"
         }
     }
 
-    public var isElevated: Bool { self >= .techAdmin }
+    public var isElevated: Bool { self == .techAdmin || self == .superAdmin }
 
     public static func fromWire(_ value: String?) -> McAdminRole? {
         switch value?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
         case "ADMIN": .admin
-        case "TECHADMIN": .techAdmin
+        case "TECHADMIN", "TECH": .techAdmin
+        case "DISCIPLINE": .discipline
+        case "CHAT": .chat
         case "SUPERADMIN": .superAdmin
         default: nil
         }

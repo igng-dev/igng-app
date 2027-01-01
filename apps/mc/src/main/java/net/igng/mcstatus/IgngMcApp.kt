@@ -1,6 +1,10 @@
 package net.igng.mcstatus
 
 import net.igng.mcstatus.core.model.adminRole
+import net.igng.mcstatus.core.model.McAccess
+import net.igng.mcstatus.core.data.TicketQuery
+import net.igng.mcstatus.feature.admin.AdminPage
+import net.igng.mcstatus.feature.discipline.*
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoStories
@@ -18,6 +22,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
@@ -103,8 +109,20 @@ fun IgngMcApp(
         motionIntensity = preferences.motionIntensity,
         hapticsEnabled = preferences.hapticsEnabled,
     ) {
-        val navController = rememberNavController()
         val context = LocalContext.current
+        val navController = rememberNavController()
+        val viewer = bootstrap?.viewer?.takeIf { it.authenticated && it.user?.resolvedNumericId?.toLong() == activeAccount?.userId }
+        val access = McAccess.resolve(viewer, activeAccount?.adminRole)
+        val accountKey = "${activeAccount?.userId}:$sessionEpoch:$access"
+        val canAdmin = access.allows("canAccessTickets")
+        val profile = activeAccount?.userId
+        val tabs = remember { context.getSharedPreferences("mc_ticket_views", android.content.Context.MODE_PRIVATE) }
+        var preference by remember(profile, canAdmin) { mutableStateOf(tabs.getString("view_$profile", null)) }
+        val ticketScope = when {
+            preference == "eligible" -> "eligible"
+            canAdmin && (preference == "admin" || (preference == null && access.roles.any { it.name == "SUPERADMIN" })) -> "admin"
+            else -> "all"
+        }
         val lifecycleOwner = LocalLifecycleOwner.current
         val scope = rememberCoroutineScope()
         val colors = IgngTheme.colors
@@ -185,7 +203,7 @@ fun IgngMcApp(
                         username = viewerUser.username.ifBlank { current.username },
                         nickname = viewerUser.nickname ?: current.nickname,
                         avatarUrl = viewerUser.avatarUrl ?: current.avatarUrl,
-                        adminRoleWire = boot.viewer.adminRole ?: current.adminRoleWire,
+                        adminRoleWire = boot.viewer.adminRole,
                     )
                     if (updated != current) {
                         container.saveAndActivateAccount(updated, bumpEpoch = false)
@@ -408,6 +426,8 @@ fun IgngMcApp(
 
                     igngComposable<AppRoute.PlayerCenter> {
                         PlayerCenterScreen(
+                            ticketScope = ticketScope,
+                            access = access,
                             activeAccount = activeAccount,
                             sessionAuthStatus = sessionAuthStatus,
                             sessionEpoch = sessionEpoch,
@@ -424,7 +444,8 @@ fun IgngMcApp(
                             onNavigate = { target ->
                                 when (target) {
                                     PlayerDestination.CHARACTERS -> navController.navigate(AppRoute.Characters)
-                                    PlayerDestination.TICKETS -> navController.navigate(AppRoute.Tickets)
+                                    PlayerDestination.TICKETS -> navController.navigate(AppRoute.Tickets(usePreference = true))
+                                    PlayerDestination.DISCIPLINE -> navController.navigate(AppRoute.Discipline())
                                     PlayerDestination.CREATE_TICKET -> navController.navigate(AppRoute.CreateTicket())
                                     PlayerDestination.VAULT -> navController.navigate(AppRoute.Vault)
                                     PlayerDestination.ACTIVITY -> navController.navigate(AppRoute.LoginActivity)
@@ -435,7 +456,7 @@ fun IgngMcApp(
                                     PlayerDestination.MEDALS -> navController.navigate(AppRoute.Medals)
                                     PlayerDestination.PERFECT -> navController.navigate(AppRoute.PersonalPerfect)
                                     PlayerDestination.PERMISSIONS -> navController.navigate(AppRoute.Permissions)
-                                    PlayerDestination.ADMIN_CONSOLE -> navController.navigate(AppRoute.AdminConsole)
+                                    PlayerDestination.ADMIN_CONSOLE -> navController.navigate(AppRoute.AdminConsole())
                                     PlayerDestination.SETTINGS -> navController.navigate(AppRoute.Settings)
                                 }
                             },
@@ -573,50 +594,120 @@ fun IgngMcApp(
                         )
                     }
 
-                    igngComposable<AppRoute.Tickets> {
-                        TicketsScreen(
-                            ticketRepository = container.ticketRepository,
-                            onBack = { navController.popBackStack() },
-                            onOpenDetail = { id -> navController.navigate(AppRoute.TicketDetail(id)) },
-                            onCreateTicket = { navController.navigate(AppRoute.CreateTicket()) },
-                        )
+                    igngComposable<AppRoute.Tickets> { entry ->
+                        val request = entry.toRoute<AppRoute.Tickets>()
+                        val initialScope = remember(accountKey) { if (request.usePreference) ticketScope else "all" }
+                        val admin = canAdmin && (request.queue || initialScope == "admin")
+                        if (profile == null || sessionAuthStatus.requiresReauth) {
+                            LaunchedEffect(Unit) { navController.popBackStack() }
+                        } else androidx.compose.runtime.key(accountKey) {
+                            TicketsScreen(
+                                accountKey = accountKey,
+                                canAdmin = canAdmin,
+                                rememberTab = { name ->
+                                    if (request.usePreference) {
+                                        preference = name
+                                        tabs.edit().putString("view_$profile", name).apply()
+                                    }
+                                },
+                                initial = TicketQuery(admin = admin, relation = initialScope, pending = admin && request.pending, status = request.status,
+                                    creatorId = request.creatorId, player = request.player),
+                                adminRepository = container.adminRepository,
+                                ticketRepository = container.ticketRepository,
+                                onBack = { navController.popBackStack() },
+                                onOpenDetail = { id, managing -> navController.navigate(AppRoute.TicketDetail(id, managing)) },
+                                onCreateTicket = { navController.navigate(AppRoute.CreateTicket()) },
+                            )
+                        }
                     }
 
                     igngComposable<AppRoute.TicketDetail> { entry ->
                         val route = entry.toRoute<AppRoute.TicketDetail>()
-                        TicketDetailScreen(
-                            ticketId = route.ticketId,
-                            endpoints = container.endpoints,
-                            ticketRepository = container.ticketRepository,
-                            onBack = { navController.popBackStack() },
-                        )
+                        if (profile == null || sessionAuthStatus.requiresReauth) {
+                            LaunchedEffect(Unit) { navController.popBackStack() }
+                        } else androidx.compose.runtime.key(accountKey) {
+                            TicketDetailScreen(
+                                ticketId = route.ticketId,
+                                accountKey = accountKey,
+                                admin = container.adminRepository.takeIf { route.admin && canAdmin },
+                                onCase = { code, id ->
+                                    navController.navigate(AppRoute.Discipline(admin = true, code = code.orEmpty(), ticket = if (code == null) id else 0))
+                                },
+                                endpoints = container.endpoints,
+                                ticketRepository = container.ticketRepository,
+                                onBack = { navController.popBackStack() },
+                            )
+                        }
                     }
 
                     igngComposable<AppRoute.CreateTicket> { entry ->
                         val route = entry.toRoute<AppRoute.CreateTicket>()
-                        CreateTicketScreen(
-                            endpoints = container.endpoints,
-                            ticketRepository = container.ticketRepository,
-                            initialServerId = route.initialServerId,
-                            onBack = { navController.popBackStack() },
-                            onCreated = { id ->
-                                navController.popBackStack()
-                                navController.navigate(AppRoute.TicketDetail(id))
-                            },
-                        )
+                        if (profile == null || sessionAuthStatus.requiresReauth) {
+                            LaunchedEffect(Unit) { navController.popBackStack() }
+                        } else androidx.compose.runtime.key(accountKey) {
+                            CreateTicketScreen(
+                                userId = requireNotNull(profile),
+                                appealGuide = {
+                                    AppealGuide(container.disciplineRepository) { code -> navController.navigate(AppRoute.Discipline(code = code)) }
+                                },
+                                endpoints = container.endpoints,
+                                ticketRepository = container.ticketRepository,
+                                initialServerId = route.initialServerId,
+                                onBack = { navController.popBackStack() },
+                                onCreated = { id ->
+                                    navController.popBackStack()
+                                    navController.navigate(AppRoute.TicketDetail(id))
+                                },
+                            )
+                        }
                     }
 
-                    igngComposable<AppRoute.AdminConsole> {
-                        val role = activeAccount?.adminRole
-                        if (role != null) {
-                            AdminPocketConsoleScreen(
-                                role = role,
-                                endpoints = container.endpoints,
-                                adminRepository = container.adminRepository,
-                                onBack = { navController.popBackStack() },
-                            )
+                    igngComposable<AppRoute.AdminConsole> { entry ->
+                        val route = entry.toRoute<AppRoute.AdminConsole>()
+                        val page = AdminPage.entries.find { it.name == route.page } ?: AdminPage.HOME
+                        if (access.allows("canAccessAdminConsole") && !sessionAuthStatus.requiresReauth) {
+                            androidx.compose.runtime.key(accountKey) {
+                                AdminPocketConsoleScreen(
+                                    page = page,
+                                    access = access,
+                                    endpoints = container.endpoints,
+                                    repository = container.adminRepository,
+                                    open = { target ->
+                                        when (target) {
+                                            AdminPage.TICKETS -> navController.navigate(AppRoute.Tickets(queue = true))
+                                            AdminPage.CASES -> navController.navigate(AppRoute.Discipline(admin = true))
+                                            else -> navController.navigate(AppRoute.AdminConsole(target.name))
+                                        }
+                                    },
+                                    tickets = { q ->
+                                        navController.navigate(AppRoute.Tickets(true, false, q.pending, q.status, q.creatorId, q.player))
+                                    },
+                                    caseSummary = {
+                                        CaseSummary(container.disciplineRepository) {
+                                            navController.navigate(AppRoute.Discipline(admin = true, queue = it))
+                                        }
+                                    },
+                                    onBack = { navController.popBackStack() },
+                                )
+                            }
                         } else {
                             LaunchedEffect(Unit) { navController.popBackStack() }
+                        }
+                    }
+
+                    igngComposable<AppRoute.Discipline> { entry ->
+                        val route = entry.toRoute<AppRoute.Discipline>()
+                        if (activeAccount == null || sessionAuthStatus.requiresReauth || (route.admin && !access.allows("canAccessDiscipline"))) {
+                            LaunchedEffect(Unit) { navController.popBackStack() }
+                        } else {
+                            androidx.compose.runtime.key(accountKey) {
+                                DisciplineScreen(
+                                    container.disciplineRepository, container.adminRepository, route.admin,
+                                    route.code, route.queue, route.ticket, { navController.popBackStack() },
+                                    onOpen = { code -> navController.navigate(AppRoute.Discipline(admin = route.admin, code = code)) },
+                                    onTicket = { id -> navController.navigate(AppRoute.TicketDetail(id, true)) },
+                                )
+                            }
                         }
                     }
 

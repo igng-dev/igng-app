@@ -441,23 +441,31 @@ class TicketRepository(
         includeClosed: Boolean = false,
         query: String = "",
         page: Int = 1,
-    ): TicketListResponse {
-        val v1Relation = when (relation.lowercase()) {
-            "mine", "created" -> "created"
-            "participated" -> "participated"
-            "viewed" -> "viewed"
-            else -> null
+    ): TicketListResponse = list(
+        TicketQuery(relation = relation, status = if (includeClosed) "" else "open", text = query),
+        page,
+    )
+
+    suspend fun list(filters: TicketQuery, page: Int): TicketListResponse =
+        json.decodeFromString(api.get(filters.url(endpoints.api, page)))
+
+    suspend fun messages(id: Int, admin: Boolean, page: Int): MessagePage {
+        val path = if (admin) "mc/admin/tickets" else "tickets"
+        return json.decodeFromString(api.get("${endpoints.api}/api/v1/$path/tk_$id/messages?page=$page&page_size=100"))
+    }
+
+    suspend fun editMessage(id: Int, message: TicketMessageDto, content: String) {
+        val body = buildJsonObject {
+            put("content", content)
+            put("edit_count", message.editCount)
         }
-        val url = "${endpoints.api}/api/v1/tickets".toHttpUrl().newBuilder()
-            .addQueryParameter("page", page.coerceAtLeast(1).toString())
-            .addQueryParameter("page_size", "25")
-            .apply {
-                if (v1Relation != null) addQueryParameter("relation", v1Relation)
-                if (!includeClosed) addQueryParameter("ticket_status", "open")
-                if (query.isNotBlank()) addQueryParameter("q", query.trim())
-            }
-            .build().toString()
-        return json.decodeFromString(api.get(url))
+        api.post("${endpoints.api}/api/v1/tickets/tk_$id/messages/${Uri.encode(message.id)}/edit", body.toString())
+        swrCache.markStale(McCacheTags.TICKETS, McCacheTags.HALL, McCacheTags.ADMIN)
+    }
+
+    suspend fun revisions(id: Int, messageId: String, before: Long?): RevisionPage {
+        val url = "${endpoints.api}/api/v1/tickets/tk_$id/messages/${Uri.encode(messageId)}/revisions"
+        return json.decodeFromString(api.get(url + (before?.let { "?before=$it" } ?: "")))
     }
 
     suspend fun fetchOptions(): TicketOptionsResponse =
@@ -474,13 +482,13 @@ class TicketRepository(
     suspend fun fetchDetail(id: Int): TicketDetailDto =
         json.decodeFromString(api.get("${endpoints.api}/api/v1/tickets/${V1Id.format("tk", id)}"))
 
-    suspend fun createTicket(payload: CreateTicketPayload): Int {
+    suspend fun createTicket(payload: CreateTicketPayload, userId: Long): Int {
         val raw = api.post(
             "${endpoints.api}/api/v1/tickets",
             json.encodeToString(CreateTicketPayload.serializer(), payload),
         )
         val detail = json.decodeFromString<TicketDetailDto>(raw)
-        clearDraft()
+        draftCache.delete("ticket_new_draft_$userId")
         swrCache.put(
             key = McCacheKeys.ticketDetail(detail.id),
             data = detail,
@@ -562,18 +570,17 @@ class TicketRepository(
         return json.decodeFromString<UploadedMediaDto>(raw)
     }
 
-    suspend fun saveDraft(draft: TicketDraft) {
-        draftCache.write("ticket_new_draft", json.encodeToString(TicketDraft.serializer(), draft))
+    suspend fun saveDraft(userId: Long, draft: TicketDraft) {
+        draftCache.write("ticket_new_draft_$userId", json.encodeToString(TicketDraft.serializer(), draft))
     }
 
-    suspend fun readDraft(): TicketDraft? =
-        draftCache.read("ticket_new_draft")?.let { raw ->
+    suspend fun readDraft(userId: Long): TicketDraft? =
+        draftCache.read("ticket_new_draft_$userId")?.let { raw ->
             runCatching { json.decodeFromString<TicketDraft>(raw) }.getOrNull()
         }
 
-    suspend fun clearDraft() {
-        draftCache.delete("ticket_new_draft")
-    }
+    suspend fun downloadAttachment(id: String, file: File) =
+        api.downloadToFile(endpoints.mediaContentUrl(id), file)
 }
 
 class AdminRepository(
@@ -585,18 +592,16 @@ class AdminRepository(
     suspend fun fetchTicketOverview(): AdminTicketOverviewResponse =
         json.decodeFromString(api.get("${endpoints.api}/api/v1/mc/admin/tickets/overview"))
 
-    suspend fun fetchAdminTickets(
-        includeClosed: Boolean = false,
-        query: String = "",
-        page: Int = 1,
-    ): TicketListResponse {
-        val url = "${endpoints.api}/api/v1/mc/admin/tickets".toHttpUrl().newBuilder()
-            .addQueryParameter("page", page.coerceAtLeast(1).toString())
-            .addQueryParameter("page_size", "25")
-            .addQueryParameter("include_closed", includeClosed.toString())
-            .apply { if (query.isNotBlank()) addQueryParameter("q", query.trim()) }
-            .build().toString()
-        return json.decodeFromString(api.get(url))
+    suspend fun ticketRanking(mode: String, page: Int): RankingPage =
+        json.decodeFromString(api.get("${endpoints.api}/api/v1/mc/admin/tickets/players?mode=$mode&page=$page&page_size=25"))
+
+    suspend fun editAdminTicket(id: Int, etag: String, payload: UpdateTicketPayload) {
+        api.patch(
+            url = "${endpoints.api}/api/v1/mc/admin/tickets/tk_$id",
+            body = json.encodeToString(UpdateTicketPayload.serializer(), payload),
+            ifMatch = etag,
+        )
+        swrCache.markStale(McCacheTags.ADMIN, McCacheTags.TICKETS, McCacheTags.HALL)
     }
 
     suspend fun fetchAdminTicketDetail(id: Int): TicketDetailDto =
@@ -632,32 +637,35 @@ class AdminRepository(
         return res
     }
 
-    suspend fun searchAdminPlayers(query: String): List<AdminPlayerResultDto> {
-        val url = "${endpoints.api}/api/v1/mc/admin/players/search".toHttpUrl().newBuilder()
-            .addQueryParameter("q", query.trim())
-            .build().toString()
-        return json.decodeFromString<AdminPlayerSearchResponse>(api.get(url)).results
+    private suspend inline fun <reified T> load(path: String, vararg params: Pair<String, String>): T {
+        val builder = "${endpoints.api}/api/v1/mc/admin/$path".toHttpUrl().newBuilder()
+        params.forEach { (key, value) -> if (value.isNotBlank()) builder.addQueryParameter(key, value.trim()) }
+        return json.decodeFromString(api.get(builder.build().toString()))
     }
 
-    suspend fun fetchRecentPunishments(search: String = "", page: Int = 1): AdminPunishmentsResponse {
-        val url = "${endpoints.api}/api/v1/mc/admin/punishments".toHttpUrl().newBuilder()
-            .addQueryParameter("page", page.coerceAtLeast(1).toString())
-            .addQueryParameter("page_size", "25")
-            .apply { if (search.isNotBlank()) addQueryParameter("q", search.trim()) }
-            .build().toString()
-        return json.decodeFromString(api.get(url))
-    }
+    suspend fun players(query: String, scope: String, server: String): AdminPlayerSearchResponse =
+        load("players/search", "q" to query, "scope" to scope, "server_id" to server, "limit" to "100")
 
-    suspend fun fetchHistorianReports(): HistorianListResponse =
-        json.decodeFromString(api.get("${endpoints.api}/api/v1/mc/admin/historian"))
+    suspend fun insights(section: String, query: String, page: Int): InsightPage =
+        load("insights", "section" to section, "q" to query, "page" to page.toString(), "page_size" to "25")
 
-    suspend fun fetchHistorianDetail(id: String): HistorianDetailResponse =
-        json.decodeFromString(api.get("${endpoints.api}/api/v1/mc/admin/historian/${Uri.encode(id)}"))
+    suspend fun punishments(
+        query: String, searchBy: String, page: Int, type: String, from: String, to: String,
+    ): AdminPunishmentsResponse = load(
+        "punishments", "q" to query, "page" to page.toString(), "page_size" to "25",
+        "search_by" to searchBy, "type" to type, "started_from" to from, "started_to" to to,
+    )
+
+    suspend fun reports(server: String, period: String, status: String, cursor: String): HistorianListResponse =
+        load("historian", "server_id" to server, "period_type" to period, "status" to status, "cursor" to cursor)
+
+    suspend fun reportDetail(id: String, run: String): HistorianDetailResponse =
+        load("historian/${Uri.encode(id)}", "run" to run)
 
     suspend fun fetchAdminCurrentNodes(): AdminCurrentNodesResponse =
         json.decodeFromString(api.get("${endpoints.api}/api/v1/mc/admin/status/nodes"))
 
-    suspend fun fetchAdminTraffic(rangeHours: Long = 24, ip: String = ""): TrafficAdminResponse {
+    suspend fun fetchAdminTraffic(rangeHours: Long, ip: String, server: String, source: String): TrafficAdminResponse {
         val end = Instant.now()
         val start = if (rangeHours == 0L) {
             LocalDate.now(ZoneId.systemDefault()).atStartOfDay(ZoneId.systemDefault()).toInstant()
@@ -667,7 +675,8 @@ class AdminRepository(
         val url = "${endpoints.api}/api/v1/mc/admin/status/traffic".toHttpUrl().newBuilder()
             .addQueryParameter("start", start.toString())
             .addQueryParameter("end", end.toString())
-            .addQueryParameter("source", "backend")
+            .addQueryParameter("source", source)
+            .apply { if (server.isNotEmpty()) addQueryParameter("server_ids", server) }
             .addQueryParameter("limit", "25")
             .apply { if (ip.isNotBlank()) addQueryParameter("ip", ip.trim()) }
             .build().toString()

@@ -54,4 +54,15 @@ private func fixture<T: Decodable>(_ name: String, _ type: T.Type) throws -> T {
     #expect(ticket.canReply && ticket.canClose && !ticket.canReopen)
     #expect(ticket.messages.first?.attachments.count == 1)
 }
+@Test func mcDisciplineContracts() throws {
+    let mine = try fixture("discipline_list", McDiscipline.Mine.self)
+    let detail = try fixture("discipline_detail", McDiscipline.Dossier.self)
+    let queue = try fixture("discipline_queue", McDiscipline.Queue.self)
+    let dossier = try fixture("discipline_dossier", McDiscipline.Dossier.self)
+    #expect(mine.cases.first?.id == detail.record.id)
+    #expect(detail.record.appeal_choices?.first?.sanction_id == detail.record.sanctions.first?.id)
+    #expect(detail.record.messages?.first?.sender_real_name == nil)
+    #expect(queue.cases.first?.id == dossier.record.id)
+    #expect(dossier.record.sanctions.first?.execution_actions?.first?.queue_id == "23")
+}
 #endif

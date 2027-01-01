@@ -105,155 +105,11 @@ import net.igng.mcstatus.core.model.IgngFormatters
 import net.igng.mcstatus.core.model.SiteEndpoints
 import net.igng.core.model.V1Id
 
-private enum class TicketRelationFilter(val wire: String, val label: String) {
-    ALL("all", "全部"),
-    MINE("mine", "我发起的"),
-    PARTICIPATED("participated", "我参与的"),
-}
-
-private class TicketsListUiHolder {
-    var relation by mutableStateOf(TicketRelationFilter.ALL)
-    var includeClosed by mutableStateOf(false)
-    var query by mutableStateOf("")
-    var submittedQuery by mutableStateOf("")
-}
-
-@Composable
-fun TicketsScreen(
-    ticketRepository: TicketRepository,
-    onBack: () -> Unit,
-    onOpenDetail: (Int) -> Unit,
-    onCreateTicket: () -> Unit,
-) {
-    val colors = IgngTheme.colors
-    val uiHolder = rememberScreenHolder("tickets_list_ui") { TicketsListUiHolder() }
-
-    val (listState, listHandle) = rememberSwrResource<TicketListResponse>(
-        cache = ticketRepository.swrCache,
-        cacheKey = McCacheKeys.ticketsList(
-            relation = uiHolder.relation.wire,
-            includeClosed = uiHolder.includeClosed,
-            query = uiHolder.submittedQuery,
-        ),
-        scope = IgngCacheScope.USER_ONLY,
-        policy = McCachePolicies.Standard,
-        tags = setOf(McCacheTags.TICKETS),
-        slotKey = "tickets_list",
-    ) {
-        runSuspendCatching {
-            ticketRepository.fetchList(
-                relation = uiHolder.relation.wire,
-                includeClosed = uiHolder.includeClosed,
-                query = uiHolder.submittedQuery,
-                page = 1,
-            )
-        }
-    }
-
-    val tickets = listState.data?.resolvedTickets.orEmpty()
-    val loading = listState.isInitialLoading
-    val refreshing = listState.isUserRefreshing
-    val error = listState.error
-
-    IgngAmbientCanvas {
-        Column(Modifier.fillMaxSize().statusBarsPadding()) {
-            IgngTopBar(
-                title = "我的工单",
-                subtitle = "经由 www.igng.net/api/v1 工单服务",
-                onBack = onBack,
-                actions = {
-                    IgngButton(
-                        text = "创建工单",
-                        onClick = onCreateTicket,
-                        style = IgngButtonStyle.Primary,
-                        icon = Icons.Rounded.Add,
-                        compact = true,
-                    )
-                },
-            )
-
-            Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                IgngSegmentedTabs(TicketRelationFilter.entries, uiHolder.relation, { it.label }, { uiHolder.relation = it })
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    IgngSearchField(
-                        value = uiHolder.query,
-                        onValueChange = {
-                            uiHolder.query = it
-                            if (it.isBlank()) uiHolder.submittedQuery = ""
-                        },
-                        placeholder = "搜索工单标题或编号…",
-                        onSubmit = {
-                            val next = uiHolder.query.trim()
-                            if (next == uiHolder.submittedQuery) {
-                                listHandle.refresh()
-                            } else {
-                                uiHolder.submittedQuery = next
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("含已结单", style = IgngTheme.type.caption, color = colors.textSecondary)
-                        Spacer(Modifier.width(4.dp))
-                        IgngSwitch(checked = uiHolder.includeClosed, onCheckedChange = { uiHolder.includeClosed = it })
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-            IgngPullToRefreshBox(
-                isRefreshing = refreshing,
-                onRefresh = { listHandle.refresh() },
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                when {
-                    loading && tickets.isEmpty() -> Box(Modifier.padding(16.dp)) { IgngSkeletonRows(4) }
-                    error != null && tickets.isEmpty() -> Box(Modifier.padding(16.dp)) {
-                        IgngStateBlock(title = "读取失败", description = error, isError = true, actionLabel = "重试", onAction = { listHandle.refresh() })
-                    }
-                    tickets.isEmpty() -> Box(Modifier.padding(16.dp)) {
-                        IgngStateBlock(
-                            title = "还没有工单",
-                            description = "遇到游戏问题、举报或申诉时，可以创建一张工单。",
-                            actionLabel = "创建工单",
-                            onAction = onCreateTicket,
-                        )
-                    }
-                    else -> LazyColumn(contentPadding = rememberIgngPageContentPadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        itemsIndexed(tickets, key = { _, t -> t.id }) { _, t ->
-                            val isClosed = t.status.equals("CLOSED", ignoreCase = true)
-                            IgngInteractiveTile(
-                                onClick = { onOpenDetail(t.id) },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Text("#${t.id} ${t.title}", style = IgngTheme.type.cardTitle, color = colors.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                    Spacer(Modifier.width(8.dp))
-                                    IgngBadge(
-                                        text = t.statusLabel.ifBlank { if (isClosed) "已结单" else "处理中" },
-                                        tone = if (isClosed) IgngBadgeTone.Neutral else IgngBadgeTone.Success,
-                                        leadingDot = !isClosed,
-                                        pulse = false,
-                                    )
-                                }
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    "${t.typeLabel.ifBlank { t.type }} · ${t.serverName ?: "全服"} · 更新于 ${IgngFormatters.formatRelativeTime(t.updatedAt)}",
-                                    style = IgngTheme.type.caption,
-                                    color = colors.textSecondary,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+import net.igng.mcstatus.core.data.AdminRepository
+import net.igng.mcstatus.core.data.TicketMessageDto
+import net.igng.mcstatus.core.data.validationError
+import net.igng.mcstatus.common.McCaption
+import net.igng.mcstatus.core.model.McAdminRole
 
 private class TicketDetailDraftHolder {
     val replyTextState = mutableStateOf("")
@@ -262,6 +118,9 @@ private class TicketDetailDraftHolder {
 @Composable
 fun TicketDetailScreen(
     ticketId: Int,
+    accountKey: String,
+    admin: AdminRepository?,
+    onCase: (String?, Int) -> Unit,
     endpoints: SiteEndpoints,
     ticketRepository: TicketRepository,
     onBack: () -> Unit,
@@ -269,17 +128,18 @@ fun TicketDetailScreen(
     val colors = IgngTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val draftHolder = rememberScreenHolder("ticket_detail_draft_$ticketId") { TicketDetailDraftHolder() }
+    val detailKey = "${if (admin == null) "personal" else "admin"}-$accountKey-$ticketId"
+    val draftHolder = rememberScreenHolder("ticket_detail_draft_$detailKey") { TicketDetailDraftHolder() }
 
     val (detailState, detailHandle) = rememberSwrResource<TicketDetailDto>(
         cache = ticketRepository.swrCache,
-        cacheKey = McCacheKeys.ticketDetail(ticketId),
+        cacheKey = if (admin == null) McCacheKeys.ticketDetail(ticketId) else "mc:admin:ticket:$ticketId",
         scope = IgngCacheScope.USER_ONLY,
         policy = McCachePolicies.Standard,
-        tags = setOf(McCacheTags.TICKETS),
-        slotKey = "ticket_detail_$ticketId",
+        tags = setOf(McCacheTags.TICKETS, McCacheTags.ADMIN),
+        slotKey = "ticket_detail_$detailKey",
     ) {
-        runSuspendCatching { ticketRepository.fetchDetail(ticketId) }
+        runSuspendCatching { admin?.fetchAdminTicketDetail(ticketId) ?: ticketRepository.fetchDetail(ticketId) }
     }
 
     val detail = detailState.data
@@ -292,7 +152,9 @@ fun TicketDetailScreen(
     var previewUrl by remember { mutableStateOf<String?>(null) }
     var showCloseConfirm by remember { mutableStateOf(false) }
     var showEditSheet by remember { mutableStateOf(false) }
-    var editTitle by remember { mutableStateOf("") }
+    var editingMessage by remember { mutableStateOf<TicketMessageDto?>(null) }
+    var history by remember(detail?.etag) { mutableStateOf<List<TicketMessageDto>?>(null) }
+    var readingHistory by remember { mutableStateOf(false) }
     var actionFeedback by remember { mutableStateOf<String?>(null) }
 
     fun reload() {
@@ -325,7 +187,7 @@ fun TicketDetailScreen(
                         if (t.effectiveCanEdit) {
                             IgngButton(
                                 text = "编辑",
-                                onClick = { editTitle = t.title; showEditSheet = true },
+                                onClick = { showEditSheet = true },
                                 style = IgngButtonStyle.Secondary,
                                 icon = Icons.Rounded.Edit,
                                 compact = true,
@@ -344,7 +206,7 @@ fun TicketDetailScreen(
                                 text = "重新打开",
                                 onClick = {
                                     scope.launch {
-                                        runCatching { ticketRepository.reopen(ticketId) }
+                                        runSuspendCatching { admin?.reopenAdminTicket(ticketId) ?: ticketRepository.reopen(ticketId) }
                                             .onSuccess { reload() }
                                             .onFailure { actionFeedback = it.message }
                                     }
@@ -391,6 +253,18 @@ fun TicketDetailScreen(
                                     IgngBadge(ticket.typeLabel.ifBlank { ticket.type })
                                     IgngBadge(ticket.serverName ?: "全服")
                                 }
+                                Spacer(Modifier.height(6.dp))
+                                McCaption("发起人 · ${ticket.creatorName}   ${IgngFormatters.formatIsoDateTime(ticket.createdAt)}")
+                                McCaption("查看 · ${ticket.accessPolicy.view.label()}")
+                                McCaption("参与 · ${ticket.accessPolicy.participate.label()}")
+                                McCaption("管理 · ${ticket.accessPolicy.manage.label()}")
+                                if (ticket.caseCode != null || ticket.canCreateCase) {
+                                    IgngButton(
+                                        ticket.caseCode?.let { "查看案件 $it" } ?: "转为案件",
+                                        { onCase(ticket.caseCode, ticket.id) },
+                                        compact = true,
+                                    )
+                                }
                                 if (ticket.targets.isNotEmpty()) {
                                     Spacer(Modifier.height(6.dp))
                                     Text("涉及玩家：${ticket.targets.joinToString("、") { it.mcUsername }}", style = IgngTheme.type.caption, color = colors.textSecondary)
@@ -398,7 +272,27 @@ fun TicketDetailScreen(
                             }
                         }
 
-                        itemsIndexed(ticket.messages, key = { _, m -> m.id }) { _, msg ->
+                        if (ticket.truncatedMessages && history == null) {
+                            item {
+                                IgngButton("加载完整记录", {
+                                    scope.launch {
+                                        readingHistory = true
+                                        runSuspendCatching {
+                                            val all = mutableListOf<TicketMessageDto>()
+                                            var page = 1
+                                            do {
+                                                val batch = ticketRepository.messages(ticketId, admin != null, page++)
+                                                all.addAll(batch.data)
+                                            } while (page <= batch.pagination.totalPages && batch.data.isNotEmpty())
+                                            all.distinctBy { it.id }
+                                        }.onSuccess { history = it }
+                                            .onFailure { actionFeedback = it.message ?: "读取历史失败" }
+                                        readingHistory = false
+                                    }
+                                }, enabled = !readingHistory, loading = readingHistory)
+                            }
+                        }
+                        itemsIndexed(history ?: ticket.messages, key = { _, m -> m.id }) { _, msg ->
                             IgngTile(
                                 soft = !msg.isInitial,
                                 modifier = Modifier.fillMaxWidth(),
@@ -407,8 +301,12 @@ fun TicketDetailScreen(
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Text(msg.authorName, style = IgngTheme.type.bodyMedium.copy(fontWeight = FontWeight.Bold), color = colors.textPrimary)
-                                        if (msg.isAdmin) {
+                                        if (!msg.authorRole.isNullOrBlank()) {
+                                            IgngBadge(McAdminRole.fromWire(msg.authorRole)?.label ?: msg.authorRole.orEmpty(), tone = IgngBadgeTone.Accent)
+                                        } else if (msg.isAdmin) {
                                             IgngBadge("管理员", tone = IgngBadgeTone.Accent)
+                                        } else if (msg.author?.id != null && msg.author?.id == ticket.creator?.id) {
+                                            IgngBadge("发起人")
                                         }
                                     }
                                     Text(IgngFormatters.formatIsoDateTime(msg.createdAt, short = true), style = IgngTheme.type.badge, color = colors.textMuted)
@@ -417,10 +315,23 @@ fun TicketDetailScreen(
                                     Spacer(Modifier.height(6.dp))
                                     Text(msg.content, style = IgngTheme.type.body, color = colors.textSecondary)
                                 }
+                                if (msg.editCount > 0 || (msg.isMine && ticket.status == "open")) {
+                                    IgngButton(
+                                        if (msg.editCount > 0) "已编辑 ${msg.editCount} 次 · 查看记录" else "编辑消息",
+                                        { editingMessage = msg }, style = IgngButtonStyle.Secondary, compact = true,
+                                    )
+                                }
                                 if (msg.attachments.isNotEmpty()) {
                                     Spacer(Modifier.height(8.dp))
                                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         msg.attachments.forEach { att ->
+                                            val mime = att.contentType.orEmpty()
+                                            if (mime.startsWith("video") || mime.startsWith("audio")) {
+                                                net.igng.mcstatus.common.McPrivateMedia(
+                                                    if (mime.startsWith("video")) "播放视频" else "播放音频", mime,
+                                                ) { file -> ticketRepository.downloadAttachment(att.resolvedMediaId, file) }
+                                                return@forEach
+                                            }
                                             val resolved = endpoints.mediaContentUrl(att.resolvedMediaId)
                                             AsyncImage(
                                                 model = resolved,
@@ -499,7 +410,7 @@ fun TicketDetailScreen(
                                 IgngButton(
                                     text = "发送",
                                     loading = sending,
-                                    enabled = replyText.isNotBlank() || pendingUploads.isNotEmpty(),
+                                    enabled = !sending && !uploading && replyText.isNotBlank(),
                                     icon = Icons.AutoMirrored.Rounded.Send,
                                     compact = true,
                                     onClick = {
@@ -507,11 +418,9 @@ fun TicketDetailScreen(
                                             sending = true
                                             actionFeedback = null
                                             runCatching {
-                                                ticketRepository.reply(
-                                                    id = ticketId,
-                                                    content = replyText.trim(),
-                                                    attachmentMediaIds = pendingUploads.map { it.id },
-                                                )
+                                                val attachments = pendingUploads.map { it.id }
+                                                if (admin != null) admin.replyAdminTicket(ticketId, replyText.trim(), attachments)
+                                                else ticketRepository.reply(ticketId, replyText.trim(), attachments)
                                             }.onSuccess {
                                                 replyText = ""
                                                 pendingUploads.clear()
@@ -543,7 +452,7 @@ fun TicketDetailScreen(
             onConfirm = {
                 showCloseConfirm = false
                 scope.launch {
-                    runCatching { ticketRepository.close(ticketId) }
+                    runSuspendCatching { admin?.closeAdminTicket(ticketId) ?: ticketRepository.close(ticketId) }
                         .onSuccess { reload() }
                         .onFailure { actionFeedback = it.message }
                 }
@@ -552,37 +461,15 @@ fun TicketDetailScreen(
     }
 
     if (showEditSheet && detail != null) {
-        IgngDetailSheet(onDismiss = { showEditSheet = false }, title = "编辑工单标题") {
-            IgngTextField(value = editTitle, onValueChange = { editTitle = it }, label = "工单标题")
-            Spacer(Modifier.height(12.dp))
-            IgngButton(
-                text = "保存修改",
-                enabled = editTitle.trim().isNotEmpty(),
-                onClick = {
-                    val t = detail!!
-                    scope.launch {
-                        runCatching {
-                            ticketRepository.updateTicket(
-                                id = t.id,
-                                etag = t.etag,
-                                payload = UpdateTicketPayload(
-                                    title = editTitle.trim(),
-                                ),
-                            )
-                        }.onSuccess {
-                            ticketRepository.swrCache.put(
-                                key = McCacheKeys.ticketDetail(ticketId),
-                                data = it,
-                                scope = IgngCacheScope.USER_ONLY,
-                                tags = setOf(McCacheTags.TICKETS),
-                            )
-                            showEditSheet = false
-                        }.onFailure { actionFeedback = it.message }
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
+        TicketEditor(detail, { showEditSheet = false }) { ticket, payload ->
+            if (admin != null) admin.editAdminTicket(ticket.id, ticket.etag, payload)
+            else ticketRepository.updateTicket(ticket.id, ticket.etag, payload)
+            reload()
         }
+    }
+    editingMessage?.let { message ->
+        MessageEditor(message, ticketId, ticketRepository, message.isMine && detail?.status == "open",
+            { editingMessage = null }, { history = null; reload() })
     }
 }
 
@@ -591,9 +478,11 @@ fun TicketDetailScreen(
 fun CreateTicketScreen(
     endpoints: SiteEndpoints,
     ticketRepository: TicketRepository,
+    userId: Long,
     initialServerId: Int? = null,
     onBack: () -> Unit,
     onCreated: (Int) -> Unit,
+    appealGuide: @Composable () -> Unit,
 ) {
     val colors = IgngTheme.colors
     val context = LocalContext.current
@@ -604,6 +493,7 @@ fun CreateTicketScreen(
     var content by remember { mutableStateOf("") }
     var selectedType by remember { mutableStateOf("") }
     var selectedServerId by remember(initialServerId) { mutableStateOf<Int?>(initialServerId) }
+    var policy by remember { mutableStateOf(standardPolicy) }
     var targetSearch by remember { mutableStateOf("") }
     var playerMatches by remember { mutableStateOf<List<TicketPlayerOption>>(emptyList()) }
     val selectedTargets = remember { mutableStateListOf<String>() }
@@ -613,7 +503,10 @@ fun CreateTicketScreen(
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
-        ticketRepository.readDraft()?.let { d ->
+        ticketRepository.readDraft(userId)?.let { d ->
+            d.policy?.let { policy = it }
+            if (selectedTargets.isEmpty()) selectedTargets.addAll(d.players)
+            if (initialServerId == null) selectedServerId = d.serverId
             if (title.isEmpty()) title = d.title
             if (content.isEmpty()) content = d.content
             if (selectedType.isEmpty()) selectedType = d.type
@@ -625,10 +518,11 @@ fun CreateTicketScreen(
     }
 
     // Auto-save local draft so user never loses work
-    LaunchedEffect(title, content, selectedType) {
+    LaunchedEffect(title, content, selectedType, policy, selectedTargets.toList(), selectedServerId, submitting) {
         delay(600L)
-        if (title.isNotBlank() || content.isNotBlank()) {
-            ticketRepository.saveDraft(TicketDraft(title, content, selectedType, System.currentTimeMillis()))
+        if (!submitting && (title.isNotBlank() || content.isNotBlank())) {
+            ticketRepository.saveDraft(userId, TicketDraft(title, content, selectedType, System.currentTimeMillis(),
+                policy, selectedTargets.toList(), selectedServerId))
         }
     }
 
@@ -684,6 +578,7 @@ fun CreateTicketScreen(
                     }
                 }
 
+                if (selectedType == "appeal") appealGuide()
                 options?.servers?.takeIf { it.isNotEmpty() }?.let { srvs ->
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("涉及服务器", style = IgngTheme.type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.textSecondary)
@@ -775,10 +670,13 @@ fun CreateTicketScreen(
                 }
 
                 Spacer(Modifier.height(6.dp))
+                TicketPolicyEditor(policy, true) { policy = it }
+                val policyError = policy.validationError(selectedTargets.isNotEmpty())
+                policyError?.let { Text(it, color = colors.danger) }
                 IgngButton(
                     text = "提交工单",
                     loading = submitting,
-                    enabled = title.trim().isNotEmpty() && content.trim().isNotEmpty() && selectedType.isNotEmpty(),
+                    enabled = !submitting && !uploading && policyError == null && title.trim().isNotEmpty() && content.trim().isNotEmpty() && selectedType.isNotEmpty(),
                     onClick = {
                         scope.launch {
                             submitting = true
@@ -793,8 +691,9 @@ fun CreateTicketScreen(
                                         serverId = selectedServerId?.let { V1Id.format("srv", it) },
                                         targets = selectedTargets.toList(),
                                         attachmentIds = uploadedImages.map { it.id },
-                                        accessPolicy = null,
+                                        accessPolicy = policy.takeUnless { it == standardPolicy },
                                     ),
+                                    userId,
                                 )
                             }.onSuccess { id ->
                                 if (id > 0) onCreated(id) else onBack()

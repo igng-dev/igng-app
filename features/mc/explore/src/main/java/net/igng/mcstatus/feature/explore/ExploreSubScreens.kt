@@ -781,7 +781,7 @@ fun CommunityHallScreen(
         slotKey = "hall_fakes",
     ) { runSuspendCatching { exploreRepository.fetchPublicFakePlayers() } }
 
-    val (ticketsState, ticketsHandle) = rememberSwrResource<List<TicketSummaryDto>>(
+    val (ticketsState, ticketsHandle) = rememberSwrResource<net.igng.mcstatus.core.data.TicketListResponse>(
         cache = exploreRepository.swrCache,
         cacheKey = McCacheKeys.HALL_TICKETS,
         scope = IgngCacheScope.PUBLIC,
@@ -789,11 +789,16 @@ fun CommunityHallScreen(
         tags = setOf(McCacheTags.HALL),
         enabled = uiHolder.tab == HallTab.TICKETS,
         slotKey = "hall_tickets",
-    ) { runSuspendCatching { exploreRepository.fetchPublicTickets().resolvedTickets } }
+    ) { runSuspendCatching { exploreRepository.fetchPublicTickets() } }
 
     val lands = landsState.data.orEmpty()
     val fakes = fakesState.data.orEmpty()
-    val tickets = ticketsState.data.orEmpty()
+    val first = ticketsState.data
+    var extraTickets by remember(first) { mutableStateOf<List<TicketSummaryDto>>(emptyList()) }
+    var ticketPage by remember(first) { mutableStateOf(1) }
+    var pageError by remember(first) { mutableStateOf<String?>(null) }
+    var retryPage by remember(first) { mutableStateOf(0) }
+    val tickets = (first?.data.orEmpty() + extraTickets).distinctBy { it.v1Id }
     val loading = when (uiHolder.tab) {
         HallTab.LANDS -> landsState.isInitialLoading
         HallTab.FAKES -> fakesState.isInitialLoading
@@ -927,7 +932,7 @@ fun CommunityHallScreen(
                                 (activeServerFilter == null || it.numericServerId == activeServerFilter) &&
                                     (q.isEmpty() || it.title.lowercase().contains(q) || it.creatorName.lowercase().contains(q))
                             }
-                            if (filtered.isEmpty()) {
+                            if (filtered.isEmpty() && ticketPage >= (first?.pagination?.totalPages ?: 1)) {
                                 item { IgngStateBlock(title = "还没有公开工单") }
                             } else {
                                 itemsIndexed(filtered, key = { _, t -> t.id }) { idx, t ->
@@ -952,6 +957,20 @@ fun CommunityHallScreen(
                                         }
                                         Spacer(Modifier.height(4.dp))
                                         Text("${t.creatorName} · ${t.typeLabel.ifBlank { t.type }} · ${IgngFormatters.formatRelativeTime(t.updatedAt)}", style = IgngTheme.type.caption, color = colors.textSecondary)
+                                    }
+                                }
+                            }
+                            if (first != null && ticketPage < first.pagination.totalPages) {
+                                item {
+                                    if (pageError != null) {
+                                        IgngStateBlock("加载失败", pageError, true, "重试", { pageError = null; retryPage++ })
+                                    } else {
+                                        IgngSkeletonRows(1)
+                                        LaunchedEffect(first, ticketPage, retryPage) {
+                                            runSuspendCatching { exploreRepository.fetchPublicTickets(page = ticketPage + 1) }
+                                                .onSuccess { extraTickets = extraTickets + it.data; ticketPage++ }
+                                                .onFailure { pageError = it.message ?: "读取失败" }
+                                        }
                                     }
                                 }
                             }

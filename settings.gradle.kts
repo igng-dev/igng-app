@@ -64,6 +64,7 @@ include(
     ":features:mc:wiki",
     ":features:mc:player",
     ":features:mc:ticket",
+    ":features:mc:discipline",
     ":features:mc:admin",
 )
 

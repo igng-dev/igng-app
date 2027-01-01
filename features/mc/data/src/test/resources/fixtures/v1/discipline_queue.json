@@ -1,0 +1,85 @@
+{
+  "summary": {
+    "total_cases": 1,
+    "draft_count": 0,
+    "pending_approval_count": 0,
+    "enforced_count": 1,
+    "enforcing_count": 0,
+    "appealing_count": 0,
+    "open_holds_count": 0,
+    "sync_issue_count": 0,
+    "todo_count": 0,
+    "sync_case_count": 0
+  },
+  "open_holds": [],
+  "page": 1,
+  "page_size": 20,
+  "total": 1,
+  "total_pages": 1,
+  "cases": [
+    {
+      "case_code": "MC-2026-0088",
+      "title": "刷屏举报",
+      "server_name": "纯净服",
+      "rule_profile": "clear",
+      "status": "enforced",
+      "enforced_at": "2026-12-01T04:30:00.000Z",
+      "appeal_rounds_used": 0,
+      "max_appeal_rounds": 2,
+      "id": 88,
+      "server_id": 3,
+      "server_slug": "clear-x",
+      "rulebook_version": 5,
+      "source_type": "ticket",
+      "source_ticket_id": 2048,
+      "source_hold_code": null,
+      "created_at": "2026-12-01T04:00:00.000Z",
+      "updated_at": "2026-12-01T04:30:00.000Z",
+      "groups": [
+        {
+          "id": 1,
+          "name": "第一组",
+          "subjects": [
+            {
+              "id": 8,
+              "mc_username": "SamplePlayer",
+              "mc_uuid": null,
+              "is_perfect_member": false,
+              "prior_offense_count": 0
+            }
+          ]
+        }
+      ],
+      "message_count": 1,
+      "open_appeals_count": 0,
+      "evaluation_count": 0,
+      "sanctions": [
+        {
+          "id": 4,
+          "punishment_type": "mute",
+          "duration_seconds": 86400,
+          "duration_label": "1 天",
+          "lifecycle_status": "active",
+          "sync_status": "confirmed"
+        }
+      ]
+    }
+  ],
+  "servers": [
+    {
+      "id": 11,
+      "server_id": 3,
+      "name": "纯净服",
+      "slug": "clear-x",
+      "rule_profile": "clear"
+    }
+  ],
+  "role": "discipline",
+  "operator_id": 1024,
+  "access": {
+    "is_owner": false,
+    "can_manage_discipline": true,
+    "can_approve_high_risk_verdict": false,
+    "can_manage_discipline_rules": false
+  }
+}

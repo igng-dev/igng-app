@@ -295,6 +295,7 @@ class IgngAppContainer(
     val wikiRepository = WikiRepository(endpoints, apiClient, wikiCache, swrCache = swrCache)
     val playerRepository = PlayerRepository(endpoints, apiClient, authRepository, swrCache = swrCache)
     val ticketRepository = TicketRepository(endpoints, apiClient, draftCache, swrCache = swrCache)
+    val disciplineRepository = DisciplineRepository(endpoints, apiClient, authRepository, swrCache)
     val adminRepository = AdminRepository(endpoints, apiClient, swrCache = swrCache)
 
     init {

@@ -72,122 +72,6 @@ private struct McTicketPhotoPicker: View {
     }
 }
 
-private enum McTicketRelationFilter: String, CaseIterable, Identifiable {
-    case all = "all"
-    case mine = "mine"
-    case participated = "participated"
-
-    var id: String { rawValue }
-    var label: String {
-        switch self {
-        case .all: "全部"
-        case .mine: "我发起的"
-        case .participated: "我参与的"
-        }
-    }
-}
-
-// MARK: - Tickets List
-
-public struct McTicketsListView: View {
-    @Environment(\.bentoPalette) private var palette
-    let services: McServices
-
-    @State private var relation: McTicketRelationFilter = .all
-    @State private var includeClosed = false
-    @State private var query = ""
-    @State private var tickets: [McTicketSummaryDTO] = []
-    @State private var loading = true
-    @State private var errorMessage: String?
-
-    public var body: some View {
-        McSubpageScaffold(
-            title: "我的工单",
-            subtitle: "IGNG MC 工单支持中心",
-            onRefresh: { await load() },
-            trailing: {
-                NavigationLink(value: McRoute.createTicket(initialServerID: nil)) {
-                    Label("新建", systemImage: "plus")
-                        .bentoType(.badge)
-                        .foregroundStyle(palette.onAccent.color)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(palette.accent.color, in: Capsule())
-                }
-                .buttonStyle(.plain)
-            },
-            header: {
-                VStack(spacing: BentoSpacing.small) {
-                    Picker("关系筛选", selection: $relation) {
-                        ForEach(McTicketRelationFilter.allCases) { item in
-                            Text(item.label).tag(item)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    HStack(spacing: BentoSpacing.small) {
-                        McSearchField($query, placeholder: "搜索工单标题…") {
-                            Task { await load() }
-                        }
-                        Toggle("含已结单", isOn: $includeClosed)
-                            .labelsHidden()
-                            .accessibilityLabel("包含已结单工单")
-                    }
-                }
-                .padding(.horizontal, BentoSpacing.inset)
-                .padding(.bottom, BentoSpacing.small)
-            }
-        ) {
-            if loading && tickets.isEmpty {
-                BentoSkeletonCard(lines: 2)
-                BentoSkeletonCard(lines: 2)
-            } else if let errorMessage, tickets.isEmpty {
-                BentoErrorState(message: errorMessage) { Task { await load() } }
-            } else if tickets.isEmpty {
-                BentoEmptyState(
-                    symbol: "ticket",
-                    title: "还没有工单",
-                    message: "遇到游戏问题、举报或申诉时，可以创建一张工单。",
-                    actionTitle: nil
-                )
-            } else {
-                ForEach(tickets) { t in
-                    McRouteLink(route: .ticketDetail(ticketID: t.id, context: .personal)) {
-                        BentoCard {
-                            HStack {
-                                Text("#\(t.id) \(t.title)").bentoType(.cardTitle).lineLimit(1)
-                                Spacer(minLength: 0)
-                                McBadge(t.statusLabel, tone: t.isClosed ? .neutral : .success)
-                            }
-                            Text("\(t.typeLabel) · \(t.serverName ?? "全服") · 更新于 \(IgngFormatters.relativeTime(t.updatedAt))")
-                                .bentoType(.caption)
-                                .foregroundStyle(palette.textSecondary.color)
-                        }
-                    }
-                }
-            }
-        }
-        .task(id: "\(relation.rawValue):\(includeClosed)") {
-            await load()
-        }
-    }
-
-    private func load() async {
-        loading = tickets.isEmpty
-        errorMessage = nil
-        do {
-            tickets = try await services.ticket.fetchList(
-                relation: relation.rawValue,
-                includeClosed: includeClosed,
-                query: query
-            ).data
-        } catch {
-            errorMessage = McErrorMapper.message(for: error)
-        }
-        loading = false
-    }
-}
-
 // MARK: - Ticket Detail & Reply + Image Upload + ETag Edit
 
 public struct McTicketDetailView: View {
@@ -212,8 +96,11 @@ public struct McTicketDetailView: View {
     @State private var actionFeedback: String?
 
     @State private var showEditSheet = false
-    @State private var editTitle = ""
-    @State private var editType = ""
+    @State private var editing: McTicketMessageDTO?
+    @State private var history: [McTicketMessageDTO] = []
+    @State private var nextPage: Int? = 1
+    @State private var paging = false
+    @State private var request = UUID()
 
     public var body: some View {
         McSubpageScaffold(
@@ -221,10 +108,8 @@ public struct McTicketDetailView: View {
             subtitle: detail.map { "\($0.typeLabel) · \($0.statusLabel)" },
             onRefresh: { await load() },
             trailing: {
-                if context == .personal, let detail, detail.canEdit {
+                if context.canRespond, let detail, detail.canEdit {
                     Button("编辑") {
-                        editTitle = detail.title
-                        editType = detail.type
                         showEditSheet = true
                     }
                     .bentoType(.badge)
@@ -250,10 +135,25 @@ public struct McTicketDetailView: View {
                         if let srv = detail.serverName { McBadge(srv, tone: .neutral) }
                         Spacer(minLength: 0)
                     }
+                    if let creator = detail.creator?.displayName {
+                        Text("发起人 · \(creator)  \(IgngFormatters.shortDateTime(detail.createdAt))").bentoType(.caption)
+                    }
+                    if context.canRespond {
+                        DisclosureGroup("工单权限") {
+                            Text("查看 · \(detail.accessPolicy.view.summary)")
+                            Text("参与 · \(detail.accessPolicy.participate.summary)")
+                            Text("管理 · \(detail.accessPolicy.manage.summary)")
+                        }.bentoType(.caption)
+                    }
                     if !detail.targets.isEmpty {
                         Text("关联角色：\(detail.targets.compactMap(\.mcUsername).joined(separator: "、"))")
                             .bentoType(.caption)
                             .foregroundStyle(palette.textSecondary.color)
+                    }
+                    if context.canRespond, let code = detail.caseCode, services.bootstrapStore.allows(.discipline) {
+                        McRouteLink(route: .dossier(code, admin: true)) { Text("查看关联案件 \(code)") }
+                    } else if context.canRespond, detail.canCreateDisciplineCase == true, services.bootstrapStore.allows(.handleCases) {
+                        McRouteLink(route: .createCase(ticketID: detail.id)) { Label("转为裁决案件", systemImage: "scale.3d") }
                     }
                     if context.canRespond, detail.canClose || detail.canReopen {
                         HStack {
@@ -273,11 +173,18 @@ public struct McTicketDetailView: View {
                     }
                 }
 
-                ForEach(detail.messages) { msg in
+                if context.canRespond, detail.truncatedMessages, nextPage != nil {
+                    Button(paging ? "正在读取…" : "加载历史消息（已加载 \(history.count) 条）") {
+                        Task { await loadHistory() }
+                    }.disabled(paging)
+                }
+                let loadedIDs = Set(history.map(\.id))
+                ForEach(history + detail.messages.filter { !loadedIDs.contains($0.id) }) { msg in
                     BentoCard(soft: msg.isAdmin) {
                         HStack {
                             Text(msg.authorName).bentoType(.bodyMedium)
-                            if msg.isAdmin { McBadge("管理员", tone: .accent) }
+                            if msg.isAdmin { McBadge(McAdminRole.fromWire(msg.authorRole)?.label ?? "管理员", tone: .accent) }
+                            if let authorID = msg.author?.id, authorID == detail.creator?.id { McBadge("发起人") }
                             Spacer()
                             if let ts = msg.createdAt {
                                 Text(IgngFormatters.shortDateTime(ts))
@@ -286,11 +193,18 @@ public struct McTicketDetailView: View {
                             }
                         }
                         Text(msg.content).bentoType(.body).textSelection(.enabled)
+                        if context.canRespond, (msg.isMine == true && !detail.isClosed) || (msg.editCount ?? 0) > 0 {
+                            Button((msg.editCount ?? 0) > 0 ? "已编辑 \(msg.editCount ?? 0) 次 · 查看历史" : "编辑消息") { editing = msg }
+                                .bentoType(.caption)
+                        }
                         ForEach(msg.attachments) { att in
                             if let url = services.ticket.http.endpoints.resolveMediaURL(att.url ?? services.ticket.http.endpoints.mediaContentURL(mediaID: att.id)) {
-                                BentoAsyncImage(url: url, contentMode: .fit)
+                                if att.contentType?.hasPrefix("image/") != false {
+                                    BentoAsyncImage(url: url, contentMode: .fit)
                                     .frame(maxWidth: 260, maxHeight: 180)
                                     .clipShape(RoundedRectangle(cornerRadius: BentoRadius.inner, style: .continuous))
+                                }
+                                Link(att.contentType?.hasPrefix("video/") == true ? "播放视频" : "打开附件", destination: url)
                             }
                         }
                     }
@@ -330,35 +244,42 @@ public struct McTicketDetailView: View {
         }
         .task { await load() }
         .sheet(isPresented: $showEditSheet) {
-            NavigationStack {
-                Form {
-                    TextField("工单标题", text: $editTitle)
-                    TextField("工单类型 (report/appeal/feedback)", text: $editType)
-                }
-                .navigationTitle("编辑工单")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) { Button("取消") { showEditSheet = false } }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("保存") {
-                            Task {
-                                guard let detail else { return }
-                                do {
-                                    self.detail = try await services.ticket.updateTicket(
-                                        id: detail.id,
-                                        etag: detail.etag,
-                                        payload: McUpdateTicketPayload(title: editTitle, ticketType: editType, targets: nil, accessPolicy: nil)
-                                    )
-                                    showEditSheet = false
-                                } catch {
-                                    actionFeedback = McErrorMapper.message(for: error)
-                                }
-                            }
-                        }
-                    }
+            if let detail {
+                McEditTicket(operations: operations, original: detail) { updated in
+                    self.detail = updated
+                    invalidateHistory()
+                    services.changes.tickets = UUID()
                 }
             }
         }
+        .sheet(item: $editing) { message in
+            McMessageEditor(operations: operations, message: message,
+                allowEdit: message.isMine == true && detail?.isClosed == false) {
+                    services.changes.tickets = UUID()
+                    await load()
+                }
+        }
+    }
+
+    private func invalidateHistory() {
+        request = UUID()
+        history = []
+        nextPage = 1
+        paging = false
+    }
+
+    private func loadHistory() async {
+        guard let page = nextPage, !paging else { return }
+        let current = request
+        paging = true
+        defer { if current == request { paging = false } }
+        do {
+            let value = try await operations.history(page: page)
+            guard request == current else { return }
+            var ids = Set(history.map(\.id))
+            history += value.data.filter { ids.insert($0.id).inserted }
+            nextPage = page < value.pagination.totalPages ? page + 1 : nil
+        } catch { actionFeedback = McErrorMapper.message(for: error) }
     }
 
     private func sendReply() async {
@@ -370,6 +291,7 @@ public struct McTicketDetailView: View {
             try await operations.reply(trimmed, attachments: pendingAttachments.map(\.id))
             replyText = ""
             pendingAttachments = []
+            services.changes.tickets = UUID()
             await load()
         } catch {
             actionFeedback = McErrorMapper.message(for: error)
@@ -379,17 +301,26 @@ public struct McTicketDetailView: View {
     private func setClosed(_ closed: Bool) async {
         do {
             detail = try await operations.setClosed(closed)
+            invalidateHistory()
+            services.changes.tickets = UUID()
         } catch {
             actionFeedback = McErrorMapper.message(for: error)
         }
     }
 
     private func load() async {
+        invalidateHistory()
+        let current = request
         loading = detail == nil
         errorMessage = nil
         do {
-            detail = try await operations.detail()
+            let result = try await operations.detail()
+            guard current == request else { return }
+            detail = result
+            actionFeedback = nil
         } catch {
+            guard current == request else { return }
+            detail = nil
             errorMessage = McErrorMapper.message(for: error)
         }
         loading = false
@@ -453,6 +384,13 @@ public struct McCreateTicketView: View {
                 }
             }
 
+            if draft.type == "appeal" { McAppealGuide(services: services) }
+            BentoCard {
+                Text("权限分配").bentoType(.cardTitle)
+                McPolicyEditor(policy: Binding(get: { draft.accessPolicy ?? .staff },
+                    set: { edits.wrappedValue.accessPolicy = $0 }), manage: true, hasTargets: !draft.targets.isEmpty)
+            }
+
             BentoCard {
                 Text("标题与内容").bentoType(.cardTitle)
                 TextField("简明描述问题或诉求", text: edits.title)
@@ -477,7 +415,9 @@ public struct McCreateTicketView: View {
                     .bentoType(.caption)
                 }
                 if !draft.targets.isEmpty {
-                    Text("已添加：\(draft.targets.joined(separator: "、"))")
+                    ForEach(draft.targets, id: \.self) { name in
+                        Button("移除 \(name)") { edits.wrappedValue.targets.removeAll { $0 == name } }
+                    }
                         .bentoType(.caption)
                         .foregroundStyle(palette.accent.color)
                 }
@@ -528,6 +468,7 @@ public struct McCreateTicketView: View {
 
     private var canSubmit: Bool {
         restored && !submitting && upload.canSubmit
+            && draft.accessPolicy?.error(hasTargets: !draft.targets.isEmpty) == nil
             && !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !draft.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -548,9 +489,11 @@ public struct McCreateTicketView: View {
                     serverScope: submitted.serverID == nil ? "all" : "specific",
                     serverID: submitted.serverID,
                     targets: submitted.targets,
-                    attachmentIDs: submitted.attachments?.map(\.id) ?? []
+                    attachmentIDs: submitted.attachments?.map(\.id) ?? [],
+                    accessPolicy: submitted.accessPolicy
                 )
             )
+            services.changes.tickets = UUID()
             if draft == submitted {
                 services.localStore.clearTicketDraft(ifMatching: submitted)
                 dismiss()
@@ -563,236 +506,15 @@ public struct McCreateTicketView: View {
     }
 }
 
-private extension McTicketOptionsResponse {
+extension McTicketOptionsResponse {
     var typesList: [String] {
         ticketTypes.isEmpty ? ["feedback", "report", "appeal"] : ticketTypes
     }
 }
 
-// MARK: - Admin Pocket Console (Role-Gated)
-
-public struct McAdminConsoleView: View {
-    @Environment(\.bentoPalette) private var palette
-    let services: McServices
-
-    private enum Section: String, CaseIterable, Identifiable {
-        case tickets = "工单"
-        case audit = "玩家审计"
-        case historian = "观察周报"
-        case ops = "运维流量"
-        var id: String { rawValue }
-    }
-
-    @State private var section: Section = .tickets
-    @State private var playerQuery = ""
-    @State private var submittedQuery = ""
-    @State private var rangeHours = 24
-    @State private var refreshID = UUID()
-
-    private var availableSections: [Section] {
-        Section.allCases.filter { $0 != .ops || services.bootstrapStore.isElevatedAdmin }
-    }
-
-    private var activeSection: Section {
-        availableSections.contains(section) ? section : .tickets
-    }
-
-    public var body: some View {
-        McSubpageScaffold(
-            title: "管理控制台",
-            subtitle: "\(services.bootstrapStore.adminRole?.label ?? "管理员") · 移动端高频运维",
-            onRefresh: { await refresh() },
-            header: {
-                if services.bootstrapStore.isMcAdmin {
-                    Picker("模块", selection: Binding(get: { activeSection }, set: { section = $0 })) {
-                        ForEach(availableSections) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, BentoSpacing.inset)
-                    .padding(.bottom, BentoSpacing.small)
-                }
-            }
-        ) {
-            if services.bootstrapStore.isMcAdmin {
-                switch activeSection {
-                case .tickets:
-                    AdminList(refreshID: refreshID) {
-                        try await services.admin.fetchAdminTickets()
-                    } content: { response in
-                        if response.data.isEmpty {
-                            BentoEmptyState(symbol: "ticket", title: "一切正常", message: "当前没有待处理的全站工单。")
-                        } else {
-                            ForEach(response.data) { ticket in
-                                McRouteLink(route: .ticketDetail(ticketID: ticket.id, context: .admin)) {
-                                    BentoCard {
-                                        HStack {
-                                            Text("#\(ticket.id) \(ticket.title)").bentoType(.cardTitle).lineLimit(1)
-                                            Spacer()
-                                            McBadge(ticket.typeLabel, tone: .accent)
-                                        }
-                                        let creator = ticket.targets.first?.mcUsername ?? McTicketLabels.relationLabel(ticket.relation)
-                                        Text("\(creator) · \(ticket.serverName ?? "全服") · \(IgngFormatters.relativeTime(ticket.updatedAt))")
-                                            .bentoType(.caption)
-                                            .foregroundStyle(palette.textSecondary.color)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                case .audit:
-                    audit
-                case .historian:
-                    AdminList(refreshID: refreshID) {
-                        try await services.admin.fetchHistorianReports()
-                    } content: { reports in
-                        HistorianReports(repository: services.admin, reports: reports)
-                    }
-                case .ops:
-                    operations
-                }
-            } else {
-                BentoErrorState(title: "无访问权限", message: "当前账号未授予 MC 管理权限。")
-            }
-        }
-        .onChange(of: availableSections) { _, available in
-            if !available.contains(section) { section = .tickets }
-        }
-    }
-
-    private func refresh() async {
-        refreshID = UUID()
-    }
-
-    @ViewBuilder private var audit: some View {
-        McSearchField($playerQuery, placeholder: "输入玩家名或账号搜索审计记录，回车查询") {
-            submittedQuery = playerQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            refreshID = UUID()
-        }
-        .onChange(of: playerQuery) { _, query in
-            if query.isEmpty, !submittedQuery.isEmpty {
-                submittedQuery = ""
-                refreshID = UUID()
-            }
-        }
-
-        if submittedQuery.count >= 2 {
-            AdminList(refreshID: refreshID) {
-                try await services.admin.searchPlayers(query: submittedQuery)
-            } content: { players in
-                if !players.isEmpty {
-                    Text("匹配玩家").bentoType(.sectionTitle)
-                    ForEach(players) { player in
-                        BentoCard {
-                            HStack {
-                                Text(player.mcUsername ?? player.displayName ?? "玩家").bentoType(.cardTitle)
-                                Spacer()
-                                McBadge(
-                                    player.hasBoundMc ? "已绑定" : (player.kind == "igng" ? "IGNG 账户" : "MC 角色"),
-                                    tone: player.hasBoundMc ? .success : .neutral
-                                )
-                            }
-                            let duration = player.playTimeFormatted.isEmpty
-                                ? McFormatters.playTime(seconds: player.playTimeSeconds) : player.playTimeFormatted
-                            Text("游玩 \(duration) · 勋章 \(player.medalCount) · 挖掘 \(McFormatters.number64(player.blocksMined))")
-                                .bentoType(.caption)
-                                .foregroundStyle(palette.textSecondary.color)
-                        }
-                    }
-                }
-            }
-        }
-
-        AdminList(refreshID: refreshID) {
-            try await services.admin.fetchPunishments(search: submittedQuery)
-        } content: { response in
-            Text("近期处罚记录 · 共 \(response.pagination.total) 条").bentoType(.sectionTitle)
-            if response.data.isEmpty {
-                BentoEmptyState(symbol: "magnifyingglass", title: "没有匹配的处罚记录")
-            }
-            // Ban and mute records may have the same numeric ID.
-            ForEach(Array(response.data.enumerated()), id: \.offset) { _, record in
-                BentoCard {
-                    HStack {
-                        Text(record.playerName ?? "未知玩家").bentoType(.cardTitle)
-                        Spacer()
-                        if record.isActive { McBadge("生效中", tone: .danger) }
-                        McBadge(record.type ?? "处罚", tone: .warning)
-                    }
-                    Text(record.reason ?? "无理由说明").bentoType(.body).foregroundStyle(palette.textSecondary.color)
-                    Text("执行人：\(record.adminName ?? "系统") · \(IgngFormatters.shortDateTime(record.startedAt))")
-                        .bentoType(.badge).foregroundStyle(palette.textMuted.color)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private var operations: some View {
-        Picker("统计范围", selection: $rangeHours) {
-            Text("1小时").tag(1)
-            Text("今天").tag(0)
-            Text("24小时").tag(24)
-            Text("近7天").tag(168)
-        }
-        .pickerStyle(.segmented)
-
-        AdminList(refreshID: refreshID) {
-            try await services.admin.fetchTraffic(rangeHours: rangeHours)
-        } content: { traffic in
-            HStack {
-                trafficMetric("总流量", traffic.totals.total)
-                trafficMetric("出站 TX", traffic.totals.tx)
-                trafficMetric("入站 RX", traffic.totals.rx)
-            }
-            if !traffic.topIPs.isEmpty {
-                BentoCard {
-                    Text("Top 来源 IP 流量").bentoType(.cardTitle)
-                    Text(traffic.sourceLabel ?? "后端流量").bentoType(.caption)
-                    let maxTotal = max(traffic.topIPs.map(\.total).max() ?? 1, 1)
-                    ForEach(traffic.topIPs.prefix(10)) { item in
-                        HStack {
-                            Text(item.ip).bentoType(.mono).textSelection(.enabled)
-                            Spacer()
-                            Text(IgngFormatters.formatBytes(item.total)).bentoType(.caption)
-                        }
-                        ProgressView(value: Double(max(0, item.total)), total: Double(maxTotal))
-                    }
-                }
-            }
-        }
-        .id(rangeHours)
-
-        AdminList(refreshID: refreshID) {
-            try await services.admin.fetchCurrentNodes()
-        } content: { nodes in
-            Text("探针与服务器实时健康").bentoType(.sectionTitle)
-            Text(nodes.collector?.label ?? "\(nodes.servers.count) 台启用服务器").bentoType(.caption)
-            ForEach(nodes.servers) { node in
-                BentoCard {
-                    HStack {
-                        Text(node.serverName.isEmpty ? node.serverID : node.serverName).bentoType(.cardTitle)
-                        Spacer()
-                        let status = node.status.overall
-                        McBadge(status, tone: status == "healthy" ? .success : (status == "degraded" ? .warning : .danger))
-                    }
-                    Text("TPS \(McFormatters.decimal(node.performance?.tps)) · 玩家 \(McFormatters.number(node.performance?.onlinePlayers)) · 网络 \(node.status.network)")
-                        .bentoType(.caption)
-                        .foregroundStyle(palette.textSecondary.color)
-                }
-            }
-        }
-    }
-
-    private func trafficMetric(_ title: String, _ bytes: Int64) -> some View {
-        BentoCard {
-            Text(title).bentoType(.badge).foregroundStyle(palette.textSecondary.color)
-            Text(IgngFormatters.formatBytes(bytes)).bentoType(.metricMedium).minimumScaleFactor(0.65).lineLimit(1)
-        }
-    }
-}
-
 // Each panel owns its request. A slow or failed secondary API must not hide the
 // other panels, and a response for a previous query must not replace this one.
-private struct AdminList<Value: Sendable, Content: View>: View {
+struct AdminList<Value: Sendable, Content: View>: View {
     let refreshID: UUID
     let load: () async throws -> Value
     @ViewBuilder let content: (Value) -> Content
@@ -822,17 +544,18 @@ private struct AdminList<Value: Sendable, Content: View>: View {
     }
 }
 
-private struct HistorianReports: View {
+struct HistorianReports: View {
     let repository: McAdminRepository
     let reports: McHistorianListResponse
     @State private var selected: McHistorianItemDTO?
+    @State private var runID: String?
 
     var body: some View {
         if reports.items.isEmpty {
             BentoEmptyState(symbol: "doc.text", title: "还没有服务器观察周报")
         }
         ForEach(reports.items) { report in
-            Button { selected = report } label: {
+            Button { runID = nil; selected = report } label: {
                 BentoCard {
                     HStack {
                         let name = reports.servers.first { $0.serverID == report.serverID }?.serverName
@@ -851,8 +574,16 @@ private struct HistorianReports: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: BentoSpacing.gap) {
                         AdminList(refreshID: reportRequestID) {
-                            try await repository.fetchHistorianDetail(id: report.id)
+                            try await repository.fetchHistorianDetail(id: report.id, run: runID)
                         } content: { response in
+                            if let runs = response.runs, !runs.isEmpty {
+                                Picker("版本", selection: $runID) {
+                                    Text("当前版本").tag(String?.none)
+                                    ForEach(runs, id: \.runID) { run in
+                                        Text("\(IgngFormatters.shortDateTime(run.createdAt)) · \(run.status ?? "—")").tag(Optional(run.runID))
+                                    }
+                                }.onChange(of: runID) { reportRequestID = UUID() }
+                            }
                             if let run = response.run {
                                 if let summary = run.summary, !summary.isEmpty { Text(summary).bentoType(.body) }
                                 if !run.observations.isEmpty {

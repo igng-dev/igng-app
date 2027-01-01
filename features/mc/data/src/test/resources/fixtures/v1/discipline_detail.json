@@ -1,0 +1,105 @@
+{
+  "case": {
+    "case_code": "MC-2026-0088",
+    "title": "举报转案",
+    "server_name": "纯净服",
+    "rule_profile": "clear",
+    "status": "enforced",
+    "enforced_at": "2026-12-01T04:30:00.000Z",
+    "appeal_rounds_used": 0,
+    "max_appeal_rounds": 2,
+    "rulebook_version": 5,
+    "remaining_appeal_rounds": 2,
+    "can_appeal": true,
+    "invalid_appeal_reasons": [],
+    "my_subjects": [
+      {
+        "id": 8,
+        "mc_username": "SamplePlayer",
+        "group_id": 1
+      }
+    ],
+    "appeal_choices": [
+      {
+        "sanction_id": 4,
+        "subject_id": 8,
+        "mc_username": "SamplePlayer",
+        "rounds_used": 0,
+        "max_rounds": 2,
+        "can_appeal": true
+      }
+    ],
+    "cited_rules": [
+      {
+        "code": "CHAT_SPAM",
+        "title": "刷屏",
+        "summary": "重复发送相同内容。"
+      }
+    ],
+    "groups": [
+      {
+        "id": 1,
+        "name": "第一组",
+        "decisions": [
+          {
+            "subject_id": 8,
+            "mc_username": "SamplePlayer",
+            "punishment_type": "mute",
+            "duration_label": "1 天",
+            "rule_codes": [
+              "CHAT_SPAM"
+            ],
+            "reason_text": "重复刷屏。"
+          }
+        ]
+      }
+    ],
+    "sanctions": [
+      {
+        "id": 4,
+        "mc_username": "SamplePlayer",
+        "punishment_type": "mute",
+        "duration_seconds": 86400,
+        "duration_label": "1 天",
+        "lifecycle_status": "active",
+        "sync_status": "confirmed",
+        "starts_at": "2026-12-01T04:30:00.000Z",
+        "ends_at": "2026-12-02T04:30:00.000Z",
+        "violation_points": 1,
+        "points_waived": false,
+        "points_expire_at": null,
+        "rule_codes": [
+          "CHAT_SPAM"
+        ],
+        "ip_enforcement_mode": "account_only",
+        "counts_for_escalation": true,
+        "last_synced_at": null
+      }
+    ],
+    "messages": [
+      {
+        "id": 17,
+        "sender_role": "admin",
+        "stage": "investigation",
+        "content": "已核实相关聊天记录。",
+        "created_at": "2026-12-01T04:30:00.000Z",
+        "attachments": [
+          {
+            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "original_name": "证据 1",
+            "mime_type": "image/webp",
+            "media_kind": "image",
+            "stored_bytes": 1200,
+            "width": 640,
+            "height": 480,
+            "duration_ms": null,
+            "public_audit": "not_applicable",
+            "url": "/api/v1/mc/discipline/media/17/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "sender_label": "执罚席 #1"
+      }
+    ],
+    "appeals": []
+  }
+}

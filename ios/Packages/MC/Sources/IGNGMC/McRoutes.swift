@@ -43,10 +43,19 @@ public enum McRoute: Hashable, Sendable {
 
     // Tickets
     case tickets
+    case ticketQueue(McTicketQuery)
+    case ticketRanking
     case ticketDetail(ticketID: Int, context: McTicketContext)
     case createTicket(initialServerID: Int? = nil)
 
     // Admin Pocket Console
     case adminConsole
+    case adminModule(McAdminModule)
+    case cases(String)
+    case sanctions
+    case claim
+    case dossier(String, admin: Bool)
+    case createCase(ticketID: Int? = nil, hold: McDiscipline.Hold? = nil)
+    case rulebook
 }
 #endif

@@ -49,12 +49,25 @@ sealed interface AppRoute {
     @Serializable data object LoginActivity : AppRoute
 
     // Tickets
-    @Serializable data object Tickets : AppRoute
-    @Serializable data class TicketDetail(val ticketId: Int) : AppRoute
+    @Serializable data class Tickets(
+        val queue: Boolean = false,
+        val usePreference: Boolean = false,
+        val pending: Boolean = false,
+        val status: String = "",
+        val creatorId: String = "",
+        val player: String = "",
+    ) : AppRoute
+    @Serializable data class Discipline(
+        val admin: Boolean = false,
+        val code: String = "",
+        val queue: String = "todo",
+        val ticket: Int = 0,
+    ) : AppRoute
+    @Serializable data class TicketDetail(val ticketId: Int, val admin: Boolean = false) : AppRoute
     @Serializable data class CreateTicket(val initialServerId: Int? = null) : AppRoute
 
     // Admin pocket console & Settings
-    @Serializable data object AdminConsole : AppRoute
+    @Serializable data class AdminConsole(val page: String = "HOME") : AppRoute
     @Serializable data object Settings : AppRoute
     @Serializable data object LoginDevices : AppRoute
 }

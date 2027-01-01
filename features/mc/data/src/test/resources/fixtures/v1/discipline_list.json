@@ -1,0 +1,46 @@
+{
+  "credit_summary": {
+    "active_points": 1,
+    "active_ban_count": 0,
+    "active_mute_count": 1,
+    "next_point_decay_at": null
+  },
+  "invalid_appeal_reasons": [],
+  "cases": [
+    {
+      "case_code": "MC-2026-0088",
+      "title": "举报转案",
+      "server_name": "纯净服",
+      "rule_profile": "clear",
+      "status": "enforced",
+      "enforced_at": "2026-12-01T04:30:00.000Z",
+      "appeal_rounds_used": 0,
+      "max_appeal_rounds": 2,
+      "can_appeal": true,
+      "my_subjects": [
+        {
+          "id": 8,
+          "mc_username": "SamplePlayer"
+        }
+      ],
+      "sanctions": [
+        {
+          "id": 4,
+          "mc_username": "SamplePlayer",
+          "punishment_type": "mute",
+          "duration_seconds": 86400,
+          "duration_label": "1 天",
+          "lifecycle_status": "active",
+          "sync_status": "confirmed",
+          "starts_at": "2026-12-01T04:30:00.000Z",
+          "ends_at": "2026-12-02T04:30:00.000Z",
+          "violation_points": 1,
+          "points_waived": false,
+          "points_expire_at": null,
+          "appeal_status": null
+        }
+      ],
+      "latest_appeal_status": null
+    }
+  ]
+}

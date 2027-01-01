@@ -4,9 +4,16 @@ import SwiftUI
 
 public struct MCHome: View {
     @Environment(IgngSessionManager.self) private var session
-    @State private var services: McServices?
-
     public init() {}
+
+    public var body: some View {
+        McAccountHome().id(session.signedInUserID)
+    }
+}
+
+private struct McAccountHome: View {
+    @Environment(IgngSessionManager.self) private var session
+    @State private var services: McServices?
 
     public var body: some View {
         Group {
@@ -130,10 +137,28 @@ private struct McRouteDestinationView: View {
             BentoLoginDevicesView()
         case .tickets:
             McTicketsListView(services: services)
+        case .ticketQueue(let filter):
+            McTicketsListView(services: services, initial: filter)
+        case .ticketRanking:
+            McTicketRanking(services: services)
         case .ticketDetail(let ticketID, let context):
             McTicketDetailView(services: services, ticketID: ticketID, context: context)
         case .createTicket(let serverID):
             McCreateTicketView(services: services, initialServerID: serverID)
+        case .adminModule(let module):
+            McAdminModuleView(services: services, module: module)
+        case .cases(let queue):
+            McCaseQueue(services: services, queue: queue)
+        case .sanctions:
+            McSanctions(services: services)
+        case .claim:
+            McClaim(services: services)
+        case .dossier(let code, let admin):
+            McCaseDetail(services: services, code: code, admin: admin)
+        case .createCase(let ticketID, let hold):
+            McNewCase(services: services, ticketID: ticketID, hold: hold)
+        case .rulebook:
+            McRulebook(services: services)
         case .adminConsole:
             McAdminConsoleView(services: services)
         }

@@ -1,0 +1,123 @@
+{
+  "case": {
+    "case_code": "MC-2026-0088",
+    "title": "刷屏举报",
+    "server_name": "纯净服",
+    "rule_profile": "clear",
+    "status": "enforced",
+    "enforced_at": "2026-12-01T04:30:00.000Z",
+    "appeal_rounds_used": 0,
+    "max_appeal_rounds": 2,
+    "id": 88,
+    "server_id": 3,
+    "server_slug": "clear-x",
+    "rulebook_version": 5,
+    "source_type": "ticket",
+    "source_ticket_id": 2048,
+    "source_hold_code": null,
+    "created_at": "2026-12-01T04:00:00.000Z",
+    "updated_at": "2026-12-01T04:30:00.000Z",
+    "groups": [
+      {
+        "id": 1,
+        "name": "第一组",
+        "subjects": [
+          {
+            "id": 8,
+            "mc_username": "SamplePlayer",
+            "mc_uuid": null,
+            "is_perfect_member": false,
+            "prior_offense_count": 0
+          }
+        ]
+      }
+    ],
+    "creator_user_id": 1024,
+    "creator_name": "示例管理员",
+    "enforced_by_user_id": 1024,
+    "enforced_by_name": "示例管理员",
+    "eval_revision": 1,
+    "applicable_rules": [
+      {
+        "rule_code": "CHAT_SPAM",
+        "title": "刷屏",
+        "enabled": true,
+        "punishment_type": "mute"
+      }
+    ],
+    "messages": [
+      {
+        "id": 17,
+        "sender_role": "admin",
+        "stage": "investigation",
+        "content": "已核实相关聊天记录。",
+        "created_at": "2026-12-01T04:30:00.000Z",
+        "attachments": [
+          {
+            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "original_name": "证据 1",
+            "mime_type": "image/webp",
+            "media_kind": "image",
+            "stored_bytes": 1200,
+            "width": 640,
+            "height": 480,
+            "duration_ms": null,
+            "public_audit": "not_applicable",
+            "url": "/api/v1/mc/discipline/media/17/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "visibility": "case_record",
+        "public_alias": "执罚席 #1",
+        "sender_real_name": "示例管理员",
+        "sender_user_id": 1024
+      }
+    ],
+    "evaluations": [],
+    "appeals": [],
+    "events": [],
+    "sanctions": [
+      {
+        "id": 4,
+        "mc_username": "SamplePlayer",
+        "punishment_type": "mute",
+        "duration_seconds": 86400,
+        "duration_label": "1 天",
+        "lifecycle_status": "active",
+        "sync_status": "confirmed",
+        "starts_at": "2026-12-01T04:30:00.000Z",
+        "ends_at": "2026-12-02T04:30:00.000Z",
+        "violation_points": 1,
+        "points_waived": false,
+        "points_expire_at": null,
+        "rule_codes": [
+          "CHAT_SPAM"
+        ],
+        "ip_enforcement_mode": "account_only",
+        "counts_for_escalation": true,
+        "last_synced_at": null,
+        "group_id": 1,
+        "subject_id": 8,
+        "can_reconcile_execution": false,
+        "execution_actions": [
+          {
+            "operation_key": "example:88:4",
+            "action_type": "apply",
+            "status": "confirmed",
+            "queue_id": "23",
+            "litebans_id": "345"
+          }
+        ]
+      }
+    ]
+  },
+  "recent_chatlogs": [],
+  "chatlog_status": "unverified",
+  "role": "discipline",
+  "operator_id": 1024,
+  "access": {
+    "is_owner": false,
+    "can_manage_discipline": true,
+    "can_approve_high_risk_verdict": false,
+    "can_manage_discipline_rules": false
+  }
+}
