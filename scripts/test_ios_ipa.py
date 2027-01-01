@@ -250,6 +250,43 @@ class EvidenceTest(unittest.TestCase):
 
 
 class IosCiHelpersTest(unittest.TestCase):
+    def test_pve1_runners_do_not_shut_down_each_others_simulators(self):
+        devices = [((26, 5), "runtime", {"name": family, "udid": f"{family}-{index}"})
+                   for family in ("iPhone", "iPad") for index in range(3)]
+        pick = probe_module.simulator_for_runner
+        for family in ("iPhone", "iPad"):
+            for index, name in enumerate(("hosted", "pve1-macos-igng-1", "pve1-macos-igng-2")):
+                self.assertEqual(pick(devices, family, name), ((26, 5), f"{family}-{index}"))
+            self.assertEqual(pick(devices, family, "pve1-macos-igng-3"), (None, ""))
+
+    def test_device_sdk_probe_does_not_require_a_simulator(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / "ipa-probe.json"
+            xcode = (tmp, "Xcode 26.6", {})
+            replies = {
+                "--show-sdk-version": "27.0",
+                "--show-sdk-path": tmp,
+                "-showdestinations": "platform:iOS, name:Any iOS Device",
+                "iphoneos": "SDKROOT = iphoneos27.0",
+            }
+            with patch.object(probe_module, "select_developer_dir", return_value=xcode), \
+                    patch.object(probe_module, "run", side_effect=lambda cmd, env: (0, replies[cmd[-1]])):
+                probe_module.probe(result, [])
+            data = json.loads(result.read_text())
+            self.assertEqual(data["sdk"], "iphoneos-27.0")
+            self.assertEqual(data["simulator_runtime"], "")
+
+    def test_workflow_checks_shards_before_switching_to_device_sdk(self):
+        workflow = (ROOT / ".github/workflows/ios.yml").read_text()
+        producer = workflow.split("\n  ios_official:", 1)[1].split("\n  ios_gate:", 1)[0]
+        collect, package = producer.split("python3 ios/scripts/run-tests.py collect")
+        self.assertIn("DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer", collect)
+        self.assertNotIn("xcode-ios27-env.sh", collect)
+        self.assertIn("source /usr/local/etc/xcode-ios27-env.sh", package)
+        probe = next(line for line in package.splitlines() if "python3 ios/scripts/probe.py" in line)
+        self.assertNotIn("--families", probe)
+        self.assertIn('IOS_SDK="$IOS_SDK+package-$package_sdk"', package)
+
     def test_probe_failure_classification(self):
         for text in (
             "xcode-select: error: tool 'xcodebuild' requires Xcode",
@@ -291,9 +328,10 @@ class IosCiHelpersTest(unittest.TestCase):
                     runner.collect(paths, out, groups)
             runner.collect([path], out, ["core"])
             self.assertEqual((out / "tests.txt").read_text().strip(), "core")
-            source.write_text(json.dumps(dict(runner.provenance(), TREE="c" * 40)))
-            with self.assertRaises(ValueError):
-                runner.collect([path], out, ["core"])
+            for mismatch in ({"TREE": "c" * 40}, {"IOS_SDK": "iphoneos-27.0"}):
+                source.write_text(json.dumps({**runner.provenance(), **mismatch}))
+                with self.assertRaises(ValueError):
+                    runner.collect([path], out, ["core"])
 
     def test_test_summary_counts_and_sanitizes(self):
         xctest_log = (

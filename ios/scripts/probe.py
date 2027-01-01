@@ -47,6 +47,21 @@ def parse_runtime_version(identifier):
     return int(match.group(1)), int(match.group(2))
 
 
+def simulator_for_runner(candidates, family, runner_name):
+    # Matrix limits only apply within one run. Concurrent PRs share CoreSimulator
+    # on PVE1, and each shard shuts down its own devices. Reserve the first pair
+    # for workflows using the default destinations.
+    match = re.fullmatch(r"pve1-macos-igng-([1-9][0-9]*)", runner_name)
+    index = int(match.group(1)) if match else 0
+    devices = [(version, device["udid"]) for version, _, device in candidates
+               if family in device.get("name", "")]
+    if not devices:
+        return None, ""
+    if index:
+        devices = [entry for entry in devices if entry[0] == devices[0][0]]
+    return devices[index] if index < len(devices) else (None, "")
+
+
 def select_developer_dir():
     candidates = []
     if os.environ.get("DEVELOPER_DIR"):
@@ -129,16 +144,11 @@ def probe(out_path, families):
                     continue
                 candidates.append((version, runtime_id, device))
         candidates.sort(key=lambda item: item[0], reverse=True)
-        for version, runtime_id, device in candidates:
-            name = device.get("name", "")
-            if not iphone_udid and "iPhone" in name:
-                iphone_udid = device["udid"]
-                if not simulator_runtime:
-                    simulator_runtime = f"iOS-{version[0]}.{version[1]}"
-            if not ipad_udid and "iPad" in name:
-                ipad_udid = device["udid"]
-        if not simulator_runtime and candidates:
-            version = candidates[0][0]
+        runner_name = os.environ.get("RUNNER_NAME", "")
+        phone_version, iphone_udid = simulator_for_runner(candidates, "iPhone", runner_name)
+        pad_version, ipad_udid = simulator_for_runner(candidates, "iPad", runner_name)
+        version = phone_version or pad_version
+        if version:
             simulator_runtime = f"iOS-{version[0]}.{version[1]}"
         if "iPhone" in families and not iphone_udid:
             fail(out_path, "infra_retryable", "No available iPhone simulator runtime")
@@ -152,8 +162,9 @@ def probe(out_path, families):
     if families:
         if "platform:iOS Simulator" not in out:
             fail(out_path, "infra_retryable", "No iOS Simulator destination available")
-        wanted = [udid for udid in (iphone_udid, ipad_udid) if udid]
-        if wanted and not any(udid in out for udid in wanted):
+        wanted = [udid for family, udid in (("iPhone", iphone_udid), ("iPad", ipad_udid))
+                  if family in families]
+        if any(udid not in out for udid in wanted):
             fail(out_path, "infra_retryable", "Probed simulator UDID not in available destinations")
 
     rc, out = run(["xcodebuild", "-project", "ios/IGNG.xcodeproj", "-scheme", "BBS",
