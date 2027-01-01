@@ -153,7 +153,9 @@ jobs:
     name: Ink 设备测试
     needs: [linux-route, detect]
     if: needs.detect.outputs.devices == 'true'
-    runs-on: ${{ fromJSON(needs.linux-route.outputs.runner) }}
+    # The emulator setup changes /dev/kvm ownership with sudo. Keep that
+    # operation on an ephemeral host, isolated from the shared PVE1 workers.
+    runs-on: ubuntu-latest
     timeout-minutes: 24
     env:
       READER: ${{ needs.detect.outputs.reader }}
