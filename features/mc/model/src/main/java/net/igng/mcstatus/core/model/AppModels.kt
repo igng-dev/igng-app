@@ -38,25 +38,40 @@ enum class ServerThemeKey(
     }
 }
 
-enum class McAdminRole(val level: Int, val label: String) {
-    ADMIN(1, "管理员"),
-    TECHADMIN(2, "技术管理员"),
-    SUPERADMIN(3, "超级管理员"),
-    ;
-
-    fun isElevated(): Boolean = level >= TECHADMIN.level
+enum class McAdminRole(val label: String) {
+    ADMIN("管理员"), TECHADMIN("技术管理"), SUPERADMIN("服主"), CHAT("社群管理"), DISCIPLINE("裁决管理");
 
     companion object {
-        fun fromWire(value: String?): McAdminRole? = when (value?.trim()?.uppercase()) {
-            "ADMIN" -> ADMIN
-            "TECHADMIN" -> TECHADMIN
-            "SUPERADMIN" -> SUPERADMIN
-            else -> null
-        }
+        fun fromWire(value: String?): McAdminRole? =
+            entries.firstOrNull { it.name == value?.trim()?.uppercase() }
     }
 }
 
+/** A supplied matrix is authoritative, including explicit denials for an otherwise valid role. */
+data class McAccess(
+    val roles: Set<McAdminRole>,
+    val capabilities: Map<String, Boolean>?,
+) {
+    val label: String get() = roles.joinToString(" · ") { it.label }.ifBlank { "管理中心" }
+    fun allows(capability: String): Boolean {
+        capabilities?.let { return it[capability] == true }
+        // Older gateways only served the four legacy sections.
+        return when (capability) {
+            "canAccessAdminConsole", "canAccessTickets", "canAccessPlayers",
+            "canAccessPunishments", "canAccessHistorian", "canAccessHealth" -> roles.isNotEmpty()
+            "canAccessOps" -> McAdminRole.TECHADMIN in roles || McAdminRole.SUPERADMIN in roles
+            else -> false
+        }
+    }
 
+    companion object {
+        fun resolve(viewer: BootstrapViewerDto?, saved: McAdminRole?): McAccess {
+            val roles = if (viewer == null) listOfNotNull(saved) else
+                (viewer.adminRoles + listOfNotNull(viewer.adminRole)).mapNotNull(McAdminRole::fromWire)
+            return McAccess(roles.toSet(), viewer?.capabilities)
+        }
+    }
+}
 
 @Serializable
 data class BootstrapUrlsDto(
@@ -109,6 +124,8 @@ data class BootstrapViewerDto(
     val authenticated: Boolean = false,
     val user: BootstrapUserDto? = null,
     @SerialName("admin_role") val adminRole: String? = null,
+    @SerialName("admin_roles") val adminRoles: List<String> = emptyList(),
+    val capabilities: Map<String, Boolean>? = null,
     @SerialName("is_mc_admin") val isMcAdmin: Boolean = false,
     @SerialName("is_elevated_admin") val isElevatedAdmin: Boolean = false,
     @SerialName("bound_mc_accounts") val boundMcAccounts: List<BootstrapBoundAccountDto> = emptyList(),

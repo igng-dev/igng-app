@@ -52,6 +52,7 @@ import net.igng.mcstatus.core.model.adminRole
 enum class PlayerDestination {
     CHARACTERS,
     TICKETS,
+    DISCIPLINE,
     CREATE_TICKET,
     VAULT,
     ACTIVITY,
@@ -69,6 +70,8 @@ enum class PlayerDestination {
 @Composable
 fun PlayerCenterScreen(
     activeAccount: SavedAccount?,
+    access: net.igng.mcstatus.core.model.McAccess,
+    ticketScope: String,
     sessionAuthStatus: SessionAuthStatus = if (activeAccount != null) SessionAuthStatus.ACTIVE else SessionAuthStatus.SIGNED_OUT,
     sessionEpoch: Int = 0,
     familyAccounts: List<FamilySharedAccountHint> = emptyList(),
@@ -89,14 +92,14 @@ fun PlayerCenterScreen(
 
     val (ticketsState, ticketsHandle) = rememberSwrResource<TicketListResponse>(
         cache = ticketRepository.swrCache,
-        cacheKey = McCacheKeys.ticketsList(relation = "all", includeClosed = false, query = ""),
+        cacheKey = McCacheKeys.ticketsList(relation = ticketScope, includeClosed = false, query = ""),
         scope = IgngCacheScope.USER_ONLY,
         policy = McCachePolicies.Standard,
         tags = setOf(McCacheTags.TICKETS),
         enabled = isActiveSession,
         slotKey = "player_center_tickets",
     ) {
-        runSuspendCatching { ticketRepository.fetchList(relation = "all", includeClosed = false, page = 1) }
+        runSuspendCatching { ticketRepository.list(net.igng.mcstatus.core.data.TicketQuery(admin = ticketScope == "admin", relation = ticketScope, status = "open"), 1) }
     }
 
     val (accountsState, accountsHandle) = rememberSwrResource<List<BoundMcAccountDto>>(
@@ -201,7 +204,7 @@ fun PlayerCenterScreen(
                             onAction = { onNavigate(PlayerDestination.CREATE_TICKET) },
                         ) {
                             IgngListRow(
-                                title = "我的工单",
+                                title = "工单中心",
                                 icon = Icons.Outlined.ConfirmationNumber,
                                 trailing = if (!sessionExpired && openTicketCount > 0) {
                                     { IgngBadge("$openTicketCount 进行中", tone = IgngBadgeTone.Accent) }
@@ -209,6 +212,12 @@ fun PlayerCenterScreen(
                                     null
                                 },
                                 onClick = { onNavigate(PlayerDestination.TICKETS) },
+                                showDivider = true,
+                            )
+                            IgngListRow(
+                                title = "我的处罚与申诉",
+                                icon = Icons.Outlined.ConfirmationNumber,
+                                onClick = { onNavigate(PlayerDestination.DISCIPLINE) },
                                 showDivider = true,
                             )
                             IgngListRow(
@@ -288,14 +297,14 @@ fun PlayerCenterScreen(
                     }
 
                     // 5. Role-Gated Admin Pocket Console
-                    if (!sessionExpired && activeAccount.adminRole != null) {
+                    if (!sessionExpired && access.allows("canAccessAdminConsole")) {
                         item(key = "adminEntry") {
                             IgngGroupedSection(title = "站点管理") {
                                 IgngListRow(
-                                    title = "管理员口袋控制台",
+                                    title = "管理员面板",
                                     icon = Icons.Outlined.AdminPanelSettings,
                                     iconTint = colors.warning,
-                                    trailing = { IgngBadge(activeAccount.adminRole!!.label, tone = IgngBadgeTone.Warning) },
+                                    trailing = { IgngBadge(access.label, tone = IgngBadgeTone.Warning) },
                                     onClick = { onNavigate(PlayerDestination.ADMIN_CONSOLE) },
                                     showDivider = false,
                                 )

@@ -995,7 +995,7 @@ public struct McCommunityHallView: View {
     @State private var selectedTab = "lands"
     @State private var lands: [McHallLandDTO] = []
     @State private var fakes: [McHallFakePlayerDTO] = []
-    @State private var tickets: [McTicketSummaryDTO] = []
+    @State private var ticketRefresh = UUID()
     @State private var loading = true
     @State private var errorMessage: String?
 
@@ -1015,7 +1015,9 @@ public struct McCommunityHallView: View {
                 .padding(.bottom, BentoSpacing.small)
             }
         ) {
-            if loading {
+            if selectedTab == "tickets" {
+                McTicketRows(services: services, filter: McTicketQuery(scope: .hall), refreshID: ticketRefresh)
+            } else if loading {
                 BentoSkeletonCard(lines: 3)
                 BentoSkeletonCard(lines: 3)
             } else if let errorMessage {
@@ -1065,25 +1067,7 @@ public struct McCommunityHallView: View {
                             }
                         }
                     }
-                default:
-                    if tickets.isEmpty {
-                        BentoEmptyState(symbol: "ticket", title: "暂无公开工单")
-                    } else {
-                        ForEach(tickets) { t in
-                            McRouteLink(route: .ticketDetail(ticketID: t.id, context: .hall)) {
-                                BentoCard {
-                                    HStack {
-                                        Text("#\(t.id) \(t.title)").bentoType(.cardTitle).lineLimit(1)
-                                        Spacer(minLength: 0)
-                                        McBadge(t.statusLabel, tone: t.isClosed ? .neutral : .success)
-                                    }
-                                    Text("\(t.typeLabel) · \(t.serverName ?? "全服") · \(IgngFormatters.relativeTime(t.updatedAt))")
-                                        .bentoType(.caption)
-                                        .foregroundStyle(palette.textSecondary.color)
-                                }
-                            }
-                        }
-                    }
+                default: EmptyView()
                 }
             }
         }
@@ -1094,15 +1078,14 @@ public struct McCommunityHallView: View {
     }
 
     private func load() async {
+        ticketRefresh = UUID()
         loading = true
         errorMessage = nil
         do {
             async let l = services.explore.fetchPublicLands(serverID: initialServerID)
             async let f = services.explore.fetchPublicFakePlayers()
-            async let t = services.explore.fetchPublicTickets()
             lands = try await l
             fakes = try await f
-            tickets = try await t.data
         } catch {
             errorMessage = McErrorMapper.message(for: error)
         }

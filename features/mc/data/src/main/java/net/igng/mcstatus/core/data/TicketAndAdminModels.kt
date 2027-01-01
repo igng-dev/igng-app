@@ -16,7 +16,7 @@ private fun ticketTypeLabel(raw: String): String = when (raw.trim().lowercase())
 private fun ticketRelationLabel(raw: String?): String = when (raw?.trim()?.lowercase()) {
     "created" -> "我发起的"
     "participated" -> "我参与的"
-    "viewed" -> "我查看的"
+    "viewed" -> "权限可见"
     else -> "工单"
 }
 
@@ -32,15 +32,16 @@ data class TicketTargetDto(
 
 @Serializable
 data class TicketActorDto(
-    val id: String = "",
+    val id: String? = null,
     @SerialName("display_name") val displayName: String? = null,
 )
 
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class TicketAccessRule(
-    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
-    @SerialName("group_code") val groupCode: String = "mc.admin",
+    @SerialName("group_code") val groupCode: String? = null,
+    val scope: String? = null,
+    @SerialName("group_codes") val groupCodes: List<String> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     @SerialName("target_group_enabled") val targetGroupEnabled: Boolean = true,
 )
@@ -49,11 +50,11 @@ data class TicketAccessRule(
 @Serializable
 data class TicketAccessPolicy(
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
-    val view: TicketAccessRule = TicketAccessRule("mc.admin", true),
+    val view: TicketAccessRule = TicketAccessRule("mc.admin", targetGroupEnabled = true),
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
-    val participate: TicketAccessRule = TicketAccessRule("mc.admin", true),
+    val participate: TicketAccessRule = TicketAccessRule("mc.admin", targetGroupEnabled = true),
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
-    val manage: TicketAccessRule = TicketAccessRule("mc.admin", false),
+    val manage: TicketAccessRule = TicketAccessRule("mc.admin", targetGroupEnabled = false),
 )
 
 @Serializable
@@ -74,12 +75,15 @@ data class TicketSummaryDto(
     @SerialName("can_reply") val canReply: Boolean = false,
     @SerialName("can_manage") val canManage: Boolean = false,
     val etag: String = "",
+    val creator: TicketActorDto? = null,
+    @SerialName("pending_reply") val pendingReply: Boolean = false,
+    @SerialName("last_message_preview") val preview: String? = null,
 ) {
     val id: Int get() = V1Id.parseNumeric(v1Id) ?: 0
     val numericServerId: Int? get() = V1Id.parseNumeric(serverIdRaw)
-    val statusLabel: String get() = if (status.equals("closed", true)) "已结单" else "处理中"
+    val statusLabel: String get() = if (status.equals("closed", true)) "已结单" else "进行中"
     val typeLabel: String get() = ticketTypeLabel(type)
-    val creatorName: String get() = targets.firstOrNull()?.mcUsername?.ifBlank { null } ?: ticketRelationLabel(relation)
+    val creatorName: String get() = creator?.displayName?.ifBlank { null } ?: ticketRelationLabel(relation)
 }
 
 @Serializable
@@ -109,6 +113,10 @@ data class TicketMessageDto(
     @SerialName("author_type") val authorType: String = "user",
     val author: TicketActorDto? = null,
     val kind: String = "reply",
+    @SerialName("is_mine") val isMine: Boolean = false,
+    @SerialName("author_role") val authorRole: String? = null,
+    @SerialName("edit_count") val editCount: Int = 0,
+    @SerialName("edited_at") val editedAt: String? = null,
     val content: String = "",
     val attachments: List<TicketAttachmentDto> = emptyList(),
     @SerialName("created_at") val createdAt: String? = null,
@@ -134,6 +142,10 @@ data class TicketDetailDto(
     @SerialName("can_reply") val effectiveCanReply: Boolean = false,
     @SerialName("can_edit") val effectiveCanEdit: Boolean = false,
     @SerialName("can_manage") val effectiveCanManage: Boolean = false,
+    @SerialName("can_manage_policy") val canManagePolicy: Boolean = false,
+    @SerialName("can_manage_admin_policy") val canManageAdminPolicy: Boolean = false,
+    @SerialName("can_create_discipline_case") val canCreateCase: Boolean = false,
+    @SerialName("case_code") val caseCode: String? = null,
     @SerialName("can_close") val effectiveCanClose: Boolean = false,
     @SerialName("can_reopen") val effectiveCanReopen: Boolean = false,
     val creator: TicketActorDto? = null,
@@ -242,6 +254,9 @@ data class TicketDraft(
     val content: String = "",
     val type: String = "",
     val savedAtMs: Long = 0L,
+    val policy: TicketAccessPolicy? = null,
+    val players: List<String> = emptyList(),
+    val serverId: Int? = null,
 )
 
 // ==================== Admin Pocket Console (GET/POST /api/v1/mc/admin/*) ====================
@@ -260,6 +275,8 @@ data class AdminTicketOverviewResponse(
     @SerialName("open_count") val openCount: Int = 0,
     @SerialName("closed_count") val closedCount: Int = 0,
     @SerialName("total_count") val totalCount: Int = 0,
+    @SerialName("pending_reply_count") val pending: Int = 0,
+    @SerialName("visibility_label") val visibility: String? = null,
     @SerialName("unassigned_count") val unassignedCount: Int = 0,
     @SerialName("by_type") val byType: Map<String, Int> = emptyMap(),
     @SerialName("by_server") val byServer: List<AdminTicketOverviewByServerDto> = emptyList(),
@@ -284,9 +301,16 @@ data class AdminPlayerResultDto(
 )
 
 @Serializable
+data class AdminServerOption(
+    @SerialName("server_id") val serverId: String,
+    @SerialName("name") val serverName: String,
+)
+
+@Serializable
 data class AdminPlayerSearchResponse(
     val role: String? = null,
     val total: Int = 0,
+    val servers: List<AdminServerOption> = emptyList(),
     val results: List<AdminPlayerResultDto> = emptyList(),
 )
 
@@ -302,6 +326,9 @@ data class AdminPunishmentDto(
     @SerialName("is_permanent") val isPermanent: Boolean = false,
     @SerialName("server_origin") val serverOrigin: String? = null,
     val started_at: String? = null,
+    @SerialName("removed_by") val removedBy: String? = null,
+    @SerialName("removed_at") val removedAt: String? = null,
+    @SerialName("duration_label") val durationLabel: String? = null,
     @SerialName("expires_at") val expiresAt: String? = null,
 )
 
@@ -356,6 +383,7 @@ data class HistorianRunDto(
     val phase: String? = null,
     val markdown: String? = null,
     val summary: String? = null,
+    val statistics: kotlinx.serialization.json.JsonElement? = null,
     val observations: List<HistorianObservationDto> = emptyList(),
     val error: String? = null,
     @SerialName("created_at") val createdAt: String? = null,
@@ -376,6 +404,7 @@ data class HistorianReportMetaDto(
 data class HistorianDetailResponse(
     val report: HistorianReportMetaDto? = null,
     val run: HistorianRunDto? = null,
+    val runs: List<HistorianRunDto> = emptyList(),
 )
 
 @Serializable
@@ -448,5 +477,50 @@ data class TrafficAdminResponse(
     val source: String = "backend",
     @SerialName("source_label") val sourceLabel: String? = null,
     val totals: TrafficTotalsDto = TrafficTotalsDto(),
+    val series: Map<String, List<TrafficPoint>> = emptyMap(),
+    val searched: TrafficIpDto? = null,
     @SerialName("top_ips") val topIps: List<TrafficIpDto> = emptyList(),
 )
+
+@Serializable
+data class TrafficPoint(
+    @SerialName("bucket_at") val bucket: String? = null,
+    @SerialName("total_bytes") val total: Long = 0L,
+)
+
+@Serializable
+data class MessagePage(val data: List<TicketMessageDto>, val pagination: PaginationDto)
+
+@Serializable
+data class RevisionPage(
+    val revisions: List<MessageRevision>,
+    @SerialName("next_before") val before: Long? = null,
+)
+
+@Serializable
+data class MessageRevision(
+    val id: Long,
+    @SerialName("previous_content") val content: String,
+    @SerialName("created_at") val created: String,
+)
+
+@Serializable
+data class TicketRanking(
+    val name: String,
+    @SerialName("ticket_count") val count: Int,
+    @SerialName("user_id") val userId: String? = null,
+    @SerialName("mc_username") val username: String? = null,
+)
+
+@Serializable
+data class RankingPage(val data: List<TicketRanking>, val pagination: PaginationDto)
+
+@Serializable
+data class InsightItem(
+    val title: String,
+    val subtitle: String? = null,
+    val details: List<String> = emptyList(),
+)
+
+@Serializable
+data class InsightPage(val data: List<InsightItem>, val pagination: PaginationDto)

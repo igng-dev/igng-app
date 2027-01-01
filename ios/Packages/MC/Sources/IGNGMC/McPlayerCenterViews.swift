@@ -49,7 +49,9 @@ public struct McPlayerCenterRootView: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        playerNavRow("我的工单", symbol: "ticket", badge: openTicketsCount > 0 ? "\(openTicketsCount) 进行中" : nil, route: .tickets)
+                        playerNavRow("工单中心", symbol: "ticket", badge: openTicketsCount > 0 ? "\(openTicketsCount) 进行中" : nil, route: .tickets)
+                        BentoDivider()
+                        playerNavRow("我的处罚与申诉", symbol: "scale.3d", route: .sanctions)
                         BentoDivider()
                         playerNavRow("我的角色", symbol: "person.badge.shield.checkmark", value: accounts.isEmpty ? nil : "\(accounts.count) 个", route: .characters)
                         BentoDivider()
@@ -82,13 +84,13 @@ public struct McPlayerCenterRootView: View {
                     if services.bootstrapStore.isMcAdmin {
                         BentoCard {
                             Text("站点管理").bentoType(.sectionLabel).foregroundStyle(palette.textSecondary.color)
-                            playerNavRow("管理员口袋控制台", symbol: "shield.lefthalf.filled", badge: services.bootstrapStore.adminRole?.label, route: .adminConsole)
+                            playerNavRow("管理员面板", symbol: "shield.lefthalf.filled", badge: services.bootstrapStore.adminRole?.label, route: .adminConsole)
                         }
                     }
                 }
             }
         }
-        .task(id: session.activeAccount?.userID) {
+        .task(id: services.changes.tickets) {
             await loadSummary()
         }
     }

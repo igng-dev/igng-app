@@ -43,6 +43,7 @@ dependencies {
     implementation(project(":features:mc:wiki"))
     implementation(project(":features:mc:player"))
     implementation(project(":features:mc:ticket"))
+    implementation(project(":features:mc:discipline"))
     implementation(project(":features:mc:admin"))
 
     implementation(libs.androidx.core.ktx)

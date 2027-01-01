@@ -16,20 +16,35 @@
   "access_policy": {
     "view": {
       "group_code": "PUBLIC",
+      "scope": "public",
+      "group_codes": [],
       "target_group_enabled": true
     },
     "participate": {
       "group_code": "mc.admin",
+      "scope": "staff",
+      "group_codes": [
+        "mc.tech.admin",
+        "mc.discipline.admin"
+      ],
       "target_group_enabled": true
     },
     "manage": {
       "group_code": "mc.admin",
+      "scope": "staff",
+      "group_codes": [
+        "mc.discipline.admin"
+      ],
       "target_group_enabled": false
     }
   },
   "can_view": true,
   "can_reply": true,
   "can_edit": true,
+  "can_manage_policy": true,
+  "can_manage_admin_policy": true,
+  "can_create_discipline_case": false,
+  "case_code": null,
   "can_manage": true,
   "can_close": true,
   "can_reopen": false,
@@ -48,6 +63,10 @@
         "display_name": "Alice"
       },
       "kind": "initial",
+      "is_mine": true,
+      "author_role": "发起人",
+      "edit_count": 0,
+      "edited_at": null,
       "content": "请核查日志",
       "attachments": [
         {
@@ -65,5 +84,5 @@
   "truncated_messages": false,
   "created_at": "2026-11-22T12:00:00Z",
   "updated_at": "2026-11-22T12:00:00Z",
-  "etag": "\"tk-2048-95ce5f92\""
+  "etag": "\"tk-2048-16a3c03f\""
 }

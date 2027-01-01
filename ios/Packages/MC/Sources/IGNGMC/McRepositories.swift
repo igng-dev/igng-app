@@ -79,6 +79,11 @@ public final class McLocalStore: @unchecked Sendable {
         lock.withLock { defaults.set(key, forKey: lastServerKey) }
     }
 
+    var preferredQueue: McTicketQuery.Scope? {
+        get { defaults.string(forKey: ticketDraftKey + ".queue").flatMap(McTicketQuery.Scope.init(rawValue:)) }
+        set { defaults.set(newValue?.rawValue, forKey: ticketDraftKey + ".queue") }
+    }
+
     // Ticket Draft
     public func saveTicketDraft(_ draft: McTicketDraft) {
         guard let data = try? JSONEncoder().encode(draft) else { return }
@@ -806,20 +811,20 @@ public final class McAdminRepository: Sendable {
         return try await http.get("/mc/admin/punishments", query: q, requireAuth: true)
     }
 
-    public func fetchHistorianReports() async throws -> McHistorianListResponse {
-        try await http.get("/mc/admin/historian", requireAuth: true)
+    public func fetchHistorianReports(server: String? = nil, kind: String? = nil, status: String? = nil, cursor: String? = nil) async throws -> McHistorianListResponse {
+        try await http.get("/mc/admin/historian", query: ["server_id": server, "period_type": kind, "status": status, "cursor": cursor], requireAuth: true)
     }
 
-    public func fetchHistorianDetail(id: String) async throws -> McHistorianDetailResponse {
+    public func fetchHistorianDetail(id: String, run: String? = nil) async throws -> McHistorianDetailResponse {
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        return try await http.get("/mc/admin/historian/\(encoded)", requireAuth: true)
+        return try await http.get("/mc/admin/historian/\(encoded)", query: ["run": run], requireAuth: true)
     }
 
     public func fetchCurrentNodes() async throws -> McAdminCurrentNodesResponse {
         try await http.get("/mc/admin/status/nodes", requireAuth: true)
     }
 
-    public func fetchTraffic(rangeHours: Int = 24, ip: String = "") async throws -> McTrafficAdminResponse {
+    public func fetchTraffic(rangeHours: Int = 24, ip: String = "", serverID: String? = nil) async throws -> McTrafficAdminResponse {
         let end = Date()
         let start = rangeHours == 0
             ? Calendar.current.startOfDay(for: end)
@@ -830,6 +835,7 @@ public final class McAdminRepository: Sendable {
             "start": iso.string(from: start),
             "end": iso.string(from: end),
             "source": "backend",
+            "server_ids": serverID,
             "limit": "25"
         ]
         let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -847,8 +853,9 @@ public final class McBootstrapStore {
     public private(set) var isRefreshing = false
 
     public var adminRole: McAdminRole? { bootstrap?.viewer.resolvedAdminRole }
-    public var isMcAdmin: Bool { bootstrap?.viewer.isMcAdmin == true || adminRole != nil }
-    public var isElevatedAdmin: Bool { bootstrap?.viewer.isElevatedAdmin == true || (adminRole?.isElevated == true) }
+    public var isMcAdmin: Bool { allows(.adminConsole) }
+    public var isElevatedAdmin: Bool { allows(.ops) }
+    func allows(_ capability: McCapability) -> Bool { bootstrap?.viewer.allows(capability) == true }
     public var boundUsernames: [String] { bootstrap?.viewer.boundMcAccounts.map(\.username) ?? [] }
 
     public init() {}
@@ -881,6 +888,7 @@ public final class McServices {
     public let player: McPlayerRepository
     public let ticket: McTicketRepository
     public let admin: McAdminRepository
+    let changes = McMutationLog()
 
     public init(session: IgngSessionManager) {
         self.localStore = McLocalStore(userID: session.signedInUserID)

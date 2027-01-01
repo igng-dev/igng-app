@@ -1383,7 +1383,7 @@ public enum McTicketLabels {
         switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "created": "我发起的"
         case "participated": "我参与的"
-        case "viewed": "我查看的"
+        case "viewed": "仅可查看"
         default: "工单"
         }
     }
@@ -1400,7 +1400,7 @@ public struct McTicketTargetDTO: Codable, Equatable, Sendable {
 }
 
 public struct McTicketActorDTO: Codable, Equatable, Sendable {
-    public let id: String
+    public let id: String?
     public let displayName: String?
 
     enum CodingKeys: String, CodingKey {
@@ -1410,11 +1410,15 @@ public struct McTicketActorDTO: Codable, Equatable, Sendable {
 }
 
 public struct McTicketAccessRule: Codable, Equatable, Sendable {
-    public let groupCode: String
-    public let targetGroupEnabled: Bool
+    public var groupCode: String
+    public var scope: String?
+    public var groupCodes: [String]?
+    public var targetGroupEnabled: Bool
 
     enum CodingKeys: String, CodingKey {
         case groupCode = "group_code"
+        case scope
+        case groupCodes = "group_codes"
         case targetGroupEnabled = "target_group_enabled"
     }
 
@@ -1425,9 +1429,9 @@ public struct McTicketAccessRule: Codable, Equatable, Sendable {
 }
 
 public struct McTicketAccessPolicy: Codable, Equatable, Sendable {
-    public let view: McTicketAccessRule
-    public let participate: McTicketAccessRule
-    public let manage: McTicketAccessRule
+    public var view: McTicketAccessRule
+    public var participate: McTicketAccessRule
+    public var manage: McTicketAccessRule
 
     public init(
         view: McTicketAccessRule = McTicketAccessRule(groupCode: "mc.admin", targetGroupEnabled: true),
@@ -1471,7 +1475,14 @@ public struct McTicketSummaryDTO: Codable, Equatable, Identifiable, Sendable {
     public var statusLabel: String { isClosed ? "已结单" : "处理中" }
     public var typeLabel: String { McTicketLabels.typeLabel(type) }
 
+    public let creator: McTicketActorDTO?
+    public let pendingReply: Bool?
+    public let lastMessagePreview: String?
+
     enum CodingKeys: String, CodingKey {
+        case creator
+        case pendingReply = "pending_reply"
+        case lastMessagePreview = "last_message_preview"
         case v1ID = "id"
         case title
         case type = "ticket_type"
@@ -1492,6 +1503,9 @@ public struct McTicketSummaryDTO: Codable, Equatable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        creator = try c.decodeIfPresent(McTicketActorDTO.self, forKey: .creator)
+        pendingReply = try c.decodeIfPresent(Bool.self, forKey: .pendingReply)
+        lastMessagePreview = try c.decodeIfPresent(String.self, forKey: .lastMessagePreview)
         v1ID = try c.decodeIfPresent(String.self, forKey: .v1ID) ?? ""
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
         type = try c.decodeIfPresent(String.self, forKey: .type) ?? ""
@@ -1565,7 +1579,16 @@ public struct McTicketMessageDTO: Codable, Equatable, Identifiable, Sendable {
     public var isAdmin: Bool { authorType.caseInsensitiveCompare("admin") == .orderedSame }
     public var isInitial: Bool { kind.caseInsensitiveCompare("initial") == .orderedSame }
 
+    public let isMine: Bool?
+    public let authorRole: String?
+    public let editCount: Int?
+    public let editedAt: String?
+
     enum CodingKeys: String, CodingKey {
+        case isMine = "is_mine"
+        case authorRole = "author_role"
+        case editCount = "edit_count"
+        case editedAt = "edited_at"
         case id
         case authorType = "author_type"
         case author, kind, content, attachments
@@ -1574,6 +1597,10 @@ public struct McTicketMessageDTO: Codable, Equatable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        isMine = try c.decodeIfPresent(Bool.self, forKey: .isMine)
+        authorRole = try c.decodeIfPresent(String.self, forKey: .authorRole)
+        editCount = try c.decodeIfPresent(Int.self, forKey: .editCount)
+        editedAt = try c.decodeIfPresent(String.self, forKey: .editedAt)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
         authorType = try c.decodeIfPresent(String.self, forKey: .authorType) ?? "user"
         author = try c.decodeIfPresent(McTicketActorDTO.self, forKey: .author)
@@ -1616,7 +1643,16 @@ public struct McTicketDetailDTO: Codable, Equatable, Identifiable, Sendable {
     public var statusLabel: String { isClosed ? "已结单" : "处理中" }
     public var typeLabel: String { McTicketLabels.typeLabel(type) }
 
+    public let canManagePolicy: Bool?
+    public let canManageAdminPolicy: Bool?
+    public let canCreateDisciplineCase: Bool?
+    public let caseCode: String?
+
     enum CodingKeys: String, CodingKey {
+        case canManagePolicy = "can_manage_policy"
+        case canManageAdminPolicy = "can_manage_admin_policy"
+        case canCreateDisciplineCase = "can_create_discipline_case"
+        case caseCode = "case_code"
         case v1ID = "id"
         case title
         case type = "ticket_type"
@@ -1645,6 +1681,10 @@ public struct McTicketDetailDTO: Codable, Equatable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        canManagePolicy = try c.decodeIfPresent(Bool.self, forKey: .canManagePolicy)
+        canManageAdminPolicy = try c.decodeIfPresent(Bool.self, forKey: .canManageAdminPolicy)
+        canCreateDisciplineCase = try c.decodeIfPresent(Bool.self, forKey: .canCreateDisciplineCase)
+        caseCode = try c.decodeIfPresent(String.self, forKey: .caseCode)
         v1ID = try c.decodeIfPresent(String.self, forKey: .v1ID) ?? ""
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
         type = try c.decodeIfPresent(String.self, forKey: .type) ?? ""
@@ -1874,6 +1914,7 @@ public struct McUpdateTicketPayload: Codable, Equatable, Sendable {
 
 public struct McTicketDraft: Codable, Equatable, Sendable {
     // Optional for drafts persisted before revisions and attachments were tracked.
+    public var accessPolicy: McTicketAccessPolicy?
     public var draftID: UUID? = UUID()
     public var revision: UUID? = UUID()
     public var attachments: [McUploadedMediaDTO]?
@@ -1931,7 +1972,12 @@ public struct McAdminTicketOverviewResponse: Codable, Equatable, Sendable {
     public let byType: [String: Int]
     public let byServer: [McAdminTicketOverviewByServerDTO]
 
+    public let pendingReplyCount: Int?
+    public let visibilityLabel: String?
+
     enum CodingKeys: String, CodingKey {
+        case pendingReplyCount = "pending_reply_count"
+        case visibilityLabel = "visibility_label"
         case role
         case openCount = "open_count"
         case closedCount = "closed_count"
@@ -1943,6 +1989,8 @@ public struct McAdminTicketOverviewResponse: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        pendingReplyCount = try c.decodeIfPresent(Int.self, forKey: .pendingReplyCount)
+        visibilityLabel = try c.decodeIfPresent(String.self, forKey: .visibilityLabel)
         role = try c.decodeIfPresent(String.self, forKey: .role)
         openCount = try c.decodeIfPresent(Int.self, forKey: .openCount) ?? 0
         closedCount = try c.decodeIfPresent(Int.self, forKey: .closedCount) ?? 0
@@ -2033,7 +2081,14 @@ public struct McAdminPunishmentDTO: Codable, Equatable, Identifiable, Sendable {
     public let startedAt: String?
     public let expiresAt: String?
 
+    public let removedBy: String?
+    public let removedAt: String?
+    public let durationLabel: String?
+
     enum CodingKeys: String, CodingKey {
+        case removedBy = "removed_by"
+        case removedAt = "removed_at"
+        case durationLabel = "duration_label"
         case id, type
         case playerName = "player_name"
         case playerUUID = "player_uuid"
@@ -2048,6 +2103,9 @@ public struct McAdminPunishmentDTO: Codable, Equatable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        removedBy = try c.decodeIfPresent(String.self, forKey: .removedBy)
+        removedAt = try c.decodeIfPresent(String.self, forKey: .removedAt)
+        durationLabel = try c.decodeIfPresent(String.self, forKey: .durationLabel)
         id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
         type = try c.decodeIfPresent(String.self, forKey: .type)
         playerName = try c.decodeIfPresent(String.self, forKey: .playerName)
@@ -2188,6 +2246,7 @@ public struct McHistorianReportMetaDTO: Codable, Equatable, Sendable {
 public struct McHistorianDetailResponse: Codable, Equatable, Sendable {
     public let report: McHistorianReportMetaDTO?
     public let run: McHistorianRunDTO?
+    public let runs: [McHistorianRunDTO]?
 }
 
 public struct McAdminNodeStatusBlockDTO: Codable, Equatable, Sendable {
@@ -2346,7 +2405,12 @@ public struct McTrafficAdminResponse: Codable, Equatable, Sendable {
     public let totals: McTrafficTotalsDTO
     public let topIPs: [McTrafficIpDTO]
 
+    public let series: [String: [McTrafficBucket]]?
+    public let searched: McTrafficIpDTO?
+
     enum CodingKeys: String, CodingKey {
+        case series
+        case searched
         case role
         case bucketSeconds = "bucket_seconds"
         case startAt = "start_at"
@@ -2359,6 +2423,8 @@ public struct McTrafficAdminResponse: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        series = try c.decodeIfPresent([String: [McTrafficBucket]].self, forKey: .series)
+        searched = try c.decodeIfPresent(McTrafficIpDTO.self, forKey: .searched)
         role = try c.decodeIfPresent(String.self, forKey: .role)
         bucketSeconds = try c.decodeIfPresent(Int.self, forKey: .bucketSeconds) ?? 0
         startAt = try c.decodeIfPresent(String.self, forKey: .startAt)

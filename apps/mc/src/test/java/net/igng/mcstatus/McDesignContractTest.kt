@@ -82,8 +82,8 @@ class McDesignContractTest {
         assertFalse("PlayerCenter must keep single-line BBS list rows without subtitles", playerCenter.contains("subtitle ="))
         assertFalse("PlayerCenter must not use hardcoded rainbow Color(0x...) tints", playerCenter.contains("Color(0x"))
 
-        val ticketTitleCount = Regex("""title\s*=\s*"我的工单"""").findAll(playerCenter).count()
-        assertEquals("PlayerCenter must expose a single canonical '我的工单' entry", 1, ticketTitleCount)
+        val ticketTitleCount = Regex("""title\s*=\s*"工单中心"""").findAll(playerCenter).count()
+        assertEquals("PlayerCenter must expose a single canonical '工单中心' entry", 1, ticketTitleCount)
     }
 
     @Test

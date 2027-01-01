@@ -140,6 +140,8 @@ public struct McBootstrapViewerDTO: Codable, Equatable, Sendable {
     public let authenticated: Bool
     public let user: McBootstrapUserDTO?
     public let adminRole: String?
+    public let adminRoles: [String]
+    public let capabilities: [String: Bool]?
     public let isMcAdmin: Bool
     public let isElevatedAdmin: Bool
     public let boundMcAccounts: [McBootstrapBoundAccountDTO]
@@ -147,6 +149,8 @@ public struct McBootstrapViewerDTO: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case authenticated, user
         case adminRole = "admin_role"
+        case adminRoles = "admin_roles"
+        case capabilities
         case isMcAdmin = "is_mc_admin"
         case isElevatedAdmin = "is_elevated_admin"
         case boundMcAccounts = "bound_mc_accounts"
@@ -158,6 +162,8 @@ public struct McBootstrapViewerDTO: Codable, Equatable, Sendable {
         authenticated: Bool = false,
         user: McBootstrapUserDTO? = nil,
         adminRole: String? = nil,
+        adminRoles: [String] = [],
+        capabilities: [String: Bool]? = nil,
         isMcAdmin: Bool = false,
         isElevatedAdmin: Bool = false,
         boundMcAccounts: [McBootstrapBoundAccountDTO] = []
@@ -165,6 +171,8 @@ public struct McBootstrapViewerDTO: Codable, Equatable, Sendable {
         self.authenticated = authenticated
         self.user = user
         self.adminRole = adminRole
+        self.adminRoles = adminRoles
+        self.capabilities = capabilities
         self.isMcAdmin = isMcAdmin
         self.isElevatedAdmin = isElevatedAdmin
         self.boundMcAccounts = boundMcAccounts
@@ -175,6 +183,8 @@ public struct McBootstrapViewerDTO: Codable, Equatable, Sendable {
         authenticated = try c.decodeIfPresent(Bool.self, forKey: .authenticated) ?? false
         user = try c.decodeIfPresent(McBootstrapUserDTO.self, forKey: .user)
         adminRole = try c.decodeIfPresent(String.self, forKey: .adminRole)
+        adminRoles = try c.decodeIfPresent([String].self, forKey: .adminRoles) ?? []
+        capabilities = try c.decodeIfPresent([String: Bool].self, forKey: .capabilities)
         isMcAdmin = try c.decodeIfPresent(Bool.self, forKey: .isMcAdmin) ?? false
         isElevatedAdmin = try c.decodeIfPresent(Bool.self, forKey: .isElevatedAdmin) ?? false
         boundMcAccounts = try c.decodeIfPresent([McBootstrapBoundAccountDTO].self, forKey: .boundMcAccounts) ?? []
