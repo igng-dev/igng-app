@@ -68,8 +68,11 @@ for app in "${apps[@]}"; do
     bundle="net.igng.$key"
     if [[ "$app" == MC ]]; then bundle=net.igng.mcstatus; fi
 
+    # Standalone Swift 6.4 does not enable cross-import overlays by default.
+    # PhotosUI + SwiftUI require the overlay for PhotosPicker and PhotosPickerItem.
     xcodebuild -project IGNG.xcodeproj -scheme "$app" -configuration Release \
         -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$scratch/Release" \
+        'OTHER_SWIFT_FLAGS=$(inherited) -Xfrontend -enable-cross-import-overlays' \
         CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
 
     product="$scratch/Release/Build/Products/Release-iphoneos/$app.app"
