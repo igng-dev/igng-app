@@ -101,8 +101,9 @@ jobs:
     runs-on: ${{ fromJSON((vars.FORCE_OFFICIAL_MACOS == 'true' || vars.PVE1_MACOS_OFFLINE == 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && '"macos-26"' || '["self-hosted","macOS","X64","pve1-macos26","ios27-sdk"]') }}
     timeout-minutes: 35
     strategy:
-      # Limit simultaneous macOS requests so queued work stays in the matrix.
-      max-parallel: 2
+      # The two local runners share the same iPhone/iPad destinations. A shard
+      # shuts down its simulators on exit, so only isolated hosts can overlap.
+      max-parallel: ${{ (vars.FORCE_OFFICIAL_MACOS == 'true' || vars.PVE1_MACOS_OFFLINE == 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)) && 2 || 1 }}
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.preflight.outputs.shards) }}
@@ -191,16 +192,16 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-      - name: Configure self-hosted Xcode 26.6 + iOS 27.0 SDK
+      - name: Configure self-hosted Xcode 26.6 for Simulator tests
         if: runner.environment == 'self-hosted'
         shell: bash
         run: |
           set -euo pipefail
-          source /usr/local/etc/xcode-ios27-env.sh
-          printf 'DEVELOPER_DIR=%s\nTOOLCHAINS=%s\n' "$DEVELOPER_DIR" "$TOOLCHAINS" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+          printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
           printf '%s\n/usr/local/opt/node@24/bin\n/usr/local/bin\n' "$DEVELOPER_DIR/usr/bin" >> "$GITHUB_PATH"
           xcodebuild -version
-          xcodebuild -showsdks | grep -i iphoneos
+          xcodebuild -showsdks | grep -i iphonesimulator
       - name: 校验检出提交与工作树
         run: |
           set -euo pipefail
@@ -228,9 +229,28 @@ jobs:
       - name: 构建并校验未签名 IPA
         id: build
         if: steps.probe_env.outputs.ok == 'true'
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
         run: |
           set -euo pipefail
           scratch="$IOS_SCRATCH"
+          # Keep the simulator SDK for validating shard provenance. Only switch
+          # to the device SDK once the reports have been verified.
+          if [[ "$RUNNER_KIND" == self-hosted ]]; then
+            source /usr/local/etc/xcode-ios27-env.sh
+            export DEVELOPER_DIR TOOLCHAINS
+            export PATH="$DEVELOPER_DIR/usr/bin:$PATH"
+            python3 ios/scripts/probe.py --out "$scratch/ipa-probe.json"
+            package_sdk=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sdk"])' "$scratch/ipa-probe.json")
+            package_xcode=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["toolchain"])' "$scratch/ipa-probe.json")
+            [[ "$package_sdk" == iphoneos-27.* && "$package_xcode" == "$IOS_TOOLCHAIN" ]]
+            if [[ "$MODE" == package ]]; then
+              IOS_SDK="$package_sdk"
+            else
+              IOS_SDK="$IOS_SDK+package-$package_sdk"
+            fi
+            echo "IOS_SDK=$IOS_SDK" >> "$GITHUB_ENV"
+          fi
           export BUILD_SCRATCH_ROOT="$scratch/package"
           packages=()
           case "$MODE" in
